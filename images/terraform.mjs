@@ -20,7 +20,23 @@
 import { accessSync, constants, existsSync, mkdtempSync, readdirSync, readFileSync, statSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join, relative, resolve } from "node:path";
+import { EnvHttpProxyAgent, fetch as undiciFetch } from "undici";
 import { ciToolArch, ciToolRelease, installCiTool } from "@intentius/chant/ci-image";
+
+/**
+ * fetch through HTTPS_PROXY, HTTP_PROXY and NO_PROXY (either case), as the
+ * environment sets them. undici's fetch takes the agent directly, so this
+ * works on every Node the image can carry.
+ */
+async function proxyFetch(url, init = {}) {
+  const dispatcher = new EnvHttpProxyAgent();
+  try {
+    return await undiciFetch(url, { ...init, dispatcher });
+  } finally {
+    // The body is read before the caller returns for these small files; close lets the sockets go.
+    dispatcher.close().catch(() => {});
+  }
+}
 
 const SITE = "https://releases.hashicorp.com/terraform";
 const env = process.env;
@@ -107,7 +123,7 @@ const allows = (v, rules) => rules.every((r) => r.rule.split(",").every((c) => m
 
 /** The releases the release site lists, newest first, without pre-releases. */
 async function releases() {
-  const r = await fetch(`${SITE}/`, { signal: AbortSignal.timeout(60_000) });
+  const r = await proxyFetch(`${SITE}/`, { signal: AbortSignal.timeout(60_000) });
   if (!r.ok) throw new Error(`${SITE}/ answered ${r.status}`);
   const html = await r.text();
   return [...new Set([...html.matchAll(/\/terraform\/(\d+\.\d+\.\d+)\//g)].map((m) => m[1]))].sort(newestFirst);
@@ -130,7 +146,13 @@ const why = (e) => (e instanceof Error ? (e.cause instanceof Error ? `${e.messag
 // --- the two modes -----------------------------------------------------------
 
 async function install(root, version) {
-  const { dir } = await installCiTool("terraform", version, { root });
+  const download = async (url) => {
+    const r = await proxyFetch(url, { signal: AbortSignal.timeout(300_000) });
+    if (!r.ok) throw new Error(`${url}: HTTP ${r.status}`);
+    return new Uint8Array(await r.arrayBuffer());
+  };
+  // The image is Linux; the platform is stated so the fetch is the same wherever the script runs.
+  const { dir } = await installCiTool("terraform", version, { root, platform: "linux", download });
   return dir;
 }
 
