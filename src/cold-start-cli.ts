@@ -2707,22 +2707,52 @@ async function leaveForMe(s: Session, r: Any, code: string, stop: string[]): Pro
   return "Left for you.";
 }
 
+/** The sentence a replace question says when the engine shows the provider keeps the one forcing argument in state alone. */
+export const IGNORE_UNREAD_NOTE = "The provider does not read this argument from the cloud, so the value the import shows is the provider's default. Ignoring it keeps the live resource as it is.";
+/** The same, for several forcing arguments. */
+export const IGNORE_UNREAD_NOTES = "The provider does not read these arguments from the cloud, so the values the import shows are the provider's defaults. Ignoring them keeps the live resource as it is.";
+
 /** The sentence a replace question says when nothing shows which value is the live one. */
 export const IMPORT_READ_NOTE = "An import may fill an argument the cloud does not return with the provider's default, so the value it read may differ from the live one.";
 
+/** One argument forcing a replace, as the engine's proof names it: the plan's path key, its reference, and whether it is proven unread. */
+export type ReplaceProof = { key: string; path: string; proven: boolean };
+
 /**
- * Evidence that the value an import read for each argument forcing a replace
- * is one the provider did not read from the cloud: the plan names the
- * arguments that force it, and the engine's classification of the plan puts
- * every one of them under unread_only for that resource (its two reads: the
- * second hands the planned value back). Then ignoring them keeps the live
- * object as it is.
+ * Evidence that the value an import read for every argument forcing a
+ * replace is the provider's own: the plan names the paths that force it, and
+ * the engine's classification lists each of them, matched by its full path,
+ * as proven under unread_replace_paths (the provider keeps it in state alone:
+ * its read hands a planned value back). Then ignoring them keeps the live
+ * object as it is. The proof says the provider never observes the live
+ * value; it leaves open whether the live value equals the code.
  */
-export function replaceNotReadBack(quiet: Map<string, { unreadOnly: string[] }> | null, x: { address: string; attrs: string[]; forced?: boolean }): boolean {
-  const q = quiet && quiet.get(x.address);
-  if (!q || !x.forced || !x.attrs.length) return false;
-  const tops = new Set(q.unreadOnly.map((a) => a.split(/[.[]/)[0]));
-  return x.attrs.every((a) => tops.has(a));
+export function replaceNotReadBack(proofs: Map<string, ReplaceProof[]> | null, x: { address: string; forced?: boolean; forcingPaths?: string[] }): boolean {
+  const l = proofs && proofs.get(x.address);
+  const paths = x.forcingPaths || [];
+  if (!l || !x.forced || !paths.length) return false;
+  return paths.every((k) => l.some((p) => p.key === k && p.proven));
+}
+
+/**
+ * The narrowest ignore_changes references for a replace's forcing paths: the
+ * engine's reference for each (`access_config[0].enabled`), cut before a set
+ * element, which ignore_changes cannot index. Without the engine's names, the
+ * top-level arguments the plan gave (attrs).
+ */
+export function ignoreRefs(proofs: Map<string, ReplaceProof[]> | null, x: { address: string; attrs: string[]; forcingPaths?: string[] }): string[] {
+  const l = proofs && proofs.get(x.address);
+  const paths = x.forcingPaths || [];
+  if (!l || !paths.length) return x.attrs;
+  const refs: string[] = [];
+  for (const k of paths) {
+    const p = l.find((q) => q.key === k);
+    if (!p) return x.attrs;
+    const cut = p.path.split("[...]")[0]!.replace(/\.$/, "");
+    if (!cut) return x.attrs;
+    refs.push(cut);
+  }
+  return [...new Set(refs)];
 }
 
 /**
@@ -2734,7 +2764,7 @@ export function replaceNotReadBack(quiet: Map<string, { unreadOnly: string[] }> 
  */
 async function importReplaceHold(s: Session, r: Any, x: Any, line: string, notRead: boolean, stop: string[]): Promise<Hold> {
   const code = `ignore.${r.key}.${x.address}`;
-  const attrs: string[] = x.attrs;
+  const attrs: string[] = x.refs || x.attrs;
   const what = attrs.join(", ");
   const e = await s.get(`/api/cold-start/lifecycle-edit?root=${encodeURIComponent(r.dir)}&address=${encodeURIComponent(x.address)}&attrs=${encodeURIComponent(attrs.join(","))}`).catch(() => null);
   const ignore = e && e.edit ? e.edit : null;
@@ -2749,7 +2779,7 @@ async function importReplaceHold(s: Session, r: Any, x: Any, line: string, notRe
     ...(set ? [{ value: "set", text: `Set the code to what the import read: ${attr} = ${JSON.stringify(x.read[attr])}`, label: "set the code to what the import read" }] : []),
     { value: "leave", text: "Leave it for me: the folder waits, and the other folders go on", label: "leave it for me" },
   ];
-  const note = recommend ? "The engine shows the provider does not read this value back from the cloud: ignoring it keeps the live resource as it is." : IMPORT_READ_NOTE;
+  const note = recommend ? (attrs.length === 1 ? IGNORE_UNREAD_NOTE : IGNORE_UNREAD_NOTES) : IMPORT_READ_NOTE;
   const body = [note, ...(ignore ? ["Ignore it in the code:", ...ignore.diff] : []), ...(set ? ["Set the code to what the import read:", ...set.diff] : [])];
   return {
     code,
@@ -3576,13 +3606,13 @@ async function decideState(s: Session): Promise<Action | undefined> {
       const waiting = firsts.length ? replaces.filter((x) => x.knockOn) : [];
       if (!firsts.length && replaces.length) return { kind: "fix", unit: u, text: [p.headline, ...replaces.map((x) => `${x.address} would be made again because ${x.attrs.join(", ")} ${x.attrs.length === 1 ? "is" : "are"} known only after the apply. Something it depends on is made again first: fix that, then plan again.`)] };
       // The engine's classification of this plan: evidence for which way to recommend.
-      const quiet = G.planQuiet({ ...u.data, planClass: G.classOf(s.state, u) });
+      const proofs: Map<string, ReplaceProof[]> | null = G.replaceUnread({ ...u.data, planClass: G.classOf(s.state, u) });
       for (const x of firsts) {
         if (!x.attrs.length) continue;
         const line = p.todo.find((t: string) => t.startsWith(`${x.address} `)) || `${x.address} would be made again.`;
         // An argument of the code that differs from what the import read: ignore it, set it, or leave it.
         if (!x.generated) {
-          holds.push(await importReplaceHold(s, r, x, line, replaceNotReadBack(quiet, x), stop));
+          holds.push(await importReplaceHold(s, r, { ...x, refs: ignoreRefs(proofs, x) }, line, replaceNotReadBack(proofs, x), stop));
           continue;
         }
         const e = await s.get(`/api/cold-start/lifecycle-edit?root=${encodeURIComponent(r.dir)}&address=${encodeURIComponent(x.address)}&attrs=${encodeURIComponent(x.attrs.join(","))}`).catch(() => null);

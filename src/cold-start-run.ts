@@ -4841,7 +4841,7 @@ export function coldStartRunner(deps: RunnerDeps) {
   /** Kept of the engine's document: what the plan writes and why, by address and attribute name. Values never. */
   function keptClass(res: { out: string }): { ok: true; plan: Record<string, unknown> } {
     const plan = (jsonOf(res.out) as { plan: Record<string, unknown> }).plan;
-    const keep = ["ran", "not_run", "error", "quiet_updates", "writing_updates", "computed_unknown_updates"];
+    const keep = ["ran", "not_run", "error", "quiet_updates", "writing_updates", "computed_unknown_updates", "unread_replace_paths"];
     return { ok: true, plan: Object.fromEntries(keep.filter((k) => k in plan).map((k) => [k, plan[k]])) };
   }
 

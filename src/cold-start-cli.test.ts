@@ -20,7 +20,7 @@ import { copyLine, readStop } from "../web/cold-start-layers.js";
 import { Live, asIs, doing, headerLine, keyRow, menu, realTerm, scriptedTerm, typed, wrapLine } from "./cold-start-wizard.ts";
 import { claim } from "./cold-start-lock.ts";
 import { hostname } from "node:os";
-import { IMPORT_READ_NOTE, tfvarsValues, wizWords, valueDetail, keepValueHold, staleMatches, kindsCount, matchedListedTypes, importsStale, secretImportHold, stopLine, needsWhat, oldStateIds, defaultScopeValue, codeHolder, withRecommend, EXIT, JSON_VERSION, confirmHold, engineVersionWords, keepFirstCopies, logIds, logIdsAt, leftFilesLine, cannotTellWords, stateSummary, tagOnlyMatches, changeAsk, doneLines, planOffer, USAGE, answerFlag, engineWords, invokedAs, ownerWords, parseOptions, projectPrint, runColdStartCli, signInText, stepWords, varFlag, type ColdStartCliIO } from "./cold-start-cli.ts";
+import { IMPORT_READ_NOTE, IGNORE_UNREAD_NOTE, tfvarsValues, wizWords, valueDetail, keepValueHold, staleMatches, kindsCount, matchedListedTypes, importsStale, secretImportHold, stopLine, needsWhat, oldStateIds, defaultScopeValue, codeHolder, withRecommend, EXIT, JSON_VERSION, confirmHold, engineVersionWords, keepFirstCopies, logIds, logIdsAt, leftFilesLine, cannotTellWords, stateSummary, tagOnlyMatches, changeAsk, doneLines, planOffer, USAGE, answerFlag, engineWords, invokedAs, ownerWords, parseOptions, projectPrint, runColdStartCli, signInText, stepWords, varFlag, type ColdStartCliIO } from "./cold-start-cli.ts";
 import { findSecrets, zipOf } from "./secret-scan.ts";
 import { heldPlanFile, unitCacheDir, coldStartReportFor, COLD_START_RUN_TABLE, defaultGit, IMPORTS_HEADER, IMPORTS_NOTE, RUN_IDS, headerFirst, TERMINAL_DRIVES, type ReadIdentity, type ResolveTool, type SpawnRun } from "./cold-start-run.ts";
 
@@ -4383,21 +4383,27 @@ describe("behold cold-start: an import the code would make again, and an add lef
     expect(readFileSync(join(k.dir, "main.tf"), "utf8")).toContain('instance_tenancy = "dedicated"');
   });
 
-  it("recommends ignore only when the engine shows the forcing argument is not read back from the cloud", async () => {
-    const unread = { ran: true, update: 1, quiet_updates: [{ address: "aws_vpc.main", classes: ["unread_only"], unread_only: ["instance_tenancy"] }], writing_updates: [{ address: "aws_subnet.a", attributes: ["tags"] }] };
-    const h = harness({ show: tenancy({ update: true }), classifyPlan: unread });
+  it("recommends ignore only when the engine proves every forcing argument unread", async () => {
+    const writing = [{ address: "aws_subnet.a", attributes: ["tags"] }];
+    const proof = (proven: boolean) => [{ address: "aws_vpc.main", paths: [{ path: "instance_tenancy", steps: ["instance_tenancy"], proven, ...(proven ? {} : { reason: "the provider's read takes this argument from the cloud" }) }] }];
+    const h = harness({ show: tenancy({ update: true }), classifyPlan: { ran: true, update: 1, writing_updates: writing, unread_replace_paths: proof(true) } });
     let r = await start(h);
     expect(r.out).toContain("--answer 'ignore.app.aws_vpc.main=ignore|set|leave'");
     expect(r.out).toMatch(/^ {2}ignore: .*\(recommended\)$/m);
     expect(pasted(r.out)).toContain("ignore.app.aws_vpc.main=ignore");
-    expect(r.out).toContain("The engine shows the provider does not read this value back from the cloud");
+    expect(r.out).toContain(IGNORE_UNREAD_NOTE);
     expect(r.out).not.toContain("An import may fill an argument");
-    // The same plan with no such class: neither is marked.
-    const k = harness({ show: tenancy({ update: true }), classifyPlan: { ran: true, update: 1, quiet_updates: [], writing_updates: [{ address: "aws_subnet.a", attributes: ["tags"] }] } });
-    r = await start(k);
-    expect(r.out).not.toContain("(recommended)");
-    expect(r.out).not.toContain("ignore.app.aws_vpc.main=ignore\n");
-    expect(r.out).toContain("An import may fill an argument");
+    // Not proven, or proven only as a quiet update's unread_only (a replace is never one): neither is marked.
+    for (const plan of [
+      { ran: true, update: 1, writing_updates: writing, unread_replace_paths: proof(false) },
+      { ran: true, update: 1, quiet_updates: [{ address: "aws_vpc.main", classes: ["unread_only"], unread_only: ["instance_tenancy"] }], writing_updates: writing },
+    ]) {
+      const k = harness({ show: tenancy({ update: true }), classifyPlan: plan });
+      r = await start(k);
+      expect(r.out).not.toContain("(recommended)");
+      expect(r.out).not.toContain("ignore.app.aws_vpc.main=ignore\n");
+      expect(r.out).toContain("An import may fill an argument");
+    }
   });
 
   it("on screens: the question marks no choice, and a digit picks one", async () => {
@@ -4470,5 +4476,47 @@ describe("behold cold-start: an import the code would make again, and an add lef
     expect(readFileSync(join(h.dir, "app", "pairs.jsonl"), "utf8")).toContain(ARN);
     expect(r.out).not.toContain(`left-out.app.${OIDC}`);
     expect(r.out).not.toContain("would be made again");
+  });
+
+  it("an EKS-shaped replace forced by a nested argument: recommended with the engine's proof, and the edit names that path", async () => {
+    const PATH = "access_config[0].bootstrap_cluster_creator_admin_permissions";
+    const report = { app: () => ({ pairs: [{ address: "aws_eks_cluster.main", id: "demo" }], unpaired: [] }) };
+    const show = (root: string, cwd: string) => {
+      if (root !== "app" || existsSync(join(cwd, "terraform.tfstate"))) return undefined;
+      if (readFileSync(join(cwd, "eks.tf"), "utf8").includes("ignore_changes")) return { resource_changes: [] };
+      return {
+        resource_changes: [
+          { address: "aws_eks_cluster.main", mode: "managed", type: "aws_eks_cluster", provider_name: "registry.terraform.io/hashicorp/aws", change: { actions: ["delete", "create"], importing: { id: "demo" }, replace_paths: [["access_config", 0, "bootstrap_cluster_creator_admin_permissions"]], before: { name: "demo", access_config: [{ authentication_mode: "API", bootstrap_cluster_creator_admin_permissions: true }] }, after: { name: "demo", access_config: [{ authentication_mode: "API", bootstrap_cluster_creator_admin_permissions: false }] }, after_unknown: { access_config: [{}] } } },
+        ],
+      };
+    };
+    const proven = { ran: true, replace: 1, unread_replace_paths: [{ address: "aws_eks_cluster.main", paths: [{ path: PATH, steps: ["access_config", 0, "bootstrap_cluster_creator_admin_permissions"], proven: true }] }] };
+    const walk = async (classifyPlan?: Record<string, unknown>) => {
+      const h = harness({ report, show, ...(classifyPlan ? { classifyPlan } : {}) });
+      writeFileSync(join(h.dir, "app", "eks.tf"), `resource "aws_eks_cluster" "main" {\n  name = "demo"\n\n  access_config {\n    authentication_mode                         = "API"\n    bootstrap_cluster_creator_admin_permissions = false\n  }\n}\n`);
+      let r = await h.run(FIRST);
+      r = await h.run(["--answer", "backend.app=write", ...OLD]);
+      for (let i = 0; i < 3 && !r.out.includes("ignore.app.aws_eks_cluster.main"); i++) r = await h.run(["--answer", "backend.app=write", ...OLD]);
+      return { h, r };
+    };
+    // With the engine's list: recommended, the screen says why, and the edit names the nested path.
+    const { h, r } = await walk(proven);
+    expect(r.code).toBe(EXIT.hold);
+    expect(r.out).toContain("--answer 'ignore.app.aws_eks_cluster.main=ignore|leave'");
+    expect(r.out).toMatch(/^ {2}ignore: .*\(recommended\)$/m);
+    expect(r.out).toContain(IGNORE_UNREAD_NOTE);
+    expect(r.out).toContain(PATH);
+    const j = await hold(h, "ignore.app.aws_eks_cluster.main");
+    expect(j.detail).toContain(IGNORE_UNREAD_NOTE);
+    expect(j.detail.some((l: string) => l.includes(`ignore_changes = [${PATH}]`))).toBe(true);
+    await h.run(["--answer", "ignore.app.aws_eks_cluster.main=ignore"]);
+    expect(readFileSync(join(h.dir, "app", "eks.tf"), "utf8")).toContain(`ignore_changes = [${PATH}]`);
+    // Without it: nothing marked, and the edit stays the whole argument.
+    const w = await walk();
+    expect(w.r.out).toContain("--answer 'ignore.app.aws_eks_cluster.main=ignore|leave'");
+    expect(w.r.out).not.toContain("(recommended)");
+    expect(w.r.out).not.toContain(IGNORE_UNREAD_NOTE);
+    await w.h.run(["--answer", "ignore.app.aws_eks_cluster.main=ignore"]);
+    expect(readFileSync(join(w.h.dir, "app", "eks.tf"), "utf8")).toContain("ignore_changes = [access_config]");
   });
 });
