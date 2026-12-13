@@ -1,0 +1,203 @@
+// Cold Start, "Move to a new backend": what a tagged folder's own plan asks
+// before its apply, and a folder that reads another folder's state. Once the
+// folder it reads is tagged and has published its outputs to the records
+// bucket, the read moves onto the engine's `data "terraform_estate_outputs"`
+// with an edit the person accepts. The outputs are published by an apply of
+// the tool, which only the person runs. The guide plans the folder first. A
+// plan that adds, destroys or replaces stops. Each in-place change is read and
+// accepted the way the first ending reads a stock plan (planView): a live
+// secret it overwrites has its own stop. Then the guide hands over the line
+// and says what the apply changes. src/cold-start-outputs.ts makes the edit.
+
+import { engineApplyLine, engineCommand, engineEnv, planView, readVariables } from "./cold-start-steps.js";
+
+const joinAnd = (xs) => (xs.length <= 1 ? xs.join("") : `${xs.slice(0, -1).join(", ")} and ${xs[xs.length - 1]}`);
+const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
+
+/** The line that applies a tagged folder's plan with the tool, with the data home behold's runs used. The person runs it. */
+export function publishLine(root, runs, unit = null, estate = "") {
+  const line = engineApplyLine(root, runs, unit, estate);
+  const env = engineEnv(unit);
+  return env ? line.replace(`${engineCommand(runs)} apply`, `${env}${engineCommand(runs)} apply`) : line;
+}
+
+/** The words that go with the apply line: what to answer yes to, by the resources its plan lists. */
+export function publishNote(inPlace = [], publishes = true) {
+  const yes = inPlace.length ? `Answer yes only when the plan changes ${inPlace.length === 1 ? "this resource" : "these resources"} in place and no other: ${joinAnd(inPlace)}.` : "Answer yes only when the plan changes outputs and no resource.";
+  return `It shows its plan and asks before it writes. ${yes} Then run behold cold-start again: ${publishes ? "behold reads the outputs back." : "behold plans the folder again."}`;
+}
+
+/** Kept for callers that name no resources. */
+export const PUBLISH_NOTE = publishNote();
+
+/** The ticks and secret choices the person gave for one unit's engine plan, by when it was planned. */
+function chosen(state, key, at) {
+  const t = state && state.ticks && state.ticks[key];
+  const o = state && state.overwrites && state.overwrites[key];
+  return { ticked: new Set(t && t.at === at ? t.keys : []), overwrite: new Set(o && o.at === at ? o.keys : []) };
+}
+
+/** What a plan would add, destroy or replace, in words; "" when nothing. */
+function stopWords(s) {
+  const parts = [];
+  const adds = (s.creates || []).length ? s.creates : [];
+  const gone = (s.destroys || []).length ? s.destroys : [];
+  const reps = s.replaces || [];
+  const add = s.add - reps.length;
+  const destroy = s.destroy - reps.length;
+  if (add > 0) parts.push(`add ${add}${adds.length ? ` (${joinAnd(adds)})` : ""}`);
+  if (destroy > 0) parts.push(`destroy ${destroy}${gone.length ? ` (${joinAnd(gone)})` : ""}`);
+  if (reps.length) parts.push(`replace ${joinAnd(reps)}`);
+  return joinAnd(parts);
+}
+
+/**
+ * A tagged unit's engine plan, read before its apply. `need` names the outputs
+ * another folder waits for. Statuses: "plan" (behold plans it), "changes" (it
+ * adds, destroys or replaces: a stop), "accept" (each in-place change waits
+ * for the person, the plan's own view in `view`), "unpublishable" (a needed
+ * output the apply would not publish), "apply" (the person's line, `line`),
+ * "clean" (nothing for the person to apply).
+ */
+export function taggedPlan(row, state, runs, need = [], after = "") {
+  const label = row.label || row.dir;
+  const data = (row.unit && row.unit.data) || {};
+  const plan = data.outputsPlan || null;
+  if (!plan || (after && Date.parse(plan.at) < Date.parse(after))) return { status: "plan", text: need.length ? `${label} has not published ${joinAnd(need)} yet. behold plans ${label} to show what the apply that publishes ${need.length === 1 ? "it" : "them"} would change.` : `${label} is tagged. behold plans it to see what its apply would change.` };
+  const s = plan.summary;
+  // The ticks are kept by what the plan changes: the same plan made again keeps them.
+  const planAt = plan.sig || plan.at;
+  const out = (o) => ({ planAt, ...o });
+  let view = null;
+  if (s && !s.noChanges) {
+    const c = chosen(state, row.key, planAt);
+    view = planView(s, { updates: plan.updates || [], ticked: c.ticked, overwrite: c.overwrite });
+    if (view.status === "blocked") return out({ status: "changes", view, text: `${label}'s plan would ${stopWords(s)}. Its apply would do that too. Bring it to 0 to add and 0 to destroy first.` });
+  }
+  const inPlace = view ? view.updates.map((u) => u.address).concat(view.overwrites.map((o) => o.address)) : [];
+  if (view && (view.status === "secret" || view.status === "read-changes")) return out({ status: "accept", view, inPlace, text: `${label}'s plan changes ${plural(inPlace.length, "resource", "resources")} in place: ${joinAnd(inPlace)}. Read each change below and accept it. Then behold hands over the apply.` });
+  const unpublishable = need.filter((n) => !(plan.outputs || []).includes(n));
+  if (need.length && unpublishable.length) return out({ status: "unpublishable", view, unpublishable, text: `${label} publishes no value for ${joinAnd(unpublishable)}: a sensitive output stays in its folder.` });
+  if (!need.length && !inPlace.length) return out({ status: "clean", view, text: "" });
+  const changes = inPlace.length ? `It changes ${plural(inPlace.length, "resource", "resources")} in place${need.length ? " and publishes outputs" : ""}.` : "Its plan changes outputs only.";
+  const what = need.length ? `${label} has not published ${joinAnd(need)} yet. ${changes} The line below ${inPlace.length ? "applies that plan" : "publishes them to the records bucket"}. You run it yourself.` : `${label} is tagged. Its plan changes ${plural(inPlace.length, "resource", "resources")} in place: ${joinAnd(inPlace)}. The line below applies that plan. You run it yourself.`;
+  return out({ status: "apply", view, inPlace, line: publishLine(row.dir, runs, row.unit, row.name || ""), note: publishNote(inPlace, need.length > 0), text: what });
+}
+
+/**
+ * A tagged unit before its own apply: the outputs other folders wait for
+ * (read first when they have not been), then its plan (taggedPlan). `rows`
+ * carry each folder's reads (`reads`, with upstream and outputs).
+ */
+export function afterTag(row, rows, state, runs) {
+  const wanted = [...new Set(rows.filter((o) => o.dir !== row.dir && !row.deployment).flatMap((o) => (o.reads || []).filter((x) => x.kind === "terraform_remote_state" && x.upstream === row.dir).flatMap((x) => x.outputs)))].sort();
+  const data = (row.unit && row.unit.data) || {};
+  if (wanted.length && !data.outputs) return { status: "read", text: `${row.label || row.dir} is tagged. behold reads the outputs it has published.` };
+  const need = data.outputs ? wanted.filter((n) => !data.outputs.names.includes(n)) : [];
+  return taggedPlan(row, state, runs, need, need.length ? data.outputs.at : "");
+}
+
+/**
+ * Per read of a reading folder, in this ending: what stands between it and
+ * the edit, and the edit once nothing does. `rows` are the ending's rows (each
+ * with dir, unit, done, deployment); `edits` the shown edits by
+ * `<dir>|<address>`.
+ *
+ * Statuses: "variables" (a read the engine cannot serve: pass the values),
+ * "wait" (the folder it reads is not tagged yet), "read" (behold reads what
+ * that folder has published), "plan" (behold plans that folder), "changes"
+ * (that folder's plan adds, destroys or replaces), "accept" (its in-place
+ * changes wait for the person), "publish" (the person's apply publishes the
+ * outputs), "repoint" (the edit is ready).
+ */
+export function outputReads(row, rows, runs, edits = {}, state = {}) {
+  return (row.reads || []).map((x) => {
+    const up = x.upstream;
+    const mine = up ? rows.filter((o) => o.dir === up) : [];
+    const base = { ...x, publish: "", edit: edits[`${row.dir}|${x.address}`] || null };
+    if (x.kind !== "terraform_remote_state" || !up || !mine.length) return { ...base, status: "variables", text: x.text };
+    if (mine.some((o) => o.deployment)) return { ...base, status: "variables", text: `${up} has several deployments. ${readVariables(x)}` };
+    const upRow = mine[0];
+    if (!upRow.done) return { ...base, status: "wait", text: `Move ${up} first. Then this read takes ${up}'s outputs from the records bucket.` };
+    const data = (upRow.unit && upRow.unit.data) || {};
+    const published = data.outputs || null;
+    if (!published) return { ...base, status: "read", text: `${up} is tagged. behold reads the outputs it has published.` };
+    const missing = x.outputs.filter((n) => !published.names.includes(n));
+    if (!missing.length) return { ...base, status: "repoint", text: `${up} has published ${joinAnd(x.outputs)}. Read ${x.outputs.length === 1 ? "it" : "them"} from the records bucket with the edit below.` };
+    const t = taggedPlan(upRow, state, runs, missing, published.at);
+    if (t.status === "unpublishable") return { ...base, status: "variables", text: `${t.text} ${readVariables(x)}` };
+    if (t.status === "apply") return { ...base, status: "publish", publish: t.line, note: t.note, inPlace: t.inPlace, text: t.text };
+    return { ...base, status: t.status, plan: t, text: t.text };
+  });
+}
+
+/** The hold on a reading unit's dry run, in this ending: the first read not moved yet, in words; null when none holds it. */
+export function outputsHold(label, reads) {
+  const open = (reads || []).filter((x) => x.status !== "variables");
+  if (!open.length) return null;
+  const wait = open.filter((x) => x.status === "wait").map((x) => x.upstream);
+  if (wait.length) {
+    const ups = [...new Set(wait)];
+    return { kind: "upstream", on: ups, runs: ["dryrun"], line: `${label} reads the outputs of ${joinAnd(ups)}. Move ${joinAnd(ups)} first.` };
+  }
+  const x = open.find((r) => r.status === "publish") || open.find((r) => r.status === "changes") || open.find((r) => r.status === "accept") || open.find((r) => r.status === "repoint") || open[0];
+  return { kind: "outputs", on: [], runs: ["dryrun"], reads: open.map((r) => r.address), line: x.text };
+}
+
+/** An address as its tofu-address tag spells it: an instance key after a colon (`this["a"]` and `this[0]` are `this:a` and `this:0`). */
+const tagAddress = (a) => String(a).replace(/\["([^"]*)"\]/g, ":$1").replace(/\[(\d+)\]/g, ":$1");
+
+/**
+ * The end of this ending, from the tool's own reads of each folder: its
+ * release dry run (the tags and records it reads now) and its plan (nothing
+ * to add, destroy or replace). The second listing is a check beside it: it
+ * reads no tags for some types, so its count is said apart.
+ */
+export function statelessDone(rows, markers = null) {
+  const open = [];
+  const notes = [];
+  let tagged = 0;
+  let records = 0;
+  const unlisted = new Map();
+  const gained = new Set();
+  for (const g of (markers && markers.gainedKeys) || []) {
+    const t = Object.fromEntries(g.tags.map((x) => [x.slice(0, x.indexOf("=")), x.slice(x.indexOf("=") + 1)]));
+    if (t["tofu-estate"] && t["tofu-address"]) gained.add(`${t["tofu-estate"]}|${tagAddress(t["tofu-address"])}`);
+  }
+  for (const r of rows) {
+    const doc = (r.unit && r.unit.data && r.unit.data.release) || null;
+    const plan = (r.unit && r.unit.data && r.unit.data.outputsPlan) || null;
+    if (!r.done) {
+      open.push(`${r.label}: not tagged yet. ${r.dry ? r.dry.line : "Dry run it first."}`);
+      continue;
+    }
+    if (!r.found || !doc) {
+      open.push(`${r.label}: behold reads its tags with the release dry run. Run behold cold-start again.`);
+      continue;
+    }
+    tagged += r.found.resources;
+    records += r.found.records;
+    for (const x of doc.resources || []) if (!gained.has(`${r.name}|${tagAddress(x.address)}`)) unlisted.set(x.type, (unlisted.get(x.type) || 0) + 1);
+    for (const u of doc.unread || []) notes.push(`${r.label}: ${u.address}: the way back could not read its tags.${u.reason ? ` The tool says: ${u.reason}` : ""}`);
+    const t = r.afterTag;
+    if (!plan || !t || t.status === "plan" || t.status === "read") {
+      open.push(`${r.label}: behold plans it once more after its apply. Run behold cold-start again.`);
+      continue;
+    }
+    const s = plan.summary;
+    if (s && !s.noChanges) {
+      for (const a of s.creates || []) open.push(`${r.label}: ${a}: the plan would create it. No tag or record carries it. Match it, then dry run the folder again.`);
+      for (const a of s.destroys || []) open.push(`${r.label}: ${a}: the plan would destroy it. Find out why before any apply.`);
+      for (const a of s.replaces || []) open.push(`${r.label}: ${a}: the plan would replace it. Change the code to match the live resource.`);
+    }
+    if (t.status === "changes" && !(s && (s.creates || []).length + (s.destroys || []).length + (s.replaces || []).length)) open.push(`${r.label}: ${t.text}`);
+    if (t.status === "accept" || t.status === "apply") open.push(`${r.label}: ${t.text}`);
+  }
+  const ready = rows.length > 0 && !open.length;
+  const folders = rows.length;
+  const line = `The tool reads its tags on ${tagged} resource${tagged === 1 ? "" : "s"} in ${folders} folder${folders === 1 ? "" : "s"}, with ${records} record${records === 1 ? "" : "s"} in the records bucket.${ready ? " Each folder's plan adds and destroys nothing." : ""}`;
+  const missed = [...unlisted.values()].reduce((a, b) => a + b, 0);
+  const types = [...unlisted.entries()].sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1)).map(([t, n]) => `${t} ${n}`);
+  const listing = markers && markers.line && /gained/.test(markers.line) ? `The second listing shows the tags on ${tagged - missed} of them.${missed ? ` It shows none on the other ${missed} (${types.join(", ")}). A listing does not return tags for every type, so the tool's own reading is the count.` : ""}` : "";
+  return { ready, line, listing, open, notes, count: { tagged, records, folders } };
+}

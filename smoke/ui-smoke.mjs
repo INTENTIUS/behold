@@ -1101,6 +1101,37 @@ try {
     carveServer.close();
   }
 
+  // ---- behold#1273: the cold-start view -----------------------------------
+  // Off until the View tab's "Cold start" switch is on. The stub answers no
+  // /api/cold-start routes, so no recovery was started: the column shows the
+  // one line that starts it in a terminal, and its copy button copies exactly
+  // that line. The view is read only: nothing is run here.
+  {
+    await page.click('#panel-tabs button[data-tab="view"]');
+    await page.waitForTimeout(100);
+    check("the Cold start tab is absent until the switch is on", (await page.locator('#panel-tabs button[data-tab="coldstart"]').count()) === 0);
+    await page.locator("#panel-viewtools label.eh-switch", { hasText: "Cold start" }).locator("input").check();
+    await page.waitForSelector('#panel-tabs button[data-tab="coldstart"]', { timeout: 5000 });
+    await page.waitForSelector('#tab-coldstart .cs-column[data-empty="1"]', { timeout: 5000 });
+    const listLine = await page.locator("#tab-coldstart .carve-cmd-text").first().innerText();
+    check("with no recovery started, the column shows the line that starts one", listLine === "npx @intentius/behold cold-start .");
+    check("the column has no button but its copy button", (await page.locator("#tab-coldstart button:not(.carve-copy)").count()) === 0);
+    await page.locator("#tab-coldstart .carve-copy").first().click();
+    await page.waitForTimeout(80);
+    let copiedLine = null;
+    try {
+      copiedLine = await page.evaluate(() => navigator.clipboard.readText());
+    } catch {
+      /* no readable clipboard in this browser */
+    }
+    if (copiedLine === null) console.log("    (clipboard not readable here — the line was asserted off the page)");
+    else check("the copy button copies that line", copiedLine === listLine);
+    await page.click('#panel-tabs button[data-tab="view"]');
+    await page.locator("#panel-viewtools label.eh-switch", { hasText: "Cold start" }).locator("input").uncheck();
+    await page.waitForTimeout(100);
+    check("turning the switch off takes the tab away", (await page.locator('#panel-tabs button[data-tab="coldstart"]').count()) === 0);
+  }
+
   // ---- #393: an estate with no chant member -------------------------------
   // A third stub (smoke/stub.mjs `{nonChant: true}`) serving what the audit
   // measured on water park and on every choudoufu estate: one member, no
@@ -1931,6 +1962,22 @@ try {
     "…and the ledger renders as the slowest member, not the sum",
     readCostLine(DOCTOR.reads) === "last read: 2 members, slowest 2m 27s (team-a graph --live)",
   );
+
+  // behold#1271: the graph pane has a "Read again" control, and it asks for a rebuild.
+  {
+    const gp = await browser.newPage({ viewport: { width: 1200, height: 800 } });
+    const gErrors = [];
+    gp.on("pageerror", (e) => gErrors.push(String(e)));
+    await gp.goto(`http://localhost:${PORT}/graph.html`);
+    await gp.waitForSelector("#g-read-again", { timeout: 20000 });
+    await gp.waitForFunction(() => document.getElementById("g-counts")?.textContent?.includes("resources"), null, { timeout: 10000 });
+    const before = server.graphdbGets.length;
+    await gp.click("#g-read-again");
+    await gp.waitForTimeout(300);
+    check("behold#1271: Read again asks the pane for a rebuild", server.graphdbGets.slice(before).includes("?rebuild=1"));
+    check("behold#1271: the graph pane threw no page error", gErrors.length === 0);
+    await gp.close();
+  }
 
   check("no page errors", pageErrors.length === 0);
   if (pageErrors.length) console.error("page errors:", pageErrors);

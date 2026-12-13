@@ -22,8 +22,14 @@ export function diffUrl(scope, from, to) {
   return `/api/graphdb/index-diff${s ? `?${s}` : ""}`;
 }
 
-/** The two stamps and the counts, as lines. */
-export function diffSummary(diff) {
+/** One node's tag changes as a line: `+tag=value`, `-tag=value`, `~tag: before -> after` (behold#1271). */
+export function tagLine(t) {
+  const parts = [...(t.added ?? []).map((x) => `+${x.tag}=${x.after}`), ...(t.removed ?? []).map((x) => `-${x.tag}=${x.before}`), ...(t.changed ?? []).map((x) => `~${x.tag}: ${x.before} -> ${x.after}`)];
+  return `  ${t.key} tags: ${parts.join(", ")}`;
+}
+
+/** The two stamps and the counts, as lines. `tagChanges` is the answer's own list of per-node tag changes. */
+export function diffSummary(diff, tagChanges = []) {
   if (!diff) return [];
   const stamp = (s) => `${s.version ?? "?"}: observed ${s.observedAt}${s.completedAt ? ` to ${s.completedAt}` : ""}, digest ${String(s.digest).slice(0, 12)}`;
   const c = diff.counts;
@@ -34,13 +40,15 @@ export function diffSummary(diff) {
     lines.push(`edges: ${c.edgesAdded} added, ${c.edgesRemoved} removed, ${c.edgesNotObserved} not observed`);
   }
   for (const n of diff.nodes?.changed ?? []) for (const p of n.properties) lines.push(`  ${n.key} ${p.path}: ${JSON.stringify(p.before)} -> ${JSON.stringify(p.after)}`);
+  if (tagChanges.length) lines.push(`${tagChanges.length} node${tagChanges.length === 1 ? "" : "s"} with tag changes`);
+  for (const t of tagChanges) lines.push(tagLine(t));
   for (const k of diff.coverage ?? []) lines.push(`  coverage ${k.listedType} in ${k.location}: ${k.before ?? "absent"} -> ${k.after ?? "absent"}`);
   return lines;
 }
 
 const esc = (s) => String(s).replace(/[&<>"']/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[ch]);
 
-/** The overlay as SVG text. Each node and edge carries its change as a class: d-added, d-removed, d-changed, d-not-observed, d-same. */
+/** The overlay as SVG text. Each node and edge carries its change as a class: d-added, d-removed, d-changed, d-tags-changed, d-not-observed, d-same. */
 export function drawOverlaySvg(draw, size = 520) {
   const nodes = draw?.nodes ?? [];
   if (!nodes.length) return "";
@@ -103,7 +111,7 @@ export function initIndexDiff(doc = document, fetchJson = (u) => fetch(u, { head
     $("g-error").textContent = "";
     $("g-rows").innerHTML = "";
     $("g-draw").innerHTML = drawOverlaySvg(r.body.draw);
-    $("d-summary").textContent = [...diffSummary(r.body.diff), r.body.chantStore ? `read through chant's ${r.body.chantStore.kind} store` : "", r.body.draw.omitted ? `${r.body.draw.omitted} unchanged nodes not drawn` : ""].filter(Boolean).join("\n");
+    $("d-summary").textContent = [...diffSummary(r.body.diff, r.body.tagChanges), r.body.chantStore ? `read through chant's ${r.body.chantStore.kind} store` : "", r.body.draw.omitted ? `${r.body.draw.omitted} unchanged nodes not drawn` : ""].filter(Boolean).join("\n");
   });
 }
 /* c8 ignore stop */

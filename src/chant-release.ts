@@ -36,18 +36,20 @@
 // the k8s, gcp and pulumi lexicons 0.124.105 keep published names stable and hold a Pulumi plan digest across previews. 0.124.122 is
 // core whose release verify --sigstore checks an npm package's registry provenance; the k8s lexicon 0.126.0 is Kubernetes v1.37.2, where
 // a Deployment, DaemonSet, StatefulSet and ReplicaSet need `spec`, and the gcp lexicon 0.126.0 is the v1.162.0 schemas.
+// 0.124.124 is core with the listings cold adoption reads: Azure role assignments and import ids, Google IAM policies, Kubernetes field
+// managers, identities masked in a stored listing; the aws lexicon 0.124.109 and the terraform lexicon 0.124.105 came out on the same train.
 export const CHANT_RELEASE = {
-  version: "0.124.122",
+  version: "0.124.124",
   released: true,
   lexicons: {
     "@intentius/chant-lexicon-k8s": "0.126.0",
-    "@intentius/chant-lexicon-aws": "0.124.108",
+    "@intentius/chant-lexicon-aws": "0.124.109",
     "@intentius/chant-lexicon-gcp": "0.126.0",
     "@intentius/chant-lexicon-otel": "0.124.102",
     "@intentius/chant-lexicon-prometheus": "0.124.101",
     "@intentius/chant-lexicon-pulumi": "0.124.105",
     "@intentius/chant-lexicon-sql": "0.124.103",
-    "@intentius/chant-lexicon-terraform": "0.124.104",
+    "@intentius/chant-lexicon-terraform": "0.124.105",
     "@intentius/chant-k8s-client": "0.124.101",
   },
 } as const;

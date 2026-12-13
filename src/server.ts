@@ -162,7 +162,7 @@ import { statusVocabulary } from "./status-vocabulary.ts";
 import { attachBehaviour, type BehaviourMember } from "./behaviour.ts";
 import { attachBehaviourDelta, attachDeclaredBehaviour, paintLive, predictMember, trafficFor, type DeltaMember, type PredictMemberDeps } from "./behaviour-delta.ts";
 import { addEstateMemberEdges } from "./estate-edges.ts";
-import { addChoudoufuReferenceEdges, captureChoudoufu, liveCheckToIr, readLiveCheck, setChoudoufuRunner, setChoudoufuSpawnEnv } from "./choudoufu-member.ts";
+import { addChoudoufuReferenceEdges, captureChoudoufu, choudoufuVersion, liveCheckToIr, readLiveCheck, setChoudoufuRunner, setChoudoufuSpawnEnv, resetChoudoufuVersionCache } from "./choudoufu-member.ts";
 import { GRAPH_ROUTES, mountGraphPane, type GraphPaneDeps, type GraphSession } from "./graph-db/pane.ts";
 import { choudoufuDiffNodes, choudoufuPlanAnswer, paintPlanDrift, readChoudoufuLive, type Runner as ChoudoufuRunner } from "./choudoufu-live.ts";
 import { cachedChoudoufuPlan, setChoudoufuChantDeps, type ChoudoufuChantDeps, type PlanResourceDrift } from "./choudoufu-chant-read.ts";
@@ -182,7 +182,9 @@ import { readGraph } from "./read-graph.ts";
 import { shapeEstate, viewNote } from "./graph-view.ts";
 import { discoverAppliesToList } from "./discover-read.ts";
 import { catalogLegend, drawCatalog } from "./catalog-draw.ts";
-import { applyMemberPasses, memberKindOf, memberKindSpec, memberPassNote, servesAsEstate, type MemberPassRun } from "./member-kind.ts";
+import { COLD_START_ROUTES, mountColdStart } from "./cold-start.ts";
+import { COLD_START_RUN_ROUTES, coldStartReportFor, coldStartRunner, mountColdStartRuns, type RunnerDeps } from "./cold-start-run.ts";
+import { applyMemberPasses, expandEstateRoots, memberKindOf, memberKindSpec, memberPassNote, servesAsEstate, type MemberPassRun } from "./member-kind.ts";
 import { TerraformReadError, terraformMemberWorkspace, terraformReaderState, terraformVia } from "./terraform-member.ts";
 import { addInstanceCards } from "./instance-cards.ts";
 import { APPLY_RUNS_WHERE, LedgerRunsCache, ledgerRunsOf, memberLocalApplies, rootMemberWhere, unknownRootApplies, unknownRootNote, withLocalApplies, type LocalApply } from "./member-local-applies.ts";
@@ -203,6 +205,7 @@ import { FrameBuffer } from "./frames.ts";
 import { renderLanes } from "./lanes.ts";
 import {
   applyLayoutToSvg,
+  beholdCacheDir,
   layoutPath,
   lensFromQuery,
   normalizeLens,
@@ -260,6 +263,10 @@ export interface ServerOptions {
   shotDeps?: ShotDeps;
   /** behold#1027: stand-ins for the graph pane's peer, engine runner, git and database directory, for tests; never set by the CLI. */
   graph?: Partial<GraphPaneDeps>;
+  /** behold#1273: the cold-start wizard's runner, faked in tests (its spawn, tool resolution, identity read and cache root). */
+  coldStartRun?: Partial<RunnerDeps>;
+  /** behold#1269 `serve --pairs <file>`, repeatable: pairs files besides the ones found beside each root. */
+  pairs?: string[];
   /** The address to bind. 127.0.0.1 unless given (`--host`, BEHOLD_HOST). */
   host?: string;
   /** Names besides loopback that behold answers to (`--allow-host`,
@@ -2349,7 +2356,9 @@ export function createApp(
    * project being left stays reachable through recents. Shared by
    * /api/project/open and the demo catalog's loader (#268) — one switch, so a
    * demo lands in exactly the state a hand-typed path would. */
-  const switchServedProject = (dirs: string[], env?: string, spawnEnv?: Record<string, string>, workspace?: Workspace): void => {
+  const switchServedProject = (given: string[], env?: string, spawnEnv?: Record<string, string>, workspace?: Workspace): void => {
+    // behold#1272: a repository served whole reads each estate root as a choudoufu member of its own.
+    const dirs = workspace ? given : expandEstateRoots(given);
     addRecent(workspace?.root ?? cfg.projectDir);
     cfg.projectDir = dirs[0];
     // A switch lands on a loose project or estate, or (behold#1019) on the
@@ -2803,10 +2812,45 @@ export function createApp(
         ? { ir: await composeEstate(estateDirs()), members: estateMemberNames(estateDirs()), from: "behold's estate read (chant graph per member)" }
         : { ir: await graphIr(cfg.projectDir), from: "chant graph --format ir" },
     choudoufu: (args, cwd) => captureChoudoufu(args, cwd),
+    ...(cfg.pairs?.length ? { pairs: () => cfg.pairs! } : {}),
+    // The cold-start guide keeps each folder's pairs report in its cache.
+    reportFor: (p) => coldStartReportFor(cfg.projectDir, cfg.coldStartRun?.cacheRoot ? cfg.coldStartRun.cacheRoot() : beholdCacheDir(cfg.projectDir, cfg.coldStartRun?.env ?? process.env), p),
     ...(cfg.public ? { public: true } : {}),
     ...cfg.graph,
   });
   GRAPH_SESSIONS.set(app, graphSession);
+  // behold#1273: the cold-start stepper's reads. A GET that runs at most `choudoufu live-check -json`, which reads no cloud and no state.
+  mountColdStart(app, {
+    projectDir: () => cfg.projectDir,
+    rows: async () => (await graphSession.rows()).rows,
+    choudoufu: cfg.graph?.choudoufu ?? ((args, cwd) => captureChoudoufu(args, cwd)),
+    // "Read again" after `terragucci init`: the estate roots it wrote join the serve and the engine binary is probed again, so no restart is needed.
+    reread: () => {
+      resetChoudoufuVersionCache();
+      const have = cfg.projectDirs ?? [cfg.projectDir];
+      const next = cfg.workspace ? have : expandEstateRoots(have);
+      const added = next.filter((d) => !have.includes(d));
+      if (added.length) {
+        cfg.projectDirs = next;
+        cfg.onProjectSwitch?.(cfg.projectDir);
+        broadcaster.emit("changed");
+      }
+      return { added, engine: choudoufuVersion() !== undefined };
+    },
+    ...(cfg.public ? { public: true } : {}),
+  });
+  // behold#1273: the wizard runs the steps it may run (src/cold-start-run.ts): a fixed table of
+  // reads and local-file writes, argv built here, no shell, no approve, nothing written to the cloud.
+  const coldRunDeps: RunnerDeps = {
+    projectDir: () => cfg.projectDir,
+    onEnd: () => broadcaster.emit("changed"),
+    preview: () => !!(cfg.preview || cfg.previewMode),
+    ...(cfg.public ? { public: true } : {}),
+    // A serve shows Cold Start; the command (src/cold-start-cli.ts) passes who: "terminal" to drive it.
+    who: "behold",
+    ...cfg.coldStartRun,
+  };
+  mountColdStartRuns(app, coldStartRunner(coldRunDeps), coldRunDeps);
 
   // #193: the API's front door, for agents. Everything the SPA can see is
   // plain JSON over these routes — this index makes them discoverable without
@@ -2820,6 +2864,8 @@ export function createApp(
       routes: [
         { method: "GET", path: "/api", desc: "this index" },
         ...GRAPH_ROUTES,
+        ...COLD_START_ROUTES,
+        ...COLD_START_RUN_ROUTES,
         { method: "GET", path: "/api/project", desc: "project info: dir, recents, environments, tiers, targets, stacks, preview lock" },
         { method: "POST", path: "/api/project/open", desc: "switch the served project: JSON body {dir} (validated; preview-locked)" },
         { method: "POST", path: "/api/project/reveal", desc: "open the OS file manager at a served/recent project dir: JSON body {dir?}" },

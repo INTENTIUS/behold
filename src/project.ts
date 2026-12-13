@@ -21,6 +21,7 @@ import { readFileSync, existsSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { isMemberKind, memberKindOf, memberKindSpec, registeredMemberKinds, type MemberKind } from "./member-kind.ts";
+import { estateRootsIn } from "./terraform-member.ts";
 
 /** A `chant.config.ts` `stacks[]` entry: a multi-stack project's independently-
  * deployed CloudFormation stack, built from its own source directory. */
@@ -382,6 +383,8 @@ export interface ProjectShape {
    * on a `none` shape too, so doctor can say why a root with only invalid
    * members is not an estate. */
   invalidMembers?: { dir: string; invalid: string }[];
+  /** behold#1272: members added because the served directory is a terraform member whose roots carry an estate file or a `live` block; each is a choudoufu member of its own, relative dir. */
+  estateRoots?: string[];
 }
 
 /** Read npm `workspaces` from a root package.json — the array form only (the
@@ -446,6 +449,10 @@ export function detectProjectShape(projectDir: string): ProjectShape {
   // about that, not a directory to re-probe.
   if (!invalid.length) {
     const own = memberKindOf(projectDir);
+    if (own === "terraform") {
+      const estateRoots = estateRootsIn(projectDir);
+      if (estateRoots.length) return { kind: "estate", members: [{ dir: ".", kind: own }, ...estateRoots.map((dir) => ({ dir, kind: "choudoufu" as MemberKind }))], membersFrom: "itself", estateRoots };
+    }
     if (own && own !== "chant") return { kind: "estate", members: [{ dir: ".", kind: own }], membersFrom: "itself" };
   }
   return { kind: "none", ...invalidMembers };

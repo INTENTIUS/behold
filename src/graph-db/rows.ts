@@ -38,6 +38,7 @@ import type { CloudScope, ListingResult } from "./listing.ts";
 import { maskValue } from "./mask.ts";
 import type { GraphLayout, LayoutColumn } from "./layout-gen.ts";
 import { GRAPH_LAYOUT } from "./layout.generated.ts";
+import type { PairingSection } from "./pairing.ts";
 import type { EngineFacts, EngineGraphDocument, FactEdge, FactGraph, FactNode, IndexDocument } from "./types.ts";
 
 export type SourceKind = "chant" | "engine" | "index" | "cloud";
@@ -95,12 +96,17 @@ export interface RefRow {
 /** One loaded source, and when it was read: every answer carries these (#1027 "Rules"). */
 export interface SourceStamp {
   scopeKey: string;
-  source: SourceKind;
+  /** behold#1269: "pairs" is a pairs file, the fifth source. */
+  source: SourceKind | "pairs";
   /** chant, choudoufu, plunge, behold-lister, or the index's source name. */
   name: string;
   /** The member it belongs to, when it belongs to one. */
   member?: string;
   version?: string;
+  /** behold#1271: an index source's version file name, the version this scope shows. */
+  indexVersion?: string;
+  /** behold#1271: an index source's coverage, how many (type, location) pairs were listed and how many not observed. */
+  coverage?: { listed: number; notObserved: number; declaredUnlisted?: string[] };
   /** When the source read the world, or null for a source-only read (declared, not observed). */
   observedAt: string | null;
   /** When behold read the document. */
@@ -120,6 +126,8 @@ export interface LoadedRows {
   notes: string[];
   /** The layout the rows are for; absent is the vendored one (./layout.generated.ts). */
   layout?: GraphLayout;
+  /** behold#1269: one section per pairs file read (./pairing-rows.ts `applyPairs`); absent when none was found. */
+  pairing?: PairingSection[];
 }
 
 export const emptyRows = (layout?: GraphLayout): LoadedRows => ({ resources: [], cloudIds: [], knownAs: [], refs: [], sources: [], notes: [], ...(layout ? { layout } : {}) });
@@ -142,7 +150,7 @@ export function columnValue(c: LayoutColumn, v: unknown): string | number | bool
   return typeof v === "string" ? v : "";
 }
 
-function fillExtras(row: object, from: object, cols: readonly LayoutColumn[]): void {
+export function fillExtras(row: object, from: object, cols: readonly LayoutColumn[]): void {
   for (const c of cols) (row as Record<string, unknown>)[c.name] = columnValue(c, (from as Record<string, unknown>)[c.from.slice(c.from.indexOf(".") + 1)]);
 }
 
@@ -380,8 +388,12 @@ export function rowsFromIndex(doc: IndexDocument, o: { version: string; readAt: 
     },
   });
   for (const note of doc.notes ?? []) rows.notes.push(`${scopeKey}: ${note.message}`);
-  for (const c of doc.coverage ?? []) if (c.verdict !== "listed") rows.notes.push(`${scopeKey}: ${c.listedType} in ${c.location} not observed (${c.verdict}${c.detail ? `: ${c.detail}` : ""})`);
-  rows.sources.push({ scopeKey, source: "index", name: doc.stamp.source.name, ...(doc.stamp.source.version ? { version: doc.stamp.source.version } : {}), observedAt: doc.stamp.observedAt, readAt: o.readAt, from: o.from, ...n });
+  // chant's declaredType entries: types the repository declares that no listed type covers. Declared and not covered, not "not observed".
+  const declaredOnly = (doc.coverage ?? []).filter((c) => (c as { declaredType?: unknown }).declaredType !== undefined);
+  for (const c of declaredOnly) rows.notes.push(`${scopeKey}: ${(c as { declaredType?: string }).declaredType} is declared and not covered by the listing${c.detail ? ` (${c.detail})` : ""}`);
+  for (const c of doc.coverage ?? []) if (c.verdict !== "listed" && (c as { declaredType?: unknown }).declaredType === undefined) rows.notes.push(`${scopeKey}: ${c.listedType} in ${c.location} not observed (${c.verdict}${c.detail ? `: ${c.detail}` : ""})`);
+  const listed = (doc.coverage ?? []).filter((c) => c.verdict === "listed").length;
+  rows.sources.push({ scopeKey, source: "index", name: doc.stamp.source.name, ...(doc.stamp.source.version ? { version: doc.stamp.source.version } : {}), indexVersion: o.version, coverage: { listed, notObserved: (doc.coverage ?? []).length - listed - declaredOnly.length, ...(declaredOnly.length ? { declaredUnlisted: declaredOnly.map((c) => String((c as { declaredType?: string }).declaredType)) } : {}) }, observedAt: doc.stamp.observedAt, readAt: o.readAt, from: o.from, ...n });
   return rows;
 }
 

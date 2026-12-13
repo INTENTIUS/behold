@@ -69,6 +69,14 @@ their reason:
   call it draw its blocks already;
 - a directory with nothing to draw, such as a lone backend fragment, is
   reported rather than drawn as an empty box.
+- a directory more than three levels below the served one is not entered. When
+  it holds `.tf` files, the note names it as not entered, and serving it by name
+  reads it.
+
+A root with an estate file (`estate.chdf.hcl`) or a `live` block is read as its
+own [choudoufu](/behold/using/choudoufu/) member when the repository is served
+whole. The note says how many roots are read through the engine and how many
+from files alone, and the Terraform member keeps the rest.
 
 The probe alone is not enough, and the bundled estate is built to show why: the
 shared module's `versions.tf` is byte-for-byte a root's. Nothing in the file

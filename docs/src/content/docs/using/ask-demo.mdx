@@ -46,14 +46,14 @@ Install behold with its optional graph engine. Index any cloud account or cluste
 
 ```sh
 npm install @intentius/behold @ladybugdb/core
-npx behold index aws --account <account-id> --regions us-east-1
-npx behold serve ./estate --port 4600
+npx @intentius/behold index aws --account <account-id> --regions us-east-1
+npx @intentius/behold serve ./estate --port 4600
 ```
 
 Then give your agent `behold mcp` for the same directory and ask it a question:
 
 ```sh
-claude mcp add behold -- npx behold mcp ./estate
+claude mcp add behold -- npx @intentius/behold mcp ./estate
 ```
 
 The agent answers through the `ask` tool with a `cypher` query and its `params` as a JSON string. This is the recorded call for "What breaks if I delete the GCP load balancer's forwarding rule?"

@@ -1,0 +1,6659 @@
+/**
+ * `behold cold-start [dir]`: the cold-start guide in a terminal, for a person
+ * on a remote box, one who wants no browser, or a coding agent.
+ *
+ * It is the panel's guide with a terminal for a face. Every step is a run of
+ * the fixed table in src/cold-start-run.ts, started through the same routes
+ * the panel calls (`/api/cold-start/*`), on an app built in this process by
+ * `createApp` and called with `app.request`: no port, no second
+ * implementation of a step. Every decision (which step comes next, whether a
+ * folder is checked, matched, planned, held) is a pure function of
+ * web/cold-start-steps.js, fed the same facts the panel reads.
+ *
+ * It runs as far as it can and stops at the first thing that needs a person,
+ * with one next action:
+ *
+ *   - a hold: a choice the panel asks for with a tick, a radio or a confirm.
+ *     Answer it with `--answer <code>=<choice>`.
+ *     Every acceptance is on the command line and kept in behold's cache.
+ *   - the person's apply: it prints the line, says what it does, and exits 3.
+ *
+ * On a terminal it is a wizard (src/cold-start-wizard.ts draws the screens):
+ * one process, one screen per stop, built from the stop's own data. The
+ * wizard may run an apply the person says yes to at its prompt, decided from
+ * the saved plan's counts (planOffer); the printed path never runs one.
+ *   - a fix by hand: code to edit, a bucket to make, credentials to renew.
+ *
+ * Running it again resumes from where things stand: the run records, the
+ * guide's kept state, the pairs files and the plans are on disk already; what
+ * the panel keeps in the browser (the ticks, the values typed) this keeps in
+ * behold's cache beside the run records (`_cli.json`), in the panel's own
+ * stored form (serializeColdStart / restoreColdStart).
+ *
+ * Secrets: a value read back from the cloud stays in this process. It goes to
+ * runs as TF_VAR_<name> (the runner's `secrets`), and no line, record, log or
+ * file here holds it. A `--var` value is passed the same way. It is kept in
+ * behold's cache for the next run unless the code or a check calls its
+ * variable sensitive: a secret's name only is kept, so a later run asks for
+ * it again (or takes TF_VAR_<name> from the environment).
+ */
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { spawn, spawnSync } from "node:child_process";
+import { userIndexDir } from "./graph-db/sources.ts";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+import { createApp, type ServerOptions } from "./server.ts";
+import { estateFileText, RECORD_DIR, codeEditedAfter, createdIn, planStale as planInputsStale, COLD_START_RUN_TABLE, type RunId, type RunRecord, type RunnerDeps, ACCOUNT, REGION, BUCKET, VAR_NAME, DEPLOYMENT, VAR_FILE, GENERATED_IMPORTS_FILE, openBatch, dropTypedSecrets, ENGINE_VERSION, findEngine, dataDir, pairsReportAt, readPairsReport } from "./cold-start-run.ts";
+import { localStatePath, oldBackendHost, outsideResources, sensitiveVariables } from "./cold-start-backend.ts";
+import { unreadStop, familyOfType, READ_PERMISSION, heldFolders, candidateFilter, decideFamilyLists, decideFamilyRelists, estateScopes, familyPairs, familyScopeLines, listedFamilyNames, usesAws, type EnvNeed, type VarNeed } from "./cold-start-families.ts";
+import { estateFamilies, estateNouns, FAMILY_WORDS, namedFamilies, PUBLIC_FAMILIES, providersOfFamily } from "./cold-start-providers.ts";
+import { checksBucket, chosenStore, parseRecordsUrl, recordsUrl, storesHold, type StoreSplit } from "./cold-start-records.ts";
+import { fromScope, type ScopeKind, fromFiles, fromLive as liveFinds, fromLogs, fromNames, fromValidation, listedNames, liveNameCount, merge as mergeFinds, varType, varUses, nameValues, literals, bucketVersioned, listBuckets, listRegions, prefixHolds, type AwsCall, type BucketPick, type CloudRead, type Found, type VarUse } from "./cold-start-finds.ts";
+import { beholdCacheDir, layoutKey } from "./layout.ts";
+import { secretId, valueImportsFile, valueVariable } from "./cold-start-values.ts";
+import { claim, heldWords, liveHolder, readHolder, release, type LockDeps } from "./cold-start-lock.ts";
+import { runExport } from "./export.ts";
+import { canOpenBrowser, offerPage, openPage, openUrl, type PageOpener } from "./cold-start-open.ts";
+import { ESC_LINE, Live, asIs, say, clear, copyLine, diffLines, dim, firstSentence, headerLine, isDiff, menu, progressRow, realTerm, tickList, typed, visible, type MenuKey, type Term, type Where } from "./cold-start-wizard.ts";
+// @ts-expect-error plain browser ESM, shared with the page
+import { coldStartHash, sharedForm, sharedIsNewer, takeShared } from "../web/cold-start-handoff.js";
+// @ts-expect-error plain browser ESM: one quoting for every line a person pastes
+import { shellWord as G_shellWord } from "../web/cold-start-steps.js";
+// @ts-expect-error the guide's decisions are plain browser ESM, shared with the panel
+import * as Guide from "../web/cold-start-steps.js";
+import * as Page from "../web/cold-start-page.js";
+// @ts-expect-error plain browser ESM: the URL of the comparison of two listings
+import { diffUrl } from "../web/index-diff.js";
+// @ts-expect-error plain browser ESM: the words that go with the publish line
+import { PUBLISH_NOTE } from "../web/cold-start-outputs.js";
+
+/* eslint-disable @typescript-eslint/no-explicit-any */
+const G = Guide as any;
+const P = Page as any;
+type Any = any;
+
+// ---------------------------------------------------------------------------
+// Exit statuses. Documented in --help; an agent branches on them.
+// ---------------------------------------------------------------------------
+
+export const EXIT = Object.freeze({
+  /** Every folder's plan after the import says no changes, and the second listing is done. */
+  recovered: 0,
+  /** A run failed. Its tool's last lines and what fixes it are printed. */
+  failed: 1,
+  /** A flag is wrong or missing, or the account behind the credentials is not the one given. */
+  usage: 2,
+  /** Your turn: run the printed line yourself (the apply, or the line that writes tags). */
+  apply: 3,
+  /** A choice is needed: answer the hold with --answer <code>=<choice>, or --var for a value. */
+  hold: 4,
+  /** Something to fix by hand first (code, a bucket, credentials). Then run this again. */
+  fix: 5,
+  /** --status only: behold has runs to do. Run behold cold-start without --status. */
+  pending: 6,
+  /** Another terminal has this recovery open. Finish or stop it there. */
+  busy: 7,
+});
+
+/** The version of the --json document. A field is only ever added; a change of meaning bumps it. */
+export const JSON_VERSION = 1;
+
+/** The --help paragraph on clouds, from the families public text names: what it reads, its nouns, and how each signs in. */
+function helpClouds(): string {
+  const fams = namedFamilies();
+  const what = fams.map((f) => `${FAMILY_WORDS[f].name} ${FAMILY_WORDS[f].scope}s`);
+  const lines = [fill(`It reads ${what.length > 1 ? `${what.slice(0, -1).join(", ")} and ${what[what.length - 1]}` : what[0]}. Sign-in:`), ...fams.map((f) => fill(PUBLIC_FAMILIES[f].signIn, 75).split("\n").map((l, i) => `${i ? "    " : "  "}${l}`).join("\n"))];
+  return lines.join("\n");
+}
+
+/** A paragraph filled to 79 columns. */
+function fill(text: string, width = 79): string {
+  const out: string[] = [];
+  let line = "";
+  for (const w of text.split(" ")) {
+    if (line && line.length + 1 + w.length > width) {
+      out.push(line);
+      line = w;
+    } else line = line ? `${line} ${w}` : w;
+  }
+  if (line) out.push(line);
+  return out.join("\n");
+}
+
+/** "x, y or z" of the named families' nouns. */
+const orList = (xs: string[]) => [...new Set(xs)].reduce((acc, x, i, all) => (i === 0 ? x : `${acc}${i === all.length - 1 ? " or " : ", "}${x}`), "");
+/** The scope nouns of the named families: "account, cluster or subscription". */
+const helpScopes = () => orList(namedFamilies().map((f) => FAMILY_WORDS[f].scope));
+/** Their place nouns, plural: "regions, namespaces or locations". */
+const helpPlaces = () => orList(namedFamilies().map((f) => `${FAMILY_WORDS[f].place}s`));
+
+/** The --records schemes, from the families public text names, and a local folder. */
+function helpRecords(): string {
+  const schemes = [...namedFamilies().flatMap((f) => PUBLIC_FAMILIES[f].records), "file:///path"];
+  const text = `${schemes.slice(0, -1).join(", ")}${schemes.length > 1 ? " or " : ""}${schemes[schemes.length - 1]}.${namedFamilies().includes("aws") ? " --bucket is s3:// shorthand." : ""}`;
+  const out: string[] = [];
+  let line = "";
+  for (const w of text.split(" ")) {
+    if (line && line.length + 1 + w.length > 52) {
+      out.push(line);
+      line = w;
+    } else line = line ? `${line} ${w}` : w;
+  }
+  if (line) out.push(line);
+  return out.map((l) => `                        ${l}`).join("\n");
+}
+
+export const USAGE = `Usage: behold cold-start [dir] [flags]
+
+${fill(`The cold-start guide in a terminal: for someone who lost access to the state file of a repository of Terraform folders. It lists the ${helpScopes()} the code uses, checks and matches each folder, writes the import blocks, and runs terraform init and plan. behold asks before every write. Printed, it hands over each apply and each tagging write as a line to run. On a terminal it offers to run one only when the saved plan adds and destroys nothing, and runs it only when you say so at its prompt.`)}
+
+${fill(`On a terminal it is a wizard: one question per screen, the whole recovery in one run. Enter takes the marked choice, ? says more, v views the step in behold, q stops. It asks nothing it can read: the ${helpScopes()} comes from your sign-in or the code, and the ${helpPlaces()} from the code. Flags answer their questions ahead: a wizard started with some flags asks only the rest. --answer, --json, --status and --plain print instead.`)}
+
+Without a terminal, when the next step is yours, it prints the line to run and
+stops. Run it again to go on: it resumes from where things stand.
+
+${helpClouds()}
+
+Flags:
+  --account <id>        AWS: a guard. behold stops when the credentials are
+                        for another account. Default: the credentials' one.
+  --regions <r,...>     AWS: the regions to list. Default: the code's regions.
+  --state <where>       Where the new state lives: local (a file in each
+                        folder) or s3://<bucket>/<prefix>.
+  --state-region <r>    The state bucket's region. Default: the first region.
+  --state-layout keys|workspaces
+                        A folder deployed more than once, state in a bucket:
+                        keys (default) gives each deployment its own key;
+                        workspaces puts them under one key.
+  --ending state|stateless
+                        state (default): get my state back with terraform.
+                        stateless: move to a new backend.
+  --bucket <name>       stateless: the records bucket.
+  --records <url>       stateless: where the records go, for every folder:
+${helpRecords()}
+  --bucket-region <r>   stateless: the records bucket's region.
+  --log <file>          An old CI log to read matches from. Repeatable.
+  --from <file>         An old terraform.tfstate file to read matches from.
+                        Repeatable.
+  --var <name=value>    A value a folder needs. Repeatable. Runs get it as
+                        TF_VAR_<name>. behold keeps it for the next run,
+                        except a secret: pass that again, or set
+                        TF_VAR_<name> in the shell.
+  --var-file [<folder>=]<file>
+                        A variables file in the folder. Repeatable.
+  --answer <code=choice>
+                        Answer a question. Repeatable. Each question prints
+                        its code, its choices and the line that answers it;
+                        --json lists them.
+  --status              Print where each folder stands and the next action.
+                        Runs nothing and changes nothing.
+  --json                Print the same as one JSON document on stdout.
+                        Progress lines go to stderr.
+  --no-open             Never open behold in the browser.
+  --no-bell             No bell when a question comes after a long wait.
+  --undo                Print the lines that undo behold's edits so far.
+                        Changes nothing.
+  --restore             With --undo: put back each edited file git cannot,
+                        from the copy behold kept before its first edit.
+  --plain               On a terminal too: print each stop and exit, with no
+                        screens.
+  -h, --help            This text.
+
+Printed, it gives a folder's questions and one line that answers them all, and
+exits. There is no --yes: every acceptance is an --answer. On a terminal it
+opens behold, which shows the same step. Answers are given here.
+
+Exit statuses:
+  0  recovered: every folder's plan after the import says no changes, and the
+     second listing is done. The recovery report's path is printed.
+  1  a run failed. Its last lines and what fixes it are printed.
+  2  usage, no sign-in, or a sign-in for another ${helpScopes()}.
+  3  your turn: run the printed line yourself (terraform apply, or the line
+     that writes tags). Then run behold cold-start again.
+  4  a choice is needed: --answer <code>=<choice>, or --var for a value. A
+     wizard you stop with q at a question exits 4 too: the question is open.
+  5  something to fix by hand first. Then run behold cold-start again.
+  6  --status only: behold has runs to do. Otherwise --status exits with
+     the status the next run would stop with.
+  7  another terminal has this recovery open. Finish or stop it there.
+
+Progress goes to stderr. The answer goes to stdout, so > file keeps only it.
+
+One stop of each kind, as it ends:
+  2  Account 123456789012 (your credentials), region us-east-2 (your code).
+     Say where the new state goes. --state local keeps a terraform.tfstate
+     in each folder (recommended).
+       behold cold-start . --state local
+  3  Your turn: run this in your terminal.
+       cd identity && terraform apply .../units/identity/_/plan.tfplan
+  4  A choice is needed.
+     identity needs a value for env.
+       Answer: --var 'env=<value>'
+     Then run:
+       behold cold-start . --var 'env=<value>'
+  5  Your turn: fix this first.
+     The tool refuses the records bucket <bucket> as it is:
+     <what it needs, and the lines that set it>
+  1  A run failed.
+     <the step> (<the folder>): <what went wrong>
+     <what fixes it>
+     Its last lines:
+       <the tool's last lines>
+  0  Recovered.
+     The report: .../report/cold-start.html
+`;
+
+// ---------------------------------------------------------------------------
+// Flags.
+// ---------------------------------------------------------------------------
+
+export interface Options {
+  dir: string;
+  status: boolean;
+  json: boolean;
+  ending?: "state" | "stateless";
+  account?: string;
+  regions?: string;
+  state?: { where: "local" } | { where: "s3"; bucket: string; prefix: string };
+  stateRegion?: string;
+  /** A folder deployed more than once, with state in a bucket: a key each, or terraform workspaces under one key. */
+  stateLayout?: "keys" | "workspaces";
+  bucket?: string;
+  bucketRegion?: string;
+  /** --records: the store's URL (src/cold-start-records.ts). */
+  records?: string;
+  logs: string[];
+  vars: Record<string, string>;
+  varFiles: { folder?: string; file: string }[];
+  answers: [string, string][];
+  noOpen?: boolean;
+  /** Print the lines that undo the guide's edits so far, and do nothing else. */
+  undo?: boolean;
+  /** On a terminal too: the plain output and exit codes, no screens. */
+  plain?: boolean;
+  /** With --undo: put each edited file git cannot restore back from behold's copy. */
+  restore?: boolean;
+  /** No bell when a question comes after a wait of over 20 seconds. */
+  noBell?: boolean;
+}
+
+/** The index of the `=` that ends a hold's code: the first one outside brackets and quotes. */
+function answerSplit(text: string): number {
+  let depth = 0;
+  let quote = false;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (c === '"') quote = !quote;
+    else if (!quote && c === "[") depth++;
+    else if (!quote && c === "]") depth--;
+    else if (!quote && depth === 0 && c === "=") return i;
+  }
+  return -1;
+}
+
+export function parseOptions(argv: string[]): { options: Options } | { usage: string } | { help: true } {
+  const o: Options = { dir: ".", status: false, json: false, logs: [], vars: {}, varFiles: [], answers: [] };
+  let dirSet = false;
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i]!;
+    const eq = a.startsWith("--") ? a.indexOf("=") : -1;
+    const name = eq > 0 ? a.slice(0, eq) : a;
+    const takes = ["--account", "--regions", "--state", "--state-region", "--state-layout", "--ending", "--bucket", "--bucket-region", "--records", "--log", "--from", "--var", "--var-file", "--answer"];
+    let value = "";
+    if (takes.includes(name)) {
+      if (eq > 0) value = a.slice(eq + 1);
+      else {
+        const next = argv[i + 1];
+        if (next === undefined) return { usage: `${name} needs a value.` };
+        value = next;
+        i++;
+      }
+    }
+    switch (name) {
+      case "-h":
+      case "--help":
+        return { help: true };
+      case "--yes":
+      case "-y":
+        return { usage: "There is no --yes. Answer each hold with --answer <code>=<choice>; --status --json lists them." };
+      case "--status":
+        o.status = true;
+        break;
+      case "--plain":
+        o.plain = true;
+        break;
+      case "--restore":
+        o.restore = true;
+        break;
+      case "--no-bell":
+        o.noBell = true;
+        break;
+      case "--undo":
+        o.undo = true;
+        o.status = true;
+        break;
+      case "--json":
+        o.json = true;
+        break;
+      case "--no-open":
+        o.noOpen = true;
+        break;
+      case "--account":
+        if (!ACCOUNT.test(value)) return { usage: "--account takes the twelve-digit id of an AWS account." };
+        o.account = value;
+        break;
+      case "--regions":
+        if (!value.split(/[\s,]+/).filter(Boolean).every((r) => REGION.test(r))) return { usage: "--regions takes names like us-east-1, separated by commas." };
+        o.regions = value.split(/[\s,]+/).filter(Boolean).join(",");
+        break;
+      case "--state": {
+        if (value === "local") o.state = { where: "local" };
+        else if (value.startsWith("s3://")) {
+          const [bucket = "", ...rest] = value.slice(5).split("/");
+          if (!BUCKET.test(bucket)) return { usage: "--state s3://<bucket>/<prefix>: the bucket name is 3 to 63 lowercase letters, digits, dots and hyphens." };
+          o.state = { where: "s3", bucket, prefix: rest.join("/").replace(/^\/+|\/+$/g, "") };
+        } else return { usage: `--state takes local (a terraform.tfstate in each folder) or s3://<bucket>/<prefix>. ${value} is neither.` };
+        break;
+      }
+      case "--state-region":
+        if (!REGION.test(value)) return { usage: "--state-region takes a region like us-east-1." };
+        o.stateRegion = value;
+        break;
+      case "--state-layout":
+        if (value !== "keys" && value !== "workspaces") return { usage: "--state-layout is keys (a key each, the default) or workspaces (terraform workspaces under one key)." };
+        o.stateLayout = value;
+        break;
+      case "--ending":
+        if (value !== "state" && value !== "stateless") return { usage: "--ending is state or stateless." };
+        o.ending = value;
+        break;
+      case "--bucket":
+        if (!BUCKET.test(value.replace(/^s3:\/\//, "").replace(/\/+$/, ""))) return { usage: "--bucket takes a bucket name: 3 to 63 lowercase letters, digits, dots and hyphens." };
+        o.bucket = value.replace(/^s3:\/\//, "").replace(/\/+$/, "");
+        break;
+      case "--bucket-region":
+        if (!REGION.test(value)) return { usage: "--bucket-region takes a region like us-east-1." };
+        o.bucketRegion = value;
+        break;
+      case "--records": {
+        const p = parseRecordsUrl(value);
+        if ("error" in p) return { usage: p.error };
+        o.records = recordsUrl(p.store);
+        // An S3 store is the records bucket: --bucket is its shorthand.
+        if (p.store.kind === "s3") {
+          if (o.bucket && o.bucket !== p.store.bucket) return { usage: `--bucket ${o.bucket} and --records ${value} name two buckets. Give one.` };
+          o.bucket = p.store.bucket;
+          if (p.store.region) o.bucketRegion = p.store.region;
+        }
+        break;
+      }
+      case "--from":
+      case "--log":
+        o.logs.push(value);
+        break;
+      case "--var": {
+        const at = value.indexOf("=");
+        const k = at > 0 ? value.slice(0, at) : "";
+        if (!VAR_NAME.test(k)) return { usage: "--var takes name=value." };
+        o.vars[k] = value.slice(at + 1);
+        break;
+      }
+      case "--var-file": {
+        const at = value.indexOf("=");
+        const folder = at > 0 ? value.slice(0, at) : undefined;
+        const file = (at > 0 ? value.slice(at + 1) : value).replace(/^\.\//, "");
+        if (!VAR_FILE.test(file)) return { usage: "--var-file takes [<folder>=]<file>, a file inside the folder." };
+        o.varFiles.push({ ...(folder ? { folder } : {}), file });
+        break;
+      }
+      case "--answer": {
+        const at = answerSplit(value);
+        if (at <= 0 || at === value.length - 1) return { usage: "--answer takes <code>=<choice>." };
+        o.answers.push([value.slice(0, at), value.slice(at + 1)]);
+        break;
+      }
+      default:
+        if (a.startsWith("-")) return { usage: `${a} is not a flag of behold cold-start.` };
+        if (dirSet) return { usage: "Name one directory." };
+        o.dir = a;
+        dirSet = true;
+    }
+  }
+  return { options: o };
+}
+
+// ---------------------------------------------------------------------------
+// What a pass decides: one action.
+// ---------------------------------------------------------------------------
+
+/** One choice the panel asks of a person, as a terminal asks it. */
+export interface Hold {
+  code: string;
+  /** A secret's answer: the shell line that sets it (`export TF_VAR_x=<value>`). Never part of the command line. */
+  exportLine?: string;
+  /** Values found for it, each with where (a variable's value): the choices offered, said in --json as candidates. */
+  found?: (Found & { pick?: boolean })[];
+  /** A value that fixes what the hold is about: --json says it as `fix`. */
+  fix?: { var: string; value: string; explains: number };
+  /** The found value the evidence points to alone: preselected, and pre-filled in the line to paste. */
+  pick?: string;
+  /** The unit it is for, when it is for one. */
+  unit?: string;
+  /** The question, in one line. */
+  text: string;
+  /** More lines: a diff, the candidates, the effect. */
+  detail?: string[];
+  /** The choices; empty for a free value (then `flag` says how to give it). */
+  choices: { value: string; text: string; label?: string; source?: string }[];
+  /** How to answer it from the command line. */
+  flag: string;
+  /** Free text (a value, a name list) rather than one of `choices`. */
+  free?: boolean;
+  /** A secret: the terminal does not echo it. */
+  secret?: boolean;
+  /** Apply a choice. Answers an error line when the choice is refused. */
+  apply?: (choice: string) => Promise<string | undefined>;
+  /** The choice the line that answers every question takes, when one is recommended. */
+  recommend?: string;
+  /** Another way out, such as leaving a folder's open matches out: kept off the line that answers every question. */
+  alt?: boolean;
+  /** One line of a checklist: printed as a box to tick, answered by the line that answers every question. */
+  tick?: boolean;
+  /** The engine's own sentence behind the question, kept for --json only. */
+  engine?: string;
+  /** Folders joined by a read whose records would land in different stores, each with both stores (src/cold-start-records.ts). */
+  stores?: StoreSplit[];
+  /**
+   * The wizard's words, where the printed ones read badly on a screen: the
+   * question in one plain sentence (the text and detail go behind `?`), the
+   * label of the typed choice, and the form a typed value takes, shown once
+   * that choice is picked. A choice's `label` is its words on a screen.
+   */
+  screen?: {
+    ask: string;
+    typeLabel?: string;
+    typeHint?: string;
+    /** Lines under the question (a diff or a list); without them the detail waits behind `?`. */
+    body?: string[];
+    /** The `a` key that answers this edit for every folder it comes up in, later in the run too: its words. */
+    allLabel?: string;
+    /** No choice is marked: Enter takes nothing until one is picked. */
+    noDefault?: boolean;
+  };
+}
+
+/** Where the new state goes, in words: a file in the folder, or the bucket. */
+function statePlaceWords(s: Session): string {
+  const i = s.state.inputs;
+  return i.stateWhere === "s3" && i.stateBucket ? `s3://${i.stateBucket}${i.statePrefix ? `/${i.statePrefix}` : ""}` : "a file in the folder";
+}
+
+/** Names in a sentence: "a", "a and b", "a, b and c". */
+function listWords(xs: string[]): string {
+  return xs.length < 2 ? xs.join("") : `${xs.slice(0, -1).join(", ")} and ${xs[xs.length - 1]}`;
+}
+
+/** A hold's code with the repository root named "root" in place of "." (backend.root, match.root.aws_x.y, match.root#prod.aws_x.y). */
+export function readableCode(code: string): string {
+  return code.replace(/^([a-z][a-z-]*)\.\.(?=\.|#|$)/, "$1.root");
+}
+
+/** A hold as it is printed and answered: its code readable, and its flag with it. */
+function readableHold(h: Hold): Hold {
+  const code = readableCode(h.code);
+  if (code === h.code) return h;
+  h.flag = h.flag.split(`${h.code}=`).join(`${code}=`);
+  h.code = code;
+  return h;
+}
+
+/** A unit's key as the person names it: the repository root by its directory name. */
+function unitName(s: { units(): Any[] }, key: string): string {
+  return (s.units().find((u: Any) => u.key === key) || {}).label || key;
+}
+
+/** One argument as a person pastes it into bash or zsh (web/cold-start-steps.js shellWord). */
+export const shellWord: (w: string) => string = G_shellWord;
+
+/** The flag that answers one hold with one choice, safe to paste. */
+export function answerFlag(code: string, choice: string): string {
+  return `--answer ${shellWord(`${code}=${choice}`)}`;
+}
+
+/** The flag that gives one value, safe to paste. */
+export function varFlag(name: string, value = "<value>"): string {
+  return `--var ${shellWord(`${name}=${value}`)}`;
+}
+
+type Unit = Any;
+
+type Action =
+  | { kind: "run"; run: RunId; unit?: Unit; extra?: Record<string, string> }
+  /** Matches read only the listing: the panel runs up to four at once, a folder's deployments one after another. */
+  | { kind: "pairs"; units: Unit[] }
+  | { kind: "hold"; holds: Hold[]; note?: string[] }
+  | { kind: "apply"; unit?: Unit; command: string; text: string[]; offer?: Offer; oldBackend?: { line: string; steps: string[] } }
+  | { kind: "fix"; text: string[]; lines?: string[]; unit?: Unit }
+  | { kind: "failed"; text: string[]; tail?: string[]; lines?: string[]; unit?: Unit; run?: RunId }
+  | { kind: "usage"; text: string[]; lines?: string[]; after?: string[]; need?: Need }
+  | { kind: "recovered"; text: string[]; after?: string[] };
+
+/**
+ * An apply the wizard may offer to run at the person's keypress, decided
+ * from the saved plan's own counts: imports only (Enter runs it), changes in
+ * place or a tagging write (the typed word yes runs it). A plan that adds or
+ * destroys, or one not read, has no offer: its line is handed over.
+ */
+export interface Offer {
+  kind: "imports" | "changes" | "tags";
+  /** The printed line, run as it is, from the repository root. */
+  line: string;
+  /** The one sentence of what it changes. */
+  effect: string;
+  /** The saved plan it applies, and when it was read: a plan file written since is planned again. */
+  planFile?: string;
+  readAt?: number;
+  unit?: Unit;
+}
+
+/** The offer for a saved plan, from its counts: none for an add, a destroy, or counts not read. */
+export function planOffer(p: Any, line: string, planFile: string, readAt: number, unit: Unit): Offer | undefined {
+  const c = p && p.counts;
+  if (!c || !planFile || typeof c.add !== "number" || typeof c.change !== "number" || typeof c.destroy !== "number") return undefined;
+  if (c.add || c.destroy) return undefined;
+  // Import-only also when every update is one the engine says writes nothing; behold's own reading never counts here.
+  // The headline says what writes nothing: the effect says only what the line does.
+  if (c.change && p.allQuiet) return { kind: "imports", line, effect: `This writes the state file, and nothing in your ${G.nouns().scope}.`, planFile, readAt, unit };
+  if (c.change) {
+    // Every resource the apply changes is named: the plan's changes, and a secret the person chose to overwrite.
+    // The count is of the names: an update that writes nothing is neither counted nor named.
+    const names: string[] = G.applyNames(p);
+    const n = names.length || c.change;
+    return { kind: "changes", line, effect: `This writes the state. It also changes ${n} resource${n === 1 ? "" : "s"} in your ${G.nouns().scope}${names.length ? `: ${names.join(", ")}` : ""}.`, planFile, readAt, unit };
+  }
+  return { kind: "imports", line, effect: `This writes the state file. Nothing in your ${G.nouns().scope} changes.`, planFile, readAt, unit };
+}
+
+/** What a usage stop needs, for the wizard to ask it on a screen. */
+export type Need = { what: "regions"; default?: string } | { what: "state" } | { what: "bucket" } | { what: "credentials" } | { what: "account"; account: string } | VarNeed | EnvNeed;
+
+export interface Outcome {
+  /** The work stopped on a stop key or a signal: no result of its own. */
+  stopped?: boolean;
+  exit: number;
+  kind: "recovered" | "failed" | "usage" | "apply" | "hold" | "fix" | "pending";
+  text: string[];
+  command?: string;
+  lines?: string[];
+  tail?: string[];
+  unit?: string;
+  run?: RunId;
+  holds?: Hold[];
+  /** Lines under the holds: what waits for them. */
+  note?: string[];
+  /** Lines printed after `lines`. */
+  after?: string[];
+  /** The first line in place of the kind's own: at the end, the report's status when it is not "Recovered.". */
+  head?: string;
+  report?: string;
+  /** A usage stop's need, for the wizard. */
+  need?: Need;
+  /** An apply the wizard may offer to run. */
+  offer?: Offer;
+  /** At the first apply: the old backend's one line, and its steps behind `?`. */
+  oldBackend?: { line: string; steps: string[] };
+  /** The wizard: the person pressed q. */
+  quit?: boolean;
+  /** The wizard: every question of the stop was skipped. */
+  skipped?: boolean;
+}
+
+// ---------------------------------------------------------------------------
+// The session: the app, the facts the panel reads, and what the panel keeps.
+// ---------------------------------------------------------------------------
+
+export interface ColdStartCliIO {
+  stdout: (text: string) => void;
+  stderr: (text: string) => void;
+  /** Whether stdin is a terminal a person types in. Never prompt otherwise. */
+  isTTY: boolean;
+  env: NodeJS.ProcessEnv;
+  /** The platform whether a browser can open is decided for: this machine's unless a test pins it. */
+  platform?: NodeJS.Platform;
+  /** The runner's stand-ins, as `createApp`'s `coldStartRun` takes them (tests). */
+  coldStartRun?: Partial<RunnerDeps>;
+  /** Answer a request in front of the app (tests stand in for the graph pane here). */
+  intercept?: (path: string, init?: RequestInit) => Promise<Response | undefined> | Response | undefined;
+  /** Write the recovery report; answers its path. Default: `behold export --cold-start` into behold's cache. */
+  report?: (projectDir: string, outDir: string, ending: "state" | "stateless", values?: ValueRow[]) => Promise<string>;
+  pollMs?: number;
+  now?: () => number;
+  /** stdout is a terminal: only then does the command open behold. */
+  stdoutTTY?: boolean;
+  /** Serve and open the page (tests stand in here). Default: src/cold-start-open.ts. */
+  openPage?: PageOpener;
+  /** How this process was started, as a line that starts it again (invokedAs). Default "behold". */
+  invoked?: string;
+  /** A terminal a person answers screens on: stdin and stdout are terminals. Then, without --plain, --json, --status, --undo or --answer, the command is a wizard. */
+  term?: Term;
+  /** Open an address with the system's opener (tests stand in). */
+  openUrl?: (url: string) => void;
+  /** Stop the serve the wizard started (tests stand in). */
+  stopServe?: (pid: number) => void;
+  /** Put a line on the clipboard; answers whether it went (tests stand in). */
+  copy?: (text: string) => boolean;
+  /** The engine's path and the version it reports ("" for a local build), or undefined when none is in place (tests stand in). */
+  engineVersion?: (env: NodeJS.ProcessEnv) => { path: string; version: string } | undefined;
+  /** Whether a serve behold started still runs (tests stand in). */
+  alive?: (pid: number) => boolean;
+  /** What the environment implies for a scope variable: the active project, the default subscription, the account (tests stand in). */
+  scopeValue?: (kind: ScopeKind, env: NodeJS.ProcessEnv) => { value: string; source: string } | undefined;
+  /** Every scope of a kind the signed-in tool can use (az account list, gcloud projects list): read-only; tests stand in. */
+  scopeList?: (kind: ScopeKind, env: NodeJS.ProcessEnv) => { value: string; name: string }[];
+  /** The recovery lock's view of processes (tests stand in). */
+  lock?: LockDeps;
+  /** A read-only `aws` call for the pickers' lists: buckets, regions (tests stand in). */
+  aws?: AwsCall;
+  /** Run an apply line the person said yes to, in the wizard only: each output line to onLine; answers the exit status (tests stand in). */
+  runLine?: (line: string, cwd: string, env: NodeJS.ProcessEnv, onLine: (l: string) => void) => Promise<number>;
+}
+
+/**
+ * The command that starts behold again, the way this process was started:
+ * `npx @intentius/behold` through npx, `behold` when the bin on PATH is this
+ * one, else `node <path>`. Every line the command prints starts with it.
+ */
+export function invokedAs(env: NodeJS.ProcessEnv, argv: readonly string[], onPath: (name: string) => string | undefined = (n) => whichOn(env, n)): string {
+  // A wrapper or a container alias names itself.
+  if (env.BEHOLD_INVOKED_AS && env.BEHOLD_INVOKED_AS.trim()) return env.BEHOLD_INVOKED_AS.trim();
+  const script = argv[1] ?? "";
+  if (/[\\/]_npx[\\/]/.test(script) || env.npm_command === "exec" || /[\\/]_npx[\\/]/.test(env.npm_execpath ?? "")) return "npx @intentius/behold";
+  const real = (f: string) => {
+    try {
+      return realpathSync(f);
+    } catch {
+      return f;
+    }
+  };
+  const bin = onPath("behold");
+  if (bin && script && real(bin) === real(script)) return "behold";
+  return script ? `node ${shellWord(script)}` : "behold";
+}
+
+/**
+ * The rule: the engine runs when its version is at least the one this behold
+ * was built with (ENGINE_VERSION); a later one runs, and says so once. An
+ * older one stops before any run. A local build reports no version: it runs,
+ * said once.
+ */
+export function engineVersionWords(found: string, path: string, want: string): { line?: string; bar?: string } {
+  const parts = (v: string) => v.replace(/^v/, "").split(/[.-]/).slice(0, 3).map((x) => Number.parseInt(x, 10) || 0);
+  if (!found) return { line: `The engine at ${path} reports no version (a local build). This behold expects ${want} or later.` };
+  const [a, b] = [parts(found), parts(want)];
+  const cmp = a[0]! - b[0]! || a[1]! - b[1]! || a[2]! - b[2]!;
+  if (cmp === 0) return {};
+  if (cmp > 0) return { line: `The engine at ${path} is ${found}. This behold expects ${want} or later, so it runs.` };
+  return { line: `The engine at ${path} is ${found}. This behold needs ${want} or later.`, bar: `The engine at ${path} is ${found}, older than the ${want} this behold needs. Put ${want} or later in its place, or unset CHOUDOUFU_BIN to use behold's own. Then run behold cold-start again.` };
+}
+
+/** The engine in place and the version it reports, from `version -json`. */
+function defaultEngineVersion(env: NodeJS.ProcessEnv): { path: string; version: string } | undefined {
+  const e = findEngine(env);
+  if (!e) return undefined;
+  const r = spawnSync(e.path, ["version", "-json"], { encoding: "utf8", env, timeout: 15_000 });
+  try {
+    const v = JSON.parse(r.stdout || "{}") as { choudoufu_version?: string };
+    return { path: e.path, version: String(v.choudoufu_version ?? "") };
+  } catch {
+    return { path: e.path, version: "" };
+  }
+}
+
+/** The ids old state files held for an address: each instance's id attribute. */
+export function oldStateIds(files: string[], address: string): string[] {
+  const out = new Set<string>();
+  for (const f of files) {
+    let doc: Any;
+    try {
+      doc = JSON.parse(readFileSync(f, "utf8"));
+    } catch {
+      continue;
+    }
+    for (const res of (doc && Array.isArray(doc.resources) && doc.resources) || []) {
+      if (!res || res.mode !== "managed") continue;
+      const base = `${res.module ? `${res.module}.` : ""}${res.type}.${res.name}`;
+      for (const inst of res.instances || []) {
+        const k = inst && inst.index_key;
+        const at = k === undefined || k === null ? base : `${base}[${typeof k === "string" ? JSON.stringify(k) : k}]`;
+        const id = inst && inst.attributes && inst.attributes.id;
+        if (at === address && typeof id === "string" && id) out.add(id);
+      }
+    }
+  }
+  return [...out].slice(0, 5);
+}
+
+/** What this shell already implies for a scope: an environment variable first, else the tool's own default, read-only. */
+export function defaultScopeValue(kind: ScopeKind, env: NodeJS.ProcessEnv): { value: string; source: string } | undefined {
+  const tool = (cmd: string, args: string[]): string => {
+    try {
+      const r = spawnSync(cmd, args, { encoding: "utf8", timeout: 8000, env });
+      return r.status === 0 ? String(r.stdout || "").trim().split("\n")[0]!.trim() : "";
+    } catch {
+      return "";
+    }
+  };
+  const envFirst = SCOPE_ENV[kind].find((k) => env[k]);
+  if (envFirst) return { value: String(env[envFirst]), source: `the ${envFirst} variable in this shell` };
+  const t = SCOPE_TOOL[kind];
+  const v = tool(t.cmd, t.args);
+  return v && v !== "(unset)" ? { value: v, source: t.source } : undefined;
+}
+
+/** Every scope of a kind the signed-in tool lists, read-only. Empty when the tool is missing or signed out. */
+export function defaultScopeList(kind: ScopeKind, env: NodeJS.ProcessEnv): { value: string; name: string }[] {
+  const run = (cmd: string, args: string[]): unknown => {
+    try {
+      const r = spawnSync(cmd, args, { encoding: "utf8", timeout: 20_000, env });
+      return r.status === 0 ? JSON.parse(String(r.stdout || "null")) : null;
+    } catch {
+      return null;
+    }
+  };
+  const rows = (v: unknown, id: string, name: string) => (Array.isArray(v) ? v.filter((x) => x && typeof x[id] === "string").map((x) => ({ value: String(x[id]), name: typeof x[name] === "string" ? x[name] : "" })) : []);
+  if (kind === "subscription") return rows(run("az", ["account", "list", "--query", "[?state=='Enabled']", "-o", "json"]), "id", "name");
+  if (kind === "project") return rows(run("gcloud", ["projects", "list", "--format=json(projectId,name)"]), "projectId", "name");
+  return [];
+}
+
+/** The scope kind each provider's scope variable in the shell holds. Data. */
+const ENV_SCOPE: Record<string, ScopeKind> = { ARM_SUBSCRIPTION_ID: "subscription", GOOGLE_PROJECT: "project", GOOGLE_CLOUD_PROJECT: "project", CLOUDSDK_CORE_PROJECT: "project" };
+
+/** Where a shell names each scope: its environment variables, then its tool's default. Data. */
+const SCOPE_ENV: Record<ScopeKind, string[]> = { project: ["GOOGLE_CLOUD_PROJECT", "CLOUDSDK_CORE_PROJECT", "GOOGLE_PROJECT"], subscription: ["ARM_SUBSCRIPTION_ID"], account: [] };
+const SCOPE_TOOL: Record<ScopeKind, { cmd: string; args: string[]; source: string }> = {
+  project: { cmd: "gcloud", args: ["config", "get-value", "project"], source: "the active gcloud project" },
+  subscription: { cmd: "az", args: ["account", "show", "--query", "id", "-o", "tsv"], source: "the az default subscription" },
+  account: { cmd: "aws", args: ["sts", "get-caller-identity", "--query", "Account", "--output", "text"], source: "the AWS account of your credentials" },
+};
+
+/** A usage stop's first line: a setting in this shell when what it needs is an environment variable or a sign-in, else a flag. */
+export function needsWhat(out: { text: string[]; lines?: string[]; need?: { what: string } }): string {
+  const all = [...out.text, ...(out.lines ?? [])].join("\n");
+  if ((out.need && out.need.what === "credentials") || /\bexport [A-Z][A-Z0-9_]{2,}=|\bin this shell\b|\benvironment variable\b/.test(all)) return "Needs a setting in this shell.";
+  return "Needs a flag.";
+}
+
+/** The CI logs given, without the old state files given beside them. */
+/** A file's first bytes, or "". */
+function readHead(file: string): string {
+  try {
+    return readFileSync(file, "utf8").slice(0, 64);
+  } catch {
+    return "";
+  }
+}
+
+function ciLogs(s: Session): string[] {
+  return s.kept.logs.filter((f) => !/\.tfstate(\.backup)?$/.test(f));
+}
+
+/** The ids terraform printed for an address in these logs: refresh, import and create lines. */
+export function logIds(logs: string[], address: string): string[] {
+  return logIdsAt(logs, address).map((x) => x.id);
+}
+
+/** Each id a CI log prints for this very address, with the file and line that print it: the source a question names. */
+export function logIdsAt(logs: string[], address: string): { id: string; at: string }[] {
+  const out = new Map<string, string>();
+  const esc = address.replace(/[.[\]"()*+?^$|\\{}]/g, "\\$&");
+  const re = new RegExp(`^\\s*${esc}: (?:Refreshing state\\.\\.\\.|Creation complete[^\\[]*|Import prepared!?|Importing from ID)\\s*\\[id=([^\\]]+)\\]`, "gm");
+  for (const f of logs) {
+    let text = "";
+    try {
+      text = readFileSync(f, "utf8").replace(/\x1b\[[0-9;]*[A-Za-z]/g, "");
+    } catch {
+      continue;
+    }
+    for (const m of text.matchAll(re)) if (!out.has(m[1]!)) out.set(m[1]!, `${basename(f)}:${text.slice(0, m.index + m[0].length - m[0].trimStart().length).split("\n").length}`);
+  }
+  return [...out].slice(0, 5).map(([id, at]) => ({ id, at }));
+}
+
+/** Copy each .tf, .tf.json and variables file of these folders into `to`, once: a copy already there is the file as behold first saw it. */
+export function keepFirstCopies(project: string, dirs: string[], to: string, written: Set<string> = new Set()): void {
+  for (const d of new Set(dirs)) {
+    let names: string[] = [];
+    try {
+      names = readdirSync(join(project, d)).filter((f) => /\.(tf|tf\.json|tfvars|tfvars\.json)$/.test(f));
+    } catch {
+      continue;
+    }
+    for (const f of names) {
+      const target = join(to, d, f);
+      // A file behold already wrote is no longer as it was: no copy is made of it now.
+      if (existsSync(target) || written.has(d === "." ? f : `${d}/${f}`)) continue;
+      try {
+        mkdirSync(join(to, d), { recursive: true, mode: 0o700 });
+        writeFileSync(target, readFileSync(join(project, d, f)), { mode: 0o600 });
+      } catch {
+        // a copy is a convenience: the edit itself never waits on it
+      }
+    }
+  }
+}
+
+/** The first file of this name on PATH. */
+function whichOn(env: NodeJS.ProcessEnv, name: string): string | undefined {
+  for (const d of String(env.PATH ?? "").split(":").filter(Boolean)) {
+    const f = join(d, name);
+    if (existsSync(f)) return f;
+  }
+  return undefined;
+}
+
+/** What this command keeps beside the panel's stored form. */
+interface Kept {
+  /** Tag-only matches the person confirmed, and the ones they said no to, by "<unit>|<address>". */
+  confirmed?: Record<string, string>;
+  confirmNo?: Record<string, string>;
+  /** A state place the person typed yes to writing over, by unit key. */
+  overwrite?: Record<string, string>;
+  /** Where each variable's value came from, by name: "from the workspace name network-prod", "typed". Never the value of a secret. */
+  valueSources?: Record<string, string>;
+  /** A value kept after the live-name check asked about it, by name: not asked again while it is the value. */
+  valueChecked?: Record<string, string>;
+  /** What the code's hosted backend block named, kept once seen. */
+  oldHost?: string;
+  /** The person said the old backend can no longer run terraform on these folders (new backend). */
+  oldBackendOff?: boolean;
+  /** The folder of working files was named once. */
+  cacheSaid?: boolean;
+  /** The names of the values given with --var or typed: never their values. */
+  varNames: string[];
+  /** Variables whose value is read back from the cloud on each run of this command, never kept. */
+  readBack: Record<string, string>;
+  logs: string[];
+  logsRead: Record<string, string[]>;
+  /** The approve line shown per unit (move to a new backend), to look for its markers after it. */
+  shown: Record<string, string>;
+  /** When the choices were last sent to or taken from the guide record. */
+  sharedAt?: string;
+  /** The values given with --var or typed whose variable no code marks sensitive: the next run reuses them. */
+  values: Record<string, string>;
+  /** Variables a check or the code calls sensitive: their values are never kept. */
+  secretNames: string[];
+  /** Per unit, the open matches answered out: left out of the imports. */
+  matchOut: Record<string, string[]>;
+  /** Folders on a backend of their own whose state the person said is not the lost one: kept as they are. */
+  backendKept?: string[];
+  /** Kinds of edit the person said yes to in every folder: a later run writes them as they come up. */
+  always?: string[];
+  /** Secrets the person chose to read back from the live text that holds them: the choice, never the value. Each run reads them again. */
+  siteRead?: Record<string, { dir: string; address: string; deployment: string }>;
+  /** Units whose own <deployment>.tfbackend the person keeps as it is. */
+  backendFileKept?: string[];
+  /** Per "<folder>|<read address>", the folder the person said a read names, or "" for one outside this repository. */
+  readUpstream?: Record<string, string>;
+  /** Units whose tfvars offer at Done was answered: written or left. */
+  tfvarsAnswered?: string[];
+  /** Each keep that wrote an ignore: the file to put it back from if the update survives it ("unit|address" to the copy in the cache). */
+  keptIgnores?: Record<string, string>;
+  /** Each scope variable's value picked from the signed-in tool's list: a scope id, never a secret. */
+  scopes?: Record<string, string>;
+}
+
+const FOLDER_FILE = /\.(tf|tfvars|tfvars\.json|tfstate)$/;
+
+/**
+ * Every file of the repository that a read of it can see, by path, size and
+ * change time: the same answer means nothing changed. Skips .git,
+ * node_modules and terraform's provider binaries; anything it cannot read
+ * makes the answer unique, so the caller reads again.
+ */
+export function projectPrint(dir: string): string {
+  const parts: string[] = [];
+  const walk = (rel: string, depth: number) => {
+    let names: string[];
+    try {
+      names = readdirSync(join(dir, rel)).sort();
+    } catch {
+      parts.push(`?${rel}:${Math.random()}`);
+      return;
+    }
+    for (const n of names) {
+      if (n === ".git" || n === "node_modules" || (n === "providers" && rel.endsWith(".terraform"))) continue;
+      const r = rel ? `${rel}/${n}` : n;
+      try {
+        const st = statSync(join(dir, r));
+        if (st.isDirectory()) {
+          if (depth < 12) walk(r, depth + 1);
+          else parts.push(`?${r}:${Math.random()}`);
+        } else parts.push(`${r}:${st.size}:${st.mtimeMs}`);
+      } catch {
+        parts.push(`?${r}:${Math.random()}`);
+      }
+    }
+  };
+  walk("", 0);
+  return parts.join("\n");
+}
+
+/** Whether a person edited a unit's folder code since a run: by content when the run kept its hash. behold's own files never count. */
+function codeStale(s: Session, r: Any, rec: Any): boolean {
+  if (!rec) return false;
+  return codeEditedAfter(join(s.project, r.dir), rec.endedAt ?? rec.startedAt, rec.codeSha, createdIn((s.F.written as Any[]) || [], r.dir));
+}
+
+/** Whether a unit's plan is of other inputs than its folder holds now: the person's files and behold's own writes for this deployment. */
+function planInputsChanged(s: Session, r: Any, rec: Any): boolean {
+  if (!rec) return false;
+  return planInputsStale(join(s.project, r.dir), r.deployment || "", rec, createdIn((s.F.written as Any[]) || [], r.dir));
+}
+
+/** When a unit's own local state file last changed: an apply of that deployment, never another's. */
+function stateTime(dir: string, deployment: string): number {
+  let t = 0;
+  try {
+    for (const n of readdirSync(dir)) {
+      if (!n.endsWith(".tfstate") || (deployment ? !n.split(".").includes(deployment) : n !== "terraform.tfstate")) continue;
+      try {
+        t = Math.max(t, statSync(join(dir, n)).mtimeMs);
+      } catch {
+        // gone
+      }
+    }
+  } catch {
+    // no folder
+  }
+  return t;
+}
+
+/** The newest change time of the files that decide a folder's plan: its code, its values, its local state. */
+function folderTime(dir: string): number {
+  let t = 0;
+  try {
+    for (const n of readdirSync(dir)) {
+      if (!FOLDER_FILE.test(n)) continue;
+      try {
+        t = Math.max(t, statSync(join(dir, n)).mtimeMs);
+      } catch {
+        // gone
+      }
+    }
+  } catch {
+    // no folder
+  }
+  return t;
+}
+
+const at = (iso: string | undefined | null): number => (iso ? Date.parse(iso) : 0);
+
+/** The words of the time line, per run. */
+const ESTIMATE_VERBS: Partial<Record<RunId, string>> = { list: "Listing the account", relist: "Listing the account again", pair: "Matching", tfinit: "Running terraform init in", tfplan: "Planning", imports: "Writing the imports file of" };
+/** What a step takes on a typical estate, for a step that has not run here yet. */
+const ESTIMATE_MS: Partial<Record<RunId, number>> = { list: 10_000, relist: 10_000, pair: 25_000, tfinit: 8_000, tfplan: 8_000, imports: 5_000 };
+const secs = (ms: number) => (ms < 1000 ? "under a second" : ms < 90_000 ? `${Math.round(ms / 1000)}s` : `${Math.round(ms / 60000)} min`);
+
+class Session {
+  /** The wizard: a person answers screens, and one process runs the whole recovery. */
+  wizard = false;
+  /** The wizard's live lines while work runs. */
+  live: Live | undefined;
+  /** The wizard: the person asked to stop while work ran. */
+  stopAsked = false;
+  /** Why the work stopped, when a key on the working screen or a signal stopped it: said in the stop line. */
+  stopCause: { key?: string; signal?: string } | undefined;
+  /** The facts line (account, regions) was said this run, and shown above a wizard screen. */
+  factSaid = false;
+  factShown = false;
+  /** The serve the wizard started for `v`, stopped at its end; whether its address was said. */
+  beholdPid = 0;
+  beholdSaid = false;
+  /** Units to plan once more before an unchanged screen is shown again ("*" for every unit not applied). */
+  readonly forcePlan = new Set<string>();
+  /** Edits the person said yes to in every folder: each later one is written as it comes up. */
+  readonly always = new Set<string>();
+  /** The hints shown this run: each once. */
+  readonly hints = new Set<string>();
+  /** The wizard's header, read at most once a second. */
+  whereCache: { at: number; v: Where & { inState: { done: number; total: number } } } | undefined;
+
+  /** A new pass in the same process, as a new run of the command would start: what was tried is tried again. */
+  newPass(): void {
+    this.tried.clear();
+    this.replanned.clear();
+    this.used.clear();
+  }
+
+  readonly project: string;
+  readonly cache: string;
+  readonly app: ReturnType<typeof createApp>;
+  state: Any;
+  kept: Kept;
+  F: Any = {};
+  /** Values read back from the cloud this run: in memory only. */
+  readonly memory: Record<string, string> = {};
+  /** Runs started by this process, by run key, to never loop on one that failed. */
+  readonly tried = new Map<string, number>();
+  readonly done: { run: RunId; unit?: string; state: string; ms: number }[] = [];
+  readonly answers: Map<string, string>;
+  readonly used = new Set<string>();
+  /** Units with a hand match added in this pass: matched again once, after every answer. */
+  readonly dirty = new Map<string, Unit>();
+  /** The last wait on another command's run said on stderr: each once. */
+  waitSaid = "";
+  /** Units planned again by this process (an apply may have happened since the last plan). */
+  readonly replanned = new Set<string>();
+
+  constructor(
+    readonly o: Options,
+    readonly io: ColdStartCliIO,
+  ) {
+    this.project = resolve(o.dir);
+    const root = io.coldStartRun?.cacheRoot?.() ?? beholdCacheDir(this.project, io.env);
+    this.cache = join(root, "cold-start", layoutKey(this.project));
+    // The command drives Cold Start: its runs carry "terminal" as their owner, and its own app, called in this process, takes writes. A behold serve shows them and refuses writes.
+    const cfg: ServerOptions = { projectDir: this.project, port: 0, coldStartRun: { env: io.env, who: "terminal", ...(io.coldStartRun ?? {}) } };
+    this.app = createApp(cfg);
+    const saved = this.readKept();
+    this.state = G.restoreColdStart(saved.panel ?? "").state;
+    this.kept = saved.kept;
+    for (const f of this.kept.always ?? []) this.always.add(f);
+    // An answer in the older form for the repository root (backend..=write) still counts.
+    // old-service.N was the old backend's checklist: no longer asked, so an older line's answers are taken and ignored.
+    this.answers = new Map(o.answers.map(([k, v]) => [readableCode(k), v] as [string, string]).filter(([k]) => !/^old-service\.\d+$/.test(k)));
+  }
+
+  private readKept(): { panel?: string; kept: Kept } {
+    const empty: Kept = { varNames: [], readBack: {}, logs: [], logsRead: {}, shown: {}, values: {}, secretNames: [], matchOut: {} };
+    try {
+      const v = JSON.parse(readFileSync(join(this.cache, "_cli.json"), "utf8")) as { panel?: unknown; kept?: Partial<Kept> };
+      const k = v.kept ?? {};
+      const obj = (x: unknown): x is Record<string, unknown> => !!x && typeof x === "object" && !Array.isArray(x);
+      return {
+        panel: typeof v.panel === "string" ? v.panel : undefined,
+        kept: {
+          varNames: Array.isArray(k.varNames) ? k.varNames.filter((x) => typeof x === "string" && VAR_NAME.test(x)) : [],
+          readBack: obj(k.readBack) ? (Object.fromEntries(Object.entries(k.readBack).filter(([, x]) => typeof x === "string")) as Record<string, string>) : {},
+          logs: Array.isArray(k.logs) ? k.logs.filter((x) => typeof x === "string") : [],
+          logsRead: obj(k.logsRead) ? (k.logsRead as Record<string, string[]>) : {},
+          shown: obj(k.shown) ? (k.shown as Record<string, string>) : {},
+          values: obj(k.values) ? (Object.fromEntries(Object.entries(k.values).filter(([n, x]) => VAR_NAME.test(n) && typeof x === "string")) as Record<string, string>) : {},
+          secretNames: Array.isArray(k.secretNames) ? k.secretNames.filter((x) => typeof x === "string") : [],
+          ...(k.cacheSaid === true ? { cacheSaid: true } : {}),
+          matchOut: obj(k.matchOut) ? (Object.fromEntries(Object.entries(k.matchOut).filter(([, x]) => Array.isArray(x)).map(([u, x]) => [u, (x as unknown[]).filter((a) => typeof a === "string")])) as Record<string, string[]>) : {},
+          ...(typeof k.sharedAt === "string" ? { sharedAt: k.sharedAt } : {}),
+          ...(Array.isArray(k.backendKept) ? { backendKept: k.backendKept.filter((x) => typeof x === "string") } : {}),
+          ...(obj(k.siteRead)
+            ? {
+                siteRead: Object.fromEntries(
+                  Object.entries(k.siteRead).filter(([n, x]) => VAR_NAME.test(n) && obj(x) && typeof (x as Any).dir === "string" && typeof (x as Any).address === "string" && typeof ((x as Any).deployment ?? "") === "string").map(([n, x]) => [n, { dir: (x as Any).dir, address: (x as Any).address, deployment: (x as Any).deployment ?? "" }]),
+                ),
+              }
+            : {}),
+          ...(Array.isArray(k.always) ? { always: k.always.filter((x) => typeof x === "string" && /^[a-z][a-z0-9-]*$/i.test(x)) } : {}),
+          ...(Array.isArray(k.backendFileKept) ? { backendFileKept: k.backendFileKept.filter((x) => typeof x === "string") } : {}),
+          ...(typeof k.oldHost === "string" && k.oldHost.length < 300 ? { oldHost: k.oldHost } : {}),
+          ...(obj(k.confirmed) ? { confirmed: Object.fromEntries(Object.entries(k.confirmed).filter(([, x]) => typeof x === "string")) as Record<string, string> } : {}),
+          ...(obj(k.confirmNo) ? { confirmNo: Object.fromEntries(Object.entries(k.confirmNo).filter(([, x]) => typeof x === "string")) as Record<string, string> } : {}),
+          ...(obj(k.overwrite) ? { overwrite: Object.fromEntries(Object.entries(k.overwrite).filter(([, x]) => typeof x === "string")) as Record<string, string> } : {}),
+          ...(obj(k.valueChecked) ? { valueChecked: Object.fromEntries(Object.entries(k.valueChecked).filter(([n, x]) => VAR_NAME.test(n) && typeof x === "string")) as Record<string, string> } : {}),
+          ...(obj(k.valueSources) ? { valueSources: Object.fromEntries(Object.entries(k.valueSources).filter(([n, x]) => VAR_NAME.test(n) && typeof x === "string")) as Record<string, string> } : {}),
+          ...(k.oldBackendOff === true ? { oldBackendOff: true } : {}),
+          ...(k.readUpstream && typeof k.readUpstream === "object" ? { readUpstream: Object.fromEntries(Object.entries(k.readUpstream).filter(([, v]) => typeof v === "string")) as Record<string, string> } : {}),
+        },
+      };
+    } catch {
+      return { kept: empty };
+    }
+  }
+
+  /** Keep the guide's state and this command's own, in behold's cache. Never in --status. */
+  save(): void {
+    if (this.o.status) return;
+    this.keepValues();
+    if (this.always.size) this.kept.always = [...this.always];
+    else delete this.kept.always;
+    mkdirSync(this.cache, { recursive: true, mode: 0o700 });
+    writeFileSync(join(this.cache, "_cli.json"), JSON.stringify({ panel: dropTypedSecrets(G.serializeColdStart(true, this.state), this.project), kept: this.kept }, null, 2), { mode: 0o600 });
+  }
+
+  /** Record one answer: what was answered, when, and how. Never a value. */
+  record(code: string, choice: string, how: "flag" | "terminal" | "auto" | "wizard"): void {
+    if (this.o.status) return;
+    mkdirSync(this.cache, { recursive: true, mode: 0o700 });
+    appendFileSync(join(this.cache, "_cli-answers.jsonl"), `${JSON.stringify({ at: new Date(this.now()).toISOString(), code, choice, how })}\n`, { mode: 0o600 });
+  }
+
+  now(): number {
+    return this.io.now ? this.io.now() : Date.now();
+  }
+
+  /** The folders held back this pass (src/cold-start-families.ts heldFolders): each with why. */
+  held: { dir: string; label: string; text: string[] }[] = [];
+
+  /** When a value last reached memory in this process: a check older than it is checked again. */
+  valuesAt = 0;
+
+  /**
+   * A shell setting (ARM_SUBSCRIPTION_ID) for this session only: in this
+   * process's environment, which the runs it starts inherit. Never written.
+   */
+  setForSession(name: string, value: string): void {
+    this.io.env[name] = value;
+    this.io.stderr(`${name} is ${value} for this session. To keep it in your shell: export ${name}=${value}\n`);
+  }
+
+  /** Put one value in memory for the runs. */
+  give(name: string, value: string): void {
+    this.memory[name] = value;
+    if (!this.kept.varNames.includes(name)) this.kept.varNames.push(name);
+    this.valuesAt = this.now();
+  }
+
+  /** The variables whose values stay off disk: a check or the code calls them sensitive, or they are read back from the cloud. */
+  secretNames(): Set<string> {
+    const out = new Set<string>([...this.kept.secretNames, ...Object.keys(this.kept.readBack)]);
+    for (const r of (this.F.files && this.F.files.roots) || []) for (const v of sensitiveVariables(join(this.project, r.dir))) out.add(v.name);
+    return out;
+  }
+
+  /** Keep the values a next run needs, except the secret ones. Only once the code is read: until then a value's sensitivity is unknown. */
+  private keepValues(): void {
+    const secret = this.secretNames();
+    for (const n of Object.keys(this.kept.values)) if (secret.has(n)) delete this.kept.values[n];
+    if (!this.F.files) return;
+    for (const n of this.kept.varNames) if (this.memory[n] !== undefined && !secret.has(n)) this.kept.values[n] = this.memory[n]!;
+  }
+
+  /** The values the next run cannot take from disk: given on this run, and secret. */
+  unkeptGiven(): string[] {
+    const secret = this.secretNames();
+    return this.kept.varNames.filter((n) => secret.has(n) && !this.kept.readBack[n] && !(this.kept.siteRead ?? {})[n] && this.memory[n] !== undefined && this.io.env[`TF_VAR_${n}`] === undefined);
+  }
+
+  /** Per project-relative file, the sha256 this run's own last accepted edit left it with. */
+  readonly ownEdits = new Map<string, string>();
+
+  /** A project file's sha256 as it is on disk now, or "" when it cannot be read. */
+  fileSha(file: string): string {
+    try {
+      return createHash("sha256").update(readFileSync(join(this.project, file), "utf8")).digest("hex");
+    } catch {
+      return "";
+    }
+  }
+
+  /** Note a file this run just edited, as it is now on disk. */
+  noteEdit(file: string | undefined): void {
+    if (!file) return;
+    const now = this.fileSha(file);
+    if (now) this.ownEdits.set(file, now);
+    else this.ownEdits.delete(file);
+  }
+
+  /**
+   * Whether the edit worked out now may be written for the one shown: its
+   * guard (the file and the diff, together) is the one shown, or the file is
+   * as this run's own previous edit left it and the change is the same lines.
+   * Answers the refusal, else undefined.
+   */
+  editGuard(shown: Any, now: Any): string | undefined {
+    if (!shown || !now) return undefined;
+    if (now.sha === shown.sha) return undefined;
+    const same = JSON.stringify(now.diff) === JSON.stringify(shown.diff);
+    if (same && now.file && this.ownEdits.get(now.file) === this.fileSha(now.file)) return undefined;
+    return "The file changed since the diff was shown. Run behold cold-start again to see the new one.";
+  }
+
+  /**
+   * Write one lifecycle ignore edit: worked out again from the file as it is
+   * now, held to the diff shown (editGuard), and noted as this run's own.
+   */
+  async lifecycleEdit(root: string, address: string, attrs: string[], shown: Any): Promise<{ file: string } | { error: string }> {
+    const now = await this.get(`/api/cold-start/lifecycle-edit?root=${encodeURIComponent(root)}&address=${encodeURIComponent(address)}&attrs=${encodeURIComponent(attrs.join(","))}`).catch(() => null);
+    if (!now || !now.edit) return { error: (now && (now.none || now.error)) || "The edit could not be worked out." };
+    const stale = this.editGuard(shown, now.edit);
+    if (stale) return { error: stale };
+    const w = await this.post("/api/cold-start/lifecycle-edit", { root, address, attrs, sha: now.edit.sha });
+    if (w.status !== 200) return { error: w.body.error || "The edit was refused." };
+    this.noteEdit(w.body.file || now.edit.file);
+    return { file: w.body.file };
+  }
+
+  /** The repository's files as last read again (projectPrint). */
+  lastPrint: string | undefined;
+  /** A run that writes outside the repository (a listing) ended: the next refresh reads again whatever the files say. */
+  forceReread = false;
+
+  /** Pages opened this run, by hash: each place once. */
+  readonly opened = new Set<string>();
+
+  /** The step the guide is at: the first one not done. */
+  step(): string {
+    const F = { ...this.F, cut: this.state.cut };
+    return (G.COLD_START_STEPS as Any[]).find((x) => !G.completed(F, x.id, this.state))?.id ?? "done";
+  }
+
+  /** Take the choices the page kept in the guide record, when they are newer than this command's. */
+  async takeShared(): Promise<void> {
+    const g = await this.get("/api/cold-start/guide");
+    if (!g || !sharedIsNewer(g.shared, this.kept.sharedAt)) return;
+    this.state = takeShared(this.state, g.shared.form);
+    this.kept.sharedAt = g.shared.at;
+  }
+
+  /** Send this command's choices to the guide record, for the page. Never in --status. */
+  async share(): Promise<void> {
+    if (this.o.status) return;
+    const res = await this.post("/api/cold-start/guide", { shared: sharedForm(this.state) });
+    if (res.status === 200 && res.body.guide?.shared) this.kept.sharedAt = res.body.guide.shared.at;
+    this.save();
+  }
+
+  /** Send where this command stopped to the guide record, as its --json document: the page shows it. Never in --status. */
+  async tell(out: Outcome): Promise<void> {
+    if (this.o.status) return;
+    await this.post("/api/cold-start/guide", { stop: JSON.stringify(statusDocument(this, out, false)) }).catch(() => undefined);
+  }
+
+  /** Open behold at this stop when it has something to look at (src/cold-start-open.ts). */
+  async offer(out: Pick<Outcome, "kind" | "unit" | "holds">): Promise<void> {
+    await offerPage(this.project, { kind: out.kind, step: this.step(), ...(out.unit ? { unit: out.unit } : {}), ...(out.holds ? { holds: out.holds } : {}) }, { tty: !!this.io.stdoutTTY, json: this.o.json, status: this.o.status, noOpen: !!this.o.noOpen }, this.io, this.opened);
+  }
+
+  /** Take the flags into the guide's state, as the panel's fields would. */
+  takeFlags(): string[] {
+    const o = this.o;
+    const i = this.state.inputs;
+    const said: string[] = [];
+    if (o.account) i.account = o.account;
+    if (o.regions) i.regions = o.regions;
+    if (o.state) {
+      i.stateWhere = o.state.where;
+      if (o.state.where === "s3") {
+        i.stateBucket = o.state.bucket;
+        i.statePrefix = o.state.prefix;
+      }
+    }
+    if (o.stateRegion) i.stateRegion = o.stateRegion;
+    if (o.stateLayout) i.stateLayout = o.stateLayout;
+    if (o.bucket) i.bucket = o.bucket;
+    if (o.bucketRegion) i.bucketRegion = o.bucketRegion;
+    if (o.records) i.records = o.records;
+    if (o.ending && this.state.choice && this.state.choice !== o.ending) said.push(`The ending was ${this.state.choice}; it is ${o.ending} now.`);
+    if (o.ending) this.state.choice = o.ending;
+    // Values kept from an earlier run, and secrets set in the environment as TF_VAR_<name>, first; a --var wins.
+    for (const n of this.kept.varNames) {
+      const env = this.io.env[`TF_VAR_${n}`];
+      if (env !== undefined) this.memory[n] = env;
+      else if (this.kept.values[n] !== undefined) this.memory[n] = this.kept.values[n]!;
+    }
+    for (const [k, v] of Object.entries(o.vars)) {
+      this.memory[k] = v;
+      if (!this.kept.varNames.includes(k)) this.kept.varNames.push(k);
+    }
+    for (const l of o.logs) {
+      const abs = isAbsolute(l) ? l : resolve(l);
+      if (!existsSync(abs)) said.push(`No file at ${abs}. It is left out.`);
+      else if (/\.tfstate(\.backup)?$/.test(abs) && !stateSummary(readFileSafeCli(abs), "")) said.push(`${abs} is not a state file behold can read. It is left out.`);
+      else if (!this.kept.logs.includes(abs)) this.kept.logs.push(abs);
+    }
+    return said;
+  }
+
+  // --- the app, as the panel calls it ------------------------------------
+
+  async request(path: string, init?: RequestInit): Promise<Response> {
+    const hit = this.io.intercept ? await this.io.intercept(path, init) : undefined;
+    if (hit) return hit;
+    return this.app.request(`http://127.0.0.1${path}`, init);
+  }
+
+  async get(path: string): Promise<Any> {
+    try {
+      const r = await this.request(path);
+      return r.ok ? await r.json() : null;
+    } catch {
+      return null;
+    }
+  }
+
+  async post(path: string, body: unknown): Promise<{ status: number; body: Any }> {
+    if (this.o.status) throw new Error(`--status changes nothing (${path})`);
+    const r = await this.request(path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+    return { status: r.status, body: await r.json().catch(() => ({})) };
+  }
+
+  units(): Unit[] {
+    return G.unitsOf(this.state, this.F);
+  }
+
+  /** The unit keys of folders deployed more than once, as the panel asks the roots for them. */
+  private deploymentUnits(): string[] {
+    return Object.entries(this.state.deployments || {}).flatMap(([root, d]: [string, Any]) => (d && d.several ? (d.list || []).filter((x: Any) => x.name).map((x: Any) => `${root}#${x.name}`) : []));
+  }
+
+  /** Read everything the panel reads (web/app.js coldRefresh), in the same order. */
+  async refresh(reread = false): Promise<void> {
+    // Read the repository and the graph again only when a file they read changed since the last read, or a listing ran.
+    if (reread) {
+      const now = projectPrint(this.project);
+      if (!this.forceReread && this.lastPrint !== undefined && now === this.lastPrint) reread = false;
+      this.lastPrint = now;
+      this.forceReread = false;
+    }
+    const units = this.deploymentUnits();
+    const [files, graph, runs, roots, git] = await Promise.all([
+      this.get(`/api/cold-start${reread ? "?reread=1" : ""}`),
+      this.get(G.graphUrl(reread)),
+      this.get("/api/cold-start/runs"),
+      this.get(`/api/cold-start/roots${units.length ? `?units=${encodeURIComponent(units.join(","))}` : ""}`),
+      this.get("/api/cold-start/git"),
+    ]);
+    Object.assign(this.F, { files, graph, runs, roots, git, written: (roots && roots.written) || [], edits: {}, remoteEdits: {}, targets: {}, outputsEdits: {} });
+    // The nouns sentences use come from the estate's provider family: account and region, subscription and location, and so on.
+    G.setNouns(estateNouns(estateFamilies(((files && files.roots) || []).map((r: Any) => join(this.project, String(r.dir))))));
+    // A copy of each code file as behold first saw it: --undo puts an edited file back from it where git cannot.
+    keepFirstCopies(this.project, ((files && files.roots) || []).map((r: Any) => String(r.dir)), join(this.cache, "before"), new Set(((roots && roots.written) || []).map((w: Any) => String(w.file))));
+    // A read that fits several folders names the one the person chose.
+    for (const r of (roots && roots.roots) || []) {
+      for (const x of r.reads || []) {
+        const chosen = (this.kept.readUpstream ?? {})[`${r.dir}|${x.address}`];
+        if (!x.upstream && chosen !== undefined && (chosen === "" || (x.candidates || []).includes(chosen))) x.upstream = chosen;
+      }
+    }
+    // A folder behold cannot connect yet, and the folders that read it, wait: the rest of the estate goes on without them.
+    this.held = heldFolders(this);
+    if (this.held.length) {
+      const out = new Set(this.held.map((h) => h.dir));
+      if (files && Array.isArray(files.roots)) files.roots = files.roots.filter((r: Any) => !out.has(String(r.dir)));
+      if (files && Array.isArray(files.nodes)) files.nodes = files.nodes.filter((n: Any) => !out.has(String(n.root)));
+      if (roots && Array.isArray(roots.roots)) roots.roots = roots.roots.filter((r: Any) => !out.has(String(r.dir)));
+    }
+    // Each family's two listings compared, as one comparison whose keys name their scopes.
+    const wants = G.diffRequests(runs, graph) as { scope: string; from: string; to: string }[];
+    this.F.diff = G.mergeDiffs(await Promise.all(wants.map((w) => this.get(diffUrl(w.scope, w.from, w.to)))));
+    [this.F.guide, this.F.oldService] = await Promise.all([this.get("/api/cold-start/guide"), this.get("/api/cold-start/old-service")]);
+    // A deployment's variables file is a file in the folder: the panel's runs pass it per unit.
+    this.applyVarFiles();
+    // Variables only a matched resource can give: Check lets Match run without them, and they are asked after it.
+    this.F.later = laterVars(this);
+    if (this.state.choice === "state" && G.completed({ ...this.F, cut: this.state.cut }, "pair", this.state)) await this.readEdits();
+    if (this.state.choice === "stateless" && G.completed({ ...this.F, cut: this.state.cut }, "pair", this.state)) await this.readOutputsEdits();
+    this.F.gitGate = G.gitGate(this.F.git, this.state, this.F.written);
+  }
+
+  /** The panel's coldEdits: each folder's backend edit, each unit's state target and each read's edit, shown before anything is written. */
+  private async readEdits(): Promise<void> {
+    const seen = new Set<string>();
+    for (const u of this.units()) {
+      // A folder on a backend of its own gets the edit that would replace it, shown with the question whether its state is the lost one.
+      const own = !u.root.cloudBlock && !!u.root.backendBlock && !(this.kept.backendKept ?? []).includes(u.dir);
+      if ((u.root.cloudBlock || own) && !seen.has(u.dir)) {
+        seen.add(u.dir);
+        const r = await this.request(`/api/cold-start/backend-edit?${this.query(own ? { replace: "1" } : {}, u)}`).catch(() => null);
+        this.F.edits[u.dir] = r && r.ok ? await r.json() : { error: (r && (await r.json().catch(() => ({}))).error) || "the edit could not be worked out" };
+      }
+      this.F.targets[u.key] = await this.get(`/api/cold-start/state-target?${this.query({}, u)}`);
+    }
+    for (const r of G.stateFacts(this.state, this.F).rows) {
+      for (const x of r.reads || []) {
+        if (x.status !== "repoint") continue;
+        const res = await this.request(`/api/cold-start/remote-edit?${this.query({ name: x.address.split(".").pop(), upstream: x.upstream }, r.unit)}`).catch(() => null);
+        this.F.remoteEdits[`${r.dir}|${x.address}`] = res && res.ok ? await res.json() : { error: "the edit could not be worked out" };
+      }
+    }
+  }
+
+  /** Move to a new backend: the edit of each read whose upstream has published its outputs, shown before anything is written. */
+  async readOutputsEdits(): Promise<void> {
+    for (const r of G.statelessFacts(this.state, this.F).rows) {
+      for (const x of r.outputReads || []) {
+        if (x.status !== "repoint") continue;
+        this.F.outputsEdits[`${r.dir}|${x.address}`] = await this.outputsEdit(r.dir, x);
+      }
+    }
+  }
+
+  /** One read's edit onto the engine's data source for its upstream's published outputs. */
+  async outputsEdit(dir: string, x: Any): Promise<Any> {
+    const q = new URLSearchParams({ root: dir, name: x.address.split(".").pop(), upstream: x.upstream });
+    const res = await this.request(`/api/cold-start/outputs-edit?${q}`).catch(() => null);
+    return res && res.ok ? await res.json() : { error: (res && (await res.json().catch(() => ({}))).error) || "the edit could not be worked out" };
+  }
+
+  private applyVarFiles(): void {
+    const roots: Any[] = (this.F.roots && this.F.roots.roots) || [];
+    for (const vf of this.o.varFiles) {
+      for (const r of roots) {
+        if (vf.folder && vf.folder !== r.dir) continue;
+        if (!existsSync(join(this.project, r.dir, vf.file))) continue;
+        if (!this.state.varFiles) this.state.varFiles = {};
+        this.state.varFiles[r.dir] = vf.file;
+      }
+    }
+  }
+
+  /** The values a run is sent with: the panel's runInputs, and the secrets as the panel's page holds them. */
+  inputs(unit: Unit | null): Any {
+    // Every value goes to the run; only a sensitive one, or one typed with echo off, is masked in its output.
+    const secret = this.secretNames();
+    return { ...G.runInputs(this.state, this.F.files, this.F.graph, unit), secrets: this.secrets(), masked: Object.keys(this.memory).filter((n) => secret.has(n)) };
+  }
+
+  /** Every value given: typed with --var, and read back from the cloud. Each goes to a run as TF_VAR_<name> only. */
+  secrets(): Record<string, string> {
+    return { ...this.memory };
+  }
+
+  query(extra: Record<string, string>, unit: Unit | null): string {
+    const q = new URLSearchParams();
+    const values = { ...G.runInputs(this.state, this.F.files, this.F.graph, unit), ...(unit ? { root: unit.dir } : {}), ...extra };
+    for (const [k, v] of Object.entries(values)) if (v !== undefined && v !== "") q.set(k, String(v));
+    return q.toString();
+  }
+
+  cannotTell(): Set<string> {
+    return cannotTellFamilies(this);
+  }
+
+  rec(run: RunId, unit?: Unit | null): RunRecord | null {
+    const runs = this.F.runs && this.F.runs.runs;
+    if (!runs) return null;
+    return runs[unit ? `${run}@${unit.key}` : run] || null;
+  }
+
+  // --- a run ---------------------------------------------------------------
+
+  /** Start one run through the route the panel posts to, and wait for it. */
+  /** The engine's version, said once before the first run: undefined when it may run, else why it may not. */
+  private engineSaid = false;
+  /** The first screen named --from behind [?]. */
+  fromHinted = false;
+  private engineBar: string | undefined;
+  engineCheck(): string | undefined {
+    if (this.engineSaid) return this.engineBar;
+    this.engineSaid = true;
+    const found = (this.io.engineVersion ?? defaultEngineVersion)(this.io.env);
+    if (!found) return undefined;
+    const v = engineVersionWords(found.version, found.path, ENGINE_VERSION);
+    if (v.line) this.io.stderr(`${v.line}\n`);
+    this.engineBar = v.bar;
+    return v.bar;
+  }
+
+  async run(run: RunId, unit: Unit | null, extra: Record<string, string> = {}, after = true): Promise<{ record: RunRecord } | { check: Any } | { error: string }> {
+    const bar = this.engineCheck();
+    if (bar) return { error: bar };
+    const gate = this.F.gitGate;
+    // As the panel: a first write while everything is committed settles git for the rest of the guide.
+    if (G.WRITE_RUNS.includes(run) && gate && gate.status === "clean" && !this.state.gitAck) {
+      this.state.gitAck = true;
+      this.save();
+    }
+    const key = unit ? `${run}@${unit.key}` : extra.family ? `${run}:${extra.family}` : run;
+    this.tried.set(key, (this.tried.get(key) ?? 0) + 1);
+    // A --from file is an old state, read as a log is: the label says which it reads.
+    const fromState = run === "logpairs" && !!extra.log && (!ciLogs(this).includes(extra.log) || /^\s*\{/.test(readHead(extra.log)));
+    const label = `${unit ? `[${unit.label}] ` : ""}${fromState ? "Read matches from the old state file" : G.RUN_LABELS[run] || run}`;
+    // Progress goes to stderr, always: stdout holds only the answer.
+    if (after) this.say(this.estimate(run, unit ? [unit] : []));
+    this.io.stderr(`${label}...\n`);
+    const started = this.now();
+    const res = await this.post("/api/cold-start/run", { run, ...(unit ? { root: unit.dir } : {}), inputs: { ...this.inputs(unit), ...extra } });
+    if (res.status === 422 && res.body.check) return { check: res.body.check };
+    if (res.status !== 202) return { error: res.body.error || `behold refused the run (${res.status})` };
+    const where = unit ? `&root=${encodeURIComponent(unit.dir)}${unit.deployment ? `&deployment=${encodeURIComponent(unit.deployment)}` : ""}` : extra.family ? `&family=${encodeURIComponent(extra.family)}` : "";
+    let record: RunRecord = res.body.record;
+    for (;;) {
+      await this.sleep();
+      const r = await this.get(`/api/cold-start/log?run=${run}${where}&from=0`);
+      if (r && r.record) record = r.record;
+      if (record.state !== "running") break;
+    }
+    // A plan is read resource by resource as soon as it is made: wait for that read too.
+    while (run === "tfplan" && record.state === "succeeded") {
+      const runs = await this.get("/api/cold-start/runs");
+      if (!runs || !(runs.actives || []).length) break;
+      await this.sleep();
+    }
+    const ms = this.now() - started;
+    if (run !== "check") this.forceRereadIfOutside(run);
+    this.done.push({ run, ...(unit ? { unit: unit.key } : {}), state: record.state, ms });
+    const word = record.state === "succeeded" ? "done" : record.state === "failed" ? `stopped${record.exit !== undefined && record.exit !== null ? ` with exit ${record.exit}` : ""}` : record.state;
+    this.io.stderr(`${label}: ${word} in ${secs(ms)}\n`);
+    if (after) await this.refresh(true);
+    return { record };
+  }
+
+  /** A run that writes outside the repository: the next refresh reads everything again. */
+  private forceRereadIfOutside(run: RunId): void {
+    if (run === "list" || run === "relist" || run === "logpairs") this.forceReread = true;
+  }
+
+  /** One progress line on stderr; "" says nothing. */
+  say(line: string): void {
+    if (line) this.io.stderr(`${line}\n`);
+  }
+
+  /**
+   * How long a step will take, when it is about 10 seconds or more: from the
+   * last run of the same step for each unit, else from what the audit
+   * measured. "" for a short one.
+   */
+  estimate(run: RunId, units: Unit[]): string {
+    const verb = (ESTIMATE_VERBS[run] ?? "").replace(/\baccount\b/, G.nouns().scope);
+    const guess = ESTIMATE_MS[run];
+    if (!verb || !guess) return "";
+    const took = (key: string): number | undefined => {
+      const r = this.F.runs && this.F.runs.runs && this.F.runs.runs[key];
+      const ms = r && r.startedAt && r.endedAt ? at(r.endedAt) - at(r.startedAt) : NaN;
+      return Number.isFinite(ms) && ms > 0 ? ms : undefined;
+    };
+    const each = units.length ? units.map((u) => took(`${run}@${u.key}`) ?? guess) : [took(run) ?? (run === "relist" ? took("list") : undefined) ?? guess];
+    // Matches run four at a time.
+    const lanes = run === "pair" ? Math.min(4, each.length) : 1;
+    const ms = Math.max(Math.max(...each), each.reduce((a, b) => a + b, 0) / lanes);
+    if (ms < 9_500) return "";
+    const n = units.length;
+    return `${verb}${n > 1 ? ` ${n} folders` : n === 1 ? ` ${units[0].label}` : ""}. About ${ms < 90_000 ? `${Math.max(10, Math.round(ms / 10_000) * 10)} seconds` : `${Math.round(ms / 60_000)} minute${Math.round(ms / 60_000) === 1 ? "" : "s"}`}.`;
+  }
+
+  private sleep(): Promise<void> {
+    return new Promise((r) => setTimeout(r, this.io.pollMs ?? 250));
+  }
+}
+
+// ---------------------------------------------------------------------------
+// The decisions, step by step, from the panel's own functions.
+// ---------------------------------------------------------------------------
+
+const yes = (text = "Done") => [{ value: "done", text }];
+
+/** A failed record, read with the panel's failure help. */
+function failedAction(s: Session, run: RunId, rec: RunRecord, unit: Unit | null): Action {
+  // The plan read an import id and the provider found nothing: take it out, as a question.
+  const missing = run === "tfplan" && unit ? [...new Set([...(rec.tail || []).join("\n").matchAll(/import an existing object to "([^"]+)", the provider detected that no object exists/g)].map((m) => m[1]!))] : [];
+  if (missing.length && unit) return { kind: "hold", holds: missing.map((address) => notFoundHold(s, unit, address)) };
+  const help = G.failureHelp(run, rec, s.inputs(unit));
+  return { kind: "failed", run, unit, text: [`${G.RUN_LABELS[run] || run}${unit ? ` (${unit.label})` : ""}: ${help.what}`, help.fix], ...(help.line ? { lines: [help.line] } : {}), tail: rec.tail || [] };
+}
+
+/** Run it unless it already ran and failed in this process: then say why it failed. */
+function runOrFail(s: Session, run: RunId, unit: Unit | null, extra?: Record<string, string>): Action {
+  const rec = s.rec(run, unit);
+  const key = unit ? `${run}@${unit.key}` : run;
+  if (rec && rec.state !== "succeeded" && rec.state !== "running" && (s.tried.get(key) ?? 0) > 0) return failedAction(s, run, rec, unit);
+  if ((s.tried.get(key) ?? 0) >= 2) return { kind: "failed", run, unit, text: twiceWords(s, `${G.RUN_LABELS[run] || run}${unit ? ` (${unit.label})` : ""}`) };
+  return { kind: "run", run, ...(unit ? { unit } : {}), ...(extra ? { extra } : {}) };
+}
+
+/** A run that ran twice with nothing moving: a second session when one holds the recovery, else what a person can do. */
+function twiceWords(s: Session, label: string): string[] {
+  const h = readHolder(join(s.cache, "session.json"));
+  if (liveHolder(h, s.io.lock)) return [`${label} ran twice because another terminal is running this recovery too (pid ${h.pid}).`, "Finish or stop it there, then run behold cold-start again here."];
+  return [`${label} ran twice and ended the same way both times.`, `Its output is in behold: run behold serve and open this run. Fix what its last lines name, then run ${s.io.invoked || "behold"} cold-start again.`];
+}
+
+/** The second listing newer than `since`: AWS's account, then each other family's scope (src/cold-start-families.ts) with its own inputs. `once` runs each at most once in this pass. */
+function secondListing(s: Session, since: number, once: boolean): Action | undefined {
+  const runs = (s.F.runs && s.F.runs.runs) || {};
+  const stale = (r: Any) => !r || r.state !== "succeeded" || at(r.startedAt) < since;
+  if (usesAws(s) && stale(s.rec("relist", null)) && !(once && s.tried.has("relist"))) return runOrFail(s, "relist", null);
+  for (const x of estateScopes(s).scopes) {
+    const key = `relist:${x.family}`;
+    if (!stale(runs[key]) || (once && s.tried.has(key))) continue;
+    const extra: Record<string, string> = { family: x.family, scopeId: x.scopeId, ...(x.kubeconfig ? { kubeconfig: x.kubeconfig } : {}), ...(x.context ? { context: x.context } : {}) };
+    if ((s.tried.get(key) ?? 0) >= 2) return { kind: "failed", run: "relist", unit: null, text: [`${G.RUN_LABELS.relist || "relist"} (${x.family}) ran twice in this pass and the guide did not move on.`, "Run behold cold-start again."] };
+    return { kind: "run", run: "relist", extra };
+  }
+  return undefined;
+}
+
+function decideOpen(s: Session): Action | undefined {
+  const open = G.openFacts(s.F.files);
+  if (!open.roots) return { kind: "fix", text: [open.line, ...open.open] };
+  // The old service's cut-off is one checklist, asked once before the first apply.
+  return undefined;
+}
+
+/** A provider's scope variable asked at List: what this shell implies for it (the active gcloud project) is said, and typed in on the wizard's screen. A candidate only. */
+function scopeGuess<A>(s: Session, a: A): A {
+  const need = (a as Any)?.need;
+  if (need && need.what === "env") {
+    const kind = ENV_SCOPE[need.name];
+    const g = kind && (s.io.scopeValue ?? defaultScopeValue)(kind, s.io.env);
+    return g ? { ...(a as Any), text: [...(a as Any).text, `${g.source[0]!.toUpperCase()}${g.source.slice(1)} is ${g.value}.`], need: { ...need, initial: g.value, source: g.source } } : a;
+  }
+  if (!need || need.what !== "var") return a;
+  const roots = ((s.F.files && s.F.files.roots) || []).map((r: Any) => join(s.project, r.dir));
+  const g = fromScope(roots, need.name, (kind) => (s.io.scopeValue ?? defaultScopeValue)(kind, s.io.env))[0];
+  return g ? { ...(a as Any), text: [...(a as Any).text, `${g.source[0]!.toUpperCase()}${g.source.slice(1)} is ${g.value}.`], need: { ...need, initial: g.value } } : a;
+}
+
+/**
+ * A provider's scope variable the shell lacks, taken from its signed-in tool:
+ * its default, set for this session when it is the only scope the tool lists;
+ * a choice of every listed scope when there are several. Never typed.
+ * Answers the question to ask, "again" when it set the value, or the action as it was.
+ */
+function takeScope(s: Session, a: Action | undefined): Action | undefined | "again" {
+  const need = (a as Any)?.need;
+  if (!need || need.what !== "env" || !ENV_SCOPE[need.name] || s.o.status) return a;
+  const kind = ENV_SCOPE[need.name]!;
+  const g = (s.io.scopeValue ?? defaultScopeValue)(kind, s.io.env);
+  const all = (s.io.scopeList ?? defaultScopeList)(kind, s.io.env);
+  const list = g && !all.some((x) => x.value === g.value) ? [{ value: g.value, name: "" }, ...all] : all;
+  // A scope picked in an earlier run of this recovery, still one the tool lists: taken again.
+  const before = (s.kept.scopes ?? {})[need.name];
+  const kept = before && list.some((x) => x.value === before) ? before : g && list.length <= 1 ? g.value : "";
+  if (kept) {
+    s.setForSession(need.name, kept);
+    return "again";
+  }
+  if (list.length < 2) return a;
+  const code = `scope.${need.name}`;
+  const pick = g ? g.value : "";
+  return {
+    kind: "hold",
+    holds: [
+      {
+        code,
+        unit: "",
+        text: `Which ${kind} does ${need.name} name? The signed-in ${kind === "subscription" ? "az" : "gcloud"} lists ${list.length}.`,
+        choices: [...list].sort((x, y) => Number(y.value === pick) - Number(x.value === pick)).map((x) => ({ value: x.value, text: `${x.name || "no name"}${x.value === pick ? " (recommended: the default)" : ""}`, label: `${x.name || x.value}${x.value === pick ? " (recommended)" : ""}` })),
+        ...(pick ? { recommend: pick } : {}),
+        flag: answerFlag(code, list.map((x) => x.value).join("|")),
+        apply: async (choice: string) => {
+          if (!list.some((x) => x.value === choice)) return `${choice} is not a ${kind} the signed-in tool lists.`;
+          s.setForSession(need.name, choice);
+          s.kept.scopes = { ...(s.kept.scopes ?? {}), [need.name]: choice };
+          s.save();
+          return undefined;
+        },
+      },
+    ],
+  } as Action;
+}
+
+async function decideList(s: Session): Promise<Action | undefined> {
+  for (let i = 0; i < 4; i++) {
+    const a = takeScope(s, await decideListInner(s));
+    if (a !== "again") return a;
+  }
+  return decideListInner(s);
+}
+
+async function decideListInner(s: Session): Promise<Action | undefined> {
+  const F = { ...s.F, cut: s.state.cut };
+  // Other provider families than AWS: each listed with its own scope, after AWS's listing (src/cold-start-families.ts).
+  if (!usesAws(s)) return scopeGuess(s, await decideFamilyLists(s, () => firstQuestion(s)));
+  // AWS's listing, refused for some kinds: listed again once per run, and refused again it stops here.
+  const awsRefused = unreadStop("aws", `AWS account ${s.state.inputs.account || ""}`.trim(), s.rec("list", null) as Any);
+  if (awsRefused && G.completed(F, "list", s.state)) {
+    if ((s.tried.get("list") ?? 0) > 0) return awsRefused;
+    return runOrFail(s, "list", null);
+  }
+  // A kind the listing could not read for a declared resource: listed again once per run, after the sign-in may have been given access.
+  if (G.completed(F, "list", s.state) && cannotTellFamilies(s).has("aws") && (s.tried.get("list") ?? 0) === 0) return runOrFail(s, "list", null);
+  if (G.completed(F, "list", s.state)) return scopeGuess(s, await decideFamilyLists(s));
+  // The old backend's name, read while the code still holds its block (the backend edit replaces it).
+  oldHost(s);
+  // The account comes from the credentials and the regions from the code: the listing only reads, so neither is asked.
+  if (!s.state.inputs.account) {
+    const stop = await takeAccount(s);
+    if (stop) return stop;
+  }
+  if (!G.listRegions(s.state.inputs, s.F.files).length) {
+    const dflt = s.io.env.AWS_REGION || s.io.env.AWS_DEFAULT_REGION || "";
+    return { kind: "usage", text: [`The code names no region behold can read. Pass --regions with the regions the resources are in${dflt ? `, such as ${dflt} (your credentials' default region)` : ", such as us-east-1"}.`], lines: [`${againLine(s)} --regions ${dflt || "'<region>'"}`], need: { what: "regions", default: dflt } };
+  }
+  // Where the new state goes is the first question: asked before the listing, so a run without it stops early. Its stop says the facts line itself.
+  if (!stateChosen(s)) {
+    s.factSaid = true;
+    return stateStop(s);
+  }
+  if (!s.factSaid) {
+    s.factSaid = true;
+    s.say(factLine(s));
+  }
+  return runOrFail(s, "list", null);
+}
+
+/** Per folder, the providers in its code the listing does not cover, said once at the first stop: Match asks about each resource of them. */
+function outsideProviders(s: Session): string[] {
+  const out: string[] = [];
+  for (const u of s.units()) {
+    if (u.deployment) continue;
+    const covered = listedFamilyNames(join(s.project, u.dir));
+    const found = outsideResources(join(s.project, u.dir), covered.flatMap((f) => [f, ...providersOfFamily(f)]));
+    if (!found.length) continue;
+    const providers = [...new Set(found.map((o) => o.provider))];
+    out.push(`${u.label}: the listing covers ${covered.join(" and ")} only. ${found.length} resource${found.length === 1 ? "" : "s"} of provider${providers.length === 1 ? "" : "s"} ${providers.join(", ")} ${found.length === 1 ? "is" : "are"} matched by hand or set aside at Match: ${found.map((o) => o.address).join(", ")}.`);
+  }
+  return out;
+}
+
+/** Whether the person has said where the new state lives, or chose to move to a new backend. */
+function stateChosen(s: Session): boolean {
+  const i = s.state.inputs;
+  return s.state.choice === "stateless" || i.stateWhere === "local" || (i.stateWhere === "s3" && !!i.stateBucket);
+}
+
+/** The facts line above the wizard's first question, once. */
+function factTop(s: Session): string[] {
+  if (s.factShown || (!s.state.inputs.account && usesAws(s))) return [];
+  s.factShown = true;
+  return [dim(s.io.term!, factLine(s))];
+}
+
+/** The facts behold read and acts on: whose credentials, which regions. One line, said once. */
+function factLine(s: Session): string {
+  const regions: string[] = G.listRegions(s.state.inputs, s.F.files);
+  const others = familyScopeLines(s);
+  if (!usesAws(s)) return others.join(" ");
+  return [`Account ${s.state.inputs.account}${s.o.account ? "" : " (your credentials)"}, region${regions.length === 1 ? "" : "s"} ${regions.join(", ")}${s.o.regions ? "" : " (your code)"}.`, ...others].join(" ");
+}
+
+/**
+ * The account, from the credentials: taken without a question. With no
+ * credentials, or ones behold cannot read, a stop that says so and how to fix
+ * it. A --account the person passed is a guard: the listing's check refuses
+ * credentials for another account, naming both.
+ */
+async function takeAccount(s: Session): Promise<Action | undefined> {
+  const check = await s.get("/api/cold-start/check?run=list");
+  const acct = ((check && check.checks) || []).find((c: Any) => c.key === "account");
+  const found = acct && typeof acct.account === "string" ? acct.account : "";
+  if (!found) {
+    const why = acct && acct.text ? String(acct.text).replace(/^behold could not confirm which account these credentials are for: /, "").replace(/\.$/, "") : "";
+    return { kind: "usage", text: [`behold could not read which account your credentials are for${why ? `: ${why}` : ""}.`, "Sign in to AWS in this shell (aws sso login, or set AWS_PROFILE), then run behold cold-start again."], need: { what: "credentials" } };
+  }
+  s.state.inputs.account = found;
+  if (!s.o.status) s.save();
+  return undefined;
+}
+
+/** An estate with no AWS listing: where the state goes is still asked first, then the facts line said once. */
+function firstQuestion(s: Session): Action | undefined {
+  if (!stateChosen(s)) {
+    s.factSaid = true;
+    return stateStop(s);
+  }
+  if (!s.factSaid) {
+    s.factSaid = true;
+    s.say(factLine(s));
+  }
+  return undefined;
+}
+
+/** The stop for where the new state goes: the one question before the listing. */
+function stateStop(s: Session): Action {
+  return {
+    kind: "usage",
+    text: [factLine(s), ...outsideProviders(s), `Say where the new state goes. --state local keeps a terraform.tfstate in each folder (recommended).${usesAws(s) ? " For a bucket: --state s3://<bucket>/<prefix>." : ""} To move to a new backend instead: --ending stateless.`],
+    lines: [`${againLine(s)} --state local`],
+    need: { what: "state" },
+  };
+}
+
+/** The step-3 holds and runs: deployments named, every unit checked, each finding settled. */
+async function decideCheck(s: Session): Promise<Action | undefined> {
+  const F = { ...s.F, cut: s.state.cut };
+  if (G.completed(F, "check", s.state)) return undefined;
+  const c = G.checkFacts(s.state, s.F);
+  // Folders deployed more than once: each deployment named first.
+  const holds: Hold[] = [];
+  for (const f of c.folders) {
+    if (!f.deployments.open) continue;
+    const dir = f.dir;
+    const files = (() => {
+      try {
+        return readdirSync(join(s.project, dir)).filter((n) => /^[a-z0-9][a-z0-9_-]*\.tfvars$/.test(n)).sort();
+      } catch {
+        return [];
+      }
+    })();
+    const suggest = files.map((n) => `${n.replace(/\.tfvars$/, "")}:${n}`).join(",");
+    holds.push({
+      code: `deployments.${dir}`,
+      text: f.question,
+      detail: ["Name each deployment, with its variables file in the folder: <name>[:<file>], separated by commas."],
+      choices: suggest ? [{ value: suggest, text: `the variables files in ${dir}: ${files.join(", ")}`, label: `${listWords(files.map((n) => n.replace(/\.tfvars$/, "")))} (from ${files.join(", ")})` }] : [],
+      screen: { ask: `${G.folderLabel(dir, s.F)} is deployed more than once. Which deployments?`, typeLabel: "type the deployments", typeHint: "Each one as <name>[:<variables file>], separated by commas." },
+      free: true,
+      flag: answerFlag(`deployments.${dir}`, suggest || "<name>:<file>,<name>:<file>"),
+      ...(suggest ? { recommend: suggest } : {}),
+      apply: async (choice) => {
+        const list = choice.split(",").map((x) => x.trim()).filter(Boolean).map((x) => {
+          const [name = "", varFile = ""] = x.split(":");
+          return { name, varFile, vars: "", account: "", estate: "" };
+        });
+        if (!list.length || !list.every((d) => DEPLOYMENT.test(d.name) && (!d.varFile || (VAR_FILE.test(d.varFile) && existsSync(join(s.project, dir, d.varFile)))))) return `Name each deployment in lowercase letters, digits, dashes and underscores, with a variables file that is in ${dir}.`;
+        s.state.deployments[dir] = { asked: true, several: true, list };
+        s.save();
+        await s.refresh(true);
+        return undefined;
+      },
+    });
+  }
+  if (holds.length) return { kind: "hold", holds };
+  const order = G.readsFacts(s.F).order;
+  const rows = G.inOrder(c.rows, order);
+  // A variable a check calls sensitive: its value is never kept on disk.
+  for (const r of rows) for (const x of r.findings || []) if (x.kind === "sensitive_variable" && varName(x) && !s.kept.secretNames.includes(varName(x))) s.kept.secretNames.push(varName(x));
+  // Every unit checked; checked again once the values or the code changed since its check.
+  for (const r of rows) {
+    const rec = s.rec("check", r.unit);
+    const changed = rec && rec.endedAt && (codeStale(s, r, rec) || (r.findings.some((x: Any) => (x.kind === "unset_variable" || x.kind === "sensitive_variable") && s.secrets()[varName(x)] !== undefined)));
+    // A value answered in this process after the check ran: the check runs once more, so a first run with every answer goes on.
+    const older = !!changed && !!rec && at(rec.startedAt) < s.valuesAt;
+    if (!r.checked || (rec && rec.state !== "succeeded") || (changed && !r.ready)) {
+      const key = `check@${r.key}`;
+      const n = s.tried.get(key) ?? 0;
+      if (n === 0 || (rec && rec.state !== "succeeded") || (older && n === 1)) {
+        const a = runOrFail(s, "check", r.unit);
+        if (a.kind === "run" && n > 0 && !older) continue;
+        return a;
+      }
+    }
+  }
+  // What every unit still asks, in one stop: each value once, however many folders need it.
+  const asked: Hold[] = [];
+  let firstFix: Action | undefined;
+  for (const r of rows) {
+    if (r.ready) continue;
+    const out: Hold[] = [];
+    const fixes: string[] = [];
+    const v = G.valuesFacts(r, s.state, G.liveValues(r.unit && r.unit.data && r.unit.data.importsRun), Object.fromEntries(Object.keys(s.secrets()).map((k) => [k, true])));
+    for (const x of v.vars) {
+      if (x.filled) continue;
+      if (!x.secret && (s.F.later || []).includes(x.name)) continue;
+      out.push(valueHold(s, r, x, x.secret ? [] : findsFor(s, x.name, false)));
+    }
+    for (const m of (r.unit.root.modules || []).filter((m: Any) => m.copies && m.copies.length)) {
+      if (!r.findings.some((f: Any) => f.kind === "module_source" || f.kind === "nested_module_source")) break;
+      out.push(await moduleHold(s, r, m));
+    }
+    for (const x of r.findings) {
+      if (x.kind === "unset_variable" || x.kind === "sensitive_variable") continue;
+      if ((x.kind === "module_source" || x.kind === "nested_module_source") && out.some((h) => h.code.startsWith(`module.${r.dir}.`))) continue;
+      fixes.push(`${r.label}/${G.needText(x)}`);
+    }
+    for (const h of out) if (!asked.some((a) => a.flag === h.flag && (h.flag.startsWith("--var ") || h.flag.startsWith("export ")))) asked.push(h);
+    if (fixes.length && !firstFix) firstFix = { kind: "fix", unit: r.unit, text: fixes };
+  }
+  if (asked.length) return { kind: "hold", holds: asked };
+  if (firstFix) return firstFix;
+  return { kind: "fix", text: c.open.length ? c.open : ["Check is not done yet."] };
+}
+
+const varName = (f: Any): string => String(f.address || "").replace(/^var\./, "") || (/Variable "([^"]+)"/.exec(String(f.message)) || [])[1] || "";
+
+/**
+ * The resource in a folder's code with an argument set to exactly var.<name>:
+ * the one the engine can read the value back from once the folder is matched.
+ */
+export function codeHolder(dir: string, name: string): string {
+  let files: string[] = [];
+  try {
+    files = readdirSync(dir).filter((f) => f.endsWith(".tf"));
+  } catch {
+    return "";
+  }
+  for (const f of files) {
+    const text = readFileSafeCli(join(dir, f));
+    let current = "";
+    for (const line of text.split("\n")) {
+      const head = /^resource\s+"([^"]+)"\s+"([^"]+)"/.exec(line);
+      if (head) current = `${head[1]}.${head[2]}`;
+      else if (/^\S/.test(line)) current = "";
+      if (current && new RegExp(`^\\s*[A-Za-z_][A-Za-z0-9_]*\\s*=\\s*var\\.${name}\\s*$`).test(line)) return current;
+    }
+  }
+  return "";
+}
+
+function valueHold(s: Session, r: Any, x: Any, found: (Found & { pick?: boolean })[] = []): Hold {
+  const code = `value.${r.key}.${x.name}`;
+  if (x.secret) {
+    // A resource whose argument is exactly this variable holds it: read back is offered once the folder is matched.
+    const holder = x.readable ? "" : codeHolder(join(s.project, r.dir), x.name);
+    const read = x.readable || !!holder;
+    return {
+      code,
+      unit: r.key,
+      text: `${r.label} needs the secret value of ${x.name}.`,
+      detail: [x.readable ? x.where : holder ? `${holder} holds it. behold can read it back from there once ${r.label} is matched, or set it in this shell. Either way behold keeps it in memory only.` : `Set it in this shell. The wizard asks it with the echo off. Either way behold keeps it in memory only.`],
+      // Read back is offered only where a resource holds the value: else typing it is the one way, and nothing says otherwise.
+      choices: read ? [{ value: "read", text: `Read it back from ${x.readable ? "the resource that holds it" : holder}.` }] : [],
+      flag: read ? answerFlag(code, "read") : exportLine(x.name),
+      ...(x.readable ? { recommend: "read" } : holder ? {} : { exportLine: exportLine(x.name) }),
+      secret: true,
+      free: true,
+      apply: async (choice) => {
+        if (!s.kept.secretNames.includes(x.name)) s.kept.secretNames.push(x.name);
+        if (choice !== "read") {
+          s.give(x.name, choice);
+          s.save();
+          return undefined;
+        }
+        // The value is read from a matched resource: match the folder first, as step 4 would.
+        if (!existsSync(join(s.project, r.dir, r.unit.data.pairs))) {
+          const ran = await s.run("pair", r.unit);
+          if (!("record" in ran) || ran.record.state !== "succeeded") return `Match ${r.label} first. The value is read from a matched resource.`;
+        }
+        const res = await s.post("/api/cold-start/read-value", { root: r.dir, variable: x.name, inputs: s.inputs(r.unit) });
+        if (res.status !== 200 || typeof res.body.value !== "string") return res.body.error || "The value could not be read back.";
+        s.give(x.name, res.body.value);
+        s.kept.readBack[x.name] = r.dir;
+        s.save();
+        s.io.stderr(`Filled ${x.name} from ${res.body.address || "the matched resource"}. Runs from here get it.\n`);
+        return undefined;
+      },
+    };
+  }
+  const keep = (choice: string) => {
+    s.give(x.name, choice);
+    const f = found.find((y) => y.value === choice);
+    s.kept.valueSources = { ...(s.kept.valueSources ?? {}), [x.name]: f ? f.source : "typed" };
+    s.save();
+    return undefined;
+  };
+  const pick = found.length ? found.find((f) => f.pick)?.value : undefined;
+  if (found.length) {
+    const first = found.find((f) => f.value === pick) ?? found[0]!;
+    // One answer the evidence points to: said as the find. Several: the question, and each candidate with where.
+    const ask = pick !== undefined ? `${r.label} needs ${x.name}. Found ${first.value} ${first.source}.` : `${r.label} needs ${x.name}. Choose a value.`;
+    return {
+      code,
+      unit: r.key,
+      text: ask,
+      detail: [`Found: ${found.slice(0, 5).map((f) => `${f.value} (${f.source})`).join(", ")}${found.length > 5 ? `, and ${found.length - 5} more` : ""}.`, `Runs get it as TF_VAR_${x.name}. behold keeps it for the next run.`],
+      screen: { ask, typeLabel: "type another value", ...(pick !== undefined ? {} : { noDefault: true }) },
+      choices: [...found].sort((p1, p2) => Number(p2.value === pick) - Number(p1.value === pick)).map((f) => ({ value: f.value, text: `${f.value} (${f.source})`, label: `${f.value === pick ? "use " : ""}${f.value}${f.value === pick ? " (recommended)" : ""}`, source: f.source })),
+      found,
+      ...(pick !== undefined ? { pick } : {}),
+      flag: varFlag(x.name, pick ?? "<value>"),
+      free: true,
+      apply: async (choice) => keep(choice),
+    };
+  }
+  return {
+    code,
+    unit: r.key,
+    text: `${r.label} needs a value for ${x.name}.`,
+    detail: [`Give it with ${varFlag(x.name)}, or name a variables file in the folder with ${shellWord(`--var-file=${r.dir}=<file>`)}. Runs get it as TF_VAR_${x.name}. behold keeps it for the next run.`],
+    choices: [],
+    flag: varFlag(x.name),
+    free: true,
+    apply: async (choice) => keep(choice),
+  };
+}
+
+/** The folders' check rows that need a plain value for this variable. */
+function needing(s: Session, name: string): Any[] {
+  // Every folder that lacks it, the ones whose question waits for Match too.
+  return (G.checkFacts(s.state, { ...s.F, later: [] }).rows as Any[]).filter((r) => (r.findings || []).some((f: Any) => f.kind === "unset_variable" && varName(f) === name));
+}
+
+/** The arguments that are exactly this variable, in every folder that needs it. */
+function usesOf(s: Session, name: string): { row: Any; uses: VarUse[] }[] {
+  return needing(s, name).map((row) => ({ row, uses: varUses(join(s.project, row.dir)).get(name) ?? [] }));
+}
+
+/**
+ * The values a variable may take, each with where it was found
+ * (src/cold-start-finds.ts). Before Match: the folders' variables files, the
+ * CI logs, names, its validation and its type. With `live`, also the matched
+ * resources whose argument is the variable. One is marked `pick` only when
+ * the evidence points to it alone: a live value, the deployment's own file,
+ * the CI log, a name, or live names that hold it. A file the deployment does
+ * not name, a validation list or a type is a candidate, not evidence.
+ */
+function findsFor(s: Session, name: string, live: boolean): (Found & { pick?: boolean })[] {
+  const rows = needing(s, name);
+  if (!rows.length) return [];
+  const dirs = [...new Set(rows.map((r) => join(s.project, r.dir)))];
+  const roots = ((s.F.files && s.F.files.roots) || []).map((r: Any) => join(s.project, r.dir));
+  const own = new Set(rows.map((r) => (r.deployment && r.deployment.varFile) || (s.state.varFiles || {})[r.dir]).filter(Boolean).map(String));
+  const files = rows.flatMap((r) => fromFiles(s.project, join(s.project, r.dir), name));
+  const uses = usesOf(s, name).flatMap((x) => x.uses);
+  const logs = fromLogs(ciLogs(s), name, uses);
+  const indexDir = userIndexDir(s.io.env);
+  const listed = listedNames(indexDir, ((s.F.graph && s.F.graph.sources) || []).map((x: Any) => String(x.scopeKey || "")).filter(Boolean));
+  const names = fromNames(roots, name, roots, listed);
+  const type = varType(dirs, name);
+  const complex = /^(list|map|object|set|tuple)\b/.test(type);
+  const typed = complex ? [] : type === "bool" ? (["true", "false"] as const).map((value) => ({ value, source: "its type is bool", route: "file" as const })) : fromValidation(dirs, name);
+  const fromLive = live
+    ? usesOf(s, name).flatMap(({ row, uses: u }) => {
+        const at = pairsReportAt(s.cache, row.dir, (row.unit && row.unit.deployment) || "");
+        const report = existsSync(at) ? at : join(s.project, row.dir, `${(row.unit && row.unit.data && row.unit.data.pairs) || "pairs.jsonl"}.report.json`);
+        return u.length && existsSync(report) ? liveFinds(row.dir, report, u, indexDir, cloudRead(s)) : [];
+      })
+    : [];
+  const ownFiles = files.filter((f) => [...own].some((o) => f.source.endsWith(`/${o}`) || f.source === `in ${o}`));
+  // A scope variable: what the environment implies (the active project, the default subscription, the account), as a candidate only.
+  const scope = complex ? [] : fromScope(dirs, name, (kind) => (s.io.scopeValue ?? defaultScopeValue)(kind, s.io.env));
+  const all = mergeFinds(fromLive, ownFiles, logs, names, files, scope, typed);
+  // Live names that hold the value where the code puts it: the ranking's evidence, said beside the candidate.
+  const counted = all.map((f) => {
+    const n = complex ? 0 : liveNameCount(roots, name, f.value, listed);
+    return n ? { ...f, source: `${f.source}, ${n} live name${n === 1 ? "" : "s"} match`, count: n } : { ...f, count: 0 };
+  });
+  const evidence = new Set([...fromLive.length === 1 ? fromLive : [], ...ownFiles, ...logs, ...names].map((f) => f.value));
+  for (const f of counted) if (f.count) evidence.add(f.value);
+  counted.sort((p1, p2) => Number(evidence.has(p2.value)) - Number(evidence.has(p1.value)) || p2.count - p1.count);
+  const one = evidence.size === 1 ? [...evidence][0] : counted.length === 1 && !typed.length ? counted[0]!.value : undefined;
+  return counted.map(({ count: _c, ...f }) => (f.value === one ? { ...f, pick: true } : f));
+}
+
+/**
+ * Each given plain value that no live name carries while another value of the
+ * same variable is in more: one question, the better-named value marked. A
+ * typed value and a picked one are checked alike; "keep" is kept.
+ */
+function valueChecks(s: Session): Hold[] {
+  const out: Hold[] = [];
+  const roots: string[] = ((s.F.files && s.F.files.roots) || []).map((r: Any) => join(s.project, r.dir));
+  if (!roots.length) return out;
+  const indexDir = userIndexDir(s.io.env);
+  const listed = listedNames(indexDir, ((s.F.graph && s.F.graph.sources) || []).map((x: Any) => String(x.scopeKey || "")).filter(Boolean));
+  if (!listed.length) return out;
+  const secret = s.secretNames();
+  for (const name of s.kept.varNames) {
+    const value = s.memory[name];
+    if (value === undefined || secret.has(name) || (s.kept.valueChecked ?? {})[name] === value) continue;
+    const have = liveNameCount(roots, name, value, listed);
+    const others = [...new Set([...nameValues(roots, name, listed), ...roots.flatMap((d) => fromFiles(s.project, d, name).map((f) => f.value)), ...fromValidation(roots, name).map((f) => f.value)])].filter((v) => v !== value);
+    const best = others.map((v) => ({ v, n: liveNameCount(roots, name, v, listed) })).sort((a, b) => b.n - a.n)[0];
+    if (!best || best.n <= have) continue;
+    const code = `value-check.${name}`;
+    const ask = `${have ? `${have} live resource${have === 1 ? " is" : "s are"}` : "No live resource is"} named with ${value}. ${best.n} ${best.n === 1 ? "is" : "are"} named with ${best.v}. Use ${best.v}?`;
+    out.push({
+      code,
+      text: ask,
+      screen: { ask },
+      detail: [`${name} is ${value} now. The live names suggest ${best.v}.`],
+      choices: [
+        { value: best.v, text: `use ${best.v} (recommended)`, label: `use ${name} = ${best.v} (recommended)`, source: `${best.n} live name${best.n === 1 ? "" : "s"} match` },
+        { value: "keep", text: `keep ${value}`, label: `keep ${name} = ${value}`, source: `${have} live name${have === 1 ? "" : "s"} match` },
+      ],
+      recommend: best.v,
+      fix: { var: name, value: best.v, explains: best.n },
+      flag: varFlag(name, best.v),
+      apply: async (choice) => {
+        if (choice === "keep") {
+          s.kept.valueChecked = { ...(s.kept.valueChecked ?? {}), [name]: value };
+          s.save();
+          return undefined;
+        }
+        s.give(name, choice);
+        s.kept.valueSources = { ...(s.kept.valueSources ?? {}), [name]: `${best.n} live names match` };
+        s.kept.valueChecked = { ...(s.kept.valueChecked ?? {}), [name]: choice };
+        s.save();
+        return undefined;
+      },
+    });
+  }
+  return out;
+}
+
+/** One read of a resource's properties through the cloud's own API, read-only; {} when it cannot be read. */
+function cloudRead(s: Session): CloudRead {
+  return (listedType, nativeId, location) => {
+    if (!/^AWS::/.test(listedType)) return {};
+    const r = awsCall(s)(["cloudcontrol", "get-resource", "--type-name", listedType, "--identifier", nativeId, ...(location && location !== "global" ? ["--region", location] : []), "--output", "json"]);
+    if (r.status !== 0) return {};
+    try {
+      const doc = JSON.parse(r.stdout) as { ResourceDescription?: { Properties?: string } };
+      return JSON.parse(doc.ResourceDescription?.Properties ?? "{}") as Record<string, unknown>;
+    } catch {
+      return {};
+    }
+  };
+}
+
+/**
+ * The variables Check lets Match run without: plain, with no value, no find
+ * before Match, and an argument that is exactly the variable, so a matched
+ * resource can give it.
+ */
+function laterVars(s: Session): string[] {
+  const out: string[] = [];
+  const have = s.secrets();
+  let rows: Any[] = [];
+  try {
+    rows = G.checkFacts(s.state, { ...s.F, later: [] }).rows;
+  } catch {
+    return [];
+  }
+  const names = new Set<string>(rows.flatMap((r: Any) => (r.findings || []).filter((f: Any) => f.kind === "unset_variable").map(varName)));
+  for (const name of names) {
+    if (!name || have[name] !== undefined) continue;
+    if (!usesOf(s, name).some((x) => x.uses.length)) continue;
+    if (findsFor(s, name, false).length) continue;
+    out.push(name);
+  }
+  return out;
+}
+
+/** After Match: each variable left for it, with what the matched resources give. */
+async function decideLater(s: Session): Promise<Action | undefined> {
+  const names: string[] = (s.F.later || []).filter((n: string) => s.secrets()[n] === undefined);
+  if (!names.length) return undefined;
+  const holds: Hold[] = [];
+  for (const name of names) {
+    const row = needing(s, name)[0];
+    if (!row) continue;
+    holds.push(valueHold(s, row, { name, secret: false }, findsFor(s, name, true)));
+  }
+  return holds.length ? { kind: "hold", holds } : undefined;
+}
+
+async function moduleHold(s: Session, r: Any, m: Any): Promise<Hold> {
+  const code = `module.${r.dir}.${m.name}`;
+  // The diff is part of the question: the person reads it before answering.
+  const shown = await s.get(`/api/cold-start/module-edit?root=${encodeURIComponent(r.dir)}&name=${encodeURIComponent(m.name)}`);
+  return {
+    code,
+    unit: r.key,
+    text: `Module ${m.name} in ${r.label} comes from ${m.source}. A copy is in this repository at ${m.copies[0]}.`,
+    detail: shown && shown.edit ? ["This edit points its source at the copy:", ...shown.edit.diff] : [(shown && (shown.none || shown.error)) || "The edit could not be worked out."],
+    ...(shown && shown.edit ? { screen: { ask: `${r.label}'s module ${m.name} comes from ${m.source}. Point ${m.name} at the copy in ${m.copies[0]}?`, body: shown.edit.diff } } : {}),
+    choices: [{ value: "use-copy", text: "Use the copy: write the edit above" }],
+    flag: answerFlag(code, "use-copy"),
+    recommend: "use-copy",
+    apply: async (choice) => {
+      if (choice !== "use-copy") return `${choice} is not a choice here: use-copy.`;
+      const edit = await s.get(`/api/cold-start/module-edit?root=${encodeURIComponent(r.dir)}&name=${encodeURIComponent(m.name)}`);
+      if (!edit || !edit.edit) return (edit && (edit.none || edit.error)) || "The edit could not be worked out.";
+      // The file changed since the diff was shown, other than by this run's own edits: show the new one and ask again.
+      const stale = s.editGuard(shown && shown.edit, edit.edit);
+      if (stale) return stale;
+      const res = await s.post("/api/cold-start/module-edit", { root: r.dir, name: m.name, sha: edit.edit.sha });
+      if (res.status !== 200) return res.body.error || "The edit was refused.";
+      s.noteEdit(res.body.file || edit.edit.file);
+      s.io.stderr(`Edited ${res.body.file}.\n`);
+      // The code changed: the folder is checked again in this pass.
+      s.tried.delete(`check@${r.key}`);
+      await s.refresh(true);
+      return undefined;
+    },
+  };
+}
+
+/** Match: every unit matched, each open match settled or left out knowingly. */
+async function decidePair(s: Session): Promise<Action | undefined> {
+  // A value no live name carries, where another value is in many: asked once, before any matching runs.
+  const suspect = valueChecks(s);
+  if (suspect.length) return { kind: "hold", holds: suspect };
+  const F = { ...s.F, cut: s.state.cut };
+  const gate = s.F.gitGate;
+  const p = G.pairFacts(s.state, s.F);
+  const rows = G.inOrder(p.rows, G.readsFacts(s.F).order);
+  // Matches from an old log first: each log read once per unit.
+  if (s.kept.logs.length) {
+    for (const r of rows) {
+      for (const log of s.kept.logs) {
+        if ((s.kept.logsRead[r.key] || []).includes(log)) continue;
+        if (gateHold(s, gate)) return gateHold(s, gate);
+        const lr = s.rec("logpairs", r.unit);
+        if (lr && lr.state !== "succeeded" && lr.state !== "running" && (s.tried.get(`logpairs@${r.key}`) ?? 0) > 0) return failedAction(s, "logpairs", lr, r.unit);
+        return { kind: "run", run: "logpairs", unit: r.unit, extra: { log } };
+      }
+    }
+  }
+  if (G.completed(F, "pair", s.state)) return undefined;
+  const todo: Unit[] = [];
+  for (const r of rows) {
+    if (!r.accountListed) return { kind: "fix", unit: r.unit, text: [`${r.label}: list its account ${r.account} first. Run behold cold-start with --account ${r.account} and credentials for it.`] };
+    const rec = s.rec("pair", r.unit);
+    const want = !r.hasPairs || (r.section && !r.section.report) || r.stale || r.rematch || (rec && rec.state !== "succeeded") || (!r.section && rec && rec.state === "succeeded" && !s.tried.has(`pair@${r.key}`)) || (r.cannotTell.length > 0 && rec && rec.state === "succeeded" && listedSince(s, at(rec.startedAt)) && !s.tried.has(`pair@${r.key}`));
+    if (!want) continue;
+    // A folder whose upstream state came back: matched again, its earlier tries forgotten.
+    if (r.rematch && rec && rec.state === "succeeded") s.tried.delete(`pair@${r.key}`);
+    if (gateHold(s, gate)) return gateHold(s, gate);
+    const a = runOrFail(s, "pair", r.unit);
+    if (a.kind !== "run") return a;
+    todo.push(r.unit);
+  }
+  // A folder of another family than AWS waits for an engine that pairs that family's listing.
+  const fp = familyPairs(s, todo);
+  if (fp.units.length) return { kind: "pairs", units: fp.units };
+  if (fp.stop) return fp.stop;
+  // Matches whose only evidence is tags: confirmed per folder before anything else of the folder.
+  for (const r of rows) {
+    const report = (r.section && r.section.report) || {};
+    const out = new Set(s.kept.matchOut[r.key] || []);
+    const confirm = tagOnlyMatches(report).filter((x) => !out.has(x.address) && !(s.kept.confirmed ?? {})[`${r.key}|${x.address}`]);
+    if (!confirm.length) continue;
+    const no = s.kept.confirmNo ?? {};
+    return { kind: "hold", holds: confirm.map((x) => (no[`${r.key}|${x.address}`] ? matchHold(s, r, report, { address: x.address, type: x.address.replace(/^(module\.[^.]+\.)*/, "").split(".")[0], candidates: [] }) : confirmHold(s, r, x))) };
+  }
+  for (const r of rows) {
+    if (r.ready || !r.open) continue;
+    const report = (r.section && r.section.report) || {};
+    const out = new Set(s.kept.matchOut[r.key] || []);
+    // A resource of a provider the listing does not cover: matched by hand or set aside, as in the page.
+    const outsideOpen: Any[] = (r.outside || []).flatMap((g: Any) => g.items).filter((x: Any) => x.course === "open");
+    const outsideAt = new Set(outsideOpen.map((x: Any) => x.address));
+    // Not listed: a question too, with what the logs, an old state and the listing's unclaimed objects offer.
+    const notListed: Any[] = Array.isArray(report.unpaired)
+      ? (report.unpaired as Any[]).filter((u: Any) => u && u.status === "not_listed" && (r.unpaired || []).includes(u.address)).map((u: Any) => ({ address: u.address, type: u.type, reason: "", notListed: true, candidates: [] }))
+      : ((report.notListed || report.not_listed || []) as Any[]).flatMap((n: Any) => (n.addresses || []).filter((a: string) => (r.unpaired || []).includes(a)).map((a: string) => ({ address: a, type: n.type, reason: "", notListed: true, candidates: [] })));
+    const open: Any[] = [...(report.ambiguous || []), ...(report.unmatched || []), ...notListed].filter((raw: Any) => !out.has(raw.address) && !outsideAt.has(raw.address));
+    if (outsideOpen.length) {
+      const holds: Hold[] = [];
+      for (const x of outsideOpen) {
+        const hand = { value: "id:<import id>", text: `Type its import id: a match by hand${x.importId ? `. ${x.importId}` : ""}`, label: "type its import id" };
+        // An id the CI logs print for it: offered before typing.
+        const fromLog = logIdsAt(ciLogs(s), x.address).map(({ id, at }) => ({ value: `id:${id}`, text: `${id} (the CI log)`, label: id, source: `the CI log line for ${x.address}, ${at}` }));
+        const h = x.canSetAside ? await setAsideHold(s, r, x.address, `${x.address} is of provider ${(r.outside.find((g: Any) => g.items.includes(x)) || {}).provider}, which the listing does not cover.`, [...fromLog, hand]) : { code: `set-aside.${r.key}.${x.address}`, unit: r.key, text: `${x.address} is of a provider the listing does not cover. Give its import id.`, choices: [...fromLog, hand], flag: answerFlag(`set-aside.${r.key}.${x.address}`, "id:<import id>"), apply: async () => undefined };
+        const setAside = h.apply;
+        h.apply = async (choice: string) => {
+          if (!choice.startsWith("id:")) return choice === "write" && x.canSetAside && setAside ? setAside(choice) : `${choice} is not a choice here.`;
+          const res = await s.post("/api/cold-start/pair-line", { root: r.dir, line: G.handPairLine(x.address, choice.slice(3)), ...(r.deployment ? { deployment: r.deployment } : {}) });
+          if (res.status !== 200) return res.body.error || "The line was refused.";
+          s.io.stderr(`Added the match to ${res.body.file}.\n`);
+          await s.refresh(true);
+          return undefined;
+        };
+        holds.push(h);
+      }
+      return { kind: "hold", holds };
+    }
+    // Only resources whose kind the listing could not read: the stop below names them.
+    if (!open.length && r.cannotTell.length) continue;
+    // Every open match answered out: the folder's rest is left out, as the leave-out answer does.
+    if (!open.length) {
+      s.state.leftOut[r.key] = true;
+      s.save();
+      continue;
+    }
+    // Parents first: a resource whose import id is built from another open one waits for it.
+    const openAddrs = new Set(open.map((raw: Any) => raw.address));
+    const holds: Hold[] = [];
+    const waiting: string[] = [];
+    for (const raw of open) {
+      if (parentsOf(raw).some((p) => openAddrs.has(p))) waiting.push(raw.address);
+      else holds.push(matchHold(s, r, report, raw));
+    }
+    holds.push({
+      code: `leave-out.${r.key}`,
+      unit: r.key,
+      // The count is of what the person can see: the questions above, the ones waiting on them, and any behold cannot ask yet, named.
+      text: (() => {
+        const later = ((report.undetermined || []) as Any[]).map((x: Any) => x && x.address).filter((a: string) => a && !out.has(a) && !openAddrs.has(a));
+        const n = open.length + later.length;
+        return `Or leave ${n === 1 ? "the one" : `the ${n}`} still open in ${r.label} out${later.length ? `, ${later.join(", ")} among them (behold cannot ask for ${later.length === 1 ? "it" : "them"} yet)` : ""}. ${n === 1 ? "It stays" : "They stay"} out of the state and ${n === 1 ? "plans as an add" : "plan as adds"}.`;
+      })(),
+      choices: [{ value: "yes", text: "Leave them out" }],
+      flag: answerFlag(`leave-out.${r.key}`, "yes"),
+      alt: true,
+      apply: async (choice) => {
+        if (choice !== "yes") return `${choice} is not a choice here: yes.`;
+        s.state.leftOut[r.key] = true;
+        s.save();
+        return undefined;
+      },
+    });
+    const note = waiting.length ? [`${waiting.length} more in ${r.label} wait for these: their import ids are built from them. behold asks about them after this answer: ${waiting.join(", ")}.`] : undefined;
+    return { kind: "hold", holds, ...(note ? { note } : {}) };
+  }
+  // Every open match of a folder answered out leaves it out: Match may be done now.
+  if (G.completed({ ...s.F, cut: s.state.cut }, "pair", s.state)) return undefined;
+  const cannot = rows.filter((r: Any) => r.cannotTell.length);
+  if (cannot.length) return { kind: "fix", text: cannotTellWords(cannot.flatMap((r: Any) => r.cannotTell)) };
+  return { kind: "fix", text: p.open.length ? p.open : ["Match is not done yet."] };
+}
+
+/**
+ * The set-aside: a resource's block commented out in place, with the guide's
+ * marker line above it, so the plan has no add for it. The wizard's own edit,
+ * shown as a diff first. `why` says why this resource; `more` adds choices.
+ */
+async function setAsideHold(s: Session, r: { key: string; dir: string; label: string }, address: string, why: string, more: Hold["choices"] = []): Promise<Hold> {
+  const code = `set-aside.${r.key}.${address}`;
+  const q = `root=${encodeURIComponent(r.dir)}&address=${encodeURIComponent(address)}`;
+  // A refused set-aside says why (another block reads it, say): its error is the text, not a generic line.
+  const shown = await s.request(`/api/cold-start/set-aside?${q}`).then((x) => x.json()).catch(() => null);
+  const e = shown && shown.edit;
+  return {
+    code,
+    unit: r.key,
+    text: e ? `${why} This edit comments its block out in ${e.file}, under a line that marks it. Then the plan has no add for it.` : `${why} ${(shown && (shown.none || shown.error)) || (shown ? "The guide's server answered no edit for it." : "behold could not ask its own server for the edit.")}`,
+    detail: e ? e.diff : [],
+    ...(e && !more.length ? { screen: { ask: `Comment ${address} out in ${e.file}, so the plan does not make it?`, body: e.diff } } : {}),
+    choices: [...(e ? [{ value: "write", text: "Set it aside" }] : []), ...more],
+    flag: answerFlag(code, e ? "write" : more[0] ? more[0].value : "write"),
+    ...(e ? { recommend: "write" } : {}),
+    apply: async (choice: string) => {
+      if (choice !== "write") return undefined;
+      const now = await s.get(`/api/cold-start/set-aside?${q}`).catch(() => null);
+      if (!now || !now.edit) return (now && (now.none || now.error)) || "There is no edit to write.";
+      const stale = s.editGuard(e, now.edit);
+      if (stale) return stale;
+      const w = await s.post("/api/cold-start/set-aside", { root: r.dir, address, sha: now.edit.sha });
+      if (w.status !== 200) return w.body.error || "The edit was refused.";
+      s.noteEdit(w.body.file || now.edit.file);
+      s.io.stderr(`Edited ${w.body.file}: ${address} is set aside.\n`);
+      await s.refresh(true);
+      return undefined;
+    },
+  };
+}
+
+/** The set-aside edits of a unit's left-out resources whose blocks are still in its code: asked with the folder's first edits. */
+async function leftOutAsides(s: Session, r: Any): Promise<Hold[]> {
+  const out: Hold[] = [];
+  for (const a of leftOutOf(s, r.key)) {
+    const h = await setAsideHold(s, r, a, `${a} is left out of the match.${nothingListed(s, r.key, a) ? " The listing holds nothing it could be: it may be gone from the cloud." : ""}`);
+    if (h.choices.length) out.push(h);
+  }
+  return out;
+}
+
+/** A unit's resources left out of the match: each answered out, or every open one when the folder was left out. */
+function leftOutOf(s: Session, key: string): Set<string> {
+  const row = (G.pairFacts(s.state, s.F).rows as Any[]).find((x) => x.key === key);
+  const report = (row && row.section && row.section.report) || {};
+  const open = [...(report.ambiguous || []), ...(report.unmatched || []), ...(report.undetermined || [])].map((x: Any) => x && x.address).filter(Boolean) as string[];
+  // A match the engine wrote no import block for, taken out on an answer, is left out too.
+  const unit = s.units().find((x: Any) => x.key === key);
+  const refused = ((unit && s.rec("imports", unit)?.leftOut) || []).map((x: Any) => x.address);
+  const paired = new Set(unit ? pairsAddressesOf(join(s.project, unit.dir, (unit.data && unit.data.pairs) || "pairs.jsonl")) : []);
+  const out = new Set<string>((s.kept.matchOut[key] || []).filter((a) => open.includes(a) || refused.includes(a) || !paired.has(a)));
+  if (s.state.leftOut && s.state.leftOut[key]) for (const a of open) out.add(a);
+  return out;
+}
+
+/** Whether the match report holds nothing a left-out resource could be: then it may be gone from the cloud. */
+function nothingListed(s: Session, key: string, address: string): boolean {
+  const row = (G.pairFacts(s.state, s.F).rows as Any[]).find((x) => x.key === key);
+  const report = (row && row.section && row.section.report) || {};
+  const raw = [...(report.ambiguous || []), ...(report.unmatched || [])].find((x: Any) => x && x.address === address);
+  // An id the engine could not read (its provider could not be set up) says nothing about what the listing holds.
+  return !!raw && !(raw.candidates || []).length && !/could not be (read|configured)/.test(String(raw.reason || ""));
+}
+
+/** The addresses an open match's import id is built from, as the engine names them. */
+function parentsOf(raw: Any): string[] {
+  const m = /import id is built from (.+?), and not every one of them is paired/.exec(String(raw.reason || ""));
+  return m ? m[1]!.split(/, (?=[a-z])/).map((x) => x.trim()).filter(Boolean) : [];
+}
+
+/** `module.a.aws_x.y:k` (a marker's form) as an address: `module.a.aws_x.y["k"]`. */
+const markerAddress = (v: string): string => {
+  const i = v.lastIndexOf(":");
+  return i > 0 && !v.slice(i).includes(".") ? `${v.slice(0, i)}[${JSON.stringify(v.slice(i + 1))}]` : v;
+};
+
+/** The tag of another owner that keeps the engine from pairing a resource: on a candidate, or on a listed object whose markers name this address. */
+export function foreignTag(report: Any, raw: Any): { key: string; value: string; name: string } | undefined {
+  const estate = String(report.estate || "");
+  const tagOf = (o: Any): { key: string; value: string; name: string } | undefined => {
+    const owner = String((o && o.owner) || "");
+    if (!owner || owner === estate) return undefined;
+    const tags = (o.tags && typeof o.tags === "object" ? o.tags : {}) as Record<string, string>;
+    const key = Object.keys(tags).find((k) => tags[k] === owner) || "owner";
+    return { key, value: owner, name: String(o.name || o.native_id || o.nativeId || o.id || "") };
+  };
+  for (const c of raw.candidates || []) {
+    const t = tagOf(c);
+    if (t) return t;
+  }
+  for (const u of report.unclaimed || []) {
+    if (!u || !u.owner || (u.type && raw.type && u.type !== raw.type)) continue;
+    const tags = (u.tags && typeof u.tags === "object" ? u.tags : {}) as Record<string, string>;
+    if (Object.values(tags).some((v) => markerAddress(String(v)) === raw.address)) {
+      const t = tagOf(u);
+      if (t) return t;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * The match engine's reason for an open match, in the reader's words. One
+ * sentence per shape the engine writes (choudoufu's liveimport pairing:
+ * pairing.go, pairing_rounds.go, pairing_evidence.go); an unknown shape is
+ * kept as the engine wrote it. `gone` when the account has nothing at the id
+ * the code gives; `out` when leaving it out is the answer to recommend.
+ */
+export function engineWords(address: string, reason: string): { text: string; gone?: boolean; out?: boolean } {
+  const r = String(reason || "").trim();
+  const m = (re: RegExp) => re.exec(r);
+  let x: RegExpExecArray | null;
+  if ((x = m(/^The provider's read of \S+ by id "((?:[^"\\]|\\.)*)" \(.*\) found no object\./))) return { text: `${address} is not in your account: nothing exists at the id its code gives (${x[1]}).`, gone: true, out: true };
+  if ((x = m(/^\S+'s id "((?:[^"\\]|\\.)*)" \(.*\) could not be confirmed: /))) return { text: `${address}: behold could not read the id its code gives (${x[1]}) to check it.` };
+  if ((x = m(/^\S+'s id "((?:[^"\\]|\\.)*)" is rendered from configuration, and no provider schema/))) return { text: `${address}: its code gives the id ${x[1]}, and behold has no way to read that id to check it.` };
+  if ((x = m(/^\S+'s id "((?:[^"\\]|\\.)*)" could not be read to confirm it: its provider configuration (\S+) could not be configured/))) return { text: `${address}: its code gives the id ${x[1]}, and its provider ${x[2]} could not be set up to check it.` };
+  if ((x = m(/^The object \S+'s id "((?:[^"\\]|\\.)*)" names is in the way: /))) return { text: `${address}: the resource at ${x[1]} belongs to another owner.`, out: true };
+  if ((x = m(/^provider (\S+) is outside this listing/))) return { text: `${address} is of provider ${x[1]}, which the listing does not cover.` };
+  if ((x = m(/^Its provider configuration (\S+) is outside the listing/))) return { text: `${address}: its provider ${x[1]} is outside the listing.` };
+  if (m(/cannot be imported by its provider, so it cannot be adopted/)) return { text: `${address}: its provider cannot import this type.`, out: true };
+  if ((x = m(/^\S+'s import id is built from (.+?), and not every one of them is paired/))) return { text: `${address}: its import id is built from ${x[1]}, which are not all matched yet.` };
+  if ((x = m(/^\S+'s import id is built from (\S+)\.([^.\s]+), and \S+ is paired but its \S+ could not be read/))) return { text: `${address}: its import id is built from ${x[1]}'s ${x[2]}, which could not be read.` };
+  if (m(/is a value terraform generated\. No cloud object holds it/)) return { text: `${address} is a value terraform generated. No resource in your account holds it.` };
+  const noId = / Its import id does not render from configuration either\./.test(r) ? " Its code gives no import id." : "";
+  if (m(/^No listed AWS type corresponds to /)) return { text: `${address}: the listing has no AWS type for it.${noId}` };
+  if ((x = m(/^The index version read (\S+) in (\S+) with verdict/))) return { text: `${address}: the listing could not read ${x[1]} in ${x[2]}.${noId}` };
+  if ((x = m(/^The index version did not list (\S+) in (\S+)\./))) return { text: `${address}: the listing did not cover ${x[1]} in ${x[2]}.${noId}` };
+  if ((x = m(/^The configuration gives \S+ the import id "((?:[^"\\]|\\.)*)", and no listed \S+ gives an import id to compare it with/))) return { text: `${address}: its code gives the id ${x[1]}, and nothing listed shows that id to compare.` };
+  if ((x = m(/^No listed (\S+) translates to the import id "((?:[^"\\]|\\.)*)" the configuration gives/))) return { text: `${address}: nothing in your account has the id its code gives (${x[2]}). It may be gone.`, gone: true };
+  if (m(/^The listed object that matches \(.*\) is in the way: /)) return { text: `${address}: the one resource that fits belongs to another owner.`, out: true };
+  if ((x = m(/^One listed object matches \((.*)\), and it gives no import id/))) return { text: `${address}: one resource in your account fits (${x[1]}), and the listing gives no import id for it.` };
+  if ((x = m(/^(\d+) listed objects match (.*), and one to one or nothing gives no pair/))) return { text: `${address}: ${x[1]} resources in your account fit (${x[2]}). Pick the one this code made.` };
+  if ((x = m(/^One listed object \((.*)\) matches (\d+) declared instances/))) return { text: `${address}: one resource in your account (${x[1]}) fits ${x[2]} resources in your code, and each gets one at most.` };
+  if ((x = m(/^The import id "((?:[^"\\]|\\.)*)" renders for (\d+) declared instances/))) return { text: `${address}: its code gives the id ${x[1]} to ${x[2]} resources, and an id goes to one only.` };
+  if ((x = m(/^\S+'s import id is not in configuration, and nothing in its configuration tells one listed (\S+) from another/))) return { text: `${address}: its code gives no import id, and nothing in it tells one ${x[1]} from another.` };
+  if ((x = m(/^\S+ pairs on (.*?), and .* Pair it from a log or by hand\.$/))) return { text: `${address}: behold could not read the resources that fit on ${x[1]}.` };
+  if ((x = m(/^No listed (\S+) has (.*)\.$/))) return { text: `${address}: nothing in your account has ${x[2]}.` };
+  if ((x = m(/^Its markers name owner "((?:[^"\\]|\\.)*)"/))) return { text: `${address}: its tags name another owner, ${x[1]}.`, out: true };
+  return { text: r };
+}
+
+/** The code's own name for one resource: its key, else its name. */
+function codeName(address: string): string {
+  const key = /\["([^"]+)"\]$/.exec(address);
+  if (key) return key[1]!;
+  return address.replace(/\[[^\]]*\]$/, "").split(".").pop() || "";
+}
+
+const plain = (x: string) => x.toLowerCase().replace(/[_\s]+/g, "-");
+
+/** One candidate with a line, no other owner's tag, and a name that carries the code's name: the recommended answer, still a question. */
+export function sureMatch(report: Any, raw: Any): { line: string; name: string; key: string } | undefined {
+  const cands: Any[] = raw.candidates || [];
+  if (cands.length !== 1 || !cands[0].line || foreignTag(report, raw)) return undefined;
+  const c = cands[0];
+  const key = codeName(raw.address);
+  const id = String(c.name || c.native_id || c.nativeId || c.id || "");
+  const name = id.startsWith("arn:") ? id.split(/[:/]/).pop() || id : id;
+  if (key.length < 3 || !plain(name).includes(plain(key))) return undefined;
+  return { line: c.line, name, key };
+}
+
+/** The read-only AWS CLI lines that show an id the person types, for the kinds whose id is built from other resources. */
+const ID_HELP: Record<string, { form: string; line: string }> = {
+  aws_route: { form: "<route table id>_<destination CIDR>", line: "aws ec2 describe-route-tables --region {region} --query 'RouteTables[].[RouteTableId,Routes[].DestinationCidrBlock]'" },
+  aws_route_table_association: { form: "<subnet id>/<route table id>", line: "aws ec2 describe-route-tables --region {region} --query 'RouteTables[].Associations[].[SubnetId,RouteTableId]'" },
+  aws_iam_role_policy_attachment: { form: "<role name>/<policy ARN>", line: "aws iam list-attached-role-policies --role-name <role name>" },
+};
+
+/** The ids of an open match's parents, from the folder's pairs file: what its own id is built from. */
+function parentIds(s: Session, r: Any, parents: string[]): string[] {
+  const file = join(s.project, r.dir, (r.unit && r.unit.data && r.unit.data.pairs) || "pairs.jsonl");
+  let lines: Any[] = [];
+  try {
+    lines = readFileSync(file, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l));
+  } catch {
+    return [];
+  }
+  return parents.map((p) => {
+    const hit = lines.find((x) => x && x.address === p);
+    return hit ? `${p} is ${hit.id}` : `${p} has no match yet`;
+  });
+}
+
+/** The families whose listing could not read a kind a matched folder declares: listed again once per run. */
+function cannotTellFamilies(s: Session): Set<string> {
+  const out = new Set<string>();
+  for (const sec of ((s.F.graph && s.F.graph.pairing) || []) as Any[]) for (const x of G.cannotTellOf(sec && sec.report)) out.add(familyOfType(x.type || x.address.replace(/^(module\.[^.]+\.)*/, "").split(".")[0]));
+  return out;
+}
+
+/** Whether a listing (AWS's or another family's) ended after `since`. */
+function listedSince(s: Session, since: number): boolean {
+  const runs = (s.F.runs && s.F.runs.runs) || {};
+  return Object.entries(runs).some(([k, r]: [string, Any]) => (k === "list" || k.startsWith("list:")) && r && r.state === "succeeded" && at(r.endedAt) > since);
+}
+
+/**
+ * The stop at Match for resources whose kind the listing could not read:
+ * each named with its kinds, then the permission its family's sign-in lacks.
+ * None is matched, left out or planned as new until the listing reads it.
+ */
+export function cannotTellWords(items: readonly { address: string; type?: string; text: string }[]): string[] {
+  const fams = [...new Set(items.map((x) => familyOfType(x.type || x.address.replace(/^(module\.[^.]+\.)*/, "").split(".")[0])))];
+  return [
+    ...items.map((x) => x.text),
+    ...fams.map((f) => `Give the ${(FAMILY_WORDS as Any)[f]?.name ?? f} sign-in ${READ_PERMISSION[f] ?? "read access to every kind the code uses"}. Then run behold cold-start again: it lists and matches again.`),
+  ];
+}
+
+/** One open match, as a question with its candidates, another owner's tag when it carries one, and how to find an id typed by hand. */
+function matchHold(s: Session, r: Any, report: Any, raw: Any): Hold {
+  const code = `match.${r.key}.${raw.address}`;
+  const where = r.deployment ? ` (deployment ${r.deployment})` : "";
+  const words = G.strangerItem(raw);
+  const cands: Any[] = (raw.candidates || []).filter((c: Any) => c.line);
+  const foreign = foreignTag(report, raw);
+  // The engine did not decide it: one candidate whose name carries the code's name is recommended, never written without an answer.
+  const sure = sureMatch(report, raw);
+  const parents = parentsOf(raw);
+  const region = String(s.state.inputs.regions || "").split(",")[0] || G.listRegions(s.state.inputs, s.F.files)[0] || "us-east-1";
+  const help = ID_HELP[String(raw.type || raw.address.replace(/^(module\.[^.]+\.)*/, "").split(".")[0])];
+  let text: string;
+  let gone = false;
+  let leaveOut = false;
+  const detail: string[] = [];
+  if (foreign) {
+    text = `${raw.address}${where} carries another owner's tag: ${foreign.key} = "${foreign.value}"${foreign.name ? ` on ${foreign.name}` : ""}.`;
+    detail.push(`It is tagged as belonging to ${foreign.value}. behold matches nothing another estate owns.`);
+  } else if (cands.length === 1) {
+    text = `${raw.address}${where} has one candidate in your ${G.nouns().scope}.${sure ? "" : ` Its name does not carry the code's name "${codeName(raw.address)}".`}`;
+    detail.push("Pick it if this code made it.");
+  } else if (words) {
+    text = `${words.text.replace(/ in your account\.$/, "")}${where} in your ${G.nouns().scope}.`;
+    detail.push(words.reason);
+  } else {
+    const said = raw.reason && !parents.length ? engineWords(raw.address, String(raw.reason)) : null;
+    gone = !!(said && said.gone);
+    leaveOut = !!(said && said.out);
+    text = raw.notListed ? `${raw.address}${where}: the listing does not hold this kind of resource, so behold cannot find it there. Give its import id.` : said && said.text !== String(raw.reason).trim() ? said.text.replace(raw.address, `${raw.address}${where}`) : `${raw.address}${where} matches nothing listed.`;
+    if (parents.length) {
+      detail.push(`Its import id is built from ${parents.join(" and ")}, and the tool cannot render it. Type it.`, ...parentIds(s, r, parents).map((x) => `  ${x}`));
+    } else if (said && said.text === String(raw.reason).trim()) detail.push(said.text);
+    if (help && !gone) detail.push(`Its import id has the form ${help.form}. This read-only line shows the parts:`, `  ${help.line.replace("{region}", region)}`);
+  }
+  // A match by hand, from the listed resources of its type no other block took: each with its name and tags.
+  const type = String(raw.type || raw.address.replace(/^(module\.[^.]+\.)*/, "").split(".")[0]);
+  const taken = new Set(cands.map((c: Any) => String(c.id ?? "")));
+  const offer = candidateFilter(report, estateReports(s));
+  const free = foreign ? [] : ((report && report.unclaimed) || []).filter((u: Any) => u.type === type && u.id && !taken.has(String(u.id)) && offer(u)).slice(0, 12);
+  // Ids a CI log printed, or an old state held, for this address.
+  const given = foreign ? [] : [...logIdsAt(ciLogs(s), raw.address).map(({ id, at }) => ({ id, from: `the CI log line for ${raw.address}, ${at}` })), ...oldStateIds(s.kept.logs.filter((f) => !ciLogs(s).includes(f)), raw.address).map((id) => ({ id, from: "the old state file" }))].filter((x, i, a) => a.findIndex((y) => y.id === x.id) === i && !taken.has(x.id));
+  const choices = [
+    ...given.map((g) => ({ value: `id:${g.id}`, text: `${g.id} (${g.from})`, label: g.id, source: g.from })),
+    ...cands.map((c: Any, i: number) => ({ value: String(i + 1), text: `${(words && words.candidates[(raw.candidates || []).indexOf(c)]?.text) || c.line}${sure && i === 0 ? ` (recommended: the one candidate, and its name carries "${sure.key}")` : ""}` })),
+    ...(gone || leaveOut ? [{ value: "out", text: `Leave it out: it stays out of the state${gone ? ", and its block is set aside" : ""} (recommended)` }] : []),
+    ...free.map((u: Any) => ({ value: `id:${u.id}`, text: `${u.name || u.id}: listed, not taken by another block`, label: String(u.name || u.id), source: [u.name && u.name !== u.id ? `id ${u.id}` : "", ...Object.entries(u.tags || {}).slice(0, 3).map(([k, v]) => `${k}=${v}`), "listed, no block took it"].filter(Boolean).join(", ") })),
+    ...(gone || leaveOut ? [] : [{ value: "out", text: "Leave it out: it stays out of the state" }]),
+    ...(foreign ? [{ value: "how", text: `Show how ${foreign.value} releases it` }] : []),
+    // Typed by hand is the last resort: always the last choice.
+    { value: "id:<import id>", text: gone ? "If it exists under another name, give its import id" : "Type its import id: a match by hand", ...(free.length ? { label: "type another import id" } : {}) },
+  ];
+  return {
+    code,
+    unit: r.key,
+    text,
+    detail,
+    choices,
+    flag: answerFlag(code, foreign || gone || leaveOut ? "out" : cands.length ? "<n>" : "id:<import id>"),
+    ...(foreign || gone || leaveOut ? { recommend: "out" } : sure ? { recommend: "1" } : {}),
+    ...(raw.reason ? { engine: String(raw.reason) } : {}),
+    apply: async (choice) => {
+      if (foreign && choice === "how") return `In ${foreign.value}'s own folder, this dry run lists what it would release. behold never runs it:\n  ${G.engineCommand(s.F.runs)} live-release -estate=${foreign.value}\nThen run behold cold-start again.`;
+      if (choice === "out") {
+        s.kept.matchOut[r.key] = [...new Set([...(s.kept.matchOut[r.key] || []), raw.address])];
+        s.save();
+        return undefined;
+      }
+      let line: string | undefined;
+      if (/^\d+$/.test(choice)) line = cands[Number(choice) - 1]?.line;
+      else if (choice.startsWith("id:")) line = G.handPairLine(raw.address, choice.slice(3));
+      if (!line) return `${choice} is not a choice here.`;
+      const res = await s.post("/api/cold-start/pair-line", { root: r.dir, line, ...(r.deployment ? { deployment: r.deployment } : {}) });
+      if (res.status !== 200) return res.body.error || "The line was refused.";
+      s.io.stderr(`Added the match to ${res.body.file}.\n`);
+      // The folder is matched again once, after every answer of this run.
+      s.dirty.set(r.key, r.unit);
+      return undefined;
+    },
+  };
+}
+
+/** The git gate as a hold: go on with uncommitted changes, as the panel's tick. */
+function gateHold(s: Session, gate: Any): Action | undefined {
+  if (!gate || gate.ok || gate.status === "unknown") return undefined;
+  return {
+    kind: "hold",
+    holds: [
+      {
+        code: "git",
+        text: gate.text,
+        detail: [gate.fix || "", ...(gate.lines || []).map((l: string) => `  ${l}`)].filter(Boolean),
+        choices: [{ value: "go-on", text: "Go on anyway: I know the guide's writes will mix with my uncommitted changes." }],
+        flag: "--answer git=go-on",
+        apply: async (choice) => {
+          if (choice !== "go-on") return `${choice} is not a choice here: go-on.`;
+          s.state.gitAck = true;
+          s.save();
+          s.F.gitGate = G.gitGate(s.F.git, s.state, s.F.written);
+          return undefined;
+        },
+      },
+    ],
+  };
+}
+
+/** What the tool says when it takes the default ending. */
+export const ENDING_TAKEN = "Choose: behold gets your state back with terraform, the default. To move to a new backend instead, pass --ending stateless.";
+
+/** The choice of ending, kept by the server too so the report reads it. */
+async function decideEnding(s: Session): Promise<Action | undefined> {
+  if (!s.state.choice) {
+    s.state.choice = "state";
+    if (!s.o.status) s.io.stderr(`${ENDING_TAKEN}\n`);
+  }
+  const kept = s.F.guide && s.F.guide.ending;
+  if (kept !== s.state.choice && !s.o.status) {
+    await s.post("/api/cold-start/guide", { ending: s.state.choice });
+    s.save();
+    await s.refresh();
+  }
+  return undefined;
+}
+
+/**
+ * Whether a unit's imports file is older than its matches: the pairs file,
+ * or the last match or log-match run, is newer than the last imports run
+ * (or, with no record of one, than the imports file itself).
+ */
+export function importsStale(s: Session, u: Any): boolean {
+  const d = u.data || {};
+  const dir = join(s.project, u.dir);
+  const importsAt = Math.max(at(s.rec("imports", u)?.endedAt), at(s.rec("pairimports", u)?.endedAt)) || mtimeOf(join(dir, d.imports || "imports.tf"));
+  if (!importsAt) return false;
+  const pairsAt = Math.max(mtimeOf(join(dir, d.pairs || "pairs.jsonl")), at(s.rec("pair", u)?.endedAt), at(s.rec("logpairs", u)?.endedAt));
+  return pairsAt > importsAt;
+}
+
+function mtimeOf(f: string): number {
+  try {
+    return statSync(f).mtimeMs;
+  } catch {
+    return 0;
+  }
+}
+
+/** Get the state back: per unit in order, the imports file, the backend edit, init, plan, and the person's apply. */
+/**
+ * The engine's classification of the saved plan an apply line would apply
+ * (`live-import -classify-plan`), run after the folder's reads are
+ * repointed. Asked once per plan: an engine that cannot gives none, and the
+ * plan then takes a typed yes. Holds attribute names only, never values.
+ */
+export async function appliedPlanClass(s: Session, u: Unit): Promise<{ at: string; doc: unknown; error?: string } | undefined> {
+  const d = u.data as Any;
+  const res = await s.post("/api/cold-start/classify-plan", { root: u.dir, inputs: s.inputs(u) });
+  if (res.status === 200 && res.body && res.body.plan) return { at: d.planAt, doc: { plan: res.body.plan } };
+  return { at: d.planAt, doc: null, error: String((res.body && res.body.error) || "no classification") };
+}
+
+/**
+ * Each unit with a saved plan that changes something gets the engine's
+ * classification of it, before any apply is offered. behold keeps it beside
+ * the plan, so the panel and the report read the same one.
+ */
+async function classifyAppliedPlans(s: Session): Promise<void> {
+  if (s.o.status) return;
+  const waits = s.state.choice ? (G.orderFacts(s.state, s.F).holds as Record<string, Any>) : {};
+  let asked = false;
+  for (const u of G.toClassify(s.state, s.F) as Unit[]) {
+    // A read of another folder's state not yet pointed at its new place: the plan is made again after, and classified then.
+    if (waits[u.key] && waits[u.key].kind === "repoint") continue;
+    const had = s.state.planClass && s.state.planClass[u.key];
+    if (had && had.at === (u.data as Any).planAt) continue;
+    const c = await appliedPlanClass(s, u);
+    if (c) {
+      s.state.planClass = { ...(s.state.planClass || {}), [u.key]: c };
+      s.save();
+      asked = true;
+    }
+  }
+  if (asked) await s.refresh();
+}
+
+async function decideState(s: Session): Promise<Action | undefined> {
+  const i = s.state.inputs;
+  if (i.stateWhere !== "local" && !(i.stateWhere === "s3" && i.stateBucket)) {
+    return { kind: "usage", text: ["Say where the new state lives: --state local (a terraform.tfstate in each folder) or --state s3://<bucket>/<prefix>.", ...(s.o.ending ? [] : ["This is the default ending, --ending state: get the state back with terraform. To move to a new backend instead, pass --ending stateless."])], need: { what: "state" } };
+  }
+  await classifyAppliedPlans(s);
+  const sf = G.stateFacts(s.state, s.F);
+  const order = G.orderFacts(s.state, s.F);
+  for (const r of G.inOrder(sf.rows, sf.order)) {
+    // A folder whose state is back plans again once code terraform's generator wrote is kept in it.
+    if (r.done && !generatedReplan(s, r)) continue;
+    const u = r.unit;
+    const d = u.data;
+    const hold = order.holds[r.key] || null;
+    // Held by the order: another unit's state comes back first. Its own line says why.
+    if (hold && hold.kind !== "repoint" && hold.runs.includes("imports")) continue;
+    const stateBack = i.stateWhere === "local" && existsSync(join(s.project, r.dir, localStatePath(r.deployment) || "terraform.tfstate"));
+    // The imports file.
+    if (!d.importsFile && !stateBack && !existsSync(join(s.project, r.dir, GENERATED_IMPORTS_FILE))) {
+      const gate = gateHold(s, s.F.gitGate);
+      if (gate) return gate;
+      return runOrFail(s, "imports", u);
+    }
+    // Matches newer than the imports file: it is written again, and the plan follows.
+    if (!stateBack && importsStale(s, u) && (s.tried.get(`imports@${r.key}`) ?? 0) === 0) {
+      const gate = gateHold(s, s.F.gitGate);
+      if (gate) return gate;
+      return runOrFail(s, "imports", u);
+    }
+    const impRec = s.rec("imports", u);
+    // Matched again, or the folder's code edited since its imports file was written: the file is written again from the new match.
+    const pairRec = s.rec("pair", u);
+    const editedAt = Math.max(0, ...((s.F.guide && s.F.guide.codeEdits) || []).filter((c: Any) => String(c.file).startsWith(r.dir === "." ? "" : `${r.dir}/`)).map((c: Any) => at(c.at)));
+    const leftOutBefore = impRec && impRec.state === "succeeded" && (impRec.leftOut || []).length > 0;
+    if (!stateBack && impRec && impRec.state === "succeeded" && ((pairRec && pairRec.state === "succeeded" && at(pairRec.endedAt) > at(impRec.startedAt)) || (leftOutBefore && editedAt > at(impRec.startedAt)))) {
+      s.tried.delete(`imports@${r.key}`);
+      return runOrFail(s, "imports", u);
+    }
+    const refusedOpen = impRec && impRec.state === "succeeded" && !d.planAt ? (impRec.leftOut || []).filter((x: Any) => !(s.kept.matchOut[r.key] || []).includes(x.address)) : [];
+    // A value given since the imports file was written: it is written again before anything is asked about it.
+    if (refusedOpen.length && at(impRec!.startedAt) < s.valuesAt && (s.tried.get(`imports@${r.key}`) ?? 0) === 0) return runOrFail(s, "imports", u);
+    // A read still to point at recovered state can be why the provider could not read: the read is pointed first.
+    if (refusedOpen.length && !(hold && hold.kind === "repoint")) return refusedAction(s, r, refusedOpen);
+    // A read that fits several folders: the person says which one it names.
+    const open = (u.root.reads || []).filter((x: Any) => !x.upstream && (x.candidates || []).length > 1 && (s.kept.readUpstream ?? {})[`${r.dir}|${x.address}`] === undefined);
+    if (open.length) {
+      return {
+        kind: "hold",
+        holds: open.map((x: Any, i: number) => {
+          const code = `read-upstream.${r.dir}.${x.address.split(".").pop()}`;
+          const n = (j: number) => String(j + 1);
+          return {
+            code,
+            unit: r.key,
+            text: `${x.address} (${x.file}${x.line ? `:${x.line}` : ""}) fits ${x.candidates.length} folders. Which one does it read?`,
+            choices: [...x.candidates.map((c: string, j: number) => ({ value: n(j), text: c })), { value: "outside", text: "A state outside this repository" }],
+            flag: answerFlag(code, x.candidates.map((_: string, j: number) => n(j)).join("|") + "|outside"),
+            apply: async (choice: string) => {
+              const pick = choice === "outside" ? "" : x.candidates[Number(choice) - 1];
+              if (pick === undefined) return `${choice} is not a choice here.`;
+              s.kept.readUpstream = { ...(s.kept.readUpstream ?? {}), [`${r.dir}|${x.address}`]: pick };
+              await s.refresh(true);
+              return undefined;
+            },
+          };
+        }),
+      };
+    }
+    // A cloud block in a .tf.json file: the person writes the backend there by hand.
+    if (!r.cloudBlock && r.hostedJson) {
+      const e = await s.get(`/api/cold-start/backend-edit?${s.query({}, u)}`).catch(() => null);
+      return { kind: "fix", unit: u, text: [(e && (e.none || e.error)) || `${r.hostedJson} sends the state to the hosted platform. behold does not edit .tf.json files.`, "Then run behold cold-start again."] };
+    }
+    // A folder already on a backend of its own: whether the state there is the lost one is the person's to say.
+    if (!r.cloudBlock && r.backendBlock && !(s.kept.backendKept ?? []).includes(r.dir) && r.edit && r.edit.edit) {
+      const b = r.backendBlock;
+      const said = ["bucket", "key", "path", "prefix"].filter((k) => b.settings[k]).map((k) => `${k} ${b.settings[k]}`);
+      const e = r.edit;
+      return {
+        kind: "hold",
+        holds: [
+          {
+            code: `backend-own.${r.dir}`,
+            unit: r.key,
+            text: `${r.dir === "." ? "" : `${r.dir}/`}${b.file} keeps its state with backend "${b.type}"${said.length ? ` (${said.join(", ")})` : ""}. Is that the state you lost? If it is, this edit points the folder at where its new state will live. If the state there is right, keep this backend.`,
+            detail: e.edit.diff,
+            choices: [
+              { value: "new", text: "It is the lost state: make this edit" },
+              { value: "keep", text: "The state there is right: keep this backend" },
+            ],
+            flag: answerFlag(`backend-own.${r.dir}`, "new|keep"),
+            apply: async (choice) => {
+              if (choice === "keep") {
+                s.kept.backendKept = [...new Set([...(s.kept.backendKept ?? []), r.dir])];
+                return undefined;
+              }
+              if (choice !== "new") return `${choice} is not a choice here: new or keep.`;
+              const fresh = await s.request(`/api/cold-start/backend-edit?${s.query({ replace: "1" }, u)}`).catch(() => null);
+              const now = fresh && fresh.ok ? await fresh.json() : e;
+              if (!now || !now.edit) return (now && (now.none || now.error)) || "There is no edit to write.";
+              const stale = s.editGuard(e.edit, now.edit);
+              if (stale) return stale;
+              const res = await s.post("/api/cold-start/backend-edit", { root: r.dir, inputs: stateInputs(s, u), sha: now.edit.sha, replace: true });
+              if (res.status !== 200) return res.body.error || "The edit was refused.";
+              s.noteEdit(res.body.file || now.edit.file);
+              s.io.stderr(`Edited ${res.body.file}.\n`);
+              await s.refresh(true);
+              return undefined;
+            },
+          },
+        ],
+      };
+    }
+    // A resource left out of the match is set aside before the first plan, so that plan has no add for it.
+    const asides = await leftOutAsides(s, r);
+    // The backend edit: the cloud block becomes the backend the person named. Where the state will live is checked first.
+    if (r.cloudBlock) {
+      // A state already at the place: its own stop, before anything is written there.
+      if (r.target && r.target.occupied && (s.kept.overwrite ?? {})[r.key] !== r.target.where) return { kind: "hold", holds: [occupiedHold(s, r, String(r.target.where))] };
+      if (r.target && r.target.refused && !r.target.occupied) return { kind: "fix", unit: u, text: [r.target.text, r.target.fix].filter(Boolean) };
+      const e = r.edit;
+      if (!e || !e.edit) return { kind: "fix", unit: u, text: [(e && (e.none || e.error)) || "The edit that replaces the cloud block could not be worked out."] };
+      return {
+        kind: "hold",
+        holds: [
+          {
+            code: `backend.${r.dir}`,
+            unit: r.key,
+            text: `${e.edit.file} still sends the state to the hosted platform. This edit points it at where its state will live.`,
+            detail: e.edit.diff,
+            screen: (() => {
+              const left = G.stateFacts(s.state, s.F).rows.filter((x: Any) => x.cloudBlock && !x.deployment).length;
+              return { ask: `Edit ${e.edit.file} so ${r.label}'s state goes to ${statePlaceWords(s)}?`, body: e.edit.diff, ...(left > 1 ? { allLabel: `yes to this edit in all ${left} folders` } : {}) };
+            })(),
+            choices: [{ value: "write", text: "Make this edit" }],
+            flag: answerFlag(`backend.${r.dir}`, "write"), recommend: "write",
+            apply: async (choice) => {
+              if (choice !== "write") return `${choice} is not a choice here: write.`;
+              // Worked out again from the file as it is now: an earlier answer of this run may have edited it.
+              const fresh = await s.request(`/api/cold-start/backend-edit?${s.query({}, u)}`).catch(() => null);
+              const now = fresh && fresh.ok ? await fresh.json() : e;
+              if (!now || !now.edit) return (now && (now.none || now.error)) || "There is no edit to write.";
+              const stale = s.editGuard(e.edit, now.edit);
+              if (stale) return stale;
+              const res = await s.post("/api/cold-start/backend-edit", { root: r.dir, inputs: stateInputs(s, u), sha: now.edit.sha });
+              if (res.status !== 200) return res.body.error || "The edit was refused.";
+              s.noteEdit(res.body.file || now.edit.file);
+              s.io.stderr(`Edited ${res.body.file}.\n`);
+              await s.refresh(true);
+              return undefined;
+            },
+          },
+          ...asides,
+        ],
+      };
+    }
+    // A deployment's backend file that is there with other settings: terraform init uses it as it is unless the person takes behold's.
+    if (r.deployment && !(s.kept.backendFileKept ?? []).includes(r.key)) {
+      const bf = await s.get(`/api/cold-start/backend-file?${s.query({}, u)}`).catch(() => null);
+      if (bf && bf.edit) {
+        const shown = bf.edit;
+        return {
+          kind: "hold",
+          holds: [
+            {
+              code: `backend-file.${r.key}`,
+              unit: r.key,
+              text: `${shown.file} is there with other settings than the ones behold would write for the ${r.deployment} deployment. terraform init uses this file. This edit gives it behold's.`,
+              detail: shown.diff,
+              choices: [
+                { value: "write", text: "Make this edit" },
+                { value: "keep", text: "Keep the file as it is" },
+              ],
+              flag: answerFlag(`backend-file.${r.key}`, "write|keep"),
+              apply: async (choice) => {
+                if (choice === "keep") {
+                  s.kept.backendFileKept = [...new Set([...(s.kept.backendFileKept ?? []), r.key])];
+                  return undefined;
+                }
+                if (choice !== "write") return `${choice} is not a choice here: write or keep.`;
+                const now = await s.get(`/api/cold-start/backend-file?${s.query({}, u)}`).catch(() => null);
+                if (!now || !now.edit) return (now && (now.none || now.error)) || "There is no edit to write.";
+                const stale = s.editGuard(shown, now.edit);
+                if (stale) return stale;
+                const res = await s.post("/api/cold-start/backend-file", { root: r.dir, inputs: stateInputs(s, u), sha: now.edit.sha });
+                if (res.status !== 200) return res.body.error || "The edit was refused.";
+                s.noteEdit(res.body.file || now.edit.file);
+                s.io.stderr(`Edited ${res.body.file}.\n`);
+                return undefined;
+              },
+            },
+          ],
+        };
+      }
+    }
+    if (asides.length) return { kind: "hold", holds: asides };
+    // terraform init: once, and again after the backend changed.
+    const init = s.rec("tfinit", u);
+    const backendAt = Math.max(0, ...((s.F.guide && s.F.guide.codeEdits) || []).filter((c: Any) => c.kind === "backend" && String(c.file).startsWith(r.dir === "." ? "" : `${r.dir}/`)).map((c: Any) => at(c.at)));
+    if (!init || init.state !== "succeeded" || at(init.startedAt) < backendAt) return runOrFail(s, "tfinit", u);
+    // A read whose upstream is back: point it at the new state.
+    if (hold && hold.kind === "repoint") {
+      const holds: Hold[] = [];
+      for (const x of (r.reads || []).filter((x: Any) => x.status === "repoint")) {
+        const e = x.edit;
+        holds.push({
+          code: `repoint.${r.key}.${x.address}`,
+          unit: r.key,
+          text: x.text,
+          detail: e && e.edit ? e.edit.diff : [(e && (e.none || e.error)) || "The edit could not be worked out."],
+          ...(e && e.edit ? { screen: { ask: `${r.label} reads ${G.folderLabel(x.upstream, s.F)}'s state. Point it at the new ${s.state.inputs.stateWhere === "s3" ? "key" : "file"}?`, body: e.edit.diff, allLabel: "yes to every read that points at recovered state" } } : {}),
+          choices: [{ value: "write", text: "Point the read here" }],
+          flag: answerFlag(`repoint.${r.key}.${x.address}`, "write"), recommend: "write",
+          apply: async (choice) => {
+            if (choice !== "write") return `${choice} is not a choice here: write.`;
+            // Another read in the same file may have been written in this pass: work the edit out again from the file as it is now.
+            const fresh = await s.request(`/api/cold-start/remote-edit?${s.query({ name: x.address.split(".").pop(), upstream: x.upstream }, u)}`).catch(() => null);
+            const now = fresh && fresh.ok ? await fresh.json() : e;
+            if (!now || !now.edit) return (now && (now.none || now.error)) || "There is no edit to write.";
+            const stale = s.editGuard(e && e.edit, now.edit);
+            if (stale) return stale;
+            const res = await s.post("/api/cold-start/remote-edit", { root: r.dir, name: x.address.split(".").pop(), upstream: now.edit.upstream, inputs: stateInputs(s, u), sha: now.edit.sha });
+            if (res.status !== 200) return res.body.error || "The edit was refused.";
+            s.noteEdit(res.body.file || now.edit.file);
+            s.io.stderr(`Edited ${res.body.file}: ${x.address} now reads ${now.edit.upstream}'s new state.\n`);
+            await s.refresh(true);
+            return undefined;
+          },
+        });
+      }
+      if (holds.length) return { kind: "hold", holds };
+    }
+    if (hold && hold.runs.includes("tfplan")) continue;
+    // A generated secret found in a matched resource: the person chooses its course first; neither is taken silently.
+    const courses = (s.state.generated && s.state.generated[r.key]) || {};
+    const rv = G.recoveredView(G.recoveredValues(u.data && u.data.importsRun), s.secrets(), courses);
+    if (rv.toChoose.length) {
+      const holds: Hold[] = [];
+      for (const x of rv.toChoose) {
+        const shown = x.foundIn && x.attribute ? await s.get(`/api/cold-start/lifecycle-edit?root=${encodeURIComponent(r.dir)}&address=${encodeURIComponent(x.foundIn)}&attrs=${encodeURIComponent(x.attribute)}`).catch(() => null) : null;
+        holds.push({
+          code: `generated.${r.key}.${x.address}`,
+          unit: r.key,
+          text: x.text,
+          detail: [`import: ${G.SECRET_COURSES.import.cost}`, `out: ${G.SECRET_COURSES.out.cost}`, ...(shown && shown.edit ? ["The edit for out:", ...shown.edit.diff] : [])],
+          screen: { ask: `${x.address} holds a generated secret.${x.foundIn ? ` Its live value is in ${x.foundIn}.` : ""}` },
+          choices: [
+            { value: "import", text: G.SECRET_COURSES.import.label, label: "keep the live value in state (recommended)" },
+            { value: "out", text: G.SECRET_COURSES.out.label, label: "leave the value out of state" },
+          ],
+          flag: answerFlag(`generated.${r.key}.${x.address}`, "import|out"),
+          apply: async (choice: string) => {
+            if (choice !== "import" && choice !== "out") return `${choice} is not a choice here: import or out.`;
+            const res = await s.post("/api/cold-start/guide", { unit: r.key, outOfState: { address: x.address, out: choice === "out" } });
+            if (res.status !== 200) return res.body.error || "behold did not keep the choice.";
+            if (choice === "out" && x.foundIn && x.attribute) {
+              if (shown && shown.edit) {
+                const w = await s.lifecycleEdit(r.dir, x.foundIn, [x.attribute], shown.edit);
+                if ("error" in w) return w.error;
+                s.io.stderr(`Edited ${w.file}: ${x.foundIn} ignores ${x.attribute} and keeps its live value.\n`);
+              }
+            }
+            s.state.generated[r.key] = { ...(s.state.generated[r.key] || {}), [x.address]: choice };
+            s.save();
+            await s.refresh(true);
+            return undefined;
+          },
+        });
+      }
+      return { kind: "hold", holds };
+    }
+    // "Import its value" was chosen: the value is read into memory before the plan, and again on each run.
+    for (const name of (s.o.status ? [] : rv.toFill) as string[]) {
+      const res = await s.post("/api/cold-start/read-value", { root: r.dir, variable: name, inputs: s.inputs(u) });
+      if (res.status !== 200 || typeof res.body.value !== "string") {
+        // The read failed: the course is asked again, with what to do now.
+        const row = rv.rows.find((x: Any) => x.variable === name) || {};
+        const addr = row.address || name;
+        if (!s.o.status && s.state.generated[r.key]) {
+          const { [addr]: _gone, ...rest } = s.state.generated[r.key];
+          s.state.generated[r.key] = rest;
+          s.save();
+        }
+        return {
+          kind: "fix",
+          unit: u,
+          text: [
+            `behold could not read the value of ${addr} back${row.foundIn ? ` from ${row.foundIn}` : ""}. The tool said: ${res.body.error || "no value came back."}`,
+            `Run behold cold-start again without --answer generated.${r.key}.${addr}=import: it asks how to keep ${addr} once more. Leave it out of the state (--answer generated.${r.key}.${addr}=out), or give its value with ${varFlag(name)}.`,
+          ],
+        };
+      }
+      s.memory[name] = res.body.value;
+      s.kept.readBack[name] = r.dir;
+      s.save();
+      s.io.stderr(`Filled ${name} from ${res.body.address || "the matched resource"}. Runs from here get it.\n`);
+    }
+    // terraform plan: when there is none, or the folder, its init or its imports changed since.
+    const plan = s.rec("tfplan", u);
+    // A person's edit of the code (by content), this deployment's own state written (an apply), or its init or imports since: planned again.
+    // behold's own import files, for this deployment or another, never make a finished plan stale.
+    const since = Math.max(stateTime(join(s.project, r.dir), r.deployment || ""), at(init.endedAt), at(s.rec("imports", u)?.endedAt), at(s.rec("pairimports", u)?.endedAt));
+    const edited = !!plan && (plan.state === "succeeded" || plan.state === "failed") && planInputsChanged(s, r, plan);
+    // An unchanged screen came back after check again: plan once more before saying so (read-only, and cheap).
+    const forced = s.forcePlan.has(r.key) || (s.forcePlan.has("*") && !(r.plan && r.plan.status === "applied"));
+    if (forced) {
+      s.forcePlan.delete(r.key);
+      s.tried.delete(`tfplan@${r.key}`);
+    }
+    const ready = r.plan && (r.plan.status === "ready" || r.plan.status === "accepted");
+    // An apply to a bucket leaves no trace here: a ready plan is planned again once per pass.
+    const again = ready && i.stateWhere === "s3" && !s.replanned.has(r.key) && !s.o.status;
+    // A plan that failed is run again once per pass: the person fixed something, or a value is filled now.
+    const retry = !!plan && plan.state === "failed" && !s.replanned.has(`failed:${r.key}`) && !s.o.status;
+    if (!plan || plan.state === "running" || (plan.state !== "succeeded" && plan.state !== "failed") || at(plan.endedAt) < since || edited || again || retry || forced) {
+      if (again) s.replanned.add(r.key);
+      if (retry) s.replanned.add(`failed:${r.key}`);
+      const a = runOrFail(s, "tfplan", u);
+      if (a.kind !== "failed" || !r.plan) return a;
+    }
+    const p = r.plan;
+    // An import the provider found nothing for stays a question on every pass.
+    if (!p && plan && plan.state === "failed" && /the provider detected that no object exists/.test((plan.tail || []).join("\n"))) return failedAction(s, "tfplan", plan, u);
+    // A plan that succeeded and that behold cannot read as this code's: planned again once, else said as it is, never as a stop.
+    if (!p && plan && plan.state === "succeeded") {
+      if (!s.replanned.has(`unread:${r.key}`) && !s.o.status) {
+        s.replanned.add(`unread:${r.key}`);
+        s.tried.delete(`tfplan@${r.key}`);
+        return runOrFail(s, "tfplan", u);
+      }
+      return { kind: "fix", unit: u, text: [`terraform plan of ${r.label} finished, and behold cannot read it as a plan of the code as it is now. Check that nothing edits the folder while behold runs, then run behold cold-start again.`], ...(plan.tail ? { lines: plan.tail.slice(-3) } : {}) };
+    }
+    if (!p) return { kind: "fix", unit: u, text: [`terraform plan of ${r.label} stopped. Its last lines are below.`], ...(plan?.tail ? { lines: plan.tail } : {}) };
+    if (p.status === "applied") continue;
+    if (p.status === "blocked") {
+      // An add for a resource left out of the match: it leaves the plan by a set-aside. An add for anything else still blocks.
+      const adds: string[] = p.adds || [];
+      const out = leftOutOf(s, r.key);
+      if (adds.length && p.todo.length === 1) {
+        const holds: Hold[] = [];
+        // An instance (for_each, count) is set aside by its block, when every instance the pairs file holds is left out too.
+        const pairs = pairsAddressesOf(join(s.project, r.dir, (u.data && u.data.pairs) || "pairs.jsonl"));
+        const blockOf = (a: string): string => {
+          const b = a.replace(/\[[^\]]*\]$/, "");
+          return b !== a && out.has(a) && pairs.every((x) => !x.startsWith(`${b}[`) || out.has(x)) ? b : a;
+        };
+        // An instance whose block has other instances matched: no set-aside can take it out of the plan alone.
+        const siblingsMatched = (a: string): boolean => {
+          const b = a.replace(/\[[^\]]*\]$/, "");
+          return b !== a && pairs.some((x) => x !== a && x.startsWith(`${b}[`) && !out.has(x));
+        };
+        const report = (G.pairFacts(s.state, s.F).rows as Any[]).find((x) => x.key === r.key)?.section?.report || {};
+        for (const a of [...new Set(adds.map(blockOf))]) {
+          // The code declares it and nothing matched it, or it cannot leave alone: the match question, with candidates and typing its id.
+          if ((!out.has(a) && adds.includes(a)) || siblingsMatched(a)) {
+            const type = a.replace(/^(module\.[^.]+\.)*/, "").split(".")[0];
+            const h = matchHold(s, r, report, { address: a, type, candidates: [], reason: "" });
+            h.text = `The plan would make ${a}. If it exists, give its import id.${siblingsMatched(a) ? " Its block's other instances are matched, so it cannot be set aside alone." : " If it is new, take it out and set its block aside."}`;
+            if (siblingsMatched(a)) h.choices = h.choices.filter((c) => c.value !== "out");
+            holds.push(h);
+            continue;
+          }
+          holds.push(await setAsideHold(s, r, a, `${a} is left out of the match, so this plan would make it new.${nothingListed(s, r.key, a) ? " The listing holds nothing it could be: it may be gone from the cloud." : ""}`));
+        }
+        if (holds.every((h) => h.choices.length)) return { kind: "hold", holds };
+        return { kind: "fix", unit: u, text: [p.headline, ...holds.map((h) => h.text)] };
+      }
+      // An import that would be made again: the page's "Ignore these in the code" is a hold here, with the same edit.
+      const holds: Hold[] = [];
+      // The replace a setting forces is asked first; one forced only by what the apply would make again waits for the plan after it.
+      const replaces: Any[] = p.importReplaces || [];
+      const firsts = replaces.filter((x) => !x.knockOn);
+      const waiting = firsts.length ? replaces.filter((x) => x.knockOn) : [];
+      if (!firsts.length && replaces.length) return { kind: "fix", unit: u, text: [p.headline, ...replaces.map((x) => `${x.address} would be made again because ${x.attrs.join(", ")} ${x.attrs.length === 1 ? "is" : "are"} known only after the apply. Something it depends on is made again first: fix that, then plan again.`)] };
+      for (const x of firsts) {
+        if (!x.attrs.length) continue;
+        const e = await s.get(`/api/cold-start/lifecycle-edit?root=${encodeURIComponent(r.dir)}&address=${encodeURIComponent(x.address)}&attrs=${encodeURIComponent(x.attrs.join(","))}`).catch(() => null);
+        if (!e || !e.edit) continue;
+        holds.push({
+          code: `ignore.${r.key}.${x.address}`,
+          unit: r.key,
+          text: p.todo.find((t: string) => t.startsWith(`${x.address} `)) || `${x.address} would be made again.`,
+          detail: [`"Ignore these in the code": ${G.IGNORE_COST}`, ...e.edit.diff],
+          screen: { ask: `terraform would replace ${x.address} unless the code ignores ${x.attrs.length === 1 ? "1 setting" : `${x.attrs.length} settings`} the import cannot carry.`, body: e.edit.diff },
+          choices: [{ value: "write", text: "Write the edit" }],
+          flag: answerFlag(`ignore.${r.key}.${x.address}`, "write"), recommend: "write",
+          apply: async (choice: string) => {
+            if (choice !== "write") return `${choice} is not a choice here: write.`;
+            const w = await s.lifecycleEdit(r.dir, x.address, x.attrs, e.edit);
+            if ("error" in w) return w.error;
+            s.io.stderr(`Edited ${w.file}: ${x.address} ignores ${x.attrs.join(", ")}. It plans again.\n`);
+            s.replanned.delete(`failed:${r.key}`);
+            await s.refresh(true);
+            return undefined;
+          },
+        });
+      }
+      const otherTodo = p.todo.filter((t: string) => !replaces.some((x) => t.startsWith(`${x.address} `)));
+      if (holds.length && holds.length === firsts.length && !otherTodo.length) {
+        if (waiting.length) holds[0]!.detail = [...(holds[0]!.detail ?? []), `Then it plans again. ${waiting.map((x) => x.address).join(", ")} would be made again only because of this replace: asked after, if still so.`];
+        return { kind: "hold", holds };
+      }
+      return { kind: "fix", unit: u, text: [p.headline, ...p.todo] };
+    }
+    if (p.status === "hold") {
+      return {
+        kind: "hold",
+        holds: p.generated
+          .filter((g: Any) => !g.choice)
+          .map((g: Any) => ({
+            code: `generated.${r.key}.${g.address}`,
+            unit: r.key,
+            text: g.text,
+            detail: g.consumers.map((c: Any) => c.text),
+            choices: [
+              { value: "import", text: `Import the old value. ${g.importText}` },
+              { value: "accept", text: `${g.acceptLabel}. ${g.acceptText}` },
+              { value: "leave", text: `Leave it out for now. ${g.leaveText}` },
+            ],
+            flag: answerFlag(`generated.${r.key}.${g.address}`, "import|accept|leave"),
+            apply: async (choice: string) => {
+              if (!["import", "accept", "leave"].includes(choice)) return `${choice} is not a choice here: import, accept or leave.`;
+              s.state.generated[r.key] = { ...(s.state.generated[r.key] || {}), [g.address]: choice };
+              s.save();
+              return undefined;
+            },
+          })),
+      };
+    }
+    if (p.status === "replan") {
+      // Left out for now: behold comments the block out, with the edit shown first.
+      const leave: Hold[] = [];
+      // A set-aside behold cannot write: its reason replaces the promise of an edit.
+      const unwritten = new Map<string, string>();
+      for (const g of p.generated.filter((x: Any) => x.choice === "leave")) {
+        const h = await setAsideHold(s, r, g.address, `${g.address} is left out for now. Give its users the value as a variable.`);
+        if (h.choices.length) leave.push(h);
+        else {
+          // Read by other blocks, so it cannot just be set aside: behold keeps the cloud's value instead, when it can say how.
+          const k = await keepValueHold(s, r, g.address);
+          if ("hold" in k) leave.push(k.hold);
+          else unwritten.set(g.address, `${h.text} ${k.none}`);
+        }
+      }
+      if (leave.length) return { kind: "hold", holds: leave };
+      // A value whose import id is its secret: behold writes a block that reads it from a sensitive variable, and asks the value into memory.
+      const byValue: Hold[] = [];
+      for (const g of p.generated.filter((x: Any) => x.choice === "import" && secretId(x.address))) {
+        const h = await secretImportHold(s, r, g.address);
+        if (h) byValue.push(h);
+      }
+      if (byValue.length) return { kind: "hold", holds: byValue };
+      const lines: string[] = [];
+      const text = [p.headline];
+      for (const g of p.generated) {
+        if (g.choice === "import" && secretId(g.address)) continue;
+        if (g.choice === "import") {
+          text.push(`${g.address}: ${g.importText}`, g.readBack, g.keptText);
+          if (g.importBlock) lines.push(g.importBlock);
+        } else if (g.choice === "leave") text.push(unwritten.get(g.address) ?? `${g.address}: ${g.leaveText}`);
+      }
+      text.push("Then run behold cold-start again: it plans again.");
+      return { kind: "fix", unit: u, text: text.filter(Boolean), lines };
+    }
+    if (p.status === "secret" || p.status === "read-changes") return { kind: "hold", holds: await planChoiceHolds(s, r, p) };
+    // Ready: the apply line is the person's. At the first one, the old backend in one line, and its steps as a note.
+    const text = [`${r.label}: ${p.headline}`];
+    const firstApply = !sf.rows.some((x: Any) => x.done);
+    if (firstApply) text.push(G.OLD_STATE_NOTE);
+    const host = oldHost(s);
+    const old = firstApply && (host || hostedBackend(s)) ? { line: G.oldBackendLine(host), steps: G.oldBackendSteps(host) as string[] } : undefined;
+    if (old) text.push(old.line, `To switch it off: ${old.steps.map((x) => x.replace(/\.$/, "")).join("; ")}.`);
+    // A deployment's workspace was made before its first plan (the check refuses terraform without it), so the apply needs no other line.
+    text.push(G.applyEffect(p));
+    text.push("Run it yourself in your terminal. Then run behold cold-start again: it plans again until the plan says no changes.");
+    // Updates that write nothing are kept for the report without a tick.
+    if (((p.quiet || []).length || (p.computed || []).length) && !s.o.status) await keepAccepted(s, r, p);
+    const read = s.rec("tfshow", u);
+    const offer = s.wizard ? planOffer(p, r.applyLine, (u.data && u.data.planFile) || "", at(read && (read.endedAt ?? read.startedAt)), u) : undefined;
+    return { kind: "apply", unit: u, command: r.applyLine, text, ...(offer ? { offer } : {}), ...(old ? { oldBackend: old } : {}) };
+  }
+  return undefined;
+}
+
+/**
+ * A generated value no import brings back, that other resources read: behold
+ * writes the edit that keeps the cloud's value. Its block is commented out.
+ * Each reader reads a sensitive variable with an empty default, and ignores
+ * changes to that argument. No file holds the value, and a plain plan needs
+ * no input.
+ */
+export async function keepValueHold(s: Session, r: Any, address: string): Promise<{ hold: Hold } | { none: string }> {
+  const q = new URLSearchParams({ root: r.dir, address });
+  const shown = await s.get(`/api/cold-start/keep-value?${q}`).catch(() => null);
+  if (!shown || typeof shown.sha !== "string") return { none: (shown && (shown.none || shown.error)) || "behold could not ask its own server for the edit." };
+  const code = `keep-value.${r.key}.${address}`;
+  const readers = (shown.ignores as Any[]).map((g: Any) => `${g.address} (${g.arguments.join(", ")})`).join(", ");
+  const body: string[] = (shown.edits as Any[]).flatMap((e: Any) => [`${e.file}${e.created ? " (new)" : ""}:`, ...e.diff]);
+  return {
+    hold: {
+      code,
+      unit: r.key,
+      text: `${address} is read by ${readers}. No import brings its value back, and the cloud holds it. behold can keep it there.`,
+      detail: [`Its block is commented out. Each reader reads ${shown.variables.length === 1 ? "a sensitive variable" : "sensitive variables"} with an empty default, and ignores changes to that argument.`, "No file holds the value. A plain plan needs no input.", ...body],
+      screen: { ask: `Keep ${address} where the cloud holds it?`, body },
+      choices: [{ value: "write", text: "Keep it in the cloud" }],
+      recommend: "write",
+      flag: answerFlag(code, "write"),
+      apply: async (choice: string) => {
+        if (choice !== "write") return `${choice} is not a choice here: write.`;
+        const w = await s.post("/api/cold-start/keep-value", { root: r.dir, address, sha: shown.sha });
+        if (w.status !== 200) return w.body.error || "The edit was refused.";
+        for (const f of w.body.written || []) s.noteEdit(f);
+        s.io.stderr(`Edited ${(w.body.written || []).join(", ")}: ${address} is kept where the cloud holds it.\n`);
+        await s.refresh(true);
+        return undefined;
+      },
+    },
+  };
+}
+
+/**
+ * A generated value whose import id is its secret (a password): its value
+ * is read from the resource argument the code puts it in, solved from the
+ * live text, or typed with echo off. It stays in memory, and the import
+ * block reads it from a sensitive variable. Undefined once both are there.
+ */
+export async function secretImportHold(s: Session, r: Any, address: string): Promise<Hold | undefined> {
+  const variable = valueVariable(address);
+  const deployment = (r.unit && r.unit.deployment) || "";
+  const write = async (): Promise<string | undefined> => {
+    const res = await s.post("/api/cold-start/value-import", { root: r.dir, address, deployment });
+    if (res.status !== 200 && res.status !== 409) return res.body.error || "The import block could not be written.";
+    if (res.status === 200) s.io.stderr(`Wrote the import block for ${address} in ${res.body.file}. Its id is read from ${variable}, kept in memory only.\n`);
+    return undefined;
+  };
+  if (s.memory[variable] !== undefined) {
+    if (!existsSync(join(s.project, r.dir, valueImportsFile(deployment)))) {
+      const no = await write();
+      if (no) return { code: `value.${r.key}.${variable}`, unit: r.key, text: no, choices: [], flag: varFlag(variable), apply: async () => no };
+    }
+    return undefined;
+  }
+  const site = await s.get(`/api/cold-start/value-site?${new URLSearchParams({ root: r.dir, address, deployment })}`);
+  const sites: Any[] = (site && site.sites) || [];
+  const solved = site && site.solved && typeof site.solved.value === "string" ? site.solved : undefined;
+  const code = `value.${r.key}.${variable}`;
+  // Read back once already: the choice stands, and the read is offered again whatever this process has read so far.
+  const chosen = !!(s.kept.siteRead && s.kept.siteRead[variable]);
+  const readable = !!solved || chosen || sites.length > 0;
+  const where = solved ? `Found in ${solved.address}'s ${solved.argument}: the code builds that text from it, and the live text gives it back exactly.` : sites.length ? sites.map((x: Any) => x.words).join(" ") : "The code puts it in no other resource. Find it where it was kept.";
+  return {
+    code,
+    unit: r.key,
+    text: `${address} imports by the password itself. behold writes an import block that reads it from the sensitive variable ${variable}.`,
+    detail: [where, "It is kept in memory only and never printed or written."],
+    choices: readable ? [{ value: "read", text: "Read it back", ...(solved ? { source: `${solved.address}.${solved.argument}` } : {}) }] : [],
+    ...(readable ? { recommend: "read" } : {}),
+    flag: readable ? answerFlag(code, "read") : varFlag(variable),
+    secret: true,
+    free: true,
+    apply: async (choice: string) => {
+      if (!s.kept.secretNames.includes(variable)) s.kept.secretNames.push(variable);
+      if (choice === "read") {
+        const v = solved ? solved.value : await readSite(s, r.dir, address, deployment);
+        if (v === undefined) return "behold could not read it back: the newest plan holds no live text it can solve. Type it instead.";
+        s.give(variable, v);
+        // The choice is kept, never the value: a later run reads it back again.
+        s.kept.siteRead = { ...(s.kept.siteRead ?? {}), [variable]: { dir: r.dir, address, deployment } };
+      } else s.give(variable, choice);
+      s.save();
+      return write();
+    },
+  };
+}
+
+/** Whether a read-back secret is still read by a plan: its folder's by-value imports file is there. Once applied, that file is gone. */
+function siteReadNeeded(s: Session, x: { dir: string; deployment: string }): boolean {
+  return existsSync(join(s.project, x.dir, valueImportsFile(x.deployment)));
+}
+
+/**
+ * A secret read back from the live text that holds it, into memory only. The
+ * live text is in the newest plan read of this process: when there is none,
+ * behold reads the saved plan again (terraform show, read-only) first.
+ */
+async function readSite(s: Session, dir: string, address: string, deployment: string): Promise<string | undefined> {
+  const ask = async () => {
+    const site = await s.get(`/api/cold-start/value-site?${new URLSearchParams({ root: dir, address, deployment })}`).catch(() => null);
+    return site && site.solved && typeof site.solved.value === "string" ? (site.solved.value as string) : undefined;
+  };
+  const first = await ask();
+  if (first !== undefined) return first;
+  const unit = s.units().find((u: Any) => u.dir === dir && (u.deployment || "") === deployment);
+  if (!unit || !(unit.data && unit.data.planFile)) return undefined;
+  const ran = await s.run("tfshow", unit);
+  if (!("record" in ran) || ran.record.state !== "succeeded") return undefined;
+  return await ask();
+}
+
+/** Why the engine wrote no import block for a match, read from its own sentence (the entry has no structured cause). */
+export type Refusal = { address: string; reason: string } & ({ cause: "id"; code: string; live: string } | { cause: "owner"; key: string; value: string } | { cause: "logid" } | { cause: "other" });
+
+export function refusalCause(e: { address: string; reason?: string }): Refusal {
+  const reason = String(e.reason || "");
+  const id = /the configuration gives \S+ (?:the )?.*?"([^"]+)", and the pair names id "([^"]+)"(?: \(the live object reads "([^"]+)"\))?/i.exec(reason);
+  if (id) return { address: e.address, reason, cause: "id", code: id[1]!, live: id[3] ?? id[2]! };
+  const owner = /The live object carries (\S+) = "([^"]*)": another estate owns it/.exec(reason);
+  if (owner) return { address: e.address, reason, cause: "owner", key: owner[1]!, value: owner[2]! };
+  if (/Pair it by hand with its import id/.test(reason)) return { address: e.address, reason, cause: "logid" };
+  return { address: e.address, reason, cause: "other" };
+}
+
+/**
+ * The one variable value that makes every rendered id the live one: the
+ * variable's current value is in each id the code renders, and putting a
+ * candidate in its place gives the live id, for every entry.
+ */
+export function explainingValue(entries: { code: string; live: string }[], given: Record<string, string>, candidates: (name: string) => string[]): { name: string; from: string; value: string } | undefined {
+  for (const [name, from] of Object.entries(given)) {
+    if (!from || !entries.every((e) => e.code.includes(from))) continue;
+    for (const value of candidates(name)) {
+      if (value === from) continue;
+      if (entries.every((e) => e.code.split(from).join(value) === e.live)) return { name, from, value };
+    }
+  }
+  return undefined;
+}
+
+/** An id's name: the part after its last ":" or "/". */
+const idName = (x: string) => x.replace(/^.*[:/]/, "");
+
+/** The live id's name up to where it and the code's part again: "qfl-prod-..." beside "qfl-stage-orders". Whole when `whole`. */
+function liveHead(code: string, live: string, whole: boolean): string {
+  const a = idName(code);
+  const b = idName(live);
+  if (whole) return b;
+  let j = 0;
+  while (j < a.length && j < b.length && a[a.length - 1 - j] === b[b.length - 1 - j]) j++;
+  return j > 1 ? `${b.slice(0, b.length - j + 1)}...` : b;
+}
+
+/** The values a variable is known to take: the finder's, every variables file, its validation and the names the listing holds. */
+function knownValues(s: Session, name: string): string[] {
+  const roots: string[] = ((s.F.files && s.F.files.roots) || []).map((r: Any) => join(s.project, r.dir));
+  const listed = listedNames(userIndexDir(s.io.env), ((s.F.graph && s.F.graph.sources) || []).map((x: Any) => String(x.scopeKey || "")).filter(Boolean));
+  return [...new Set([...findsFor(s, name, false).map((f) => f.value), ...roots.flatMap((d) => fromFiles(s.project, d, name).map((f) => f.value)), ...fromValidation(roots, name).map((f) => f.value), ...fromNames(roots, name, roots, listed).map((f) => f.value), ...nameValues(roots, name, listed)])];
+}
+
+/**
+ * Matches the engine wrote no import block for, grouped by cause, each group
+ * a question whose choices behold can carry out: a value that lines them all
+ * up, taking them out of the recovery, or the engine's sentence as is.
+ */
+function refusedAction(s: Session, r: Any, entries: { address: string; reason?: string }[]): Action {
+  const u = r.unit;
+  const all = entries.map(refusalCause);
+  const holds: Hold[] = [];
+  const takeOut = async (addrs: string[]) => {
+    s.kept.matchOut[r.key] = [...new Set([...(s.kept.matchOut[r.key] || []), ...addrs])];
+    s.save();
+    return undefined;
+  };
+  const listed = (xs: Refusal[]) => xs.map((x) => `  ${x.address}`).join("\n");
+  const ids = all.filter((x): x is Refusal & { cause: "id" } => x.cause === "id");
+  if (ids.length) {
+    const given = Object.fromEntries(s.kept.varNames.filter((n) => !s.secretNames().has(n) && s.memory[n] !== undefined).map((n) => [n, s.memory[n]!]));
+    const fix = explainingValue(ids, given, (name) => knownValues(s, name));
+    const n = ids.length;
+    const them = n === 1 ? "it" : `these ${n}`;
+    const code = `refused.${r.key}`;
+    const first = ids[0]!;
+    const said = `The code names ${idName(first.code)}. The live one${n === 1 ? " is" : "s are"} ${liveHead(first.code, first.live, n === 1)}.`;
+    if (fix) {
+      holds.push({
+        code,
+        unit: r.key,
+        text: `${r.label}: ${n} resource${n === 1 ? " does" : "s do"} not line up. With ${fix.name} = ${fix.from} the code names ${idName(first.code)}. The live one${n === 1 ? " is" : "s are"} ${liveHead(first.code, first.live, n === 1)}.`,
+        detail: [`With ${fix.name} = ${fix.value}, ${n === 1 ? "it lines" : `all ${n} line`} up.`, ...ids.map((x) => `  ${x.address}`)],
+        screen: { ask: `${r.label}: ${n} resource${n === 1 ? " does" : "s do"} not line up.`, body: [`With ${fix.name} = ${fix.from} the code names ${idName(first.code)}. The live one${n === 1 ? " is" : "s are"} ${liveHead(first.code, first.live, n === 1)}.`] },
+        choices: [
+          { value: `var:${fix.value}`, text: `use ${fix.name} = ${fix.value} (recommended)`, label: `use ${fix.name} = ${fix.value} (recommended)`, source: n === 1 ? "it then lines up" : `all ${n} then line up` },
+          { value: "out", text: `keep ${fix.name} = ${fix.from} and take ${them} out of the recovery`, label: `keep ${fix.name} = ${fix.from} and take ${them} out of the recovery` },
+          { value: "show", text: `show the ${n}`, label: `show the ${n}` },
+        ],
+        recommend: `var:${fix.value}`,
+        fix: { var: fix.name, value: fix.value, explains: n },
+        flag: varFlag(fix.name, fix.value),
+        apply: async (choice) => {
+          if (choice === "show") return listed(ids);
+          if (choice === "out") return takeOut(ids.map((x) => x.address));
+          if (choice !== `var:${fix.value}`) return `${choice} is not a choice here.`;
+          // The value everywhere it was given; what was written with the old one is written again.
+          s.give(fix.name, fix.value);
+          s.kept.valueSources = { ...(s.kept.valueSources ?? {}), [fix.name]: `lines up ${n} live resource${n === 1 ? "" : "s"} in ${r.label}` };
+          // Matches left out under the old value were judged on ids it rendered: they are matched again with the new one.
+          delete s.kept.matchOut[r.key];
+          if (s.state.leftOut) delete s.state.leftOut[r.key];
+          s.save();
+          s.tried.delete(`pair@${r.key}`);
+          s.tried.delete(`imports@${r.key}`);
+          await s.run("pair", u);
+          await s.run("imports", u);
+          return undefined;
+        },
+      });
+    } else {
+      // No one value lines them up: each one is taken out, or matched to another listed resource of its type.
+      const report = (G.pairFacts(s.state, s.F).rows as Any[]).find((x) => x.key === r.key)?.section?.report || {};
+      for (const x of ids) {
+        const type = x.address.replace(/^(module\.[^.]+\.)*/, "").split(".")[0];
+        const offer = candidateFilter(report, estateReports(s));
+        const others = ((report.unclaimed || []) as Any[]).filter((c) => c.type === type && c.id && offer(c)).slice(0, 12);
+        const one = `refused.${r.key}.${x.address}`;
+        holds.push({
+          code: one,
+          unit: r.key,
+          text: `${x.address} does not line up. The code names ${idName(x.code)}. The live one is ${idName(x.live)}.`,
+          detail: [x.reason],
+          choices: [
+            ...others.map((c) => ({ value: `id:${c.id}`, text: `${c.name || c.id}: listed, not taken by another block`, label: String(c.name || c.id), source: "listed, no block took it" })),
+            { value: "out", text: "take it out of the recovery", label: "take it out of the recovery" },
+          ],
+          ...(others.length ? {} : { recommend: "out" }),
+          flag: answerFlag(one, "out"),
+          apply: async (choice) => {
+            if (choice === "out") return takeOut([x.address]);
+            if (!choice.startsWith("id:")) return `${choice} is not a choice here.`;
+            const res = await s.post("/api/cold-start/pair-line", { root: r.dir, line: G.handPairLine(x.address, choice.slice(3)), ...(r.deployment ? { deployment: r.deployment } : {}) });
+            if (res.status !== 200) return res.body.error || "The line was refused.";
+            s.dirty.set(r.key, u);
+            s.tried.delete(`imports@${r.key}`);
+            return undefined;
+          },
+        });
+      }
+    }
+  }
+  const owned = all.filter((x): x is Refusal & { cause: "owner" } => x.cause === "owner");
+  for (const [estate, group] of [...new Map(owned.map((x) => [x.value, owned.filter((y) => y.value === x.value)])).entries()]) {
+    const n = group.length;
+    const code = `owned.${r.key}.${estate}`;
+    const release = `${G.engineCommand(s.F.runs)} live-release -estate=${estate}`;
+    holds.push({
+      code,
+      unit: r.key,
+      text: `${r.label}: ${n} resource${n === 1 ? " is" : "s are"} tagged as belonging to ${estate} (${group[0]!.key} = "${estate}"). behold imports nothing another estate owns.`,
+      detail: group.map((x) => `  ${x.address}`),
+      choices: [
+        { value: "out", text: `take ${n === 1 ? "it" : `these ${n}`} out of the recovery`, label: `take ${n === 1 ? "it" : `these ${n}`} out of the recovery` },
+        { value: "how", text: `show how ${estate} releases ${n === 1 ? "it" : "them"}`, label: `show how ${estate} releases ${n === 1 ? "it" : "them"}` },
+      ],
+      recommend: "out",
+      flag: answerFlag(code, "out"),
+      apply: async (choice) => {
+        if (choice === "how") return `In ${estate}'s own folder, this dry run lists what it would release. behold never runs it:\n  ${release}\nThen run behold cold-start again.`;
+        if (choice !== "out") return `${choice} is not a choice here.`;
+        return takeOut(group.map((x) => x.address));
+      },
+    });
+  }
+  // An id a CI log gave, which the engine takes only as the person's own match: one question each, [a] for all of the folder.
+  const pairsFile = join(s.project, r.dir, (u.data && u.data.pairs) || "pairs.jsonl");
+  for (const x of all.filter((y) => y.cause === "logid")) {
+    const logged = pairsLine(pairsFile, x.address);
+    const code = `logid.${r.key}.${x.address}`;
+    // The logged id already given as the person's own and still refused: the engine rejected it. Its words, and typing the id.
+    const rejected = !!logged && (logged as Any).from === "hand";
+    const ask = rejected
+      ? `${x.address}: the engine did not take the logged id ${logged!.id}. ${engineWordsOf(x.reason)}`.trim()
+      : logged
+        ? `${x.address}: the CI log gives the id ${logged.id}, but a log cannot prove that is the id this kind of resource imports by.`
+        : `${x.address}: a log gave its id, but a log cannot prove that is the id this kind of resource imports by.`;
+    const useIt = logged && !rejected;
+    holds.push({
+      code,
+      unit: r.key,
+      text: ask,
+      screen: { ask, allLabel: "use all the logged ids" },
+      choices: [
+        ...(useIt ? [{ value: "use", text: `use ${logged!.id}: behold checks it by reading the resource (recommended)`, label: `use ${logged!.id} (recommended)`, source: "behold checks it by reading the resource" }] : []),
+        { value: "id:<import id>", text: `Type its import id: a match by hand${rejected ? " (recommended)" : ""}`, label: `type its import id${rejected ? " (recommended)" : ""}` },
+        { value: "out", text: "take it out of the recovery", label: "take it out of the recovery" },
+      ],
+      recommend: useIt ? "use" : rejected ? "id:<import id>" : "out",
+      flag: answerFlag(code, useIt ? "use" : rejected ? "id:<import id>" : "out"),
+      apply: async (choice) => {
+        if (choice === "out") return takeOut([x.address]);
+        if (choice.startsWith("id:")) {
+          if (/^id:<.*>$/.test(choice)) return "Type the import id in place of <import id>.";
+          // The typed id replaces the logged one: the old line leaves the pairs file first.
+          dropPairsLine(pairsFile, x.address);
+          const res = await s.post("/api/cold-start/pair-line", { root: r.dir, line: G.handPairLine(x.address, choice.slice(3)), ...(r.deployment ? { deployment: r.deployment } : {}) });
+          if (res.status !== 200) return res.body.error || "The line was refused.";
+          s.dirty.set(r.key, u);
+          s.tried.delete(`imports@${r.key}`);
+          return undefined;
+        }
+        if (choice !== "use" || !useIt) return `${choice} is not a choice here.`;
+        markHand(pairsFile, x.address);
+        s.tried.delete(`imports@${r.key}`);
+        await s.run("imports", u);
+        // The plan that follows reads it from the cloud: a resource the provider cannot find stops there, with take-out offered.
+        const still = (s.rec("imports", u)?.leftOut || []).find((y: Any) => y.address === x.address);
+        return still ? `The engine did not take ${logged!.id}. ${engineWordsOf(still.reason) || "It gave no reason."} Type its import id, or take it out.` : undefined;
+      },
+    });
+  }
+  // The rest, one question per cause: the engine's sentence once, the resources it names under it, `again` once.
+  const others = all.filter((y) => y.cause === "other");
+  let ranAgain = false;
+  for (const [reason, group] of [...new Map(others.map((x) => [x.reason || "", others.filter((y) => (y.reason || "") === (x.reason || ""))])).entries()]) {
+    const n = group.length;
+    const one = n === 1;
+    const code = one ? `refused.${r.key}.${group[0]!.address}` : `refused.${r.key}.cause-${causeKey(reason)}`;
+    // A cause in the environment (a provider that cannot connect, a sign-in): fixed in the shell, never by taking resources out.
+    const env = environmentCause(reason);
+    const what = one ? `${group[0]!.address} got no import block.` : `${n} resources got no import block, for one cause.`;
+    holds.push({
+      code,
+      unit: r.key,
+      text: `${r.label}: ${what} ${reason || "The engine gave no reason."}`,
+      ...(one ? {} : { detail: group.map((x) => `  ${x.address}`) }),
+      screen: { ask: `${r.label}: ${what}`, body: [reason || "The engine gave no reason.", ...(one ? [] : group.map((x) => `  ${x.address}`))] },
+      choices: env
+        ? [
+            { value: "again", text: "write the import blocks again: the cause is fixed (recommended)", label: "write the import blocks again (recommended)" },
+            { value: "out", text: `take ${one ? "it" : `these ${n}`} out of the recovery`, label: `take ${one ? "it" : `these ${n}`} out of the recovery` },
+          ]
+        : [
+            { value: "out", text: `take ${one ? "it" : `these ${n}`} out of the recovery`, label: `take ${one ? "it" : `these ${n}`} out of the recovery` },
+            { value: "again", text: "write the import blocks again: the cause is fixed", label: "write the import blocks again" },
+          ],
+      ...(env ? { recommend: "again" } : {}),
+      flag: answerFlag(code, env ? "again" : "out"),
+      apply: async (choice) => {
+        if (choice === "out") return takeOut(group.map((x) => x.address));
+        if (choice === "again") {
+          // Once for the whole folder, whichever question asked it.
+          if (ranAgain) return undefined;
+          ranAgain = true;
+          s.tried.delete(`imports@${r.key}`);
+          await s.run("imports", u);
+          return undefined;
+        }
+        return `${choice} is not a choice here.`;
+      },
+    });
+  }
+  return { kind: "hold", holds };
+}
+
+/**
+ * An ignore behold wrote for keep, that left the update in place: the file
+ * goes back to how it was before that edit, when nothing else changed it
+ * since. Answers what was done, in words.
+ */
+function undoDeadIgnore(s: Session, key: string): string {
+  const at = (s.kept.keptIgnores ?? {})[key];
+  if (!at || !existsSync(at)) return "";
+  try {
+    const rec = JSON.parse(readFileSync(at, "utf8")) as { file: string; before: string; after: string };
+    const file = join(s.project, rec.file);
+    if (!existsSync(file) || readFileSync(file, "utf8") !== rec.after) return `${rec.file} changed since behold's edit, so behold left it: take the ignore out by hand.`;
+    writeFileSync(file, rec.before);
+    const left = { ...(s.kept.keptIgnores ?? {}) };
+    delete left[key];
+    s.kept.keptIgnores = left;
+    s.save();
+    return `behold took its ignore out of ${rec.file} again.`;
+  } catch {
+    return "";
+  }
+}
+
+/** A refusal whose cause is outside the code: the provider could not connect or sign in. */
+export function environmentCause(reason: string): boolean {
+  return /could not be used|cannot evaluate the configuration of provider|credential|sign[- ]?in|log ?in|kubeconfig|unauthori[sz]ed|forbidden|access denied|expired|connection refused|no such host|dial tcp|i\/o timeout|context deadline exceeded/i.test(reason);
+}
+
+/** A short, stable key for a refusal cause in an answer's code. */
+const causeKey = (reason: string): string => createHash("sha256").update(reason).digest("hex").slice(0, 8);
+
+/** The addresses a pairs file names. */
+function pairsAddressesOf(file: string): string[] {
+  return readFileSafeCli(file)
+    .split("\n")
+    .flatMap((l) => {
+      try {
+        const a = (JSON.parse(l) as { address?: string }).address;
+        return a ? [a] : [];
+      } catch {
+        return [];
+      }
+    });
+}
+
+/** Every unit's pairing report: where the estate's code matched something. */
+function estateReports(s: Session): Any[] {
+  return ((G.pairFacts(s.state, s.F).rows as Any[]) || []).map((x) => x.section && x.section.report).filter(Boolean);
+}
+
+/** A pairs file's line for an address, as its id and where it came from. */
+function pairsLine(file: string, address: string): { id: string; from: string } | undefined {
+  for (const l of readFileSafeCli(file).split("\n")) {
+    try {
+      const v = JSON.parse(l) as { address?: string; id?: string; from?: string };
+      if (v.address === address && typeof v.id === "string") return { id: v.id, from: String(v.from ?? "") };
+    } catch {
+      continue;
+    }
+  }
+  return undefined;
+}
+
+/** Mark an address's line in a pairs file as the person's own match: its id is kept, its source becomes "hand". */
+function markHand(file: string, address: string): void {
+  const out = readFileSafeCli(file)
+    .split("\n")
+    .map((l) => {
+      try {
+        const v = JSON.parse(l) as { address?: string; id?: string };
+        return v.address === address ? JSON.stringify({ address, id: v.id, from: "hand" }) : l;
+      } catch {
+        return l;
+      }
+    });
+  writeFileSync(file, out.join("\n"));
+}
+
+function readFileSafeCli(f: string): string {
+  try {
+    return readFileSync(f, "utf8");
+  } catch {
+    return "";
+  }
+}
+
+/** A match whose only evidence is tags, as the engine reports it. */
+export interface TagOnly {
+  status: "needs_confirmation";
+  address: string;
+  candidate: { id: string; name?: string };
+  tags: Record<string, string>;
+}
+
+/** The tag-only matches of a pairs report: a list of their own, or entries of any list with that status. */
+export function tagOnlyMatches(report: Any): TagOnly[] {
+  // The engine's own list (as read, or as written) is tag-only by where it is; any other list says so by status.
+  const own = [report.needsConfirmation, report.needs_confirmation].filter(Array.isArray).flat() as Any[];
+  const other = [report.ambiguous, report.unmatched, report.paired].filter(Array.isArray).flat().filter((x: Any) => x && x.status === "needs_confirmation") as Any[];
+  const out: TagOnly[] = [];
+  for (const x of [...own, ...other]) {
+    if (!x || typeof x.address !== "string" || !x.candidate || typeof x.candidate.id !== "string" || !x.candidate.id) continue;
+    if (out.some((y) => y.address === x.address)) continue;
+    out.push({ status: "needs_confirmation", address: x.address, candidate: { id: x.candidate.id, ...(typeof x.candidate.name === "string" ? { name: x.candidate.name } : {}) }, tags: Object.fromEntries(Object.entries(x.tags ?? {}).map(([k, v]) => [k, String(v)])) });
+  }
+  return out;
+}
+
+/** One tag-only match: yes (marked), no and pick another, or take it out; [a] says yes to the folder's every one. */
+export function confirmHold(s: Session, r: Any, x: TagOnly): Hold {
+  const code = `confirm.${r.key}.${x.address}`;
+  const name = x.candidate.name || x.candidate.id;
+  const tags = Object.entries(x.tags).map(([k, v]) => `${k}=${v}`).join(", ");
+  const ask = `${x.address} matches ${name} only by its tags (${tags}).`;
+  const key = `${r.key}|${x.address}`;
+  return {
+    code,
+    unit: r.key,
+    text: ask,
+    screen: { ask, allLabel: "yes to all" },
+    choices: [
+      { value: "yes", text: "yes, that is it", label: "yes, that is it" },
+      { value: "no", text: "no, pick another", label: "no, pick another" },
+      { value: "out", text: "take it out", label: "take it out" },
+    ],
+    recommend: "yes",
+    flag: answerFlag(code, "yes"),
+    apply: async (choice) => {
+      if (choice === "out") {
+        s.kept.matchOut[r.key] = [...new Set([...(s.kept.matchOut[r.key] || []), x.address])];
+        s.save();
+        return undefined;
+      }
+      if (choice === "no") {
+        s.kept.confirmNo = { ...(s.kept.confirmNo ?? {}), [key]: x.candidate.id };
+        s.save();
+        return undefined;
+      }
+      if (choice !== "yes") return `${choice} is not a choice here.`;
+      const res = await s.post("/api/cold-start/pair-line", { root: r.dir, line: G.handPairLine(x.address, x.candidate.id), ...(r.deployment ? { deployment: r.deployment } : {}) });
+      if (res.status !== 200) return res.body.error || "The line was refused.";
+      s.kept.confirmed = { ...(s.kept.confirmed ?? {}), [key]: x.candidate.id };
+      s.save();
+      s.dirty.set(r.key, r.unit);
+      return undefined;
+    },
+  };
+}
+
+/** An import the provider's read found nothing for: said plainly, taken out on an answer (its line leaves the pairs file). */
+function notFoundHold(s: Session, u: Any, address: string): Hold {
+  const code = `notfound.${u.key}.${address}`;
+  const pairsFile = join(s.project, u.dir, (u.data && u.data.pairs) || "pairs.jsonl");
+  const id = pairsLine(pairsFile, address)?.id;
+  return {
+    code,
+    unit: u.key,
+    text: `${address}: the provider found nothing with the id ${id ?? "behold used"}.`,
+    choices: [{ value: "out", text: "take it out of the recovery", label: "take it out of the recovery" }],
+    recommend: "out",
+    flag: answerFlag(code, "out"),
+    apply: async (choice) => {
+      if (choice !== "out") return `${choice} is not a choice here.`;
+      dropPairsLine(pairsFile, address);
+      s.kept.matchOut[u.key] = [...new Set([...(s.kept.matchOut[u.key] || []), address])];
+      s.save();
+      s.tried.delete(`imports@${u.key}`);
+      s.tried.delete(`tfplan@${u.key}`);
+      await s.run("imports", u);
+      return undefined;
+    },
+  };
+}
+
+/** The engine's sentence for a person to read: its pairs-file syntax left out, one full stop at the end. */
+function engineWordsOf(reason: unknown): string {
+  const t = String(reason || "").replace(/\s*\("from":\s*"hand"\)/g, "").trim();
+  return t ? t.replace(/\.*$/, ".") : "";
+}
+
+/** A pairs file without an address's line. */
+function dropPairsLine(file: string, address: string): void {
+  const lines = readFileSafeCli(file).split("\n").filter((l) => {
+    try {
+      return (JSON.parse(l) as { address?: string }).address !== address;
+    } catch {
+      return true;
+    }
+  });
+  writeFileSync(file, lines.join("\n"));
+}
+
+/** What a state file holds, for the words of the overwrite stop: its resources, its serial, when it was written. */
+export function stateSummary(text: string, when: string): { resources: number; addresses: string[]; serial?: number; when: string } | undefined {
+  try {
+    const doc = JSON.parse(text) as { serial?: number; resources?: Array<{ module?: string; mode?: string; type?: string; name?: string; instances?: unknown[] }> };
+    const rs = (doc.resources ?? []).filter((x) => x.mode !== "data");
+    const addresses = rs.map((x) => `${x.module ? `${x.module}.` : ""}${x.type}.${x.name}`);
+    return { resources: rs.reduce((n, x) => n + Math.max(1, (x.instances ?? []).length), 0), addresses, ...(typeof doc.serial === "number" ? { serial: doc.serial } : {}), when };
+  } catch {
+    return undefined;
+  }
+}
+
+/** The state already at a place: read from the bucket (read-only) or the folder. */
+function readPlace(s: Session, where: string, dir: string): { resources: number; addresses: string[]; serial?: number; when: string } | undefined {
+  const m = /^s3:\/\/([^/]+)\/(.+)$/.exec(where);
+  if (m) {
+    const aws = awsCall(s);
+    const region = s.o.stateRegion || String(s.state.inputs.stateRegion || "");
+    const head = aws(["s3api", "head-object", "--bucket", m[1]!, "--key", m[2]!, ...(region ? ["--region", region] : []), "--output", "json"]);
+    let when = "";
+    try {
+      when = String((JSON.parse(head.stdout || "{}") as { LastModified?: string }).LastModified ?? "").slice(0, 10);
+    } catch {
+      when = "";
+    }
+    const body = aws(["s3", "cp", `s3://${m[1]}/${m[2]}`, "-", ...(region ? ["--region", region] : [])]);
+    return body.status === 0 ? stateSummary(body.stdout, when) : undefined;
+  }
+  const file = isAbsolute(where) ? where : join(s.project, dir, where.replace(/^.*\//, "") || "terraform.tfstate");
+  try {
+    return stateSummary(readFileSync(file, "utf8"), statSync(file).mtime.toISOString().slice(0, 10));
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The stop before state is written where a state already is: another key
+ * (recommended), what is in it, or writing over it on a typed yes. In a folder,
+ * the old file is moved aside instead of another key.
+ */
+function occupiedHold(s: Session, r: Any, where: string): Hold {
+  const code = `occupied.${r.key}`;
+  const s3 = /^s3:\/\//.test(where);
+  const got = readPlace(s, where, r.dir);
+  const place = where.replace(/^s3:\/\//, "");
+  const what = got ? ` (${got.resources} resource${got.resources === 1 ? "" : "s"}${got.when ? `, last written ${got.when}` : ""})` : "";
+  const ask = `${place} already holds a state file${what}.`;
+  const aside = `${r.dir === "." ? "" : `${r.dir}/`}terraform.tfstate.before-behold`;
+  return {
+    code,
+    unit: r.key,
+    text: `${ask} behold writes nothing over it unless you type yes.`,
+    screen: { ask },
+    choices: [
+      s3 ? { value: "key:<another prefix>", text: "choose another key", label: "choose another key" } : { value: "aside", text: `move it to ${aside}`, label: `move it to ${aside}` },
+      { value: "show", text: "show what is in it", label: "show what is in it" },
+      { value: "overwrite:<type yes>", text: "overwrite it", label: "overwrite it" },
+    ],
+    recommend: s3 ? "key:<another prefix>" : "aside",
+    flag: answerFlag(code, s3 ? "key:<another prefix>" : "aside"),
+    apply: async (choice) => {
+      if (choice === "show") return got ? [`Serial ${got.serial ?? "?"}. Its resources:`, ...got.addresses.slice(0, 20).map((a) => `  ${a}`), ...(got.addresses.length > 20 ? [`  and ${got.addresses.length - 20} more`] : [])].join("\n") : `behold could not read ${place}.`;
+      if (choice.startsWith("overwrite:")) {
+        if (choice !== "overwrite:yes") return "Type yes to write over it.";
+        s.kept.overwrite = { ...(s.kept.overwrite ?? {}), [r.key]: where };
+        s.save();
+        return undefined;
+      }
+      if (choice === "aside" && !s3) {
+        const file = join(s.project, r.dir, "terraform.tfstate");
+        const to = join(s.project, aside);
+        if (existsSync(to)) return `${aside} is already there. Move one of them, then run behold cold-start again.`;
+        renameSync(file, to);
+        s.io.stderr(`Moved ${r.dir === "." ? "" : `${r.dir}/`}terraform.tfstate to ${aside}.\n`);
+        await s.refresh(true);
+        return undefined;
+      }
+      const k = /^key:(.+)$/.exec(choice);
+      if (k && s3 && !placeholder(k[1]!)) {
+        const b = /^s3:\/\/([^/]+)\//.exec(where)![1]!;
+        const p = parseOptions(["--state", `s3://${b}/${k[1]!.replace(/^\/+|\/+$/g, "")}`]);
+        if (!("options" in p)) return "usage" in p ? p.usage : "That is not a key prefix.";
+        s.o.state = p.options.state;
+        for (const x of s.takeFlags()) s.live?.feed(x);
+        s.save();
+        await s.refresh(true);
+        return undefined;
+      }
+      return `${choice} is not a choice here.`;
+    },
+  };
+}
+
+/** The engine's refusal of another owner's resource, in the reader's words. */
+export function ownerWords(line: string): string {
+  return line
+    .replace(/The live object carries (\S+) = "([^"]*)": another estate owns it, and adoption never takes another estate's resource\. Nothing was written\./g, 'It carries another owner\'s tag: $1 = "$2". behold imports nothing another owner tagged.')
+    .replace(/Correct each match in step 4, or take it out there\. Then write the imports file again\./, "Each one needs its match taken out, or the other owner's tag taken off.");
+}
+
+/** Whether the code was ever on a hosted backend: a cloud block or a remote backend now, a place that names one, or a backend edit made. */
+function hostedBackend(s: Session): boolean {
+  if (s.F.files && s.F.files.cloud) return true;
+  if (s.F.oldService && ((s.F.oldService.hits || []).length || (s.F.oldService.folders || []).some((f: Any) => f.workspace || (f.outputs || []).length))) return true;
+  return ((s.F.guide && s.F.guide.codeEdits) || []).some((c: Any) => c.kind === "backend");
+}
+
+/**
+ * What the code's hosted backend block names (oldBackendHost), kept once seen:
+ * the backend edit takes the block out of the code. Shared with the guide
+ * record, so the report names it.
+ */
+function oldHost(s: Session): string {
+  // Read once, before behold edits a backend block: a block behold wrote is the new state's, never the old one.
+  const dirs: string[] = [...new Set<string>(((s.F.files && s.F.files.roots) || []).map((r: Any) => String(r.dir)))];
+  if (s.kept.oldHost === undefined && dirs.length && !((s.F.guide && s.F.guide.codeEdits) || []).some((c: Any) => c.kind === "backend")) {
+    s.kept.oldHost = "";
+    for (const d of dirs) {
+      const h = oldBackendHost(join(s.project, d));
+          if (h) {
+        s.kept.oldHost = h;
+        break;
+      }
+    }
+    if (!s.o.status) {
+      s.save();
+      if (s.kept.oldHost) void s.post("/api/cold-start/guide", { oldService: { checks: [], host: s.kept.oldHost } }).catch(() => undefined);
+    }
+  }
+  return s.kept.oldHost ?? "";
+}
+
+/**
+ * Move to a new backend: one question before the first write of tags, with
+ * nothing preselected. A tagged folder that the old backend can still run
+ * loses its tags at that backend's next run. "no" goes on; "yes or not sure"
+ * shows the steps and asks again.
+ */
+function oldBackendHold(s: Session): Hold | undefined {
+  if (s.kept.oldBackendOff || !hostedBackend(s)) return undefined;
+  const host = oldHost(s) || "the old backend";
+  const steps: string[] = G.oldBackendSteps(host);
+  return {
+    code: "old-backend",
+    text: `Can ${host} still run terraform on these folders? Answer off once it cannot.`,
+    detail: steps,
+    screen: { ask: `Can ${host} still run terraform on these folders?`, noDefault: true },
+    choices: [
+      { value: "off", text: "No", label: "no" },
+      { value: "on", text: "Yes, or not sure", label: "yes or not sure" },
+    ],
+    flag: answerFlag("old-backend", "off"),
+    apply: async (choice: string) => {
+      if (choice === "off") {
+        s.kept.oldBackendOff = true;
+        s.save();
+        return undefined;
+      }
+      if (choice === "on") return [`Switch ${host} off first:`, ...steps.map((x) => `  - ${x}`)].join("\n");
+      return `${choice} is not a choice here: off.`;
+    },
+  };
+}
+
+/** The server keeps what was accepted for the report, as the panel does: the ticked changes and the secrets chosen to be overwritten. */
+async function keepAccepted(s: Session, r: Any, p: Any): Promise<void> {
+  const keys = new Set<string>(s.state.ticks[r.key] && s.state.ticks[r.key].at === r.planAt ? s.state.ticks[r.key].keys : []);
+  const over = new Set<string>(s.state.overwrites && s.state.overwrites[r.key] && s.state.overwrites[r.key].at === r.planAt ? s.state.overwrites[r.key].keys : []);
+  const changes = [
+    ...(keys.has("unread") ? (p.unread || []).map((x: Any) => ({ address: x.address, attributes: x.attrs, kind: "unread", ...(x.values ? { values: x.values } : {}) })) : []),
+    ...(p.quiet || []).map((x: Any) => ({ address: x.address, attributes: x.attrs, kind: "quiet", why: x.effect })),
+    ...(p.computed || []).map((x: Any) => ({ address: x.address, attributes: x.attrs, kind: "computed", why: x.effect })),
+    ...(p.real || []).filter((x: Any) => keys.has(x.address)).map((x: Any) => ({ address: x.address, attributes: x.attrs, kind: "real", ...(x.values ? { values: x.values } : {}) })),
+    ...(p.overwrites || []).filter((x: Any) => over.has(x.address)).map((x: Any) => ({ address: x.address, attributes: x.attrs, kind: "overwrite" })),
+  ];
+  await s.post("/api/cold-start/guide", { unit: r.key, accepted: { at: r.planAt, changes } });
+}
+
+/**
+ * The plan's own choices, as holds: each live secret the apply overwrites
+ * (`overwrite.<unit>.<address>`), then each change to tick
+ * (`changes.<unit>.<address>`, `changes.<unit>.unread`). `r` names the unit
+ * (key, dir) and when its plan was made (planAt); `p` is its planView. Both
+ * endings use it: terraform's plan in the first, the tool's plan of a tagged
+ * folder in the second.
+ */
+/** A setting whose change is the code uploaded again: a content hash or a local file path (the report's own test). */
+const UPLOAD_SETTING = /(_hash|^filename|^source_code_\w+)$/;
+
+/** A plan's change to one resource in one sentence: the code uploaded again, or each setting from its old value to its new one where the plan has them. */
+export function changeAsk(address: string, c: Any): string {
+  const attrs: string[] = (c && c.attrs) || [];
+  if (attrs.some((a) => UPLOAD_SETTING.test(a))) return `terraform apply uploads the code of ${address} again from this repository.`;
+  const shown = (v: unknown) => (typeof v === "string" || typeof v === "number" || typeof v === "boolean" ? String(v) : "");
+  const words = attrs.map((a) => {
+    const v = c && c.values && c.values[a];
+    if (!v) return a;
+    if (v.before === "(secret)" || v.after === "(secret)") return `${a} (sensitive)`;
+    const b = shown(v.before);
+    const n = shown(v.after);
+    return b && n && b.length <= 60 && n.length <= 60 ? `${a} from ${b} to ${n}` : a;
+  });
+  return `terraform apply changes ${address}: ${words.length ? words.join(", ") : "settings the plan does not name"}.`;
+}
+
+async function planChoiceHolds(s: Session, r: Any, p: Any): Promise<Hold[]> {
+  if (p.status === "secret") {
+    // A live secret the apply overwrites: its own hold. An answer to changes.* never reaches it.
+    const holds: Hold[] = [];
+    for (const o of (p.overwrites || []).filter((x: Any) => !x.chosen)) {
+      const e = await s.get(`/api/cold-start/lifecycle-edit?root=${encodeURIComponent(r.dir)}&address=${encodeURIComponent(o.address)}&attrs=${encodeURIComponent(o.attrs.join(","))}`).catch(() => null);
+      const outs: string[] = o.from;
+      // An ignore behold already wrote for keep that left the update in place is dead: keep is not offered again.
+      // An update that writes other attributes too keeps writing after the ignore: keep would leave it, so it is not offered.
+      const keyOf = `${r.key}|${o.address}`;
+      const dead = (s.kept.keptIgnores ?? {})[keyOf];
+      // Keep is offered only where ignoring the secret attributes removes the whole update.
+      const keepWorks = o.keepRemoves !== false && !dead;
+      if (dead) {
+        const undone = undoDeadIgnore(s, keyOf);
+        o.detail = [...o.detail, `Ignoring ${o.attrs.join(", ")} did not remove the update: the provider still sends it.${undone ? ` ${undone}` : ""}`];
+      }
+      holds.push({
+        code: `overwrite.${r.key}.${o.address}`,
+        unit: r.key,
+        text: o.text,
+        detail: [...o.detail, ...(keepWorks ? [`keep: ${G.OVERWRITE_COURSES.keep.cost}`, ...(e && e.edit ? ["The edit for keep:", ...e.edit.diff] : [])] : []), ...(outs.length ? [`out: ${G.OVERWRITE_COURSES.out.cost}`] : []), `overwrite: ${G.OVERWRITE_COURSES.overwrite.cost}`],
+        choices: [...(keepWorks ? [{ value: "keep", text: G.OVERWRITE_COURSES.keep.label }] : []), ...(outs.length ? [{ value: "out", text: `${G.OVERWRITE_COURSES.out.label}: ${outs.join(", ")}` }] : []), { value: "overwrite", text: G.OVERWRITE_COURSES.overwrite.label }],
+        flag: answerFlag(`overwrite.${r.key}.${o.address}`, `${keepWorks ? "keep|" : ""}${outs.length ? "out|" : ""}overwrite`),
+        apply: async (choice: string) => {
+          if (choice === "overwrite") {
+            const was = s.state.overwrites && s.state.overwrites[r.key] && s.state.overwrites[r.key].at === r.planAt ? s.state.overwrites[r.key].keys : [];
+            s.state.overwrites = { ...(s.state.overwrites || {}), [r.key]: { at: r.planAt, keys: [...new Set([...was, o.address])] } };
+            s.save();
+            await keepAccepted(s, r, p);
+            await s.refresh();
+            return undefined;
+          }
+          if (choice === "keep") {
+            if (!keepWorks) return "keep does not remove this update: overwrite or leave it out.";
+            if (!e || !e.edit) return (e && (e.none || e.error)) || "The ignore edit could not be worked out.";
+            // The file as it was before this edit, kept to undo it if the update survives it.
+            const file = join(s.project, e.edit.file || "");
+            const was = e.edit.file && existsSync(file) ? readFileSync(file, "utf8") : undefined;
+            const w = await s.lifecycleEdit(r.dir, o.address, o.attrs, e.edit);
+            if ("error" in w) return w.error;
+            if (was !== undefined) {
+              const at = join(s.cache, "ignore-undo", createHash("sha256").update(keyOf).digest("hex").slice(0, 16));
+              mkdirSync(dirname(at), { recursive: true, mode: 0o700 });
+              writeFileSync(at, JSON.stringify({ file: e.edit.file, before: was, after: readFileSync(file, "utf8") }), { mode: 0o600 });
+              s.kept.keptIgnores = { ...(s.kept.keptIgnores ?? {}), [keyOf]: at };
+              s.save();
+            }
+            s.io.stderr(`Edited ${w.file}: ${o.address} ignores ${o.attrs.join(", ")} and keeps its live value. It plans again.\n`);
+            await s.refresh(true);
+            return undefined;
+          }
+          if (choice === "out" && outs.length) {
+            for (const g of outs) {
+              const res = await s.post("/api/cold-start/guide", { unit: r.key, outOfState: { address: g, out: true } });
+              if (res.status !== 200) return res.body.error || "behold did not keep the choice.";
+              s.state.generated[r.key] = { ...(s.state.generated[r.key] || {}), [g]: "out" };
+            }
+            if (e && e.edit) {
+              const w = await s.lifecycleEdit(r.dir, o.address, o.attrs, e.edit);
+              if ("error" in w) return w.error;
+              s.io.stderr(`Edited ${w.file}: ${o.address} ignores ${o.attrs.join(", ")} and keeps its live value.\n`);
+            }
+            s.save();
+            await s.refresh(true);
+            return undefined;
+          }
+          return `${choice} is not a choice here: keep${outs.length ? ", out" : ""} or overwrite.`;
+        },
+      });
+    }
+    return holds;
+  }
+  if (p.status === "read-changes") {
+    const holds: Hold[] = [];
+    const tick = (key: string, text: string, detail: string[], codePart: string, screen?: Hold["screen"]): Hold => ({
+      code: `${codePart}`,
+      unit: r.key,
+      text,
+      detail,
+      ...(screen ? { screen } : {}),
+      choices: [{ value: "accept", text: "Accept it", label: "accept" }],
+      flag: answerFlag(codePart, "accept"),
+      apply: async (choice) => {
+        if (choice !== "accept") return `${choice} is not a choice here: accept.`;
+        const was = s.state.ticks[r.key] && s.state.ticks[r.key].at === r.planAt ? s.state.ticks[r.key].keys : [];
+        const keys = new Set<string>([...was, key]);
+        s.state.ticks[r.key] = { at: r.planAt, keys: [...keys] };
+        s.save();
+        await keepAccepted(s, r, p);
+        await s.refresh();
+        return undefined;
+      },
+    });
+    for (const [key, on] of Object.entries(p.ticked)) {
+      if (on) continue;
+      if (key === "unread") {
+        const n = p.unread.reduce((a: number, x: Any) => a + Math.max(1, (x.attrs || []).length), 0);
+        const m = p.unread.length;
+        holds.push(tick(key, "terraform sets what it could not read back. The apply sends the code's value. Apply these as the code says.", p.unread.map((x: Any) => `${x.address}: ${x.effect}.`), `changes.${r.key}.unread`, { ask: `${n} setting${n === 1 ? "" : "s"} on ${m} resource${m === 1 ? "" : "s"} get the code's value on apply.`, body: p.unread.map((x: Any) => `  - ${x.address}: ${(x.attrs || []).join(", ")}`) }));
+      }
+      else if (key.startsWith("new:")) {
+        const g = p.generated.find((x: Any) => `new:${x.address}` === key);
+        holds.push(tick(key, g ? g.replaceTick : key, [], `new.${r.key}.${key.slice(4)}`));
+      } else {
+        const c = p.real.find((x: Any) => x.address === key);
+        // Only what the plan shows: an attribute it names, never a difference it does not show.
+        holds.push(tick(key, `The plan updates this resource. The apply sends the code's value: ${c ? c.text : key}.`, [], `changes.${r.key}.${key}`, { ask: changeAsk(key, c) }));
+      }
+    }
+    return holds;
+  }
+  return [];
+}
+
+/** A folder with its state back whose generated imports all have code, changed since its last plan: it plans again. */
+function generatedReplan(s: Session, r: Any): boolean {
+  const dir = join(s.project, r.dir);
+  if (r.deployment || !existsSync(join(dir, GENERATED_IMPORTS_FILE)) || openBatch(dir).length) return false;
+  return folderTime(dir) > at(s.rec("tfplan", r.unit)?.endedAt);
+}
+
+/**
+ * Resources with no code, for a folder whose state is back: the picks
+ * (`--answer generate.<folder>=<id,...>`), the import blocks shown as a diff,
+ * terraform's generator, then its code shown as a diff to keep. The plan and
+ * the person's apply follow in decideState.
+ */
+async function decideGenerate(s: Session): Promise<Action | undefined> {
+  if (s.state.choice !== "state") return undefined;
+  const sf = G.stateFacts(s.state, s.F);
+  for (const r of G.inOrder(sf.rows, sf.order)) {
+    if (!r.done || r.deployment) continue;
+    const u = r.unit;
+    const dir = r.dir;
+    const picks: string[] | undefined = s.state.genPicks && s.state.genPicks[dir];
+    const code = `generate.${dir}`;
+    if (s.answers.has(code)) {
+      return {
+        kind: "hold",
+        holds: [
+          {
+            code,
+            unit: r.key,
+            text: `Pick the live resources ${r.label} writes code for.`,
+            choices: [],
+            free: true,
+            flag: answerFlag(code, "<id,id,...>"),
+            apply: async (choice: string) => {
+              s.state.genPicks = {
+                ...(s.state.genPicks || {}),
+                [dir]: choice
+                  .split(",")
+                  .map((x) => x.trim())
+                  .filter(Boolean),
+              };
+              s.save();
+              return undefined;
+            },
+          },
+        ],
+      };
+    }
+    if (picks) {
+      // Showing the edit writes nothing, so --status shows it too.
+      const res = await s.request("/api/cold-start/generate-imports", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ root: dir, ids: picks }) });
+      const shown = { status: res.status, body: (await res.json().catch(() => ({}))) as Any };
+      if (shown.status !== 200) {
+        if (!s.o.status) delete s.state.genPicks[dir];
+        s.save();
+        return { kind: "fix", unit: u, text: [shown.body.error || "The import blocks could not be worked out."] };
+      }
+      const e = shown.body.edit;
+      if (e && e.diff.length) {
+        return {
+          kind: "hold",
+          holds: [
+            {
+              code: `generate-imports.${dir}`,
+              unit: r.key,
+              text: `behold writes these import blocks in ${e.file}. terraform's generator writes code for each.`,
+              detail: e.diff,
+              choices: [{ value: "write", text: "Write the import blocks" }],
+              flag: answerFlag(`generate-imports.${dir}`, "write"), recommend: "write",
+              apply: async (choice: string) => {
+                if (choice !== "write") return `${choice} is not a choice here: write.`;
+                const w = await s.post("/api/cold-start/generate-imports", { root: dir, ids: picks, sha: e.sha });
+                if (w.status !== 200) return w.body.error || "The edit was refused.";
+                delete s.state.genPicks[dir];
+                s.save();
+                s.io.stderr(`Wrote ${w.body.file}.\n`);
+                await s.refresh(true);
+                return undefined;
+              },
+            },
+          ],
+        };
+      }
+      if (!s.o.status) {
+        delete s.state.genPicks[dir];
+        s.save();
+      }
+    }
+    const batch = openBatch(join(s.project, dir));
+    if (!batch.length) continue;
+    const rec = s.rec("generate", u);
+    const gv = G.generationView(batch, rec, null);
+    if (gv.status === "run" || gv.status === "running") return runOrFail(s, "generate", u);
+    const c = await s.get(`/api/cold-start/generated-code?root=${encodeURIComponent(dir)}`);
+    const fix = gv.status === "errors" && !!c && !!c.edit && !!c.failed;
+    const dropHold = (): Hold => ({
+      code: `generate-drop.${dir}`,
+      unit: r.key,
+      text: gv.line,
+      detail: fix ? [] : gv.errors,
+      choices: gv.drop.map((b: Any) => ({ value: b.id, text: b.address })),
+      free: true,
+      flag: answerFlag(`generate-drop.${dir}`, "<id,id,...>"),
+      apply: async (choice: string) => {
+        const drop = choice
+          .split(",")
+          .map((x) => x.trim())
+          .filter(Boolean);
+        s.state.genPicks = { ...(s.state.genPicks || {}), [dir]: batch.map((b) => b.id).filter((id) => !drop.includes(id) && !batch.some((b) => b.address === id && drop.includes(b.address))) };
+        s.save();
+        return undefined;
+      },
+    });
+    if (gv.status === "errors" && !fix) return { kind: "hold", holds: [dropHold()] };
+    if (!c || !c.edit) return { kind: "fix", unit: u, text: [(c && c.none) || "The generated code could not be read."] };
+    return {
+      kind: "hold",
+      holds: [
+        {
+          code: `generated-code.${dir}`,
+          unit: r.key,
+          text: `${fix ? G.GENERATED_FIX : G.GENERATED_SAY} It goes in ${c.edit.file}.`,
+          detail: fix ? [...c.errors, "", ...c.edit.diff] : c.edit.diff,
+          choices: [
+            { value: "keep", text: "Keep this code" },
+            { value: "drop", text: "Drop the import blocks without code" },
+          ],
+          flag: answerFlag(`generated-code.${dir}`, "keep|drop"),
+          apply: async (choice: string) => {
+            if (choice === "drop") {
+              s.state.genPicks = { ...(s.state.genPicks || {}), [dir]: [] };
+              s.save();
+              return undefined;
+            }
+            if (choice !== "keep") return `${choice} is not a choice here: keep or drop.`;
+            const w = await s.post("/api/cold-start/generated-code", { root: dir, sha: c.edit.sha });
+            if (w.status !== 200) return w.body.error || "The code was refused.";
+            s.io.stderr(`Wrote ${w.body.file}. It plans ${dir} again.\n`);
+            await s.refresh(true);
+            return undefined;
+          },
+        },
+        ...(fix ? [dropHold()] : []),
+      ],
+    };
+  }
+  return undefined;
+}
+
+/** For the closing lines: per folder with its state back, the live resources with no code that look like its own. */
+async function generateOffers(s: Session): Promise<{ offers: string[]; rest: string[] }> {
+  if (s.state.choice !== "state") return { offers: [], rest: [] };
+  const out: string[] = [];
+  let total: number | undefined;
+  let byScope: { where: string; count: number }[] | undefined;
+  let offered = 0;
+  for (const r of G.stateFacts(s.state, s.F).rows) {
+    if (!r.done || r.deployment) continue;
+    const l = await s.get(`/api/cold-start/unclaimed?root=${encodeURIComponent(r.dir)}`);
+    if (!l) continue;
+    if (typeof l.total === "number") total = l.total;
+    if (Array.isArray(l.byScope)) byScope = l.byScope;
+    if (!l.shown || !l.shown.length) continue;
+    offered += l.related;
+    const n = l.related;
+    out.push(
+      `${r.dir}: ${n} live resource${n === 1 ? "" : "s"} with no code ${n === 1 ? "looks" : "look"} like this folder's: ${l.shown
+        .slice(0, 5)
+        .map((o: Any) => `${o.id} (${o.why})`)
+        .join(", ")}${l.shown.length > 5 ? ", ..." : ""}. To write code for ${n === 1 ? "it" : "them"} with terraform's generator: --answer generate.${r.dir}=<id,...>`,
+    );
+  }
+  // One number per scope, the one the report says.
+  if (byScope) return { offers: out, rest: byScope.filter((x) => x.count > 0).map((x) => (Page as Any).noCodeLine(x)) };
+  const rest = (total ?? 0) - offered;
+  const several = String(s.state.inputs.regions ?? "").split(",").filter(Boolean).length > 1;
+  return { offers: out, rest: rest > 0 ? [`${rest} resource${rest === 1 ? "" : "s"} in the ${several ? "listed regions" : "region"} ${rest === 1 ? "has" : "have"} no code in this repository.`.replace(/\b(listed regions|region)\b/, (m) => (m === "region" ? `${G.nouns().place}` : `listed ${G.nouns().place}s`))] : [] };
+}
+
+function stateInputs(s: Session, unit: Unit): Any {
+  const i = G.runInputs(s.state, s.F.files, s.F.graph, unit);
+  return { stateWhere: i.stateWhere, stateBucket: i.stateBucket, statePrefix: i.statePrefix, stateRegion: i.stateRegion, stateLayout: i.stateLayout, deployment: i.deployment };
+}
+
+/** The lines that make a records bucket the engine takes, and what their days mean. */
+function bucketText(f: Any): string[] {
+  return [...f.bucketLines.map((l: string) => `  ${l}`), f.bucketWindow];
+}
+
+/** Move to a new backend: the name a folder's resources are tagged with, typed. */
+function estateNameHold(s: Session, r: Any, text: string): Hold {
+  const code = `estate.${r.dir}`;
+  // The repository's name and the folder's, made into names the tags take: candidates, none preselected.
+  const slug = (x: string) => x.toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^[^a-z]+|-+$/g, "").slice(0, 128);
+  const repo = slug(basename(s.project));
+  const folder = r.dir && r.dir !== "." ? slug(basename(r.dir)) : "";
+  const both = repo && folder ? slug(`${repo}-${folder}`) : "";
+  const cands = [...new Map([[both, "the repository and folder names"], [folder, "the folder name"], [repo, "the repository name"]].filter(([v]) => v && v !== r.name) as [string, string][]).entries()];
+  return {
+    code,
+    unit: r.key,
+    text,
+    detail: ["A name starts with a lowercase letter. It holds lowercase letters with digits and hyphens. Each folder has its own."],
+    choices: cands.map(([value, source]) => ({ value, text: `${value} (${source})`, label: value, source })),
+    ...(cands.length ? { screen: { ask: text, typeLabel: "type another value", noDefault: true }, found: cands.map(([value, source]) => ({ value, source, route: "name" as const })) } : {}),
+    free: true,
+    flag: answerFlag(code, "<name>"),
+    apply: async (choice: string) => {
+      if (!/^[a-z][a-z0-9-]{0,127}$/.test(choice)) return `${choice} is not a name the tags take: a lowercase letter first, then lowercase letters, digits and hyphens.`;
+      s.state.estates = { ...(s.state.estates || {}), [r.dir]: choice };
+      s.save();
+      return undefined;
+    },
+  };
+}
+
+/** A resource the guide set aside, put back on an answer: its marker line goes and its block is uncommented. Asked only when the person names it. */
+async function putBack(s: Session): Promise<Action | undefined> {
+  const holds: Hold[] = [];
+  for (const [code] of s.answers) {
+    const m = /^put-back\.(.+?)\.([a-z][a-z0-9_]*\.[^.]+)$/.exec(code);
+    if (!m) continue;
+    const u = s.units().find((x: Any) => x.key === m[1] || (m[1] === "root" && x.key === "."));
+    if (!u) continue;
+    const address = m[2]!;
+    const q = `root=${encodeURIComponent(u.dir)}&address=${encodeURIComponent(address)}&back=1`;
+    const shown = await s.get(`/api/cold-start/set-aside?${q}`).catch(() => null);
+    if (!shown || !shown.edit) return { kind: "fix", text: [(shown && (shown.none || shown.error)) || `${address} is not set aside in ${u.label}.`] };
+    holds.push({
+      code,
+      unit: u.key,
+      text: `This edit puts ${address} back in ${shown.edit.file}.`,
+      detail: shown.edit.diff,
+      screen: { ask: `Put ${address} back in ${shown.edit.file}?`, body: shown.edit.diff },
+      choices: [{ value: "write", text: "Put it back" }],
+      flag: answerFlag(code, "write"),
+      apply: async (choice: string) => {
+        if (choice !== "write") return `${choice} is not a choice here: write.`;
+        const now = await s.get(`/api/cold-start/set-aside?${q}`).catch(() => null);
+        if (!now || !now.edit) return (now && (now.none || now.error)) || "There is no edit to write.";
+        const stale = s.editGuard(shown.edit, now.edit);
+        if (stale) return stale;
+        const w = await s.post("/api/cold-start/set-aside", { root: u.dir, address, sha: now.edit.sha, back: true });
+        if (w.status !== 200) return w.body.error || "The edit was refused.";
+        s.noteEdit(w.body.file || now.edit.file);
+        s.io.stderr(`Edited ${w.body.file}: ${address} is back. ${u.label} is matched again.\n`);
+        // A block back in the code goes through Match again, then its imports and a new plan.
+        for (const k of ["imports", "pairimports", "tfplan", "tfshow"]) s.tried.delete(`${k}@${u.key}`);
+        s.dirty.set(u.key, u);
+        await s.refresh(true);
+        return undefined;
+      },
+    });
+  }
+  return holds.length ? { kind: "hold", holds } : undefined;
+}
+
+/** Move to a new backend: the tool, the records bucket, per unit its file, preparation and dry run, and the person's line that writes tags. */
+async function decideStateless(s: Session): Promise<Action | undefined> {
+  const f = G.statelessFacts(s.state, s.F);
+  if (!f.engineFound) return runOrFail(s, "install", null);
+  // --records names the store for every folder (src/cold-start-records.ts); folders joined by a read keep one store.
+  const split = storesHold(s);
+  if (split) return { kind: "hold", holds: [split] };
+  if ((!f.bucket || !f.bucketRegion) && checksBucket(s)) return { kind: "usage", text: ["Name the records bucket: --bucket <name> --bucket-region <region>. These lines make one the tool takes:", ...bucketText(f)], need: { what: "bucket" } };
+  if (!f.bucketDone && checksBucket(s)) {
+    const b = s.rec("bucket", null);
+    // A check the bucket failed is made again once per pass: the person may have set what it named.
+    if (b && b.state === "succeeded" && f.bucketProblems.length && s.tried.has("bucket")) return { kind: "fix", text: [`The tool refuses the records bucket ${f.bucket} as it is:`, ...f.bucketProblems, "These lines set what it needs. Run the ones it names, then run behold cold-start again:", ...bucketText(f)] };
+    return runOrFail(s, "bucket", null);
+  }
+  for (const r of G.inOrder(f.rows, f.order)) {
+    if (r.done) {
+      const tagged = await decideTagged(s, f, r);
+      if (tagged) return tagged;
+      continue;
+    }
+    const u = r.unit;
+    if (r.nameProblem) return { kind: "hold", holds: [estateNameHold(s, r, r.nameProblem)] };
+    if (!r.written && r.ownsFile) {
+      const gate = gateHold(s, s.F.gitGate);
+      if (gate) return gate;
+      return {
+        kind: "hold",
+        holds: [
+          {
+            code: `estate-file.${r.dir}`,
+            unit: r.key,
+            text: `behold writes this file as ${r.dir === "." ? "" : `${r.dir}/`}estate.chdf.hcl.`,
+            detail: (r.written || !s.o.records ? String(r.fileText) : estateFileText(r.deployment ? "" : r.name, s.state.inputs.bucket || "", s.state.inputs.bucketRegion || "", chosenStore(s))).split("\n"),
+            choices: [{ value: "write", text: "Write this file" }],
+            flag: answerFlag(`estate-file.${r.dir}`, "write"), recommend: "write",
+            apply: async (choice) => {
+              if (choice !== "write") return `${choice} is not a choice here: write.`;
+              const i = G.runInputs(s.state, s.F.files, s.F.graph, u);
+              const res = await s.post("/api/cold-start/estate-file", { root: u.dir, inputs: { ...(u.deployment ? { deployment: u.deployment } : { estate: G.estateForUnit(s.state, u) }), bucket: i.bucket, bucketRegion: i.bucketRegion, ...(i.records ? { records: i.records } : {}) } });
+              if (res.status !== 200) return res.body.error || "The file was refused.";
+              s.io.stderr(`Wrote ${res.body.file}.\n`);
+              await s.refresh(true);
+              return undefined;
+            },
+          },
+          ...(r.deployment ? [] : [{ ...estateNameHold(s, r, `Or give ${r.label} another name than ${r.name}.`), alt: true }]),
+        ],
+      };
+    }
+    const reads = await decideOutputs(s, f, r);
+    if (reads) return reads;
+    // A failed prepare can leave .terraform behind: the next run prepares it again.
+    const init = s.rec("init", u);
+    if (!r.initialized || (init && init.state !== "succeeded" && init.state !== "running")) return runOrFail(s, "init", u);
+    const dry = s.rec("dryrun", u);
+    if (!dry || dry.state !== "succeeded" || codeStale(s, r, dry)) {
+      const a = runOrFail(s, "dryrun", u);
+      if (a.kind !== "failed" || !r.dry) return a;
+    }
+    if (!r.ready) {
+      // Adds the dry run would make, and nothing else in the way: each block set aside on an answer, the edit shown first.
+      const creates: string[] = (r.dry && r.dry.creates) || [];
+      if (creates.length && r.dry && r.dry.todo.length === creates.length && !r.dry.waits.length) {
+        const holds: Hold[] = [];
+        for (const a of creates) holds.push(await setAsideHold(s, r, a, `The dry run would make ${a}. If it is new, set its block aside until after the move.`));
+        if (holds.every((h) => h.choices.length)) return { kind: "hold", holds };
+      }
+      // A value that lived only in the lost state: its old value, typed with echo off, becomes its match.
+      const lost: Any[] = (r.dry && r.dry.generated) || [];
+      if (lost.length && r.dry && r.dry.todo.length === lost.length && !r.dry.waits.length) {
+        return {
+          kind: "hold",
+          holds: lost.map((g: Any) => {
+            const code = `lost.${r.key}.${g.address}`;
+            return {
+              code,
+              unit: r.key,
+              text: `${g.text} Type its old value: behold matches it with that value as its id. Approving keeps the value in the records bucket.`,
+              screen: { ask: `${g.address} held a value that only the lost state had. What was it?`, typeLabel: "type the old value (echo off)" },
+              choices: [],
+              free: true,
+              secret: true,
+              flag: answerFlag(code, "<old value>"),
+              apply: async (value: string) => {
+                if (!value) return "Type the old value.";
+                const res = await s.post("/api/cold-start/pair-line", { root: r.dir, line: G.handPairLine(g.address, value), ...(r.deployment ? { deployment: r.deployment } : {}) });
+                if (res.status !== 200) return res.body.error || "The match was refused.";
+                s.dirty.set(r.key, u);
+                return undefined;
+              },
+            } as Hold;
+          }),
+        };
+      }
+      return { kind: "fix", unit: u, text: [`${r.label}: ${r.dry ? r.dry.line : "not ready yet"}`, ...(r.dry ? [...r.dry.waits, ...r.dry.todo] : [])] };
+    }
+    // The line was shown before: the engine's release dry run (read-only) looks for the folder's markers, and the account is listed again for step 6.
+    const shown = s.kept.shown[r.key];
+    if (shown) {
+      const rel = s.rec("releasedry", u);
+      // Before the write it finds no markers and may stop with an error: then the line is shown again.
+      if ((!rel || at(rel.startedAt) < at(shown) || (rel.state !== "succeeded" && rel.state !== "running")) && !s.tried.has(`releasedry@${r.key}`)) return runOrFail(s, "releasedry", u);
+      const again = secondListing(s, at(shown), true);
+      if (again) return again;
+    }
+    if (!s.o.status) {
+      s.kept.shown[r.key] = new Date(s.now()).toISOString();
+      s.save();
+    }
+    const tags = Number(r.dry.carriers && r.dry.carriers.tags) || 0;
+    const offer: Offer | undefined = s.wizard && tags ? { kind: "tags", line: r.approveLine, effect: `This writes ownership tags on ${tags} resource${tags === 1 ? "" : "s"} in your account.`, unit: u } : undefined;
+    // Before the first write of tags: whether the old backend can still run terraform here.
+    const ob = oldBackendHold(s);
+    if (ob) return { kind: "hold", holds: [ob] };
+    return { kind: "apply", unit: u, command: r.approveLine, ...(offer ? { offer } : {}), text: [`${r.label}: ${r.dry.line}`, ...needsText(s), f.statement, G.STOCK_TERRAFORM_WARNING, "It exits with status 2 when a resource was denied. Each is named. Fix it and run the line again. Then run behold cold-start again: the engine's release dry run looks for the tags."] };
+  }
+  return undefined;
+}
+
+/** A tagged unit's engine plan is older than a change to its folder's files, and was not made again in this pass. */
+function planStale(s: Session, row: Any): boolean {
+  const rec = s.rec("outputsplan", row.unit);
+  return !!rec && codeStale(s, row, rec) && !s.tried.has(`outputsplan@${row.key}`);
+}
+
+/**
+ * Move to a new backend, a tagged unit: the tool plans it once (read-only).
+ * A plan that adds, destroys or replaces stops. Each in-place change is read
+ * and accepted as in the first ending (planChoiceHolds). Then the person's
+ * apply line, saying what it changes. After the line was shown the folder is
+ * planned again, and read again when another folder reads its outputs.
+ */
+async function decideTagged(s: Session, f: Any, r: Any): Promise<Action | undefined> {
+  const t = r.afterTag;
+  if (!t) return undefined;
+  const u = r.unit;
+  const key = `apply.${r.key}`;
+  const shown = s.kept.shown[key];
+  const plan = s.rec("outputsplan", u);
+  if (t.status === "read") return runOrFail(s, "outputs", u);
+  if (t.status === "plan") return runOrFail(s, "outputsplan", u);
+  if (planStale(s, r)) return runOrFail(s, "outputsplan", u);
+  if (shown && plan && at(plan.startedAt) < at(shown) && !s.tried.has(`outputsplan@${r.key}`)) return runOrFail(s, "outputsplan", u);
+  const read = s.rec("outputs", u);
+  const readBy = f.rows.some((o: Any) => (o.outputReads || []).some((x: Any) => x.upstream === r.dir));
+  if (shown && readBy && read && at(read.startedAt) < at(shown) && !s.tried.has(`outputs@${r.key}`)) return runOrFail(s, "outputs", u);
+  if (t.status === "changes" && !s.tried.has(`outputsplan@${r.key}`)) return runOrFail(s, "outputsplan", u);
+  if (t.status === "changes") return { kind: "fix", unit: u, text: [t.text] };
+  if (t.status === "accept") return { kind: "hold", holds: await planChoiceHolds(s, { key: r.key, dir: r.dir, planAt: t.planAt }, t.view) };
+  if (t.status !== "apply") return undefined;
+  if (!s.o.status) {
+    s.kept.shown[key] = new Date(s.now()).toISOString();
+    s.save();
+  }
+  return { kind: "apply", unit: u, command: t.line, text: [t.text, ...needsText(s), t.note] };
+}
+
+/**
+ * Move to a new backend, a folder that reads another folder's state: once
+ * that folder is tagged, behold reads what it has published (read-only), plans
+ * it when outputs are missing, hands over the apply that publishes them when
+ * the plan changes outputs only, and reads them back. Then the edit that moves
+ * the read onto the published outputs, accepted with
+ * `--answer repoint.<unit>.<address>=write`.
+ */
+async function decideOutputs(s: Session, f: Any, r: Any): Promise<Action | undefined> {
+  for (const x of r.outputReads || []) {
+    const upRow = f.rows.find((o: Any) => o.dir === x.upstream);
+    const up = upRow && upRow.unit;
+    if (x.status === "read") return runOrFail(s, "outputs", up);
+    if (x.status === "plan") return runOrFail(s, "outputsplan", up);
+    // A keep edit changed the folder since its plan: plan it again.
+    if ((x.status === "changes" || x.status === "accept" || x.status === "publish") && planStale(s, upRow)) return runOrFail(s, "outputsplan", up);
+    if (x.status === "accept") return { kind: "hold", holds: await planChoiceHolds(s, { key: upRow.key, dir: upRow.dir, planAt: x.plan.planAt }, x.plan.view) };
+    // The person may have brought the folder back since: plan it again once per pass.
+    if (x.status === "changes" && !s.tried.has(`outputsplan@${up.key}`)) return runOrFail(s, "outputsplan", up);
+    if (x.status === "changes") return { kind: "fix", unit: up, text: [`${r.label}: ${x.text}`] };
+    if (x.status === "publish") {
+      // The line was shown before: read what the folder has published now.
+      const key = `outputs.${x.upstream}`;
+      const shown = s.kept.shown[key];
+      const read = s.rec("outputs", up);
+      if (shown && (!read || at(read.startedAt) < at(shown)) && !s.tried.has(`outputs@${up.key}`)) return runOrFail(s, "outputs", up);
+      if (!s.o.status) {
+        s.kept.shown[key] = new Date(s.now()).toISOString();
+        s.save();
+      }
+      const offer: Offer | undefined = s.wizard ? { kind: "tags", line: x.publish, effect: `This publishes the outputs of ${upRow.label}. ${x.text}`, unit: up } : undefined;
+      return { kind: "apply", unit: up, command: x.publish, ...(offer ? { offer } : {}), text: [`${r.label}: ${x.text}`, ...needsText(s), x.note || PUBLISH_NOTE] };
+    }
+    if (x.status === "repoint") {
+      const e = x.edit;
+      return {
+        kind: "hold",
+        holds: [
+          {
+            code: `repoint.${r.key}.${x.address}`,
+            unit: r.key,
+            text: x.text,
+            detail: e && e.edit ? e.edit.diff : [(e && (e.none || e.error)) || "The edit could not be worked out."],
+            choices: [{ value: "write", text: "Read the published outputs" }],
+            flag: answerFlag(`repoint.${r.key}.${x.address}`, "write"),
+            apply: async (choice) => {
+              if (choice !== "write") return `${choice} is not a choice here: write.`;
+              // Another read in the same files may have been written in this pass: work the edit out again from the files as they are now.
+              const now = await s.outputsEdit(r.dir, x);
+              if (!now || !now.edit) return (now && (now.none || now.error)) || "There is no edit to write.";
+              const res = await s.post("/api/cold-start/outputs-edit", { root: r.dir, name: x.address.split(".").pop(), upstream: x.upstream, sha: now.edit.sha });
+              if (res.status !== 200) return res.body.error || "The edit was refused.";
+              s.io.stderr(`Edited ${res.body.files.join(" and ")}: ${x.address} now reads ${x.upstream}'s published outputs.\n`);
+              await s.refresh(true);
+              return undefined;
+            },
+          },
+        ],
+      };
+    }
+  }
+  return undefined;
+}
+
+/**
+ * What the person's engine line needs set beside the data home it carries:
+ * the values behold's dry run got, each as TF_VAR_<name>. Names only, never a
+ * value.
+ */
+export function needsText(s: { secrets(): Record<string, string> }): string[] {
+  const line = G.engineVarsLine(Object.keys(s.secrets()));
+  return line ? [line] : [];
+}
+
+/** Step 6: the second listing, the comparison, and the report. */
+export async function decideDone(s: Session): Promise<Action | undefined> {
+  const stateless = s.state.choice === "stateless";
+  // Moving to a new backend: every line the person ran was shown before now. The tool reads each folder again after the last of them (read-only).
+  const lastShown = stateless ? Math.max(0, ...Object.values(s.kept.shown).map((x) => at(x))) : 0;
+  if (stateless) {
+    for (const r of G.statelessFacts(s.state, s.F).rows) {
+      if (!r.done) continue;
+      for (const run of ["releasedry", "outputsplan"] as const) {
+        const rec = s.rec(run, r.unit);
+        if ((!rec || rec.state !== "succeeded" || at(rec.startedAt) < lastShown) && !s.tried.has(`${run}@${r.key}`)) return runOrFail(s, run, r.unit);
+      }
+    }
+  }
+  const lastPlan = Math.max(lastShown, ...Object.values((s.F.runs && s.F.runs.runs) || {}).filter((x: Any) => x.run === "tfplan").map((x: Any) => at(x.endedAt)));
+  // Every other provider family's scope is listed again too; an estate with no AWS code has no account to list.
+  const fam = await decideFamilyRelists(s, lastPlan);
+  if (fam) return fam;
+  const relist = s.rec("relist", null);
+  if (usesAws(s) && (!relist || relist.state !== "succeeded" || at(relist.startedAt) < lastPlan)) return runOrFail(s, "relist", null);
+  // The run's facts: Done's count, and the ownership line counted on the same table.
+  const facts = await s.get("/api/cold-start/facts").catch(() => null);
+  const d = G.doneFacts(s.state, { ...s.F, run: facts });
+  const line = d.terminalLine || d.line;
+  // The facts as they are now: a second listing run just above (another family's, inline) changed them since this step began.
+  if (!G.completed({ ...s.F, cut: s.state.cut }, "done", s.state)) return { kind: "fix", text: [line, ...d.open, ...(d.notes || [])] };
+  // The rest is recovered; the held folders are the person's to fix, each with why.
+  if ((s.held ?? []).length) return { kind: "fix", text: [line, `${s.held.length === 1 ? "1 folder waits" : `${s.held.length} folders wait`}. Fix this, then run behold cold-start again:`, ...s.held.flatMap((h) => h.text.map((t) => (t.startsWith(`${h.label}:`) ? t : `${h.label}: ${t}`)))] };
+  // A plain terraform plan needs the values behold was given: offered once per folder as a tfvars file, secrets never.
+  const tfvars = stateless ? [] : await tfvarsHolds(s);
+  if (tfvars.length) return { kind: "hold", holds: tfvars };
+  // The result first; the undo line and the account's other resources sit behind ? in the wizard, one line each in plain output.
+  return { kind: "recovered", text: [line, ...(d.notes || []), ...leftOutLines(s, facts)].filter(Boolean), after: (s.F.written || []).length ? [`To see what undoes the guide's edits: ${againLine(s)} --undo`] : [] };
+}
+
+/** A folder's declared variables whose non-secret value this recovery was given and no .tfvars file of the folder sets. */
+export function tfvarsValues(dir: string, values: Record<string, string>, secretNames: readonly string[]): Record<string, string> {
+  let names: string[] = [];
+  let set = "";
+  try {
+    for (const f of readdirSync(dir)) {
+      if (f.endsWith(".tf")) names.push(...[...readFileSync(join(dir, f), "utf8").matchAll(/^\s*variable\s+"([A-Za-z_][A-Za-z0-9_-]*)"/gm)].map((m) => m[1]!));
+      else if (f.endsWith(".tfvars")) set += `\n${readFileSync(join(dir, f), "utf8")}`;
+    }
+  } catch {
+    return {};
+  }
+  const secret = new Set(secretNames);
+  return Object.fromEntries(names.filter((n) => values[n] !== undefined && !secret.has(n) && !new RegExp(`^\\s*${n}\\s*=`, "m").test(set)).sort().map((n) => [n, values[n]!]));
+}
+
+/** Done's offer: each folder's non-secret values as a terraform.tfvars edit, so a plain terraform plan needs no flags. */
+async function tfvarsHolds(s: Session): Promise<Hold[]> {
+  const out: Hold[] = [];
+  const answered = new Set(s.kept.tfvarsAnswered ?? []);
+  for (const u of s.units()) {
+    if (answered.has(u.key) || u.deployment) continue;
+    const values = tfvarsValues(join(s.project, u.dir), s.kept.values, s.kept.secretNames);
+    if (!Object.keys(values).length) continue;
+    const res = await s.post("/api/cold-start/values-edit", { root: u.dir, file: "terraform.tfvars", values });
+    const e = res.status === 200 && res.body.edit;
+    if (!e) continue;
+    const code = `tfvars.${u.key}`;
+    const done = () => {
+      s.kept.tfvarsAnswered = [...(s.kept.tfvarsAnswered ?? []), u.key];
+      s.save();
+    };
+    out.push({
+      code,
+      unit: u.key,
+      text: `${u.label}: a plain terraform plan needs ${Object.keys(values).join(", ")}. behold has them from this recovery. It can write them to ${e.file}, so the folder plans with no flags.`,
+      detail: e.diff,
+      screen: { ask: `Write ${Object.keys(values).join(", ")} to ${e.file}?`, body: e.diff },
+      choices: [{ value: "write", text: `Write ${e.file}` }, { value: "leave", text: "Leave it: pass them with -var or TF_VAR_<name>" }],
+      recommend: "write",
+      flag: answerFlag(code, "write|leave"),
+      apply: async (choice: string) => {
+        if (choice === "leave") return done();
+        if (choice !== "write") return `${choice} is not a choice here: write or leave.`;
+        const w = await s.post("/api/cold-start/values-edit", { root: u.dir, file: "terraform.tfvars", values, sha: e.sha });
+        if (w.status !== 200) return w.body.error || "The edit was refused.";
+        s.noteEdit(w.body.file || e.file);
+        s.io.stderr(`Wrote ${w.body.file || e.file}: ${Object.keys(values).join(", ")}.\n`);
+        done();
+        return undefined;
+      },
+    });
+  }
+  return out;
+}
+
+/**
+ * What puts back the files the guide wrote: one git line for the ones git
+ * tracks, with each path quoted, and the new files named to delete by hand.
+ * Printed only: nothing here runs it.
+ */
+function restoreCopies(s: Session): string[] {
+  const u = G.undoFacts(s.F.written, s.F.git);
+  const out: string[] = [];
+  for (const w of u.files as Any[]) {
+    if (w.how !== "edited" || u.back.includes(w.file)) continue;
+    const copy = join(s.cache, "before", w.file);
+    if (!existsSync(copy)) {
+      out.push(`${w.file}: behold has no copy from before its edit.`);
+      continue;
+    }
+    writeFileSync(join(s.project, w.file), readFileSync(copy));
+    out.push(`Put back ${w.file} as it was before behold's first edit.`);
+  }
+  return out.length ? out : ["Nothing to put back from behold's copies."];
+}
+
+function undoLines(s: Session): string[] {
+  const u = G.undoFacts(s.F.written, s.F.git);
+  const init = initMade(s);
+  if (!u.files.length && !init.length) return ["The guide has written nothing in this repository."];
+  const out: string[] = [];
+  for (const w of u.files) out.push(`  ${w.file}: ${w.how === "removed" ? `made by the guide, and removed after ${w.by}` : `${w.how === "created" ? "made" : "changed"} by ${w.by}`}`);
+  for (const f of init) out.push(`  ${f}: made by terraform init, run by the guide`);
+  if (u.back.length) out.push("Put back with git:", `  git -C ${shellWord(s.project)} checkout -- ${u.back.map(shellWord).join(" ")}`);
+  const created = [...u.created, ...init];
+  if (created.length) out.push("New files to delete by hand, once you are sure, from the repository's folder:", `  ${created.map(shellWord).join(" ")}`);
+  // Without git: the copy behold kept before its first edit puts a file back.
+  const copies = u.files.filter((w: Any) => w.how === "edited" && !u.back.includes(w.file) && existsSync(join(s.cache, "before", w.file))).map((w: Any) => w.file as string);
+  if (copies.length) out.push(`behold kept each one as it was before its edit. To put ${copies.length === 1 ? "it" : "them"} back: ${againLine(s)} --undo --restore`);
+  else if (u.note) out.push(u.note);
+  const n = u.files.length + init.length;
+  return [`The guide wrote ${n} file${n === 1 ? "" : "s"} in this repository:`, ...out];
+}
+
+/**
+ * What terraform init made when the guide ran it: each folder's .terraform/,
+ * and its .terraform.lock.hcl unless git tracks it. Made means born at or
+ * after the guide's first init there.
+ */
+function initMade(s: Session): string[] {
+  const out: string[] = [];
+  const changes: Any[] = (s.F.git && Array.isArray(s.F.git.changes) && s.F.git.changes) || [];
+  const tracked = (f: string) => changes.some((c) => c && c.file === f && /[MDRA]/.test(String(c.status)) && !/\?/.test(String(c.status)));
+  const seen = new Set<string>();
+  for (const u of s.units()) {
+    if (seen.has(u.dir)) continue;
+    seen.add(u.dir);
+    const runs = Object.values((s.F.runs && s.F.runs.runs) || {}).filter((x: Any) => x && x.run === "tfinit" && x.startedAt && (x.root === u.dir || String(x.unit || "").split("#")[0] === u.dir));
+    const rec = s.rec("tfinit", u);
+    const first = Math.min(...[rec, ...runs].filter(Boolean).map((x: Any) => at(x.startedAt)));
+    if (!Number.isFinite(first)) continue;
+    const prefix = u.dir === "." ? "" : `${u.dir}/`;
+    for (const name of [".terraform", ".terraform.lock.hcl"]) {
+      try {
+        const st = statSync(join(s.project, u.dir, name));
+        if (st.birthtimeMs + 1000 < first) continue;
+        if (name.endsWith(".hcl") && tracked(`${prefix}${name}`)) continue;
+        out.push(`${prefix}${name}${st.isDirectory() ? "/" : ""}`);
+      } catch {
+        // not there
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * Each resource left out of the state, by folder, with where it was set aside
+ * and what the person does with it later. Read from the same per-address
+ * table as the counts (G.addressTable) when the states' addresses were read:
+ * a resource imported later is in the state, and a block put back is no
+ * longer set aside.
+ */
+export function leftOutLines(s: Session, facts?: Any): string[] {
+  if (s.state.choice === "stateless") return [];
+  const asideIn = new Map<string, string>();
+  for (const c of (s.F.guide && s.F.guide.codeEdits) || []) if (c.kind === "set_aside" && c.address) asideIn.set(`${c.file}\u0000${c.address}`, c.removed ? "" : c.file);
+  const runUnits: Any[] = (facts && facts.units) || [];
+  const named: string[] = [];
+  const finds: string[] = [];
+  const gone: string[] = [];
+  const live: string[] = [];
+  const backs: { u: Any; a: string }[] = [];
+  for (const u of s.units()) {
+    const ru = runUnits.find((x: Any) => (x.root || ".") === u.dir && (x.deployment || "") === (u.deployment || ""));
+    const tbl = ru ? G.addressTable(ru) : null;
+    const prefix = u.dir === "." ? "" : `${u.dir}/`;
+    const fileOf = (a: string) => [...asideIn.entries()].find(([k, f]) => f && k.endsWith(`\u0000${a.replace(/\[[^\]]*\]$/, "")}`) && (prefix === "" || f.startsWith(prefix)))?.[1];
+    const addrs: string[] = tbl ? [...tbl.left, ...tbl.leftAside] : [...leftOutOf(s, u.key)];
+    for (const a of addrs) {
+      const file = fileOf(a);
+      named.push(`${u.label} ${a}${file ? ` (set aside in ${file})` : ""}`);
+      if (file && !finds.some((f) => f.includes(shellWord(a.replace(/\[.*$/, ""))))) finds.push(`  grep -n ${shellWord(a.replace(/\[.*$/, ""))} ${shellWord(join(s.project, file))}`);
+      // What is true of each: listed nowhere (it may be gone), or still in the cloud and only out of the state.
+      (nothingListed(s, u.key, a) ? gone : live).push(a);
+    }
+    const asideNow: string[] = tbl ? tbl.aside : [...new Set(addrs.filter((a) => fileOf(a)).map((a) => a.replace(/\[[^\]]*\]$/, "")))];
+    for (const a of asideNow) if (!backs.some((b) => b.a === a)) backs.push({ u, a });
+  }
+  if (!named.length) return [];
+  const say: string[] = [];
+  if (live.length) say.push(`${live.length === 1 ? "It is" : `${live.length} are`} in the ${G.nouns().scope} and out of the state only${gone.length ? `: ${live.join(", ")}` : ""}. Put ${live.length === 1 ? "it" : "each"} back and match ${live.length === 1 ? "it" : "them"} to import ${live.length === 1 ? "it" : "them"}.`);
+  if (gone.length) say.push(`${gone.length === 1 ? "It is" : `${gone.length} are`} listed nowhere${live.length ? `: ${gone.join(", ")}` : ""}. Once you are sure ${gone.length === 1 ? "it is" : "they are"} gone, delete ${gone.length === 1 ? "its" : "each"} commented block.`);
+  const first = backs[0];
+  return [
+    `Left out of the state: ${named.join(", ")}.`,
+    ...say,
+    ...(finds.length ? [`${finds.length === 1 ? "This line finds it" : "These lines find each one"}:`, ...finds] : []),
+    ...(first ? [`To put one back and match it: ${againLine(s)} ${answerFlag(`put-back.${readableCode(`x.${first.u.key}`).slice(2)}.${first.a}`, "write")}`] : []),
+  ];
+}
+
+/** A value given on an earlier run and not on this one: behold kept its name only, so it asks again before a run needs it. */
+function missingValues(s: Session): Action | undefined {
+  const have = s.secrets();
+  const site = s.kept.siteRead ?? {};
+  const holds: Hold[] = s.kept.varNames
+    .filter((n) => have[n] === undefined && !s.kept.readBack[n] && !(site[n] && !siteReadNeeded(s, site[n]!)))
+    .map((n): Hold => site[n] ? {
+      code: `value.${n}`,
+      text: `${site[n]!.address} imports by the password itself. behold reads it back into ${n} on each run, and this run could not.`,
+      detail: ["It is kept in memory only and never printed or written."],
+      choices: [{ value: "read", text: "Read it back" }],
+      recommend: "read",
+      flag: varFlag(n),
+      free: true,
+      secret: true,
+      apply: async (choice: string) => {
+        if (choice !== "read") {
+          s.give(n, choice);
+          return undefined;
+        }
+        const v = await readSite(s, site[n]!.dir, site[n]!.address, site[n]!.deployment);
+        if (v === undefined) return "behold could not read it back: the newest plan holds no live text it can solve. Type it instead.";
+        s.give(n, v);
+        return undefined;
+      },
+    } : ({
+      code: `value.${n}`,
+      text: `Pass ${n} again. It is a secret, and behold keeps no secret on disk. Or set TF_VAR_${n} in this shell once.`,
+      choices: [],
+      flag: varFlag(n),
+      free: true,
+      secret: true,
+      apply: async (choice: string) => {
+        s.give(n, choice);
+        return undefined;
+      },
+    }));
+  return holds.length ? { kind: "hold", holds } : undefined;
+}
+
+/**
+ * Each question's recommended choice, the same in plain mode and the wizard:
+ * the one it names, else the choice its words mark recommended, else the only
+ * choice there is.
+ */
+export function withRecommend(h: Hold): Hold {
+  if (h.recommend !== undefined || h.tick || h.fix || !h.choices || !h.choices.length) return h;
+  const marked = h.choices.filter((c) => /\(recommended\)/.test(`${c.label ?? ""} ${c.text ?? ""}`));
+  if (marked.length === 1) h.recommend = marked[0]!.value;
+  else if (h.choices.length === 1) h.recommend = h.choices[0]!.value;
+  return h;
+}
+
+async function decide(s: Session): Promise<Action> {
+  const a = await decideInner(s);
+  if (a.kind === "hold") for (const h of a.holds) withRecommend(h);
+  return a;
+}
+
+async function decideInner(s: Session): Promise<Action> {
+  const back = await putBack(s);
+  if (back) return back;
+  for (const step of [decideOpen, decideList, decideCheck, decidePair, decideLater]) {
+    const a = await step(s);
+    if (a) return a;
+  }
+  await decideEnding(s);
+  const a = s.state.choice === "stateless" ? await decideStateless(s) : await decideState(s);
+  if (a) return a;
+  const g = await decideGenerate(s);
+  if (g) return g;
+  const F = { ...s.F, cut: s.state.cut };
+  if (!G.completed(F, "choose", s.state)) {
+    const order = G.orderFacts(s.state, s.F);
+    const held = Object.values(order.holds).map((h: Any) => h.line);
+    return { kind: "fix", text: held.length ? held : ["Choose is not done yet."] };
+  }
+  return (await decideDone(s)) ?? { kind: "recovered", text: [] };
+}
+
+// ---------------------------------------------------------------------------
+// Where each unit stands, in the panel's words.
+// ---------------------------------------------------------------------------
+
+export interface FolderRow {
+  unit: string;
+  folder: string;
+  /** The folder as a person names it (the repository root by its directory name), with its deployment. */
+  label?: string;
+  deployment?: string;
+  order: number;
+  state: string;
+  plan?: string;
+  done: boolean;
+  hold?: string;
+}
+
+function folderRows(s: Session): FolderRow[] {
+  const F = { ...s.F, cut: s.state.cut };
+  const reading = G.readsFacts(s.F);
+  const order: string[] = reading.order;
+  const checked = G.checkFacts(s.state, s.F).rows;
+  const paired = G.pairFacts(s.state, s.F).rows;
+  const pairDone = G.completed(F, "pair", s.state);
+  const checkDone = G.completed(F, "check", s.state);
+  // A folder already in state stays counted while another folder goes back to Match (a repoint edits its code).
+  const sfAll = s.state.choice === "state" ? G.stateFacts(s.state, s.F).rows : [];
+  const slAll = s.state.choice === "stateless" ? G.statelessFacts(s.state, s.F).rows : [];
+  const sf = pairDone ? sfAll : [];
+  const sl = pairDone ? slAll : [];
+  const holds = pairDone && s.state.choice ? G.orderFacts(s.state, s.F).holds : {};
+  return G.inOrder(s.units(), order).map((u: Any) => {
+    const c = checked.find((x: Any) => x.key === u.key);
+    const p = paired.find((x: Any) => x.key === u.key);
+    const r = sf.find((x: Any) => x.key === u.key);
+    const l = sl.find((x: Any) => x.key === u.key);
+    let word: string;
+    let plan: string | undefined;
+    let done = !!([...sfAll, ...slAll].find((x: Any) => x.key === u.key) || {}).done;
+    if (r) {
+      done = r.done;
+      plan = r.plan ? r.plan.line : undefined;
+      word = r.done ? "in state" : r.plan ? (r.plan.status === "ready" ? "ready to apply" : r.plan.status === "accepted" ? "ready with new values you accepted" : r.plan.status === "read-changes" ? "read the changes" : r.plan.status === "secret" ? "a live secret would be overwritten" : r.plan.status === "hold" ? "values to decide" : "plan needs attention") : "not planned yet";
+    } else if (l) {
+      done = l.done;
+      word = l.done ? (l.afterTag && ["changes", "accept", "apply"].includes(l.afterTag.status) ? G.statelessWord(l) : "tagged") : l.ready ? "ready" : !l.written ? "no estate.chdf.hcl yet" : l.dry && l.dry.waiting ? "waiting for another folder" : "not ready yet";
+    } else if (done) word = s.state.choice === "stateless" ? "tagged" : "in state";
+    else if (checkDone && p) word = G.pairWord(p);
+    else word = G.checkWord(c ? [c] : []);
+    // What the folder waits for: the order's own line once there is one, else the folders it reads, from the first listing on.
+    // Gone once the folder is in state, or once every folder it reads is.
+    const h = holds[u.key];
+    const upstreams = [...new Set(((reading.per[u.dir] && reading.per[u.dir].reads) || []).map((x: Any) => x.upstream).filter(Boolean))] as string[];
+    const back = (dir: string) => {
+      const rows = [...sfAll, ...slAll].filter((x: Any) => x.dir === dir);
+      return rows.length > 0 && rows.every((x: Any) => x.done);
+    };
+    const reads = upstreams.length && upstreams.every(back) ? "" : reading.per[u.dir] && reading.per[u.dir].line;
+    // The table says what the folder waits for, never an edit asked later: the repoint is said when it is asked.
+    const wait = done ? "" : h ? (h.kind === "repoint" ? "" : h.line) : reads || "";
+    return { unit: u.key, folder: u.dir, label: u.label, ...(u.deployment ? { deployment: u.deployment } : {}), order: order.indexOf(u.dir) + 1, state: word, ...(plan ? { plan } : {}), done, ...(wait ? { hold: wait } : {}) };
+  });
+}
+
+// ---------------------------------------------------------------------------
+// The command.
+// ---------------------------------------------------------------------------
+
+/** The count the recovery ends on: resources in the new state of every folder, of the resources the code declares. */
+/**
+ * Done's line on the files the recovery leaves in the repository: each new
+ * file behold or the person's terraform made, by name with its folder count,
+ * and cold-start-record/ as one. Files git tracks or ignores are not named.
+ */
+export function leftFilesLine(changes: readonly { status: string; file: string }[], written: readonly { file: string; how?: string }[]): string {
+  const ours = new Set(written.filter((w) => w.how !== "removed").map((w) => w.file));
+  const byName = new Map<string, Set<string>>();
+  let record = false;
+  for (const c of changes) {
+    if (c.status.trim() !== "??") continue;
+    const f = c.file.replace(/^"|"$/g, "");
+    if (f === RECORD_DIR || f.startsWith(`${RECORD_DIR}/`)) {
+      record = true;
+      continue;
+    }
+    const name = basename(f);
+    if (!ours.has(f) && !/^\.terraform\.lock\.hcl$|\.tfvars(\.json)?$/.test(name)) continue;
+    const dir = dirname(f);
+    byName.set(name, (byName.get(name) ?? new Set()).add(dir));
+  }
+  const items = [...byName].sort((a, b) => b[1].size - a[1].size || a[0].localeCompare(b[0])).map(([name, dirs]) => (dirs.size === 1 ? `${[...dirs][0] === "." ? "" : `${[...dirs][0]}/`}${name}` : `${name} in ${dirs.size} folders`));
+  if (record) items.push(`${RECORD_DIR}/`);
+  if (!items.length) return "";
+  return `New files left in the repository: ${items.length === 1 ? items[0] : `${items.slice(0, -1).join(", ")} and ${items[items.length - 1]}`}.`;
+}
+
+async function stateCounts(s: Session): Promise<{ lines: string[]; word: string }> {
+  const f = await s.get("/api/cold-start/facts");
+  // The report's own status, from the same facts the report reads: the terminal says what the report says.
+  const ending = s.state.choice === "state" || s.state.choice === "stateless" ? { ending: s.state.choice } : {};
+  let word = "";
+  try {
+    word = String(P.reportView(P.deckView({ files: s.F.files, graph: s.F.graph, diff: s.F.diff, run: f, written: s.F.written, git: s.F.git, ...ending })).status.word || "");
+  } catch {
+    word = "";
+  }
+  const line = G.stateCountLine(f) as string;
+  return { lines: line ? [line] : [], word };
+}
+
+/** The default report: `behold export --cold-start` into behold's cache; its own printing is kept out of this command's output. */
+async function exportReport(projectDir: string, outDir: string, ending: "state" | "stateless", values: ValueRow[] = []): Promise<string> {
+  const write = process.stdout.write.bind(process.stdout);
+  process.stdout.write = (() => true) as typeof process.stdout.write;
+  try {
+    await runExport({ projectDir, port: 0 }, outDir, { coldStart: true, coldStartEnding: ending, coldStartValues: values });
+  } finally {
+    process.stdout.write = write;
+  }
+  return join(outDir, "cold-start.html");
+}
+
+export function defaultIO(): ColdStartCliIO {
+  return { stdout: (t) => void process.stdout.write(t), stderr: (t) => void process.stderr.write(t), isTTY: !!process.stdin.isTTY && !!process.stderr.isTTY, stdoutTTY: !!process.stdout.isTTY, env: process.env, invoked: invokedAs(process.env, process.argv), ...(process.stdin.isTTY && process.stdout.isTTY ? { term: realTerm(process.stdin, process.stdout, process.env) } : {}) };
+}
+
+function holdJson(h: Hold) {
+  return { code: h.code, ...(h.unit ? { unit: h.unit } : {}), text: h.text, ...(h.screen && h.screen.ask ? { ask: h.screen.ask } : {}), ...(h.detail && h.detail.length ? { detail: h.detail } : {}), choices: h.choices.map((c) => ({ value: c.value, text: c.text })), ...(h.found && h.found.length ? { candidates: h.found.map((f) => ({ value: f.value, source: f.source })) } : {}), ...(h.fix ? { fix: h.fix } : {}), answer: h.flag, ...(h.secret ? { secret: true } : {}), ...(h.engine ? { engine: h.engine } : {}), ...(h.tick ? { tick: true } : {}), ...(h.stores ? { stores: h.stores } : {}) };
+}
+
+/** A variable's value and where behold found it; a sensitive one carries no value. */
+export interface ValueRow {
+  name: string;
+  value?: string;
+  source: string;
+  sensitive?: boolean;
+}
+
+/** Each value behold found or was given, with its source in a reader's words. A secret's value is never in it. */
+export function valueRows(s: Session): ValueRow[] {
+  const secret = s.secretNames();
+  return Object.entries(s.kept.valueSources ?? {}).map(([name, raw]) => {
+    const source = raw === "typed" ? "typed by you" : raw.replace(/^(in|on|from) /, "");
+    if (secret.has(name)) return { name, source, sensitive: true };
+    const value = s.memory[name] ?? s.kept.values[name];
+    return { name, ...(value !== undefined ? { value } : {}), source };
+  });
+}
+
+/** The --json document. `version` changes only when a field changes meaning. */
+export function statusDocument(s: Session, out: Outcome, ran: boolean) {
+  const F = { ...s.F, cut: s.state.cut };
+  const steps = (G.COLD_START_STEPS as Any[]).map((x) => ({ id: x.id, label: x.label, done: !!G.completed(F, x.id, s.state) }));
+  return {
+    version: JSON_VERSION,
+    dir: s.project,
+    ending: s.state.choice || "state",
+    step: steps.find((x) => !x.done)?.id ?? "done",
+    steps,
+    status: out.kind,
+    exit: out.exit,
+    folders: folderRows(s),
+    holds: (out.holds ?? []).map(holdJson),
+    // Where each variable's value came from (never a secret's value): the guide record keeps it for the report.
+    ...(s.kept.valueSources && Object.keys(s.kept.valueSources).length ? { values: valueRows(s) } : {}),
+    next: nextJson(s, out),
+    ...(s.wizard ? { face: "wizard", action: G.wizardAction(out), pid: process.pid } : { face: "plain" }),
+    ...(ran ? { runs: s.done.map((d) => ({ run: d.run, ...(d.unit ? { unit: d.unit } : {}), state: d.state, seconds: Math.round(d.ms / 100) / 10 })) } : {}),
+    ...(out.report ? { report: out.report } : {}),
+    ...(s.answers.size ? { unused: [...s.answers.keys()].filter((k) => !s.used.has(k)) } : {}),
+  };
+}
+
+/** The command that runs the guide again on this repository, safe to paste. */
+function againLine(s: Session): string {
+  const rel = relative(process.cwd(), s.project);
+  return `${s.io.invoked || "behold"} cold-start ${shellWord(rel === "" ? "." : rel.startsWith("..") ? s.project : rel)}`;
+}
+
+/**
+ * The one line that goes on: the command, the secret values the next run
+ * cannot take from disk, and each question's recommended answer (or its
+ * placeholder). Everything else given before is kept by behold.
+ */
+export function thenLine(s: Session, holds: Hold[] = []): string {
+  // A secret is never a flag: each is set in the shell first, one export line each (exportLines).
+  const parts = [againLine(s)];
+  for (const h of holds) {
+    if (h.alt || h.exportLine) continue;
+    const flag = h.fix ? h.flag : h.recommend !== undefined ? answerFlag(h.code, h.recommend) : h.tick ? answerFlag(h.code, "done") : h.flag;
+    if (!parts.includes(flag)) parts.push(flag);
+  }
+  return parts.join(" ");
+}
+
+/** The shell line that sets a secret for the next run. */
+export const exportLine = (name: string): string => `export TF_VAR_${name}=<value>`;
+
+/** One export line per secret the next run needs: the ones given and not kept, and the ones asked now. */
+export function exportLines(s: Session, holds: Hold[] = []): string[] {
+  return [...new Set([...s.unkeptGiven().map(exportLine), ...holds.flatMap((h) => (h.exportLine ? [h.exportLine] : []))])];
+}
+
+/** What a usage stop waits on, in the words the wizard asks it and the view says it. */
+const NEED_ASK: Record<Need["what"], string> = {
+  state: "Where does the new state go?",
+  regions: "Which regions are the resources in?",
+  bucket: "Which bucket holds the records?",
+  credentials: "Sign in to AWS in this shell.",
+  account: "Use credentials for the account the code names.",
+  var: "A value the code's provider block needs.",
+  env: "A setting in this shell the code's provider block reads.",
+};
+
+function nextJson(s: Session, out: Outcome) {
+  const again = thenLine(s);
+  switch (out.kind) {
+    case "apply":
+      // `face`: which face of the terminal waits, for the page; the wizard's screen says the effect and the old backend's one line.
+      return { kind: "apply", by: "person", face: s.wizard ? "wizard" : "plain", text: out.text, command: out.command, ...(out.unit ? { unit: out.unit } : {}), ...(out.offer ? { effect: out.offer.effect } : {}), ...(out.oldBackend ? { oldBackend: out.oldBackend.line } : {}), then: again };
+    case "hold":
+      return { kind: "answer", by: "person or agent", text: out.text, answers: (out.holds ?? []).map((h) => h.flag), then: again, line: thenLine(s, out.holds ?? []) };
+    case "fix":
+      return { kind: "fix", by: "person", text: out.text, ...(out.lines ? { lines: out.lines } : {}), ...(out.unit ? { unit: out.unit } : {}), then: again };
+    case "failed":
+      return { kind: "retry", by: "person", text: out.text, ...(out.lines ? { lines: out.lines } : {}), ...(out.tail ? { tail: out.tail } : {}), ...(out.run ? { run: out.run } : {}), then: again };
+    case "usage":
+      return { kind: "usage", by: "person or agent", text: out.text, ...(out.need ? { need: out.need.what, ask: NEED_ASK[out.need.what] } : {}), ...(out.lines && out.lines.length ? { line: out.lines[0] } : {}), then: again };
+    case "pending":
+      return { kind: "run", by: "behold", text: out.text, command: again };
+    default:
+      return { kind: "done", by: "nobody", text: out.text, ...(out.report ? { report: out.report } : {}) };
+  }
+}
+
+/**
+ * What the listing holds, truly: it lists only the kinds of resource the code
+ * declares, in the regions given, so its count is "of those kinds", beside
+ * how many the code declares.
+ */
+function listedLine(s: Session, listed: Any): string {
+  const regions = G.listRegions(s.state.inputs, s.F.files) as string[];
+  const declared = s.F.files && s.F.files.declared;
+  const where = regions.length ? ` in ${regions.join(", ")}` : "";
+  // Once matched, the listed types the matches name are the kinds the code uses: the count is of those, read from each stored listing.
+  const n = kindsCount(G.indexSources(s.F.graph), matchedListedTypes((s.F.graph && s.F.graph.pairing) || []), dataDir(s.io.env));
+  // Several scopes listed (an account and a cluster): one number for each, named.
+  if (n && n.scopes.length > 1) {
+    const each = n.scopes.map((x) => {
+      const w = (FAMILY_WORDS as Any)[x.family];
+      return `${w ? `${w.name} ${w.scope}` : x.family}${x.scope ? ` ${x.scope}` : ""} has ${x.count} resources${x.family === "aws" ? where : ""} of the kinds this code uses.`;
+    });
+    return `${each.join(" ")}${declared ? ` The code declares ${G.resourceWords(G.resourceCount(s.state, s.F))}.` : ""}`;
+  }
+  if (n) return `The ${G.nouns().scope} has ${n.count} resources${where} of the ${n.kinds} kinds this code uses.${declared ? ` The code declares ${G.resourceWords(G.resourceCount(s.state, s.F))}.` : ""}`;
+  return `The listing of the ${G.nouns().scope} holds ${listed.nodes} resources${where}.${declared ? ` The code declares ${G.resourceWords(G.resourceCount(s.state, s.F))}.` : ""}`;
+}
+
+/**
+ * The estate rebuilt since the matches were made: most matched objects are
+ * gone from the latest listing of their scope. Said at the start, so the
+ * session does not carry on from stale records. "" otherwise.
+ */
+export function staleMatches(sources: Any[], pairing: Any[], store: string): string {
+  const nodes = pairing.flatMap((sec: Any) => ((sec && sec.report && sec.report.paired) || []).map((p: Any) => String(p.node || ""))).filter(Boolean);
+  if (nodes.length < 5) return "";
+  const present = new Set<string>();
+  const scopes = new Set<string>();
+  for (const src of sources) {
+    const base = join(store, "index", String(src.scopeKey || ""), String(src.indexVersion || ""));
+    const file = [base, `${base}.json`].find((f) => existsSync(f) && statSync(f).isFile());
+    if (!file) return "";
+    try {
+      const doc = JSON.parse(readFileSync(file, "utf8"));
+      for (const n of (doc.graph && doc.graph.nodes) || []) present.add(String(n.id));
+      scopes.add(String(src.scopeKey || "").split("/").slice(1, 3).join("/"));
+    } catch {
+      return "";
+    }
+  }
+  const mine = nodes.filter((n) => scopes.has(n.split("/").slice(0, 2).join("/")));
+  const missing = mine.filter((n) => !present.has(n)).length;
+  if (mine.length < 5 || missing * 2 <= mine.length) return "";
+  return `${missing} of ${mine.length} matched resources are gone from the latest listing: the estate was rebuilt since these matches were made. Match again before going on: delete each folder's pairs file, then run behold cold-start again.`;
+}
+
+/** The listed types the matches name: paired, picked by tags alone, and each candidate of an open match. */
+export function matchedListedTypes(pairing: Any[]): Set<string> {
+  const out = new Set<string>();
+  const add = (t: unknown) => typeof t === "string" && t && out.add(t.toLowerCase());
+  for (const sec of pairing) {
+    const r = (sec && sec.report) || {};
+    for (const p of r.paired || []) add(p.listed_type ?? p.listedType);
+    for (const c of r.needs_confirmation || r.needsConfirmation || []) add(c.candidate && (c.candidate.listed_type ?? c.candidate.listedType));
+    for (const x of r.ambiguous || []) for (const c of x.candidates || []) add(c.listed_type ?? c.listedType);
+  }
+  return out;
+}
+
+/** How many objects of these listed types the stored listings hold: undefined when no kind is known or a listing cannot be read. */
+export function kindsCount(sources: Any[], kinds: Set<string>, store: string): { count: number; kinds: number; scopes: { family: string; scope: string; count: number }[] } | undefined {
+  if (!kinds.size || !sources.length) return undefined;
+  let count = 0;
+  const per = new Map<string, number>();
+  for (const src of sources) {
+    const at = count;
+    const base = join(store, "index", String(src.scopeKey || ""), String(src.indexVersion || ""));
+    const file = [base, `${base}.json`].find((f) => existsSync(f) && statSync(f).isFile());
+    if (!file) return undefined;
+    try {
+      const doc = JSON.parse(readFileSync(file, "utf8"));
+      for (const node of (doc.graph && doc.graph.nodes) || []) if (kinds.has(String(node.listedType ?? "").toLowerCase())) count++;
+    } catch {
+      return undefined;
+    }
+    const key = String(src.scopeKey || "").split("/").slice(1, 3).join("/");
+    per.set(key, (per.get(key) ?? 0) + count - at);
+  }
+  return { count, kinds: kinds.size, scopes: [...per].map(([k, n]) => ({ family: k.split("/")[0]!, scope: k.split("/")[1] ?? "", count: n })) };
+}
+
+/** Lines no wider than a terminal of 100 columns: a longer one wraps at a word, under its own indent. */
+export const COLUMNS = 100;
+const fit = (line: string, indent: number): string[] => {
+  const out: string[] = [];
+  let rest = line;
+  while (rest.length > COLUMNS) {
+    const at = rest.lastIndexOf(" ", COLUMNS);
+    if (at <= indent) break;
+    out.push(rest.slice(0, at));
+    rest = `${" ".repeat(indent)}${rest.slice(at + 1)}`;
+  }
+  out.push(rest);
+  return out;
+};
+
+/** The folders as a table: the order, the folder, its word, and under it what it waits for, each line within 100 columns (a word longer than that stays whole). */
+export function statusTable(rows: FolderRow[]): string[] {
+  const name = (r: FolderRow) => r.label || (r.deployment ? `${r.folder} (${r.deployment})` : r.folder);
+  const width = Math.min(30, Math.max(...rows.map((r) => name(r).length)));
+  const out: string[] = [];
+  for (const r of rows) {
+    out.push(...fit(`  ${String(r.order).padStart(2)}  ${name(r).padEnd(width)}  ${r.state}${r.plan && !r.done ? `: ${r.plan}` : ""}`, width + 8));
+    if (r.hold && !r.done) out.push(...fit(`      ${" ".repeat(width)}  ${r.hold}`, width + 8));
+  }
+  return out;
+}
+
+/** The step names of the page and the browser, for a line that says "step 4". */
+export function stepWords(line: string): string {
+  const steps = G.COLD_START_STEPS as Any[];
+  return line
+    .replace(/\bStep ([1-6])\b/g, (_, n) => `The ${steps[Number(n) - 1].label} step`)
+    .replace(/\bstep ([1-6])\b/g, (_, n) => `the ${steps[Number(n) - 1].label} step`)
+    .replace(/Go to the (\w+) step/g, "Go to $1")
+    // The terminal drives and behold shows: a page's own pointer becomes where to see it.
+    .replace(/Look at the drawing below before going on\./g, "behold shows them as a drawing.");
+}
+
+function printPerson(s: Session, out: Outcome): void {
+  // Words that name the command name it as it was started here.
+  const invoked = s.io.invoked || "behold";
+  const cacheUrl = pathToFileURL(s.cache).href;
+  const w = (t = "") => {
+    s.io.stdout(`${stepWords(terminalWords(t)).replace(/(?<![\w/@.-])behold cold-start\b/g, `${invoked} cold-start`)}\n`);
+    // Said once: the first line with a path under behold's own folder for this repository.
+    if (!s.kept.cacheSaid && (t.includes(s.cache) || t.includes(cacheUrl))) {
+      s.io.stdout(`behold keeps its working files for this repository (plan files, logs, the report) in ${s.cache}.\n`);
+      s.kept.cacheSaid = true;
+      s.save();
+    }
+  };
+  // Each secret the next run needs: one export line, set in this shell before the command. Never a flag.
+  const secretLines = (lines: string[]) => {
+    if (!lines.length) return;
+    w(`Set ${lines.length === 1 ? "this secret" : "these secrets"} in this shell first. behold keeps no secret on disk. The wizard asks each with the echo off and keeps it in memory only.`);
+    for (const l of lines) w(`  ${l}`);
+  };
+  const rows = folderRows(s);
+  if (rows.length) {
+    w();
+    const listed = G.indexSources(s.F.graph)[0];
+    if (listed) w(listedLine(s, listed));
+    const gone = staleMatches(G.indexSources(s.F.graph), (s.F.graph && s.F.graph.pairing) || [], dataDir(s.io.env));
+    if (gone) w(gone);
+    w("Folders in the order to do them:");
+    for (const l of statusTable(rows)) w(l);
+  }
+  w();
+  const steps = G.COLD_START_STEPS as Any[];
+  const at = steps.findIndex((x) => x.id === s.step());
+  // The steps by the names the page and the browser use, introduced once on every stop.
+  if (at >= 0 && out.kind !== "recovered") s.io.stdout(`Step ${at + 1} of ${steps.length}, ${steps[at].label}. The steps: ${steps.map((x) => x.label).join(", ")}.\n`);
+  const head = { recovered: "Recovered.", failed: "A run failed.", usage: needsWhat(out), apply: "Your turn: run this in your terminal.", hold: "A choice is needed.", fix: "Your turn: fix this first.", pending: "behold has runs to do." }[out.kind];
+  // The stop for where the state goes needs no head: its next line asks it.
+  if (out.head || !(out.kind === "usage" && out.need && (out.need.what === "state" || out.need.what === "credentials"))) w(out.head || head);
+  if (out.kind === "apply") {
+    w(`  ${out.command}`);
+    for (const t of out.text) w(t);
+    if (s.unkeptGiven().length) {
+      secretLines(exportLines(s));
+      w(`Then run: ${thenLine(s)}`);
+    }
+  } else if (out.kind === "hold") {
+    const hs = out.holds!;
+    if (out.text[0] && out.text[0].startsWith("The answer to ")) w(out.text[0]);
+    const asked = hs.filter((h) => !h.alt);
+    const questions = asked.filter((h) => !h.tick).length;
+    const oneUnit = hs[0]!.unit && hs.every((h) => h.unit === hs[0]!.unit) ? hs[0]!.unit : "";
+    if (questions > 1) w(`${questions} questions${oneUnit ? ` for ${unitName(s, oneUnit)}` : ""}:`);
+    hs.forEach((h, i) => {
+      if (h.tick) {
+        if (h.detail && h.detail.length) {
+          w();
+          for (const d of h.detail) w(d);
+        }
+        w(`  [ ] ${h.text}  (${h.flag})`);
+        return;
+      }
+      w();
+      w(questions > 1 && !h.alt ? `${i + 1}. ${h.text}` : h.text);
+      for (const d of h.detail ?? []) w(`  ${d}`);
+      for (const c of h.choices) w(`  ${c.value}: ${c.text}${h.recommend === c.value && !/recommended/.test(c.text) ? " (recommended)" : ""}`);
+      w(`  Answer: ${h.flag}`);
+    });
+    for (const n of out.note ?? []) w(n);
+    w();
+    secretLines(exportLines(s, hs));
+    const line = thenLine(s, hs);
+    const recommended = asked.some((h) => h.recommend !== undefined);
+    const ticks = asked.filter((h) => h.tick);
+    w(asked.length > 1 ? (ticks.length ? `Once each line of the checklist is true, this answers them all${recommended ? ", with the recommended choice for the other questions" : ""}:` : recommended ? "Answer them all, with the recommended choice where there is one:" : "Answer them all:") : "Then run:");
+    w(`  ${line}`);
+    const fill = /<[^>]+>/.test(line);
+    const pick = /=[a-z-]+\|/.test(line);
+    if (fill || pick) w(`${fill ? "Put your own value in place of each <...>" : ""}${fill && pick ? ", and p" : pick ? "P" : ""}${pick ? "ick one of each a|b" : ""} first.`);
+  } else {
+    for (const t of out.text) w(t);
+    for (const l of out.lines ?? []) w(`  ${l}`);
+    for (const t of out.after ?? []) w(t);
+    if (out.tail && out.tail.length) {
+      w("Its last lines:");
+      for (const l of out.tail.slice(-12)) w(`  ${l}`);
+    }
+    if (out.kind === "fix" || out.kind === "usage") {
+      if (s.unkeptGiven().length) {
+        secretLines(exportLines(s));
+        w(`Then run: ${thenLine(s)}`);
+      }
+    }
+  }
+  if (out.report) w(`The report: ${pathToFileURL(out.report).href}`);
+  const unused = [...s.answers.keys()].filter((k) => !s.used.has(k));
+  if (unused.length) w(`These answers matched no question on this run: ${unused.join(", ")}.`);
+}
+
+function toOutcome(a: Action, status: boolean): Outcome {
+  switch (a.kind) {
+    case "run":
+      return { exit: EXIT.pending, kind: "pending", text: [`Next: ${G.RUN_LABELS[a.run] || a.run}${a.unit ? ` (${a.unit.label})` : ""}. Run behold cold-start${status ? " without --status" : ""}.`], run: a.run, ...(a.unit ? { unit: a.unit.key } : {}) };
+    case "pairs":
+      return { exit: EXIT.pending, kind: "pending", text: [`Next: ${G.RUN_LABELS.pair} for ${a.units.map((u: Any) => u.label).join(", ")}. Run behold cold-start${status ? " without --status" : ""}.`], run: "pair" };
+    case "hold":
+      a.holds.forEach(readableHold);
+      return { exit: EXIT.hold, kind: "hold", text: [a.holds[0]!.text], holds: a.holds, ...(a.note ? { note: a.note } : {}), ...(a.holds[0]!.unit ? { unit: a.holds[0]!.unit } : {}) };
+    case "apply":
+      return { exit: EXIT.apply, kind: "apply", text: a.text, command: a.command, ...(a.unit ? { unit: a.unit.key } : {}), ...(a.offer ? { offer: a.offer } : {}), ...(a.oldBackend ? { oldBackend: a.oldBackend } : {}) };
+    case "fix":
+      return { exit: EXIT.fix, kind: "fix", text: a.text, ...(a.lines ? { lines: a.lines } : {}), ...(a.unit ? { unit: a.unit.key } : {}) };
+    case "failed":
+      return { exit: EXIT.failed, kind: "failed", text: a.text, ...(a.lines ? { lines: a.lines } : {}), ...(a.tail ? { tail: a.tail } : {}), ...(a.run ? { run: a.run } : {}), ...(a.unit ? { unit: a.unit.key } : {}) };
+    case "usage":
+      return { exit: EXIT.usage, kind: "usage", text: a.text, ...(a.lines ? { lines: a.lines } : {}), ...(a.after ? { after: a.after } : {}), ...(a.need ? { need: a.need } : {}) };
+    case "recovered":
+      return { exit: EXIT.recovered, kind: "recovered", text: a.text, ...(a.after && a.after.length ? { after: a.after } : {}) };
+  }
+}
+
+/** The command: answers its exit status. */
+export async function runColdStartCli(argv: string[], io: ColdStartCliIO = defaultIO()): Promise<number> {
+  const parsed = parseOptions(argv);
+  if ("help" in parsed) {
+    io.stdout(USAGE);
+    return 0;
+  }
+  if ("usage" in parsed) {
+    io.stderr(`behold cold-start: ${parsed.usage}\n\n${USAGE}`);
+    return EXIT.usage;
+  }
+  const o = parsed.options;
+  if (!existsSync(resolve(o.dir)) || !statSync(resolve(o.dir)).isDirectory()) {
+    io.stderr(`behold cold-start: ${resolve(o.dir)} is not a directory.\n`);
+    return EXIT.usage;
+  }
+  const s = new Session(o, io);
+  // A person at a terminal, with nothing given that answers a question: the wizard. Progress goes to its live lines.
+  const wiz = !!io.term && !o.plain && !o.json && !o.status && !o.undo && !o.answers.length;
+  const plainErr = io.stderr;
+  if (wiz) {
+    s.wizard = true;
+    s.live = new Live(io.term!, () => where(s));
+    s.live.bell = !o.noBell;
+    io.stderr = (t) => s.live!.feed(t);
+  }
+  // One terminal per recovery: a session that may run or write takes it; --status and --undo's list only read.
+  const lockFile = join(s.cache, "session.json");
+  const reads = o.status || (o.undo && !o.restore);
+  if (!reads) {
+    const c = claim(lockFile, wiz ? "wizard" : "plain", io.lock);
+    if ("held" in c) {
+      const line = heldWords(c.held);
+      if (o.json) io.stdout(`${JSON.stringify({ version: JSON_VERSION, dir: s.project, status: "busy", exit: EXIT.busy, holder: { pid: c.held.pid, startedAt: c.held.startedAt, face: c.held.face }, text: [line] }, null, 2)}\n`);
+      else (wiz ? plainErr : io.stdout)(`${line}\n`);
+      return EXIT.busy;
+    }
+  }
+  try {
+    return await afterClaim(s, o, io, wiz, plainErr);
+  } finally {
+    if (!reads) release(lockFile, io.lock);
+  }
+}
+
+/** The session, once it holds the recovery. */
+async function afterClaim(s: Session, o: Options, io: ColdStartCliIO, wiz: boolean, plainErr: (t: string) => void): Promise<number> {
+  if (o.undo) {
+    await s.refresh();
+    if (o.restore) {
+      for (const l of restoreCopies(s)) io.stdout(`${l}\n`);
+      return 0;
+    }
+    for (const l of undoLines(s)) io.stdout(`${l}\n`);
+    return 0;
+  }
+  const body = () => runBody(s, o, io, wiz);
+  return wiz ? guarded(s, io, plainErr, body) : body();
+}
+
+/**
+ * The wizard's way out, whatever ends it: the terminal given back (raw mode
+ * off, cursor shown) and, below the last screen and never cleared after, why
+ * it stopped and the line that goes on. An error nobody expected also names
+ * the file that holds it in full, under behold's working files.
+ */
+async function guarded(s: Session, io: ColdStartCliIO, plainErr: (t: string) => void, body: () => Promise<number>): Promise<number> {
+  const t = io.term!;
+  let left = false;
+  const leave = (lines: string[]) => {
+    if (left) return;
+    left = true;
+    s.live?.stop();
+    io.stderr = plainErr;
+    t.close?.();
+    if (lines.length) t.write(`\n${lines.join("\n")}\n`);
+  };
+  const fatal = (e: unknown): number => {
+    const log = errorLog(s, e);
+    const why = e instanceof Error ? e.message : String(e);
+    leave([`behold stopped: ${why.split("\n")[0]}`, ...(log ? [`The full error is in ${log}.`] : []), `Everything so far is kept. To go on: ${againLine(s)}`]);
+    return EXIT.failed;
+  };
+  // Scoped to the wizard: an error thrown outside its await chain, or an interrupt sent to the process (raw mode reads Ctrl-C as a key).
+  const onError = (e: unknown) => {
+    fatal(e);
+    process.exitCode = EXIT.failed;
+    setImmediate(() => process.exit(EXIT.failed));
+  };
+  const onInt = () => {
+    // A run in progress has its own handler: it cancels the runs and stops in order.
+    if (process.listenerCount("SIGINT") > 1) return;
+    leave(["Stopped by an interrupt.", `Everything so far is kept. To go on: ${againLine(s)}`]);
+    setImmediate(() => process.exit(130));
+  };
+  process.on("uncaughtException", onError);
+  process.on("unhandledRejection", onError);
+  process.on("SIGINT", onInt);
+  try {
+    const code = await body();
+    leave([]);
+    return code;
+  } catch (e) {
+    return fatal(e);
+  } finally {
+    process.removeListener("uncaughtException", onError);
+    process.removeListener("unhandledRejection", onError);
+    process.removeListener("SIGINT", onInt);
+    leave([]);
+  }
+}
+
+/** The full text of an error the wizard did not expect, kept under behold's working files. Answers its path, or "" when it could not be written. */
+function errorLog(s: Session, e: unknown): string {
+  try {
+    const dir = join(s.cache, "errors");
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const file = join(dir, `${new Date(s.now()).toISOString().replace(/[:.]/g, "-")}.log`);
+    writeFileSync(file, `${e instanceof Error ? e.stack || e.message : String(e)}\n`, { mode: 0o600 });
+    return file;
+  } catch {
+    return "";
+  }
+}
+
+async function runBody(s: Session, o: Options, io: ColdStartCliIO, wiz: boolean): Promise<number> {
+  await s.takeShared();
+  const said = s.takeFlags();
+  for (const t of said) io.stderr(`${t}\n`);
+  s.save();
+  await s.refresh();
+  // Values read back from the cloud are read again on each run of this command: they are never kept.
+  if (!o.status) {
+    for (const [name, dir] of Object.entries(s.kept.readBack)) {
+      if (s.secrets()[name] !== undefined) continue;
+      const unit = s.units().find((u: Any) => u.dir === dir) || null;
+      const res = await s.post("/api/cold-start/read-value", { root: dir, variable: name, inputs: s.inputs(unit) });
+      if (res.status === 200 && typeof res.body.value === "string") s.memory[name] = res.body.value;
+    }
+    // Secrets read back from a live text: the choice stands, so the read is done again.
+    for (const [name, x] of Object.entries(s.kept.siteRead ?? {})) {
+      if (s.secrets()[name] !== undefined || !siteReadNeeded(s, x)) continue;
+      const v = await readSite(s, x.dir, x.address, x.deployment);
+      if (v !== undefined) s.memory[name] = v;
+    }
+  }
+  /** One pass: decide and run until a stop is left for a person. */
+  const drive = async (): Promise<Outcome> => {
+    let stop = false;
+    const onInt = () => {
+      stop = true;
+    };
+    // A signal already taken still stops; a key from an earlier screen does not.
+    s.stopAsked = !!(s.stopCause && s.stopCause.signal);
+    if (!s.stopAsked) s.stopCause = undefined;
+    process.once("SIGINT", onInt);
+    let out: Outcome | undefined;
+    try {
+      for (let pass = 0; pass < 400 && !stop && !s.stopAsked; pass++) {
+        const a = await decide(s);
+        if ((a.kind === "run" && a.run !== "list" && a.run !== "relist" && a.run !== "install") || a.kind === "pairs") {
+          const m = missingValues(s);
+          if (m && m.kind === "hold") {
+            if (o.status) {
+              out = toOutcome(m, true);
+              break;
+            }
+            const res = await answerHolds(s, m.holds);
+            if (res) {
+              out = res;
+              break;
+            }
+            continue;
+          }
+        }
+        if (a.kind === "run") {
+          if (o.status) {
+            out = toOutcome(a, true);
+            break;
+          }
+          if (a.run === "logpairs") {
+            const extra = a.extra ?? {};
+            const r = await s.run("logpairs", a.unit, extra);
+            // A log is read once it was read: a failed read is read again on the next run.
+            if ("record" in r && r.record.state === "succeeded") {
+              s.kept.logsRead[a.unit.key] = [...(s.kept.logsRead[a.unit.key] || []), extra.log!];
+              s.save();
+            }
+            if ("record" in r && r.record.state !== "succeeded") {
+              out = toOutcome(failedAction(s, "logpairs", r.record, a.unit), false);
+              break;
+            }
+            if ("record" in r) await s.run("pair", a.unit);
+            continue;
+          }
+          const r = await s.run(a.run, a.unit ?? null, a.extra);
+          if ("error" in r) {
+            out = { exit: EXIT.failed, kind: "failed", text: [r.error] };
+            break;
+          }
+          if ("check" in r) {
+            const fail = (r.check.checks || []).find((c: Any) => c.status === "fail");
+            if (!fail) continue;
+            if (fail.key === "busy") {
+              // Another command's run on this repository: wait for it without counting the wait as a pass.
+              if (/, running in /.test(fail.text)) {
+                if (s.waitSaid !== fail.text) io.stderr(`${fail.text} Waiting for it.\n`);
+                s.waitSaid = fail.text;
+                pass--;
+              }
+              await new Promise((d) => setTimeout(d, io.pollMs ?? 250));
+              continue;
+            }
+            // The twelve-digit account question is AWS's: another cloud's estate is never asked it.
+            if (fail.field === "account" && usesAws(s)) {
+              out = { exit: EXIT.usage, kind: "usage", text: [fail.text, fail.fix].filter(Boolean), need: { what: "account", account: String(fail.account || "") } };
+              break;
+            }
+            if (fail.run && fail.run !== a.run && !s.tried.has(fail.run + (COLD_START_RUN_TABLE[fail.run as RunId].perRoot && a.unit ? `@${a.unit.key}` : ""))) {
+              const rr = await s.run(fail.run, COLD_START_RUN_TABLE[fail.run as RunId].perRoot ? a.unit ?? null : null);
+              if ("record" in rr && rr.record.state !== "succeeded") {
+                out = toOutcome(failedAction(s, fail.run, rr.record, a.unit ?? null), false);
+                break;
+              }
+              continue;
+            }
+            if (fail.key === "hand-imports" && fail.pairs) {
+              const h: Hold = {
+                code: `hand-imports.${a.unit.key}`,
+                unit: a.unit.key,
+                text: fail.text,
+                detail: fail.pairs.map((x: Any) => `${x.address} = ${x.id}`),
+                choices: [{ value: "add", text: "Add them as matches" }],
+                flag: answerFlag(`hand-imports.${a.unit.key}`, "add"), recommend: "add",
+                apply: async (choice) => {
+                  if (choice !== "add") return `${choice} is not a choice here: add.`;
+                  for (const x of fail.pairs) {
+                    const res = await s.post("/api/cold-start/pair-line", { root: a.unit.dir, line: x.line, ...(a.unit.deployment ? { deployment: a.unit.deployment } : {}) });
+                    if (res.status !== 200) return res.body.error || "A line was refused.";
+                  }
+                  await s.refresh(true);
+                  return undefined;
+                },
+              };
+              const res = await answerHolds(s, [h]);
+              if (res) {
+                out = res;
+                break;
+              }
+              continue;
+            }
+            out = { exit: fail.field ? EXIT.usage : EXIT.fix, kind: fail.field ? "usage" : "fix", text: [fail.text, fail.fix].filter(Boolean), ...(a.unit ? { unit: a.unit.key } : {}) };
+            break;
+          }
+          continue;
+        }
+        if (a.kind === "pairs") {
+          if (o.status) {
+            out = toOutcome(a, true);
+            break;
+          }
+          await runPairs(s, a.units);
+          await s.refresh(true);
+          continue;
+        }
+        if (a.kind === "hold") {
+          if (o.status) {
+            out = toOutcome(a, true);
+            break;
+          }
+          const res = await answerHolds(s, a.holds, a.note);
+          if (res) {
+            out = res;
+            break;
+          }
+          continue;
+        }
+        out = toOutcome(a, o.status);
+        break;
+      }
+    } finally {
+      process.removeListener("SIGINT", onInt);
+    }
+    if ((stop || s.stopAsked) && !out) {
+      for (const k of (await s.get("/api/cold-start/runs"))?.actives ?? []) {
+        const [run, unit = ""] = String(k).split("@");
+        const [root, deployment = ""] = unit.split("#");
+        await s.post("/api/cold-start/cancel", { run, ...(unit ? { root, ...(deployment ? { deployment } : {}) } : {}) }).catch(() => undefined);
+      }
+      out = { exit: EXIT.failed, kind: "failed", stopped: true, text: ["Stopped. Every run it had started was cancelled. Run behold cold-start again to go on."] };
+    }
+    out ??= { exit: EXIT.failed, kind: "failed", text: ["The guide went round without moving on. Run behold cold-start again."] };
+    if (out.kind === "recovered") {
+      const c = await stateCounts(s);
+      out.text.unshift(...c.lines);
+      if (c.word && c.word !== "Recovered.") out.head = c.word;
+      // A report that says the recovery is not finished never ends with exit 0.
+      if (/^Not (finished|proven)\b/.test(c.word)) out.exit = EXIT.fix;
+    }
+    if (out.kind === "recovered") {
+      const g = await generateOffers(s);
+      out.text.push(...g.offers);
+      const git = await s.get("/api/cold-start/git").catch(() => null);
+      const left = git && Array.isArray(git.changes) ? leftFilesLine(git.changes, (s.F.written as Any[]) || []) : "";
+      if (left) out.text.push(left);
+      out.after = [...(out.after ?? []), ...g.rest];
+    }
+    if (out.kind === "recovered" && !o.status) {
+      try {
+        const report = await (io.report ?? exportReport)(s.project, join(s.cache, "report"), s.state.choice === "stateless" ? "stateless" : "state", valueRows(s));
+        out.report = report;
+      } catch (e) {
+        out.text.push(`The report could not be written: ${(e as Error).message}`);
+      }
+    } else if (out.kind === "recovered") {
+      const report = join(s.cache, "report", "cold-start.html");
+      if (existsSync(report)) out.report = report;
+    }
+    return out;
+  };
+  if (wiz) return await wizard(s, io.term!, drive);
+  const out = await drive();
+  await s.share();
+  await s.tell(out);
+  if (o.json) io.stdout(`${JSON.stringify(statusDocument(s, out, !o.status), null, 2)}\n`);
+  else printPerson(s, out);
+  await s.offer(out);
+  return out.exit;
+}
+
+/**
+ * Up to four matches at once, as the panel's "Match every one": a folder's
+ * deployments one after another, as they share the folder's .terraform and
+ * the engine's data in it. Each prints its count as it finishes.
+ */
+async function runPairs(s: Session, units: Unit[]): Promise<void> {
+  s.say(s.estimate("pair", units));
+  const queue = [...units];
+  const busy = new Set<string>();
+  const worker = async () => {
+    for (;;) {
+      const i = queue.findIndex((u) => !busy.has(u.dir));
+      if (i < 0) {
+        if (!queue.length) return;
+        await new Promise((d) => setTimeout(d, s.io.pollMs ?? 250));
+        continue;
+      }
+      const [u] = queue.splice(i, 1);
+      busy.add(u.dir);
+      try {
+        const r = await s.run("pair", u, {}, false);
+        if (!("check" in r)) {
+          const rep = (() => {
+            try {
+              return JSON.parse(readPairsReport(s.cache, join(s.project, u.dir), u.dir, u.deployment || ""));
+            } catch {
+              return null;
+            }
+          })();
+          const c = (rep && rep.counts) || null;
+          // The engine's own count of declared resources with a pairs line: paired, and kept from the file.
+          if (c && typeof c.declared === "number" && typeof c.paired === "number") s.io.stderr(`matched ${u.label}: ${c.paired + (Number(c.kept) || 0)} of ${c.declared}\n`);
+        }
+        // Refused because another run holds the folder: try it again later in this pass.
+        if ("check" in r && (r.check.checks || []).some((c: Any) => c.key === "busy")) {
+          s.tried.delete(`pair@${u.key}`);
+          queue.push(u);
+          await new Promise((d) => setTimeout(d, s.io.pollMs ?? 250));
+        }
+      } finally {
+        busy.delete(u.dir);
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(4, units.length) }, worker));
+}
+
+/** Match again, once, every folder a hand match was added to in this pass. */
+async function flushPairs(s: Session): Promise<void> {
+  if (!s.dirty.size) return;
+  const units = [...s.dirty.values()];
+  s.dirty.clear();
+  s.io.stderr(`Matching ${units.map((u: Any) => u.label).join(", ")} again to count the new matches.\n`);
+  for (const u of units) s.tried.delete(`pair@${u.key}`);
+  await runPairs(s, units);
+  await s.refresh(true);
+}
+
+/**
+ * Answer holds from the flags, else ask on a terminal; answers an outcome
+ * when one is left for a person. Every hold with an answer is answered,
+ * whatever its place in the list; a folder with new matches is matched again
+ * once, after them all.
+ */
+async function answerHolds(s: Session, holds: Hold[], note?: string[]): Promise<Outcome | undefined> {
+  holds = holds.map(readableHold);
+  let moved = false;
+  const left: Hold[] = [];
+  for (const h of holds) {
+    // A value given with --var answers its hold.
+    const m = /^value\.(?:.+\.)?([^.]+)$/.exec(h.code);
+    let choice = s.answers.get(h.code);
+    if (choice === undefined && m && s.o.vars[m[1]!] !== undefined) choice = s.o.vars[m[1]!];
+    if (choice === undefined) {
+      left.push(h);
+      continue;
+    }
+    s.used.add(h.code);
+    s.answers.delete(h.code);
+    const err = h.apply ? await h.apply(choice) : undefined;
+    s.record(h.code, choice === "read" || !(h.secret || m) ? choice : "<value>", "flag");
+    if (err) {
+      await flushPairs(s);
+      return { exit: EXIT.hold, kind: "hold", text: [`The answer to ${h.code}: ${err}`], holds: [h], ...(h.unit ? { unit: h.unit } : {}) };
+    }
+    moved = true;
+  }
+  await flushPairs(s);
+  // Something moved: the guide decides again from where things stand now.
+  if (moved) {
+    await s.share();
+    return undefined;
+  }
+  if (!left.length) return undefined;
+  if (s.wizard) return wizardHolds(s, left, note);
+  return toOutcome({ kind: "hold", holds: left, ...(note ? { note } : {}) }, false);
+}
+
+
+// ---------------------------------------------------------------------------
+// The wizard: one process, one question per screen (src/cold-start-wizard.ts
+// draws them). Every screen is built from the stop's own data.
+// ---------------------------------------------------------------------------
+
+/** Where the recovery stands, for the header: steps, and folders in state. Read at most once a second while work runs. */
+function where(s: Session): Where & { inState: { done: number; total: number } } {
+  const now = Date.now();
+  if (s.whereCache && now - s.whereCache.at < 1000) return s.whereCache.v;
+  const F = { ...s.F, cut: s.state.cut };
+  // The view's own step facts (doneIds), read in step order: a step is done only when every step before it is.
+  const ids: string[] = s.F.files ? G.doneIds(s.state, F) : [];
+  let before = true;
+  const steps = (G.COLD_START_STEPS as Any[]).map((x) => {
+    before = before && ids.includes(x.id);
+    return { label: x.label, done: before };
+  });
+  let rows: FolderRow[] = [];
+  try {
+    rows = folderRows(s);
+  } catch {
+    rows = [];
+  }
+  const done = rows.filter((r) => r.done).length;
+  const v = { steps, folders: { done, total: rows.length }, inState: { done, total: rows.length } };
+  s.whereCache = { at: now, v };
+  return v;
+}
+
+/**
+ * behold's view on `v`: the serve of this repository, the one running or one
+ * the wizard starts and stops at its end, opened at the step and the unit the
+ * screen is about. With no browser here, the address is printed.
+ */
+async function openBehold(s: Session, unit = ""): Promise<string> {
+  const step = s.step();
+  const hash = (coldStartHash(step, unit) as string) || (coldStartHash(step, "") as string);
+  const open = canOpenBrowser(s.io.env, s.io.platform ?? process.platform);
+  const r = await (s.io.openPage ?? openPage)(s.project, hash, { open });
+  if ("error" in r) return `behold could not start: ${r.error}`;
+  if (r.started && !s.beholdPid) s.beholdPid = r.pid;
+  const base = r.url.replace(/\/#.*$/, "");
+  const first = !s.beholdSaid;
+  s.beholdSaid = true;
+  if (!open) return `Open ${r.url} in a browser on this computer.`;
+  return first ? `behold is at ${base}.` : "Opened behold.";
+}
+
+/** The `v` key and the hint for one screen: a hint shows once per run. The first screen after Match has results names the folders view. */
+function beholdKey(s: Session, unit = "", hint = ""): { b: () => Promise<string>; hint?: string } {
+  const once = (h: string): string | undefined => {
+    if (!h || s.hints.has(h)) return undefined;
+    s.hints.add(h);
+    return h;
+  };
+  const matched = s.units().some((u: Any) => (s.rec("pair", u) || {}).state === "succeeded");
+  const shown = once(hint) ?? (matched ? once("See the folders and what reads what: [v]") : undefined);
+  return { b: () => openBehold(s, unit), ...(shown ? { hint: shown } : {}) };
+}
+
+/** How the wizard's prose names the command: behold, whatever path started it. The exact form is only in the resume line. */
+let wizInvoked = "";
+
+/** A line of the plain output, for a screen: no "run behold cold-start again", which the wizard does itself. */
+/**
+ * The panel's words for a fix that needs a new process ("restart behold"),
+ * as the terminal says them: this command is the process, so it is run again.
+ */
+export function terminalWords(line: string): string {
+  return line
+    .replace(/\bThen restart behold\b/g, "Then run behold cold-start again")
+    .replace(/\bthen restart behold\b/g, "then run behold cold-start again")
+    .replace(/\bthen restart it\./g, "then run behold cold-start again.");
+}
+
+export function wizWords(line: string): string {
+  return stepWords(terminalWords(wizInvoked && wizInvoked !== "behold" ? line.split(`${wizInvoked} cold-start`).join("behold cold-start") : line))
+    // The wizard checks again on Enter: a clause that says to run the command again goes, with its comma.
+    .replace(/,\s*then run (?:behold cold-start|it) again([^.]*)\./g, "$1.")
+    // "Fix X and run it again." keeps "Fix X.": the clause goes with its "and".
+    .replace(/\s+and\s+run (?:behold cold-start|it) again[^.]*\./g, ".")
+    .replace(/\s*(?:Then )?[Rr]un (?:behold cold-start|it) again[^.]*\./g, "")
+    .replace(/\s*Then run behold cold-start[^.]*\./g, "")
+    .trim();
+}
+
+/** The words for the key that stopped a screen. */
+const STOP_KEYS: Record<string, string> = { q: "you pressed q.", "ctrl-c": "you pressed Ctrl-C.", esc: "you pressed Esc to go back.", empty: "you left the answer empty to go back." };
+
+/** What stopped the wizard, in one line: never a bare "Stopped.". */
+export function stopLine(s: { stopCause?: { key?: string; signal?: string } }, t: { closed?: string; stopKey?: string }, out: { kind: string; text: string[]; stopped?: boolean }): string {
+  const c = s.stopCause;
+  if (c && c.signal) return `Stopped by a signal (${c.signal}).`;
+  if (t.closed) return "Stopped: the terminal closed.";
+  if (c && c.key && STOP_KEYS[c.key]) return `Stopped: ${STOP_KEYS[c.key]}`;
+  if (!out.stopped && (out.kind === "failed" || out.kind === "fix" || out.kind === "usage")) return `Stopped: ${firstSentence(wizWords(out.text[0] ?? ""))[0]}`;
+  if (t.stopKey && STOP_KEYS[t.stopKey]) return `Stopped: ${STOP_KEYS[t.stopKey]}`;
+  return "Stopped: the screen took no answer.";
+}
+
+/** The resume line, said when the person stops. */
+function stopped(s: Session, t: Term, out: Outcome, pressed = ""): number {
+  s.live?.stop();
+  // A key pressed on a screen that names something to fix: the key is the stop, the blocker follows it.
+  if (pressed && (out.kind === "fix" || out.kind === "failed" || out.kind === "usage")) {
+    const blocker = firstSentence(wizWords(out.text[0] ?? ""))[0];
+    t.write(`\nStopped: ${pressed}\n${blocker ? `Still to do: ${blocker}\n` : ""}Everything so far is kept. To go on: ${againLine(s)}\n`);
+    return EXIT.hold;
+  }
+  t.write(`\n${stopLine(s, t, out)}\nEverything so far is kept. To go on: ${againLine(s)}\n`);
+  return out.exit;
+}
+
+/** The value a placeholder choice or flag asks for: `id:<import id>` asks "import id". */
+const placeholder = (v: string): string | undefined => /<([^>]+)>/.exec(v)?.[1];
+
+/** A hold's question in one sentence, and the rest of its words for `?`. */
+function holdWords(h: Hold): { question: string; help: string[] } {
+  if (h.screen) return { question: h.screen.ask, help: [h.text, ...(h.detail ?? [])].map(wizWords).filter(Boolean) };
+  const [q, rest] = firstSentence(wizWords(h.text));
+  const help = rest ? [rest] : [];
+  return { question: q, help };
+}
+
+/** The lines a hold's screen shows: its screen body when it has its own words, else its detail. */
+const shownDetail = (h: Hold): string[] | undefined => (h.screen ? h.screen.body : h.detail);
+
+/** A hold that is an edit: a diff and one choice that writes it. */
+const isEdit = (h: Hold): boolean => isDiff(shownDetail(h)) && h.choices.length === 1;
+
+/** askValue's answer when q alone was typed at a typed-yes prompt: the person stops. */
+const QUIT_TYPED = "\u0000quit";
+
+/** The [?] hint for an old state file, on the first screen only. */
+export const FROM_HINT = "I have an old state file: run behold cold-start again with --from <file.tfstate>. behold reads matches from it.";
+
+/** A screen's [?] lines: the session's first screen also names --from, once, unless a log or state was given. */
+function firstHelp(s: Session, help: string[]): string[] {
+  const out = !s.fromHinted && !s.kept.logs.length ? [...help, FROM_HINT] : help;
+  s.fromHinted = true;
+  return out;
+}
+
+/** A hold's detail as screen lines: a diff coloured, other lines as they are. */
+function holdBody(t: Term, h: Hold): string[] {
+  const d = (shownDetail(h) ?? []).map(wizWords).filter(Boolean);
+  return d.length ? (isDiff(shownDetail(h)) ? diffLines(t, d) : d.map((l) => (/^[+-]/.test(l) ? diffLines(t, [l])[0]! : `  ${l}`))) : [];
+}
+
+/** What a value prompt says above its line: where the value lives, from the hold's detail. Its own echo-off line says the rest. */
+export function valueDetail(h: Pick<Hold, "detail" | "secret">): string[] {
+  return h.secret ? (h.detail ?? []).filter((l) => l && !/kept in memory only/.test(l)) : [];
+}
+
+/** Ask for a value: its name from the flag, echo off for a secret. Answers undefined to go back. */
+async function askValue(s: Session, t: Term, h: Hold, question: string, prefix = ""): Promise<string | undefined> {
+  const name = /(?:--var '?|^export TF_VAR_)([A-Za-z_][A-Za-z0-9_]*)=/.exec(h.flag)?.[1];
+  const what = placeholder(prefix || h.flag) ?? "value";
+  // A typed yes is never "q": q alone stops, as on every other screen.
+  const yesPrompt = /^type /.test(what);
+  const v = await typed(t, where(s), { question, prompt: h.screen ? "> " : `${name ?? what}: `, secret: !!h.secret, body: [...valueDetail(h).map((l) => `  ${wizWords(l)}`), ...(h.secret ? [dim(t, "It is read with echo off, kept in memory only, and never printed.")] : []), ...(h.screen && h.screen.typeHint ? [dim(t, h.screen.typeHint)] : []), ...(prefix && h.screen ? [dim(t, `${/^type /.test(what) ? what.replace(/^t/, "T") : `Type ${what}`}.`)] : [])] });
+  // A value typed with echo off is masked in run output from here on.
+  if (v !== undefined && h.secret && name && !s.kept.secretNames.includes(name)) s.kept.secretNames.push(name);
+  if (v === undefined) return undefined;
+  if (yesPrompt && v === "q") return QUIT_TYPED;
+  return prefix ? prefix.replace(/<[^>]+>/, v) : v;
+}
+
+/**
+ * One hold on one screen, by its shape: a diff to write, one choice to
+ * confirm, several to pick from, or a value to type. Answers the choice,
+ * "skip", "quit", or "all" (yes to every edit of its kind in this stop).
+ */
+async function holdScreen(s: Session, t: Term, h: Hold, ctx: { same: number; top: string[]; note: string; others: string[] }): Promise<string> {
+  const { question, help: own } = holdWords(h);
+  const help = firstHelp(s, own);
+  const body = holdBody(t, h);
+  const w = where(s);
+  const bk = beholdKey(s, h.unit ?? "", /^match\./.test(h.code) ? "[v] shows this folder's candidates" : "");
+  for (;;) {
+    // A value to type, with or without choices beside it.
+    if (h.free) {
+      const options = [...h.choices.map((c) => ({ label: c.label || c.text || c.value, value: c.value, ...(c.source ? { source: c.source } : {}) })), { label: h.screen && h.screen.typeLabel ? h.screen.typeLabel : h.secret ? "Type it (echo off)" : "Type it", value: "\u0000type" }];
+      const open = !!(h.screen && h.screen.noDefault);
+      const pick = h.choices.length ? await menu(t, w, { question, body, options, keys: [{ key: "s", label: "skip", value: "skip" }], help, top: ctx.top, note: ctx.note, noDefault: open, ...bk }) : "\u0000type";
+      if (pick === "quit" || pick === "skip") return pick;
+      if (pick !== "\u0000type") return pick;
+      const v = await askValue(s, t, h, question);
+      if (v === undefined) {
+        if (!h.choices.length) return "skip";
+        continue;
+      }
+      return v;
+    }
+    const choices = [...h.choices].sort((a, b) => Number(b.value === h.recommend) - Number(a.value === h.recommend));
+    // An edit: its diff, then yes or skip.
+    if (isEdit(h)) {
+      const keys: MenuKey[] = [{ key: "enter", label: "yes", value: choices[0]!.value }, { key: "s", label: "skip", value: "skip" }];
+      if (h.screen && h.screen.allLabel) keys.push({ key: "a", label: h.screen.allLabel, value: "\u0000always" });
+      else if (ctx.same > 1) keys.push({ key: "a", label: `yes to all ${ctx.same}`, value: "\u0000all" }, { key: "l", label: "list the folders", value: "\u0000list" });
+      const pick = await menu(t, w, { question: /\?$/.test(question) ? question : `${question} Write this edit?`, body, keys, help, top: ctx.top, note: ctx.note, ...bk });
+      if (pick === "\u0000always") return "always";
+      if (pick === "\u0000list") {
+        ctx.note = ctx.others.join("\n");
+        continue;
+      }
+      return pick === "\u0000all" ? "all" : pick;
+    }
+    // One choice: confirm it.
+    if (choices.length === 1) {
+      const c = choices[0]!;
+      const pick = await menu(t, w, { question, body, keys: [{ key: "enter", label: c.label || (c.text ? c.text.replace(/ \(recommended\)$/, "") : "yes"), value: c.value }, { key: "s", label: "skip", value: "skip" }], help, top: ctx.top, note: ctx.note, ...bk });
+      if (pick === c.value && placeholder(c.value)) {
+        const v = await askValue(s, t, h, question, c.value);
+        if (v === undefined) continue;
+        return v;
+      }
+      return pick;
+    }
+    // Several: pick one, the recommended one first and marked.
+    const rec = (c: Hold["choices"][number], l: string) => `${l}${c.value === h.recommend && !/recommended/.test(l) ? " (recommended)" : ""}`;
+    const options = choices.map((c) => ({ label: rec(c, c.label || c.text || c.value), value: c.value, ...(c.source ? { source: c.source } : {}) }));
+    // A question with nothing preselected has no skip either: only an answer goes on.
+    const open = !!(h.screen && h.screen.noDefault);
+    const allKey: MenuKey[] = h.screen && h.screen.allLabel && ctx.same > 1 ? [{ key: "a", label: `${h.screen.allLabel} (${ctx.same})`, value: "\u0000all" }] : [];
+    const pick = await menu(t, w, { question, body, options, keys: [...(open ? [] : [{ key: "s", label: "skip", value: "skip" }]), ...allKey], help: open ? [] : help, top: ctx.top, note: ctx.note, noDefault: open, ...bk });
+    if (pick === "\u0000all") return "all";
+    if (pick !== "quit" && pick !== "skip" && placeholder(pick)) {
+      const v = await askValue(s, t, h, question, pick);
+      if (v === undefined) continue;
+      if (v === QUIT_TYPED) {
+        t.stopKey = "q";
+        return "quit";
+      }
+      return v;
+    }
+    return pick;
+  }
+}
+
+/** A stop's holds, one screen each; a checklist as one screen. Answers an outcome when nothing moved or the person stopped. */
+async function wizardHolds(s: Session, holds: Hold[], note?: string[]): Promise<Outcome | undefined> {
+  const t = s.io.term!;
+  // The screens take the terminal; the live lines come back once the answers are in.
+  s.live?.pause();
+  const main = holds.filter((h) => !h.alt);
+  const alts = holds.filter((h) => h.alt);
+  let moved = false;
+  let skipped = 0;
+  const all = new Set<string>();
+  const family = (h: Hold) => h.code.split(".")[0]!;
+  const given = new Map<string, string>();
+  const apply = async (h: Hold, v: string): Promise<string | undefined> => {
+    const err = h.apply ? await h.apply(v) : undefined;
+    if (!err && /^value\./.test(h.code) && !h.secret) given.set(h.code.split(".").pop()!, v);
+    if (!err) {
+      s.record(h.code, h.secret || /^value\./.test(h.code) ? "<value>" : v, "terminal");
+      moved = true;
+    }
+    return err;
+  };
+  const quit = (): Outcome => ({ exit: EXIT.hold, kind: "hold", text: [main[0] ? main[0].text : "Stopped."], holds: main, quit: true });
+  const ask = async (list: Hold[]): Promise<Outcome | undefined> => {
+    for (let i = 0; i < list.length; i++) {
+      const h = list[i]!;
+      // A variable answered at one folder is the answer at the next: runs get one value per name.
+      const vname = /^value\./.test(h.code) && !h.secret ? h.code.split(".").pop()! : "";
+      if (vname && given.has(vname)) {
+        await apply(h, given.get(vname)!);
+        continue;
+      }
+      if (h.tick) {
+        const ticks = list.filter((x) => x.tick);
+        if (h !== ticks[0]) continue;
+        await s.tell(toOutcome({ kind: "hold", holds: ticks }, false));
+        const r = await tickList(t, where(s), { question: "Tick each line once it is true.", items: ticks.map((x) => wizWords(x.text)), help: (ticks.find((x) => x.detail && x.detail.length)?.detail ?? []).map(wizWords), top: note ?? [], ...beholdKey(s) });
+        if (r === "quit") return quit();
+        for (const x of ticks) await apply(x, "done");
+        continue;
+      }
+      // An edit, or a question that says what [a] does for every one of its kind in this stop.
+      const many = (x: Hold) => isEdit(x) || !!(x.screen && x.screen.allLabel && !isEdit(x));
+      const same = list.slice(i).filter((x) => family(x) === family(h) && many(x));
+      // Yes to this edit in every folder, said at an earlier one: written as it comes up, one line in the progress.
+      const standing = s.always.has(family(h)) && isEdit(h);
+      if ((all.has(family(h)) || standing) && many(h)) {
+        const err = await apply(h, h.recommend ?? h.choices[0]!.value);
+        if (err) {
+          all.delete(family(h));
+          s.always.delete(family(h));
+        } else continue;
+      }
+      await s.tell(toOutcome({ kind: "hold", holds: [h] }, false));
+      const ctx = { same: same.length, top: [...factTop(s), ...(note ?? [])], note: "", others: same.map((x) => `  ${firstSentence(wizWords(x.text))[0]}`) };
+      for (;;) {
+        const v = await holdScreen(s, t, h, ctx);
+        if (v === "quit") return quit();
+        if (v === "skip") {
+          skipped++;
+          break;
+        }
+        if (v === "all") all.add(family(h));
+        if (v === "always") {
+          s.always.add(family(h));
+          all.add(family(h));
+        }
+        const err = await apply(h, v === "all" || v === "always" ? h.recommend ?? h.choices[0]!.value : v);
+        if (!err) break;
+        ctx.note = err;
+      }
+    }
+    return undefined;
+  };
+  // Every value this stop asks has one found answer: one screen says them all.
+  const values = main.filter((h) => /^value\./.test(h.code) && !h.secret);
+  const byName = [...new Map(values.map((h) => [h.code.split(".").pop()!, h])).values()];
+  let rest = main;
+  if (byName.length > 1 && values.every((h) => h.pick !== undefined)) {
+    const said = byName.map((h) => {
+      const f = h.found!.find((x) => x.value === h.pick)!;
+      return { name: h.code.split(".").pop()!, value: h.pick!, source: f.source.replace(/^(on|in|from) (the )?/, "") };
+    });
+    const pick = await menu(t, where(s), {
+      top: [...factTop(s), ...(note ?? [])],
+      question: "Use these values?",
+      body: said.map((x) => `  ${x.name} = ${x.value}  ${dim(t, `(${x.source})`)}`),
+      keys: [{ key: "enter", label: "yes", value: "yes" }, { key: "e", label: "change one", value: "change" }],
+      ...beholdKey(s),
+    });
+    if (pick === "quit") return quit();
+    // Yes: the values are given, and the stop's other questions follow.
+    if (pick === "yes") {
+      for (const h of values) await apply(h, h.pick!);
+      rest = main.filter((h) => !values.includes(h));
+    }
+  }
+  const q = await ask(rest);
+  if (q) return q;
+  if (skipped && alts.length) {
+    const qa = await ask(alts);
+    if (qa) return qa;
+  }
+  s.live?.start((key) => {
+    s.stopAsked = true;
+    s.stopCause = { key };
+  });
+  await flushPairs(s);
+  if (!moved) return { exit: EXIT.hold, kind: "hold", text: ["Nothing moves on until the questions are answered."], holds: main, skipped: true };
+  await s.share();
+  return undefined;
+}
+
+/** The first stop's screens: confirm the account and regions read, then where the state goes. Answers "again" or "quit". */
+async function usageScreens(s: Session, t: Term, out: Outcome): Promise<"again" | "quit"> {
+  const n = out.need;
+  const take = async () => {
+    for (const x of s.takeFlags()) s.live?.feed(x);
+    s.save();
+    await s.refresh(true);
+  };
+  const askState = async (): Promise<boolean> => {
+    for (;;) {
+      const pick = await menu(t, where(s), {
+        top: factTop(s),
+        question: "Where does the new state go?",
+        // A bucket is offered where the estate's provider has that store: AWS.
+        options: [{ label: "a file in each folder (recommended)", value: "local" }, ...(usesAws(s) ? [{ label: "an S3 bucket", value: "s3" }] : []), { label: "a new backend", value: "stateless" }],
+        help: firstHelp(s, ["A file in each folder: terraform.tfstate beside the code.", ...(usesAws(s) ? ["An S3 bucket: s3://<bucket>/<prefix>, one key per folder.", "A new backend: the state lives on the resources as tags, with a records bucket."] : ["A new backend: the state lives on the resources as tags, with the records in a local folder."])]),
+        ...beholdKey(s),
+      });
+      if (pick === "quit") return false;
+      if (pick === "local") s.o.state = { where: "local" };
+      else if (pick === "stateless") s.o.ending = "stateless";
+      else {
+        const prefix = basename(s.project).toLowerCase().replace(/[^a-z0-9._-]+/g, "-") || "state";
+        const b = await pickBucket(s, t, "Which bucket holds the state?", prefix, "type another bucket");
+        if (b === "quit") return false;
+        if (b === undefined) {
+          const v = await typed(t, where(s), { question: "Which bucket and prefix?", prompt: "s3://" });
+          if (v === undefined) continue;
+          const p = parseOptions(["--state", v.startsWith("s3://") ? v : `s3://${v}`]);
+          if ("usage" in p || "help" in p) continue;
+          s.o.state = p.options.state;
+          return true;
+        }
+        const v = await typed(t, where(s), { question: `Which prefix in ${b.name}?`, prompt: `s3://${b.name}/`, initial: prefix });
+        if (v === undefined) continue;
+        const p = parseOptions(["--state", `s3://${b.name}/${v}`]);
+        if ("usage" in p || "help" in p) continue;
+        const want = (p.options.state as Any).prefix as string;
+        if (b.region && want !== prefix && prefixHolds(awsCall(s), b.name, `${want}/`, b.region)) {
+          const go = await menu(t, where(s), { question: `s3://${b.name}/${want}/ already holds objects.`, body: ["The state of each folder would go beside them."], options: [{ label: "another prefix", value: "back" }, { label: "use it anyway", value: "use" }], ...beholdKey(s) });
+          if (go === "quit") return false;
+          if (go !== "use") continue;
+        }
+        s.o.state = p.options.state;
+        if (b.region) s.o.stateRegion = b.region;
+      }
+      return true;
+    }
+  };
+  const askRegions = async (initial: string): Promise<boolean> => {
+    // The credentials' default region first, then the partition's: a pick, or a list typed.
+    const regions = listRegions(awsCall(s), initial);
+    if (regions.length) {
+      const pick = await menu(t, where(s), {
+        top: factTop(s),
+        question: "Which region are the resources in?",
+        options: [...regions.map((r, i) => ({ label: r, value: r, ...(i === 0 && r === initial ? { source: "your credentials' default region" } : {}) })), { label: "type another value", value: "\u0000type" }],
+        noDefault: !initial,
+        ...beholdKey(s),
+      });
+      if (pick === "quit") return false;
+      if (pick !== "\u0000type") {
+        s.o.regions = pick;
+        return true;
+      }
+    }
+    for (;;) {
+      const v = await typed(t, where(s), { question: "Which regions are the resources in?", prompt: "regions: ", initial });
+      if (v === undefined) return false;
+      const p = parseOptions(["--regions", v]);
+      if ("options" in p) {
+        s.o.regions = p.options.regions;
+        return true;
+      }
+    }
+  };
+  if (n && n.what === "regions") return (await askRegions(n.default ?? "")) ? (await take(), "again") : "quit";
+  if (n && n.what === "state") return (await askState()) ? (await take(), "again") : "quit";
+  if (n && n.what === "env") {
+    const v = await askEnv(s, t, n, out.text);
+    if (v === undefined) return "quit";
+    s.setForSession(n.name, v);
+    await s.refresh(true);
+    return "again";
+  }
+  if (n && n.what === "var") {
+    const v = await typed(t, where(s), { question: `Which ${n.holds} for var.${n.name}?`, prompt: `${n.name} = `, ...(n.initial ? { initial: n.initial } : {}), body: out.text.map(wizWords).filter(Boolean) });
+    if (v === undefined) return "quit";
+    s.give(n.name, v);
+    s.save();
+    await s.refresh(true);
+    return "again";
+  }
+  if (n && n.what === "bucket") {
+    const picked = await pickBucket(s, t, "Which bucket holds the records?", "", "create nothing: type a name");
+    if (picked === "quit") return "quit";
+    const b = picked ? picked.name : await typed(t, where(s), { question: "Which bucket holds the records?", prompt: "bucket: ", body: out.text.slice(1).map((l) => `  ${l}`) });
+    if (b === undefined) return "quit";
+    const r = picked && picked.region ? picked.region : await typed(t, where(s), { question: `Which region is ${b} in?`, prompt: "region: " });
+    if (r === undefined) return "quit";
+    const p = parseOptions(["--bucket", b, "--bucket-region", r]);
+    if ("options" in p) {
+      s.o.bucket = p.options.bucket;
+      s.o.bucketRegion = p.options.bucketRegion;
+    }
+    await take();
+    return "again";
+  }
+  return (await textScreen(s, t, out)) === "quit" ? "quit" : "again";
+}
+
+/**
+ * A shell setting's value: the one this shell implies (the az default
+ * subscription), else typed. It lasts this session: the screen says so, and
+ * the export line that keeps it is printed once it is set.
+ */
+export async function askEnv(s: Session, t: Term, n: EnvNeed, text: string[]): Promise<string | undefined> {
+  const body = [...text.map(wizWords).filter(Boolean), `behold keeps it for this session only. To keep it in your shell: export ${n.name}=<${n.holds}>`];
+  if (n.initial) {
+    const pick = await menu(t, where(s), {
+      top: factTop(s),
+      question: `Which ${n.holds} for ${n.name}?`,
+      body,
+      options: [{ label: n.initial, value: n.initial, ...(n.source ? { source: n.source } : {}) }, { label: "type another value", value: "\u0000type" }],
+      ...beholdKey(s),
+    });
+    if (pick === "quit") return undefined;
+    if (pick !== "\u0000type") return pick;
+  }
+  for (;;) {
+    const v = await typed(t, where(s), { question: `Which ${n.holds} for ${n.name}?`, prompt: `${n.name} = `, ...(n.initial ? { initial: n.initial } : {}), body });
+    if (v === undefined) return undefined;
+    if (v.trim()) return v.trim();
+  }
+}
+
+/** The read-only `aws` calls the pickers make; tests stand in through io.aws. */
+function awsCall(s: Session): AwsCall {
+  return (
+    s.io.aws ??
+    ((args) => {
+      const r = spawnSync("aws", args, { encoding: "utf8", env: s.io.env, timeout: 20_000 });
+      return { status: r.status ?? 1, stdout: r.stdout ?? "" };
+    })
+  );
+}
+
+/**
+ * A bucket from the ones the caller can list, newest first, twelve shown and
+ * "more" for the rest; each says its region, and a bucket that already holds
+ * objects under `prefix` says so. Answers the pick, undefined to type one,
+ * or "quit".
+ */
+async function pickBucket(s: Session, t: Term, question: string, prefix: string, typeLabel: string): Promise<BucketPick | undefined | "quit"> {
+  const aws = awsCall(s);
+  const theirs = estateBuckets(s);
+  let cap = 12;
+  for (;;) {
+    // The estate's own buckets are its data, never a home for state or records: left out of the list.
+    const { buckets, more } = listBuckets(aws, cap, (name) => !theirs.has(name));
+    if (!buckets.length) return undefined;
+    const options = buckets.map((b) => {
+      const used = prefix && b.region ? prefixHolds(aws, b.name, `${prefix}/`, b.region) : false;
+      const versioned = bucketVersioned(aws, b.name, b.region);
+      return { label: b.name, value: b.name, source: [b.region, b.created ? `made ${b.created}` : "", versioned === false ? "versioning off" : "", used ? `already holds objects under ${prefix}/` : ""].filter(Boolean).join(", ") };
+    });
+    const pick = await menu(t, where(s), {
+      top: factTop(s),
+      question,
+      options: [...options, ...(more ? [{ label: `more... (${more})`, value: "\u0000more" }] : []), { label: typeLabel, value: "\u0000type" }],
+      noDefault: true,
+      ...beholdKey(s),
+    });
+    if (pick === "quit") return "quit";
+    if (pick === "\u0000more") {
+      cap = Infinity;
+      continue;
+    }
+    if (pick === "\u0000type") return undefined;
+    return buckets.find((b) => b.name === pick);
+  }
+}
+
+/** The buckets the estate's code names as literals, or that a match paired to one of its blocks. */
+function estateBuckets(s: Session): Set<string> {
+  const roots: string[] = ((s.F.files && s.F.files.roots) || []).map((r: Any) => join(s.project, r.dir));
+  const out = new Set<string>(literals(roots).map((l) => l.text));
+  for (const row of (G.pairFacts(s.state, s.F).rows as Any[]) || []) {
+    for (const p of (row.section && row.section.report && row.section.report.paired) || []) if (/(^|\.)aws_s3_bucket\.|S3::Bucket/.test(`${p.address} ${p.listed_type ?? ""}`) || /S3::Bucket/.test(String(p.node ?? ""))) out.add(String(p.id ?? p.native_id ?? ""));
+  }
+  return out;
+}
+
+/** A stop that is the person's to fix or read: its words, and Enter to check again. */
+async function textScreen(s: Session, t: Term, out: Outcome, repeat = false): Promise<string> {
+  const text = out.text.map(wizWords).filter(Boolean);
+  const [q, rest] = firstSentence(text[0] ?? "");
+  const body = [...(rest ? [rest] : []), ...text.slice(1), ...(out.lines ?? []).map((l) => `  ${l}`), ...(out.tail ?? []).map((l) => dim(t, `  ${l}`))];
+  // Back unchanged after check again: behold says what it needs, and stopping is offered beside checking again.
+  const needs = repeat ? ["This came back unchanged. behold goes on once what it names above is done. Until then check again shows this screen."] : [];
+  const keys = [{ key: "enter", label: "check again", value: "again" }, ...(repeat ? [{ key: "s", label: "stop here, keep everything", value: "stop" }] : [])];
+  return menu(t, where(s), { question: q || (out.kind === "failed" ? "A run failed." : "Something to fix first."), body: [...body, ...(needs.length ? ["", ...needs] : [])], keys, ...beholdKey(s, out.unit ?? "") });
+}
+
+/** A file's sha256, or "" when it cannot be read. */
+function fileHash(f: string): string {
+  try {
+    return createHash("sha256").update(readFileSync(f)).digest("hex");
+  } catch {
+    return "";
+  }
+}
+
+/** The default runner of an apply line the person said yes to: a shell, in the repository root, with the person's environment. */
+function runLineInShell(line: string, cwd: string, env: NodeJS.ProcessEnv, onLine: (l: string) => void): Promise<number> {
+  return new Promise((done) => {
+    const p = spawn("/bin/sh", ["-c", line], { cwd, env, stdio: ["ignore", "pipe", "pipe"] });
+    let rest = "";
+    const take = (b: Buffer) => {
+      rest += b.toString("utf8");
+      const parts = rest.split(/\r?\n/);
+      rest = parts.pop() ?? "";
+      for (const l of parts) onLine(l);
+    };
+    p.stdout.on("data", take);
+    p.stderr.on("data", take);
+    p.on("error", (e) => {
+      onLine(String(e.message));
+      done(127);
+    });
+    p.on("close", (code) => {
+      if (rest) onLine(rest);
+      done(code ?? 1);
+    });
+  });
+}
+
+/**
+ * Run an offered apply: the saved plan whose counts were shown, refused and
+ * planned again when the file changed since. One live line; the full output
+ * goes to a log in the working files. Answers "" when it ran, "replanned",
+ * or the failure's lines for the screen.
+ */
+async function runOffer(s: Session, offer: Offer, shownHash: string): Promise<{ ok: true; replanned?: boolean } | { ok: false; lines: string[] }> {
+  const u = offer.unit ?? null;
+  if (offer.planFile) {
+    const now = fileHash(offer.planFile);
+    const changed = !now || now !== shownHash || (offer.readAt ? statSync(offer.planFile).mtimeMs > offer.readAt + 1000 : false);
+    if (changed) {
+      s.live!.start();
+      s.tried.delete(`tfplan@${u ? u.key : ""}`);
+      await s.run("tfplan", u);
+      s.live!.pause();
+      return { ok: true, replanned: true };
+    }
+  }
+  const dir = join(s.cache, "applies");
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const stamp = new Date(s.now()).toISOString().replace(/[:.]/g, "-");
+  const code = readableCode(`apply.${u ? u.key : "account"}`);
+  const log = join(dir, `${code.slice("apply.".length).replace(/[^A-Za-z0-9._-]/g, "_")}.${stamp}.log`);
+  writeFileSync(log, `$ ${offer.line}\n`, { mode: 0o600 });
+  const label = `${u ? `[${u.label}] ` : ""}${offer.kind === "tags" ? "Write the tags" : "terraform apply"}`;
+  // Secrets never reach the log or the screen: the values in memory are masked where the output shows them.
+  const secrets = [...s.secretNames()].map((n) => s.memory[n]).filter((v): v is string => !!v && v.length > 3);
+  const mask = (l: string) => secrets.reduce((acc, v) => acc.split(v).join("<sensitive>"), l);
+  const tail: string[] = [];
+  s.live!.start();
+  s.io.stderr(`${label}...\n`);
+  const started = s.now();
+  const exit = await (s.io.runLine ?? runLineInShell)(offer.line, s.project, { ...s.io.env }, (l) => {
+    const m = mask(l);
+    appendFileSync(log, `${m}\n`);
+    tail.push(m);
+    if (tail.length > 12) tail.shift();
+  });
+  s.io.stderr(`${label}: ${exit === 0 ? "done" : `stopped with exit ${exit}`} in ${secs(s.now() - started)}\n`);
+  s.live!.pause();
+  s.record(code, `ran by the wizard at the person's keypress${offer.planFile ? `, plan sha256:${shownHash}` : ""}, exit ${exit}, log ${log}`, "wizard");
+  if (exit !== 0) return { ok: false, lines: [...tail.filter((l) => l.trim()).slice(-8), "", `The whole output: ${log}`] };
+  await s.refresh(true);
+  return { ok: true };
+}
+
+/**
+ * The apply. With an offer: imports only runs on Enter; a change in place
+ * or a tagging write runs only on the typed word yes. Without one: the line,
+ * and Enter once it ran in another terminal.
+ */
+async function applyScreen(s: Session, t: Term, out: Outcome, same: boolean): Promise<string> {
+  // The screen says where to run it; the old-copy note waits behind `?`.
+  // At the first apply, the old backend's one line stays on screen and its steps wait behind `?`.
+  const old = out.oldBackend;
+  const text = out.text.map(wizWords).filter((l) => l && !/^Run (?:it|this) yourself/.test(l) && !(old && (l === old.line || /^To switch it off: /.test(l))));
+  const steps = old ? [`To switch it off:`, ...old.steps.map((x) => `  - ${x}`), ""] : [];
+  const aside = [...steps, ...text.filter((l) => l === G.OLD_STATE_NOTE)];
+  const body = text.slice(1).filter((l) => l !== G.OLD_STATE_NOTE);
+  const oldLine = old ? ["", old.line] : [];
+  const how = old ? { helpLabel: "how" } : {};
+  let note = same ? "The state has not changed yet." : "";
+  const offer = out.offer;
+  const shownHash = offer && offer.planFile ? fileHash(offer.planFile) : "";
+  let showLine = !offer;
+  const bk = beholdKey(s, out.unit ?? "", offer && offer.kind !== "imports" ? "[v] shows this folder and what changes" : "");
+  const copy = () => {
+    const ok = (s.io.copy ?? copyLine)(out.command ?? "");
+    if (ok) note = "Copied.";
+    else {
+      t.write(`\n${out.command}\n`);
+      note = "No clipboard tool here. The line is above, alone.";
+    }
+  };
+  const run = async (): Promise<string | undefined> => {
+    const r = await runOffer(s, offer!, shownHash);
+    if (r.ok) return "again";
+    note = ["The apply stopped.", ...r.lines].join("\n");
+    return undefined;
+  };
+  for (;;) {
+    const line = [...(out.lines ?? []).map((l) => asIs(`  ${l}`)), asIs(`  ${out.command ?? ""}`)];
+    if (offer && offer.kind === "imports") {
+      const pick = await menu(t, where(s), {
+        question: text[0] ?? "Your apply.",
+        body: [offer.effect, ...oldLine, ...(showLine ? ["", ...line, "", "Or run the line in another terminal."] : [])],
+        keys: [{ key: "enter", label: "run the apply", value: "run" }, showLine ? { key: "c", label: "copy the line", value: "copy" } : { key: "s", label: "show the line", value: "show" }, ...(showLine ? [{ key: "f", label: "I ran the line", value: "again" }] : [])],
+        help: [...aside, ...body.filter((l) => l !== offer.effect)],
+        ...how,
+        note,
+        ...bk,
+      });
+      note = "";
+      if (pick === "show") showLine = true;
+      else if (pick === "copy") copy();
+      else if (pick === "run") {
+        const r = await run();
+        if (r) return r;
+      } else return pick;
+      continue;
+    }
+    if (offer) {
+      // A change in the account: Enter alone does nothing; the typed word yes runs it.
+      clear(t);
+      t.write(`${headerLine(t, where(s))}\n\n`);
+      say(t, text[0] ?? "Your apply.", offer.effect, ...oldLine);
+      if (showLine) {
+        t.write("\n");
+        say(t, ...line, "", "Or run the line in another terminal: type done once the apply has finished.");
+      }
+      if (note) {
+        t.write("\n");
+        say(t, ...note.split("\n"));
+      }
+      note = "";
+      // One line of keys: b names what it shows here.
+      t.write("\n");
+      // One line, never wrapped: the keys of this screen read together.
+      say(t, asIs(dim(t, `Type yes to run the apply. ${showLine ? "c copies the line" : "s shows the line"}. v shows this folder and what changes.${old ? " ? shows how." : ""} q stops.`)));
+      let v: string;
+      try {
+        v = (await t.line("> ")).trim();
+      } catch {
+        return "quit";
+      }
+      if (v === ESC_LINE) {
+        t.stopKey = "esc";
+        return "quit";
+      }
+      if (v === "yes") {
+        const r = await run();
+        if (r) return r;
+      } else if (v === "s") showLine = true;
+      else if (v === "c") copy();
+      else if (v === "v") note = await bk.b();
+      else if (v === "?" && old) note = steps.join("\n");
+      else if (v === "done" && showLine) return "again";
+      else if (v === "q") {
+        t.stopKey = "q";
+        return "quit";
+      } else if (v) note = "Type yes to run the apply.";
+      continue;
+    }
+    const pick = await menu(t, where(s), {
+      question: text[0] ?? "Your apply.",
+      body: [...body, ...oldLine, "", ...line, "", "Run this in another terminal."],
+      keys: [{ key: "enter", label: "when the apply has finished", value: "again" }, { key: "c", label: "copy the line", value: "copy" }],
+      help: aside,
+      ...how,
+      note,
+      ...bk,
+    });
+    note = "";
+    if (pick !== "copy") return pick;
+    copy();
+  }
+}
+
+/**
+ * Done's lines, with a list of resources one per line: a sentence that ends
+ * "<label>: a (x, y), b, c." where each item opens with a resource address.
+ */
+export function doneLines(text: string[]): string[] {
+  const out: string[] = [];
+  for (const line of text.flatMap((t) => t.split("\n"))) {
+    const m = /^(.*?[.:]\s)?([^.:]*?):\s(.+)\.$/.exec(line);
+    const items = m ? splitTop(m[3]!) : [];
+    if (m && items.length > 1 && items.every((x) => /^[a-z][a-z0-9_]*\.[A-Za-z0-9_\-\[\]"]+/.test(x))) {
+      if (m[1]) out.push(m[1].trim());
+      out.push(`${m[2]}:`);
+      for (const x of items) out.push(`- ${x}`);
+    } else if (/^\s*[-*]\s+/.test(line)) out.push(line.replace(/^\s*[-*]\s+/, "- "));
+    else out.push(line);
+  }
+  // Every item at column 0 with "- ": its wrapped lines hang at 2.
+  return out;
+}
+
+/** A list split at the commas outside brackets and parentheses. */
+function splitTop(s: string): string[] {
+  const out: string[] = [];
+  let depth = 0;
+  let quote = false;
+  let cur = "";
+  for (const ch of s) {
+    if (ch === '"') quote = !quote;
+    if (!quote && (ch === "(" || ch === "[")) depth++;
+    if (!quote && (ch === ")" || ch === "]")) depth--;
+    if (ch === "," && !depth && !quote) {
+      out.push(cur.trim());
+      cur = "";
+    } else cur += ch;
+  }
+  if (cur.trim()) out.push(cur.trim());
+  return out;
+}
+
+/** Done: the result, what the applies changed, and the report. */
+async function doneScreen(s: Session, t: Term, out: Outcome): Promise<string> {
+  const text = out.text.map(wizWords).filter(Boolean);
+  const url = out.report ? pathToFileURL(out.report).href : "";
+  let note = "";
+  for (;;) {
+    const pick = await menu(t, where(s), {
+      question: out.head || "Recovered.",
+      body: [...doneLines(text), ...(url ? ["", asIs(`The report: ${url}`)] : [])],
+      keys: [...(url ? [{ key: "o", label: "open the report", value: "report" }] : []), { key: "enter", label: "finish", value: "finish" }],
+      help: (out.after ?? []).map(wizWords).filter(Boolean),
+      note,
+      ...beholdKey(s),
+    });
+    if (pick === "report") {
+      (s.io.openUrl ?? openUrl)(url);
+      note = "Opened the report.";
+    } else return pick;
+  }
+}
+
+/** The wizard: decide and run, then one screen for the stop, again and again until Done or q. */
+async function wizard(s: Session, t: Term, drive: () => Promise<Outcome>): Promise<number> {
+  try {
+    return await wizardLoop(s, t, drive);
+  } finally {
+    // A serve the wizard started ends with it.
+    if (s.beholdPid) {
+      try {
+        (s.io.stopServe ?? ((pid: number) => process.kill(pid)))(s.beholdPid);
+      } catch {
+        // already gone
+      }
+    }
+  }
+}
+
+async function wizardLoop(s: Session, t: Term, drive: () => Promise<Outcome>): Promise<number> {
+  // A signal stops the work at its next step, and the stop line names it.
+  const handlers = (["SIGTERM", "SIGHUP"] as const).map((sig) => {
+    const h = () => {
+      s.stopAsked = true;
+      s.stopCause = { signal: sig.slice(3) };
+    };
+    process.on(sig, h);
+    return () => process.removeListener(sig, h);
+  });
+  try {
+    return await wizardSteps(s, t, drive);
+  } finally {
+    for (const off of handlers) off();
+  }
+}
+
+async function wizardSteps(s: Session, t: Term, drive: () => Promise<Outcome>): Promise<number> {
+  let lastApply = "";
+  let lastFix = "";
+  let forcedFor = "";
+  wizInvoked = s.io.invoked || "behold";
+  s.live!.onB = () => openBehold(s);
+  for (let n = 0; n < 2000; n++) {
+    s.newPass();
+    s.whereCache = undefined;
+    s.live!.start((key) => {
+      s.stopAsked = true;
+      s.stopCause = { key };
+    });
+    const out = await drive();
+    s.live!.pause();
+    // A stop pressed as the step finished keeps what the step answered: its first line is said before the stop.
+    if (s.stopAsked && !out.quit && !out.stopped && out.text[0]) t.write(`\n${firstSentence(wizWords(out.text[0]))[0]}\n`);
+    s.whereCache = undefined;
+    await s.share();
+    await s.tell(out);
+    if (out.quit || s.stopAsked) return stopped(s, t, out);
+    let go: string;
+    if (out.kind === "usage") go = await usageScreens(s, t, out);
+    else if (out.kind === "hold") go = await menu(t, where(s), { question: out.skipped ? "Nothing moves on until the questions are answered." : firstSentence(wizWords(out.text[0] ?? ""))[0], body: (out.holds ?? []).map((h) => `  ${firstSentence(wizWords(h.text))[0]}`), keys: [{ key: "enter", label: "ask again", value: "again" }], ...beholdKey(s, out.unit ?? "") });
+    else if (out.kind === "apply") {
+      const key = `${out.unit}\u0000${out.command}`;
+      go = await applyScreen(s, t, out, key === lastApply);
+      lastApply = key;
+    } else if (out.kind === "recovered") {
+      go = await doneScreen(s, t, out);
+      if (go !== "quit") {
+        // The Done screen stays in place: the scrollback keeps it.
+        s.live?.stop();
+        t.write(`\n${out.head || "Recovered."}\n`);
+        return out.exit;
+      }
+    } else {
+      // The same stop back after check again: the second time says so, and offers to stop.
+      const sig = JSON.stringify([out.kind, out.text, out.lines ?? [], out.unit ?? ""]);
+      // Back unchanged: behold plans once more itself before it says so. A screen it can leave itself is never the guard's.
+      if (sig === lastFix && forcedFor !== sig) {
+        forcedFor = sig;
+        s.forcePlan.add(out.unit || "*");
+        continue;
+      }
+      s.forcePlan.clear();
+      go = await textScreen(s, t, out, sig === lastFix);
+      lastFix = sig;
+    }
+    if (out.kind === "apply" || out.kind === "hold" || out.kind === "usage") lastFix = "";
+    if (out.kind !== "apply") lastApply = "";
+    if (go === "stop") return stopped(s, t, { ...out, quit: true }, "you chose to stop here.");
+    if (go === "quit") return stopped(s, t, { ...out, quit: true }, t.closed ? "" : (t.stopKey && STOP_KEYS[t.stopKey]) || STOP_KEYS.q!);
+  }
+  t.write(`\nStopped: the guide went round without moving on.\nEverything so far is kept. To go on: ${againLine(s)}\n`);
+  return EXIT.failed;
+}

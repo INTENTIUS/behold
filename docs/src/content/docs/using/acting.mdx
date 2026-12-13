@@ -52,7 +52,7 @@ A dispatched run's id is persisted under `~/.behold/ci-runs/`, the operator's ow
 Off by default. With `--poll` and `--auto-sync`, a detected drift triggers a committed Op:
 
 ```sh
-npx behold serve . --env prod --poll 30 --auto-sync apply
+npx @intentius/behold serve . --env prod --poll 30 --auto-sync apply
 ```
 
 - `apply` heals the cloud toward source, via your `ApplyOp`.

@@ -1,0 +1,37 @@
+{
+  "pairing": "v1",
+  "pairs_file": "pairs.jsonl",
+  "estate": "acme-network",
+  "index": { "scope": "cloud/aws/123456789012/ab12cd", "version": "20261212T100000Z-ab12cd34ef56.json", "account": "123456789012", "regions": ["us-east-1"] },
+  "paired": [
+    { "address": "aws_s3_bucket.assets", "type": "aws_s3_bucket", "id": "acme-assets-prod",
+      "node": "<index node id>", "listed_type": "AWS::S3::Bucket", "native_id": "acme-assets-prod",
+      "on": "import id rendered from configuration" }
+  ],
+  "ambiguous": [
+    { "address": "aws_vpc.main", "type": "aws_vpc", "reason": "two listed objects match cidr_block 10.0.0.0/16",
+      "candidates": [
+        { "node": "<index node id>", "listed_type": "AWS::EC2::VPC", "native_id": "vpc-0abc", "id": "vpc-0abc",
+          "name": "main", "tags": {"Name": "main"},
+          "line": "{\"address\":\"aws_vpc.main\",\"id\":\"vpc-0abc\",\"from\":\"hand\"}" }
+      ] }
+  ],
+  "unmatched": [
+    { "address": "aws_kms_key.data", "type": "aws_kms_key", "reason": "no rule tells one listed key from another",
+      "candidates": [] }
+  ],
+  "unclaimed": [
+    { "node": "<index node id>", "listed_type": "AWS::SQS::Queue", "native_id": "https://sqs...", "id": "https://sqs...",
+      "name": "orders", "tags": {}, "owner": "", "reason": "no declared instance matches" }
+  ],
+  "not_listed": [
+    { "type": "aws_cloudwatch_log_group", "addresses": ["aws_cloudwatch_log_group.app"], "reason": "the index version did not list this type" }
+  ],
+  "kept": [
+    { "address": "aws_iam_role.app", "id": "app-role", "from": "hand", "conflict": "" }
+  ],
+  "uncovered_providers": [
+    { "provider": "aws.replica", "file": "providers.tf", "line": 12, "account": "", "region": "eu-west-1", "reason": "the listing does not cover this region" }
+  ],
+  "counts": { "declared": 10, "paired": 6, "ambiguous": 1, "unmatched": 1, "unclaimed": 3, "not_listed": 1, "kept": 1 }
+}

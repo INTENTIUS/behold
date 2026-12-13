@@ -1,7 +1,7 @@
 // behold#1027: the graph pane page's pure helpers.
 import { describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
-import { STATIC_SEARCH_LINE, answerDrawing, candidateItems, circleLayout, columnLayout, derivedLegend, drawLayout, drawSvg, keyColumns, keyName, labelBox, labelOverlaps, noteLines, queryUrl, refusalText, resolveUrl, rowsTable, sourceLines, templateControl, templateUrl } from "./graph-query.js";
+import { STATIC_SEARCH_LINE, answerDrawing, candidateItems, circleLayout, columnLayout, derivedLegend, drawLayout, drawSvg, isPairs, pairsLegend, keyColumns, keyName, labelBox, labelOverlaps, noteLines, queryUrl, refusalText, resolveUrl, rowsTable, sourceLines, templateControl, templateUrl } from "./graph-query.js";
 
 describe("the routes the page asks", () => {
   it("are GETs with the query in the URL", () => {
@@ -20,6 +20,11 @@ describe("what an answer shows", () => {
     ]);
     expect(lines[0]).toMatch(/^web: chant .*declared source, not observed/);
     expect(lines[1]).toMatch(/choudoufu 0.33.0 .*observed 2026-10-26T12:00:00Z/);
+  });
+
+  it("names the index version a scope shows (behold#1271)", () => {
+    const [line] = sourceLines([{ scopeKey: "cloud/aws/1/ab", source: "index", name: "behold", indexVersion: "20261026T120000Z-e2f92b265a4d.json", observedAt: "o", readAt: "r", nodes: 3, edges: 0 }]);
+    expect(line).toContain("version 20261026T120000Z-e2f92b265a4d.json");
   });
 
   it("draws nodes and the edges among them, derived edges dashed with their rule", () => {
@@ -277,5 +282,48 @@ describe("the status notes (#1177)", () => {
     const elsewhere = cannot("AWS::SQS::Queue").replace(scope, "cloud/aws/111111111111/x");
     expect(noteLines([cannot("AWS::SQS::Queue"), other, elsewhere])).toEqual([cannot("AWS::SQS::Queue"), other, elsewhere]);
     expect(noteLines(undefined)).toEqual([]);
+  });
+});
+
+describe("the pairing's edges (behold#1269)", () => {
+  const nodes = [
+    { key: "a", kind: "k", name: "a", source: "chant", scopeKey: "chant/x" },
+    { key: "b", kind: "k", name: "b", source: "index", scopeKey: "cloud/y" },
+    { key: "c", kind: "k", name: "c", source: "index", scopeKey: "cloud/y" },
+  ];
+
+  it("a pairs: edge is drawn solid and an identity: edge dashed", () => {
+    const svg = drawSvg({
+      nodes,
+      edges: [
+        { from: "a", to: "b", viaAttr: "", origin: "derived", rule: "pairs:pairs.jsonl" },
+        { from: "a", to: "c", viaAttr: "arn", origin: "derived", rule: "identity:arn" },
+      ],
+    });
+    // The page's stylesheet dashes `.g-edge.derived` and leaves `.g-edge.derived.pairs` solid. The title text is escaped, so `->` reads `-&gt;`.
+    expect(svg).toMatch(/class="g-edge derived pairs"[^>]*>\s*<title>a -&gt; b \(paired: pairs:pairs.jsonl\)/);
+    expect(svg).toMatch(/class="g-edge derived"[^>]*>\s*<title>a -&gt; c via arn \(derived: identity:arn\)/);
+    expect(isPairs({ origin: "derived", rule: "pairs:x" })).toBe(true);
+    expect(isPairs({ origin: "derived", rule: "identity:arn" })).toBe(false);
+    expect(isPairs({ origin: "declared", rule: "pairs:x" })).toBe(false);
+    const html = readFileSync(new URL("./graph.html", import.meta.url), "utf8");
+    expect(html).toMatch(/\.g-edge\.derived \{ stroke-dasharray: 5 4/);
+    expect(html).toMatch(/\.g-edge\.derived\.pairs \{ stroke-dasharray: none/);
+  });
+
+  it("the legend names each kind of edge drawn: the solid ones by their file, the dashed ones as before", () => {
+    const both = drawLayout({
+      nodes,
+      edges: [
+        { from: "a", to: "b", viaAttr: "", origin: "derived", rule: "pairs:pairs.jsonl" },
+        { from: "a", to: "c", viaAttr: "arn", origin: "derived", rule: "identity:arn" },
+      ],
+    });
+    expect(both.legend).toBe(derivedLegend(["arn"]));
+    expect(both.pairsLegend).toBe(pairsLegend(["pairs.jsonl"]));
+    const only = drawLayout({ nodes, edges: [{ from: "a", to: "b", viaAttr: "", origin: "derived", rule: "pairs:pairs.jsonl" }] });
+    expect(only.legend).toBe("");
+    expect(only.pairsLegend).toBe("solid: paired by pairs.jsonl, a line of the pairs file");
+    expect(drawSvg({ nodes, edges: [{ from: "a", to: "b", viaAttr: "", origin: "derived", rule: "pairs:pairs.jsonl" }] })).toContain('class="g-legend pairs"');
   });
 });

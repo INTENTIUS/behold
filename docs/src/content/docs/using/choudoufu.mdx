@@ -21,6 +21,18 @@ npx @intentius/behold demo choudoufu-estate     # four estates on a scratch emul
 npx @intentius/behold serve ./my-estate --env live
 ```
 
+A repository served whole reads each estate root through the engine. Serve the
+repository root (`npx @intentius/behold serve .`) and each root below it that has
+an `estate.chdf.hcl` or a `live` block becomes a choudoufu member of its own,
+with the engine read, the ownership colours and the graph pane's
+`choudoufu live-graph -json` document it would get if you had served it by name.
+Roots without one stay in the Terraform member, drawn from their files. The
+status note says how many roots are read through the engine and how many from
+files alone. Without credentials the engine read of a root is refused with its
+remedy line, the cards stay neutral and the files are still drawn. Without a
+`choudoufu` binary, `behold doctor` says so once and the roots are read from
+files alone.
+
 ## A green card means "this is ours"
 
 This is the one thing worth getting right before reading anything else.
@@ -68,6 +80,10 @@ The legend prints a drift count only after a plan was actually read. Before
 that it says so in words and prints no number, because "0 drifted" would be a
 claim nobody made.
 </Aside>
+
+## Pairing a repository with what is live
+
+A repository with Terraform roots, live resources and no readable state starts from a pairs file: one line per resource with its address and the id the engine imports it by. behold draws the pairing between the declared blocks and the listing from that file and the pairing's report, lists what is paired, ambiguous, unmatched and unclaimed, and shows each open card's candidates with the line that settles it. [The graph database](/behold/using/graph-database/#the-pairing) has the files, the edge and the section.
 
 ## Unowned, and adoptable
 
@@ -124,7 +140,7 @@ group reads `derived` with a filled tag.
 
 ## The terralith walkthrough
 
-`npx behold demo terralith` takes one stock Terraform root to four estates on a
+`npx @intentius/behold demo terralith` takes one stock Terraform root to four estates on a
 scratch floci. It starts with 23 resources in one state file on S3. The adopt
 phase runs terragucci's `backends` migration. There `choudoufu live-import`
 stamps the marker on each resource it verifies and leaves the state file as it

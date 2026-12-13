@@ -146,6 +146,95 @@
       #graph text[data-cloud="gcp"] { fill: color-mix(in srgb, var(--cloud-gcp) 80%, var(--fg)); }
       #panel .png-opts { display: flex; gap: 10px; align-items: center; font: var(--t-caption)/1.4 var(--font-ui); color: var(--muted); margin-top: 4px; }
       #panel .png-opts select { font: inherit; }
+      /* behold#1273: while Cold Start is on, the canvas says only what the recovery needs. */
+      /* behold#1273: while Cold Start is on, the panel is a full-height left column of the six steps, read only,
+         and the graph pane shows one node per folder (web/cold-start-column.js, web/cold-start-canvas-paint.js). */
+      html.cold-start-on #app { padding-left: 420px; }
+      /* The canvas tools and the Inspect column say nothing about a recovery: gone while Cold Start is on, back when it is off. */
+      html.cold-start-on #app, html.cold-start-on #app.inspect-collapsed { grid-template-columns: minmax(0, 1fr) 0; }
+      html.cold-start-on :is(#inspect, #inspect-reopen, #zoom-toggle, #layout-reset, #view-toggles) { display: none !important; }
+      html.cold-start-on #panel { left: 0 !important; top: 0 !important; bottom: 0; width: 420px; border-radius: 0; border-width: 0 1px 0 0; }
+      html.cold-start-on #panel.collapsed { bottom: auto; }
+      html.cold-start-on #panel-body { flex: 1; max-height: none; min-height: 0; }
+      html.cold-start-on #graph-legend { display: none; }
+      .cs-column { display: flex; flex-direction: column; gap: var(--s2); font-family: var(--font-ui); }
+      .cs-layer { border: 1px solid var(--line); border-radius: var(--r-ctl); padding: var(--s2) var(--s3); }
+      .cs-layer-done > summary { cursor: pointer; display: flex; align-items: center; gap: var(--s2); }
+      .cs-layer-todo { color: var(--muted); border-color: transparent; padding-top: 2px; padding-bottom: 2px; cursor: default; }
+      .cs-layer-current { border-color: var(--focus); border-width: 2px; }
+      .cs-layer h3 { margin: 0; font-size: var(--t-body); }
+      .cs-check { display: inline-block; width: 6px; height: 11px; margin: 0 4px 3px 2px; border: solid var(--managed); border-width: 0 2.5px 2.5px 0; transform: rotate(45deg); flex: none; }
+      .cs-head { display: flex; align-items: center; gap: var(--s2); flex-wrap: wrap; }
+      .cs-head > .cs-help, .cs-head > .cs-close { margin-left: auto; }
+      .cs-help > summary { list-style: none; cursor: pointer; min-width: 32px; padding: 0 !important; border-radius: 50% !important; }
+      .cs-help > summary::-webkit-details-marker { display: none; }
+      .cs-help[open] { flex-basis: 100%; }
+      .cs-now { margin-top: var(--s2); display: flex; flex-direction: column; gap: 4px; }
+      .cs-now-title { font-weight: 600; margin: 0; display: flex; align-items: center; gap: var(--s2); }
+      .cs-pulse { width: 10px; height: 10px; border-radius: 50%; background: var(--pending); animation: cold-pulse-dot 1.2s ease-in-out infinite; flex: none; }
+      @keyframes cold-pulse-dot { 50% { opacity: .25; } }
+      .cs-question { border-left: 3px solid var(--degraded); padding-left: var(--s2); }
+      .cs-question-text { margin: 0; }
+      .cs-choices { margin: 2px 0; padding-left: var(--s4, 20px); font-size: var(--t-caption); }
+      #tab-coldstart .cs-copy code { font: var(--t-caption)/1.4 var(--font-mono); overflow-wrap: normal; white-space: normal; text-overflow: clip; overflow: visible; }
+      #tab-coldstart .cs-copy .cs-flag { white-space: nowrap; }
+      #tab-coldstart .cs-copy .cs-cmd { overflow-wrap: anywhere; }
+      .cs-ticks { list-style: disc; margin: 4px 0; padding-left: 18px; font-size: var(--t-caption); }
+      .cs-ticks li { margin: 2px 0; }
+      .cs-action { display: flex; align-items: baseline; gap: 8px; margin: 0 0 4px; padding: 6px 8px; border-left: 4px solid var(--degraded); background: color-mix(in srgb, var(--degraded) 8%, var(--bg)); font-size: 15px; font-weight: 700; line-height: 1.35; cursor: default; }
+      .cs-glyph { flex: none; font: 700 12px/1 var(--font-mono); color: var(--degraded); }
+      .cs-muted { color: var(--muted); font-weight: 400; }
+      .cs-diff { white-space: pre-wrap; }
+      .cs-result { margin: 0 0 var(--s2, 8px); }
+      .cs-cloud-write { border-left: 3px solid var(--degraded); padding-left: var(--s2); margin: 0; font-size: var(--t-caption); }
+      .cs-detail > summary { cursor: pointer; color: var(--muted); font-size: var(--t-caption); }
+      .cs-drill { border: 2px solid var(--focus); border-radius: var(--r-ctl); padding: var(--s2) var(--s3); }
+      .cs-fates { width: 100%; border-collapse: collapse; font-size: var(--t-caption); }
+      .cs-fates td { padding: 3px 4px; border-top: 1px solid var(--line); vertical-align: top; }
+      .cs-fates .cs-fate { white-space: nowrap; }
+      .cs-fates .cs-count { text-align: right; font-family: var(--font-mono); }
+      .cs-fates .cs-addr { font-family: var(--font-mono); overflow-wrap: anywhere; color: var(--muted); }
+      .cs-exception { border-left: 3px solid var(--degraded); padding-left: var(--s2); margin-top: var(--s2); font-size: var(--t-caption); }
+      .cs-exception p { margin: 0 0 2px; }
+      .cs-exception-left { border-left-color: var(--foreign); }
+      .cs-recovered { display: flex; flex-direction: column; align-items: flex-start; gap: var(--s2, 8px); margin-top: var(--s3, 12px); }
+      .cs-recovered .cs-report:hover, .cs-recovered .cs-report:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+      #graph > svg#cold-graph { display: block; margin: 0 auto; }
+      #cold-graph g[data-cold-unit]:focus-visible rect.cold-node { stroke: var(--focus); stroke-width: 3; }
+      #cold-graph g[data-cold-busy] rect.cold-node { animation: cold-pulse 1.4s ease-in-out infinite; }
+      @keyframes cold-pulse { 50% { fill: color-mix(in srgb, var(--pending) 18%, var(--bg)); } }
+      @media (prefers-reduced-motion: reduce) { #cold-graph g[data-cold-busy] rect.cold-node, .cs-pulse { animation: none; } }
+      #cold-legend { position: fixed; left: 432px; bottom: 12px; z-index: 30; display: flex; flex-wrap: wrap; gap: 12px; padding: 4px 10px; background: var(--bg); border: 1px solid var(--rule); border-radius: var(--r-ctl); font: var(--t-caption)/1.4 var(--font-ui); color: var(--fg); }
+      .cold-legend-item { display: inline-flex; align-items: center; gap: 4px; cursor: default; user-select: none; }
+      .cold-swatch { flex: none; display: block; }
+      .cs-btn, #panel #tab-coldstart button.act, #panel #tab-coldstart .cs-help > summary, .cs-recovered .cs-report { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 32px; padding: 0 12px; border: 1px solid var(--focus); border-radius: var(--r-ctl); background: var(--bg); color: var(--fg); font: 600 var(--t-caption)/1 var(--font-ui); cursor: pointer; text-decoration: none; box-sizing: border-box; }
+      .cs-btn:hover, #panel #tab-coldstart button.act:hover, #panel #tab-coldstart .cs-help > summary:hover { background: color-mix(in srgb, var(--focus) 12%, var(--bg)); border-color: var(--focus); }
+      .cs-btn:focus-visible, #panel #tab-coldstart button.act:focus-visible, #panel #tab-coldstart .cs-help > summary:focus-visible, .cs-recovered .cs-report:focus-visible, .cs-layer-done > summary:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+      .cs-btn-primary { background: var(--focus); color: var(--bg); border-color: var(--focus); font-size: var(--t-body); padding: 0 14px 0 10px; }
+      .cs-btn-primary:hover { background: color-mix(in srgb, var(--focus) 82%, var(--fg)); }
+      #cold-back { position: fixed; left: 436px; top: 12px; z-index: 31; box-shadow: 0 1px 4px color-mix(in srgb, var(--fg) 25%, transparent); }
+      #cold-hint { position: fixed; left: 436px; top: 12px; z-index: 30; margin: 0; padding: 4px 8px; font: var(--t-caption)/1.4 var(--font-ui); color: var(--muted); background: var(--bg); cursor: default; }
+      #cold-graph g[data-cold-unit] { cursor: pointer; }
+      #cold-graph g[data-cold-unit]:hover rect.cold-node, #cold-graph g[data-cold-unit]:focus-visible rect.cold-node { stroke: var(--focus); stroke-width: 2.5; }
+      #cold-graph g[data-cold-unit]:hover, #cold-graph g[data-cold-resource]:hover { filter: drop-shadow(0 2px 3px color-mix(in srgb, var(--fg) 30%, transparent)); }
+      #panel #tab-coldstart .cs-recovered .cs-report { background: var(--focus); color: var(--bg); font-size: var(--t-body); }
+      .cs-layer-done > summary:hover { background: color-mix(in srgb, var(--focus) 8%, var(--bg)); }
+      #cold-graph.cold-picked path[data-cold-edge]:not([data-on]) { opacity: .12; }
+      #cold-graph.cold-picked g[data-cold-key]:not([data-on]) { opacity: .3; }
+      #cold-graph.cold-picked path[data-cold-edge][data-on] { stroke: var(--focus); stroke-width: 2.2; }
+      #cold-graph g[data-cold-key][data-on="picked"] rect.cold-res { stroke-width: 3.5; }
+      .cs-res-scroll { max-height: 38vh; overflow: auto; border-top: 1px solid var(--line); }
+      .cs-res-head { display: flex; align-items: center; gap: 4px; margin: 6px 0 2px; font-size: var(--t-caption); font-weight: 600; }
+      .cs-res-head .cs-count { font-family: var(--font-mono); font-weight: 400; color: var(--muted); }
+      .cs-res-list { list-style: none; margin: 0; padding: 0; }
+      .cs-res-list li { display: flex; justify-content: space-between; gap: 8px; padding: 1px 4px; font: 11px/1.5 var(--font-mono); white-space: nowrap; }
+      .cs-res-list li[data-picked] { background: color-mix(in srgb, var(--focus) 18%, var(--bg)); outline: 1px solid var(--focus); }
+      .cs-res-addr { overflow: hidden; min-width: 0; }
+      .cs-res-id { color: var(--muted); overflow: hidden; flex-shrink: 1; min-width: 0; text-align: right; }
+      #cold-graph g[data-cold-resource]:focus-visible rect.cold-res, #cold-graph g[data-cold-resource]:hover rect.cold-res { stroke-width: 3; }
+      .cs-resource { display: flex; align-items: center; gap: 4px; margin: 0 0 8px; font: var(--t-caption)/1.4 var(--font-mono); overflow-wrap: anywhere; }
+      html.cold-start-on #panel-foot, html.cold-start-on #panel-tips,
+      html.cold-start-on #panel-tabs button:is([data-tab="scope"], [data-tab="substrates"], [data-tab="model"], [data-tab="deploy"]) { display: none; }
       /* behold#824: the legend on the graph — what a card's colour and its bar mean. */
       #graph-legend { position: absolute; right: 12px; bottom: 12px; z-index: 5; min-width: 190px; max-width: 260px;
         background: var(--panel); color: var(--fg); border: 1px solid var(--line); border-radius: var(--r-ctl);
@@ -963,6 +1052,47 @@
       .carve-refusal.carve-human { border-color: var(--pending); border-left-color: var(--pending); }
       .carve-refusal-title { font-size: var(--t-body); margin-bottom: 2px; }
       .carve-cmd-row { align-items: center; gap: var(--s2); }
+      /* behold#1273: the cold-start stepper reuses the carve stepper's track, commands and counts. */
+      .cs-body { gap: var(--s2); }
+      .cs-field { display: flex; flex-direction: column; gap: 2px; }
+      .cs-body input[type="text"] { background: var(--well); color: var(--fg); border: 1px solid var(--line); border-radius: 6px; padding: 4px 6px; font: var(--t-caption)/1.4 var(--font-mono); min-width: 0; }
+      .cs-problem { color: var(--degraded); font-size: var(--t-caption); }
+      .cs-closing { font-size: var(--t-body); margin: 4px 0; }
+      .cs-tick { display: flex; gap: var(--s2); align-items: flex-start; font-size: var(--t-caption); }
+      .cs-sequence { margin: 0; padding-left: var(--s4, 20px); font-size: var(--t-caption); }
+      .cs-moved { border-left: 3px solid var(--pending); padding: 2px var(--s2); margin: var(--s2) 0; font-size: var(--t-caption); }
+      .cold-prompt { position: fixed; right: var(--s3, 12px); bottom: var(--s3, 12px); z-index: 50; max-width: 340px; background: var(--well); color: var(--fg); border: 1px solid var(--line); border-left: 3px solid var(--pending); border-radius: var(--r-ctl); padding: var(--s2) var(--s3); font-size: var(--t-caption); }
+      .cold-prompt p { margin: 0 0 var(--s2); }
+      .cs-candidate { margin-left: var(--s3); }
+      .cs-open h3 { margin: 6px 0 2px; }
+      /* behold#1273: the guide's runs, their output, the two endings and the diff drawing. */
+      .cs-run { border-left: 3px solid var(--line); padding: 2px 0 2px var(--s2); margin: var(--s2) 0; display: flex; flex-direction: column; gap: 4px; }
+      .cs-run-running { border-left-color: var(--runtime); }
+      .cs-run-done { border-left-color: var(--managed); }
+      .cs-run-failed, .cs-run-timed-out, .cs-run-interrupted, .cs-run-cancelled { border-left-color: var(--degraded); }
+      .cs-run-blocked, .cs-run-held { border-left-color: var(--pending); }
+      .cs-order { border: 1px solid var(--line); border-radius: 8px; padding: var(--s2); margin: var(--s2) 0; font-size: var(--t-caption); }
+      .cs-order ol { margin: 0; padding-left: var(--s4, 20px); }
+      .cs-order ul { margin: 0; padding-left: var(--s3, 12px); list-style: none; }
+      .cs-hold { border-left: 3px solid var(--pending); padding-left: var(--s2); font-size: var(--t-caption); margin: 4px 0; }
+      .cs-next-tool { border-top: 1px solid var(--line); margin-top: var(--s4, 20px); padding-top: var(--s3, 12px); }
+      .cs-advice-item { margin: 6px 0; } .cs-advice-item p { margin: 2px 0; }
+      .cs-state { font-size: var(--t-caption); margin: 0; }
+      .cs-output { max-height: 220px; overflow: auto; background: var(--well); border-radius: 6px; padding: 4px 6px; font: 11px/1.4 var(--font-mono); white-space: pre-wrap; overflow-wrap: anywhere; margin: 0; }
+      .cs-root { margin: 4px 0; }
+      .cs-root > summary { cursor: pointer; font-family: var(--font-mono); font-size: var(--t-caption); }
+      .cs-ending { border: 1px solid var(--line); border-radius: 8px; padding: var(--s2); margin: var(--s2) 0; }
+      .cs-ending.chosen { border-color: var(--managed); }
+      .cs-diff svg { width: 100%; height: auto; }
+      .cs-diff .g-edge { stroke: var(--edge); stroke-width: 1.4; }
+      .cs-diff .g-node text { fill: var(--fg); font: 11px var(--font-mono); }
+      .cs-diff .g-node.d-added circle { fill: var(--managed); }
+      .cs-diff .g-node.d-removed circle { fill: var(--degraded); }
+      .cs-diff .g-node.d-changed circle { fill: var(--foreign); }
+      .cs-diff .g-node.d-tags-changed circle { fill: var(--runtime); }
+      .cs-diff .g-node.d-not-observed circle { fill: none; stroke: var(--muted); stroke-dasharray: 3 2; }
+      .cs-diff .g-node.d-same circle { fill: var(--edge); }
+      .cs-diff .g-arrowhead { fill: var(--edge); }
       .carve-cmd-text { font: var(--t-caption)/1.6 var(--font-mono); background: var(--well);
         border: 1px solid var(--line); border-radius: var(--r-ctl); padding: 3px var(--s2);
         overflow-wrap: anywhere; }

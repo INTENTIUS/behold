@@ -1,0 +1,322 @@
+---
+title: Cold Start
+description: Cold Start is a recovery process for people who have lost access to their state file.
+---
+
+import { Card, CardGrid } from '@astrojs/starlight/components';
+
+Cold Start is for people who have lost access to their state file. It's a recovery process for Terraform. There is no support yet for Pulumi.
+
+behold reads your code and lists the live resources. It writes `imports.tf` and `pairs.jsonl` in each folder. Every other edit shows its diff and waits for your yes. An apply runs only when you say so.
+
+On a terminal one command runs the whole recovery, one question per screen. `q` stops and prints the line that goes on. behold keeps your answers. A secret stays off disk.
+
+<CardGrid>
+<Card title="You need" icon="setting">
+
+- your Terraform code in git
+- read access to your resources
+- terraform and Node.js installed
+
+</Card>
+<Card title="You end with" icon="approve-check">
+
+A clean `terraform plan`.
+
+</Card>
+</CardGrid>
+
+## Providers
+
+| Provider | Signs in with | One listing covers | State and records | Never paired or written | Demo recovery |
+|---|---|---|---|---|---|
+| AWS | your credentials in this shell: a profile, or `AWS_*` variables | an account's regions that your code uses | a file in each folder or an S3 bucket; records in S3 or a folder | resources tagged as another estate's | 108 of 108 resources in state |
+| Azure | your `az` login; behold asks `az` for a token and takes its default subscription or the one you pick; or set `BEHOLD_AZURE_TOKEN` | a subscription | a file in each folder; records in a folder or Azure Blob Storage | — | 10 resources; every resource, tag and role assignment unchanged |
+| Google Cloud | your `gcloud` login; behold asks `gcloud` for a token and takes its default project or the one you pick; or set `BEHOLD_GCP_TOKEN` | a project | a file in each folder; records in a folder or Cloud Storage | — | 10 resources; every resource, label and IAM policy unchanged |
+| Kubernetes | the kubeconfig context your code names, else the current one; `KUBE_CONFIG_PATH` names the file when the provider block has no `config_path`; a sign-in command in the kubeconfig runs as kubectl runs it; an EKS cluster your code reads takes your AWS credentials | a cluster's namespaces | a file in each folder; records in a folder | objects a controller made: ReplicaSets, Pods, EndpointSlices | 10 objects; every `resourceVersion` unchanged |
+
+An Azure resource pairs on its resource id, compared without regard to letter case. The import uses the spelling your code renders. A child that no subscription listing returns pairs beside its paired parent and a provider read confirms it. A role assignment pairs on its scope, principal and role.
+
+When your code takes its project from a variable, behold offers the active gcloud project and you confirm it. Import ids use the project id where the inventory gives a project number. A secret version pairs under its paired secret. IAM grants the inventory search misses pair beside their parent from the code. A listing drops rows whose parent is gone and stores no one's email.
+
+A Kubernetes object pairs on its kind, namespace and name. Labels alone never pair. Helm releases pair by namespace and name. Settings an import leaves empty, such as `wait_for_rollout`, are updates that write nothing. A `kubernetes_manifest` or Helm release takes a typed `yes` on its first apply. A type that takes no import is set aside with its reason.
+
+```
+Cold Start  ● Open ◉ List ○ Check ○ Match ○ Choose ○ Done   0 of 1 folder
+Subscription 00000000-0000-0000-0000-000000000000 (ARM_SUBSCRIPTION_ID).
+
+Where does the new state go?
+
+› 1  a file in each folder (recommended)
+  2  a new backend
+
+[Enter] choose   [v] view in behold   [?] more   [q] stop
+```
+
+```
+Cold Start  ● Open ◉ List ○ Check ○ Match ○ Choose ○ Done   0 of 1 folder
+
+Which project id for var.project?
+The repository's root folder: its google provider takes its project from var.project, which has no
+value.
+The active gcloud project is example-project.
+
+[Enter] with nothing typed goes back   [Esc] back
+project = example-project
+```
+
+<section class="cs-step">
+
+## 1. Open
+
+Run this in the repository that holds your Terraform code:
+
+```sh
+npx @intentius/behold cold-start .
+```
+
+What to list comes from your code and your credentials. If the estate was rebuilt since an earlier run made its matches, behold says so first. The first question is where the new state goes.
+
+```
+Cold Start  ● Open ◉ List ○ Check ○ Match ○ Choose ○ Done   0 of 7 folders
+Account 123456789012 (your credentials), region us-east-2 (your code).
+
+Where does the new state go?
+
+› 1  a file in each folder (recommended)
+  2  an S3 bucket
+  3  a new backend
+
+[Enter] choose   [v] view in behold   [?] more   [q] stop
+```
+
+</section>
+
+<section class="cs-step">
+
+## 2. List
+
+Listing only reads.
+
+</section>
+
+<section class="cs-step">
+
+## 3. Check
+
+It finds the values each folder needs and says where.
+
+```
+Cold Start  ● Open ● List ◉ Check ○ Match ○ Choose ○ Done   0 of 8 folders
+
+Use these values?
+  env = prod  (workspace name network-prod, 37 live names match)
+  vpc_cidr = 10.42.0.0/16  (CI log)
+
+[Enter] yes   [e] change one   [v] view in behold   [q] stop
+```
+
+You type any value it cannot find. A secret is read with echo off.
+
+</section>
+
+<section class="cs-step">
+
+## 4. Match
+
+behold pairs each resource in your code with a live one. It lists the candidates of each open pair. A resource you leave out keeps its block, commented out. A refusal is asked by its cause with the fix offered. When the live names contradict a value you typed, it offers the value they carry.
+
+</section>
+
+<section class="cs-step">
+
+## 5. Choose
+
+`a` makes the same edit in every folder.
+
+```
+Cold Start  ● Open ● List ● Check ● Match ◉ Choose ○ Done   0 of 8 folders
+
+Edit identity/terraform.tf so identity's state goes to a file in the folder?
+  -   cloud {
+  -     hostname     = "platform.example.com"
+  -     organization = "quillfield"
+  -
+  -     workspaces {
+  -       name = "identity-prod"
+  -     }
+  -   }
+  +   backend "local" {}
+
+See the folders and what reads what: [v]
+
+[Enter] yes   [s] skip   [a] yes to this edit in all 6 folders   [v] view in behold   [?] more   [q] stop
+```
+
+<CardGrid>
+<Card title="Get my state back" icon="document">
+
+terraform imports every resource into a new state file. You choose where that file goes.
+
+</Card>
+<Card title="Move to a new backend" icon="list-format">
+
+Your state moves to a new backend that keeps it on the resources themselves. This needs write access to them and a place for records.
+
+</Card>
+</CardGrid>
+
+Enter runs a plan that only imports. So does a plan whose updates all write nothing. The screen counts them and says why they write nothing. Tags that repeat the provider's default tags are one cause.
+
+```
+Cold Start  ● Open ● List ● Check ● Match ◉ Choose ○ Done   1 of 8 folders
+
+network: Ready: 20 to import, 0 to add, 0 to change, 0 to destroy.
+This writes the state file. Nothing in your account changes.
+
+[Enter] run the apply   [s] show the line   [v] view in behold   [?] more   [q] stop
+```
+
+The first apply also names the old backend. `?` lists the steps that switch it off.
+
+A plan that changes live resources runs on a typed `yes`.
+
+```
+Cold Start  ● Open ● List ● Check ● Match ◉ Choose ○ Done   7 of 8 folders
+
+app: Ready: 24 to import, 0 to add, 2 to change, 0 to destroy.
+This writes the state. It also changes 2 resources in your account: aws_lambda_function.orders_handler,
+aws_sns_topic_subscription.order_events_to_handler.
+
+Type yes to run the apply. s shows the line. v shows this folder and what changes. q stops.
+>
+```
+
+A plan that adds or destroys gives you its line to run.
+
+A generated secret gets its own choice.
+
+```
+Cold Start  ● Open ● List ● Check ● Match ◉ Choose ○ Done   7 of 8 folders
+
+random_password.webhook_signing holds a generated secret. Its live value is in aws_ssm_parameter.webhook_signing_secret.
+
+› 1  keep the live value in state (recommended)
+  2  leave the value out of state
+
+[Enter] choose   [s] skip   [v] view in behold   [?] more   [q] stop
+```
+
+A password that imports by its own value is read from the resource that holds it, or typed with echo off. Its import block reads it from a sensitive variable. A generated value other blocks read can stay in the cloud. behold comments its block out, and each reader takes a sensitive variable and ignores that argument. No file holds either value.
+
+Writing over an existing state file takes a typed `yes`. So does the first write on a new backend.
+
+A question after a long wait rings the bell.
+
+</section>
+
+<section class="cs-step">
+
+## 6. Done
+
+It lists again and compares. Done says "Recovered." and names each resource an apply changed. It counts how ownership is held: by tag, label or record. The report lists every file behold left in your repository. The AWS demo estate ended with 108 of 108 resources in state.
+
+![The recovery report of the demo estate shows 8 of 8 state files and 104 of 104 resources in state with a plan that has no changes.](../../../assets/cold-start/report.png)
+
+</section>
+
+## In behold
+
+The terminal asks and behold shows. `v` opens behold at the screen's folder. A small estate is drawn resource by resource. A larger one is drawn by folder: click one to open it. Only the question on screen is marked "needs you". One line says what your terminal waits for.
+
+![A one-folder repository drawn resource by resource, with "In your terminal: press Enter to run the apply." over a plan that imports 10 resources.](../../../assets/cold-start/view-apply.png)
+
+![The recovered demo estate drawn by folder, with its 7 folders and 8 deployments all in state.](../../../assets/cold-start/view-done-8.png)
+
+![One deployment opened from the folder drawing: the 9 resources of notifications (prod), all in state.](../../../assets/cold-start/view-drill-8.png)
+
+![A 300-folder estate drawn as one box per directory with one directory open and a match running.](../../../assets/cold-start/view-large.png)
+
+## With Docker
+
+The image `ghcr.io/intentius/behold` carries behold, choudoufu 0.36.0, git and the AWS lister. Tagged with the behold version, it runs on Debian. The same tag with `-chainguard` on the end runs on Chainguard images.
+
+```sh
+docker run --rm -it --user "$(id -u):$(id -g)" \
+  -v "$PWD:/work" -w /work \
+  -v behold-cache:/var/cache/behold \
+  -v "$HOME/.aws:/tmp/.aws" -e AWS_PROFILE \
+  -p 127.0.0.1:4600:4600 \
+  ghcr.io/intentius/behold:<version> cold-start .
+```
+
+Your repository mounts at `/work`. The `behold-cache` volume keeps your answers and plans between runs. It also holds providers and terraform. The container's home is `/tmp`. Credentials come in as environment variables or as config mounted there. For Azure or Google Cloud pass `-e BEHOLD_AZURE_TOKEN` or `-e BEHOLD_GCP_TOKEN`.
+
+The first run fetches the newest terraform your `required_version` allows. It checks the download against the published SHA256SUMS and keeps it on the volume. `-e TERRAFORM_VERSION=1.9.8` picks a version.
+
+## Without a terminal
+
+With no terminal or with `--plain` each run goes as far as it can and prints the line that goes on. `--json` prints a document. `--help` lists every flag.
+
+```
+Account 123456789012 (your credentials), region us-east-2 (your code).
+Say where the new state goes. --state local keeps a terraform.tfstate in each folder (recommended). For a bucket: --state s3://<bucket>/<prefix>. To move to a new backend instead: --ending stateless.
+  behold cold-start . --state local
+```
+
+`--ending stateless --records s3://<bucket> --bucket-region <region>` moves to a new backend. `--records file:///<path>` keeps the records in a folder. `--log <file>` reads ids and values from an old CI log. `--from <old.tfstate>` reads matches from an old state file. `--var <name=value>` gives a value. Set a secret as `TF_VAR_<name>`. `--answer generate.<folder>=<id,...>` writes code for live resources that have none. `--no-bell` turns the bell off.
+
+This path never runs an apply. At a ready plan it prints your apply and exits 3:
+
+```
+Your turn: run this in your terminal.
+  terraform apply .../units/_root/_/plan.tfplan
+small-estate: Ready: 10 to import, 0 to add, 0 to change, 0 to destroy.
+Keep any old copy of the state file you find. The new state goes in a new place.
+platform.example.com (organisation quillfield) may still hold a state for these folders. Switch it off there before you change anything with this state.
+To switch it off: Lock or delete these folders' workspaces on platform.example.com (organisation quillfield); Remove its webhook from this repository; Remove the cloud role or keys it used; Stop CI from planning or applying through it.
+This line writes the state. The plan changes nothing in your account.
+Run it yourself in your terminal. Then run behold cold-start again: it plans again until the plan says no changes.
+```
+
+| Exit | Meaning |
+|---|---|
+| 0 | Recovered. |
+| 1 | A run failed. |
+| 2 | A flag is needed or wrong, or the credentials do not fit. |
+| 3 | Your line to run: the apply or the write of tags. |
+| 4 | A choice is needed. |
+| 5 | A fix by hand. |
+| 6 | Runs to do, with `--status`. |
+| 7 | Another terminal has this recovery open. |
+
+`--status` changes nothing and exits with the status the next run would stop with.
+
+## Undo
+
+`--undo` prints the git line that puts back each edited file and names the files behold made. `--undo --restore` puts back the rest from the copy behold kept before its first edit.
+
+<details>
+<summary>How it compares</summary>
+
+behold Cold Start and terrafound start from the code you already have; Terraformer writes new code from the account.
+
+| | behold Cold Start | Spacelift Break Glass | Terraform or OpenTofu import | Terraformer | terrafound |
+|---|---|---|---|---|---|
+| Works when no state file can be read | yes | no | yes | yes | yes |
+| Starts from your code and keeps its addresses, `count` and `for_each` keys and modules | yes | yes, moves the old state | yes | no, writes its own | yes |
+| Writes code for resources that have none | yes, with terraform's generator | not documented | yes, experimental | yes | no |
+| Finds the id of each resource in your code | yes | not documented | no, you supply it | no | yes |
+| Reads ids from old CI logs | yes | not documented | not documented | not documented | yes |
+| Plans before the state is written | yes | not documented | yes | not documented | yes |
+| `terraform apply` writes the state | yes | no | yes | no | no |
+| A folder that reads another through `terraform_remote_state` | yes | not documented | not documented | its own folders | partial |
+| One folder deployed several times | yes | yes | not documented | not documented | yes |
+| Generated values (`random_password`, `random_id`) | yes | not documented | not documented | not documented | yes |
+| Workspace variables, secret ones included | partial | yes | not documented | not documented | partial |
+| Lists the account again and compares | yes | not documented | not documented | not documented | not documented |
+| Clouds | AWS, Azure, Google Cloud, Kubernetes | not documented | any provider | AWS, Azure, Google Cloud and more | AWS |
+
+Checked on 2026-12-12 against these pages: [Spacelift Break Glass](https://spacelift.io/break-glass) and its [migration tool](https://docs.spacelift.io/product/migrating-to-spacelift), [Terraform import](https://developer.hashicorp.com/terraform/language/import), [OpenTofu import](https://opentofu.org/docs/language/import/), [Terraformer](https://github.com/GoogleCloudPlatform/terraformer), [terrafound](https://github.com/indent-com/terrafound).
+
+</details>

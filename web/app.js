@@ -85,7 +85,7 @@ import {
 } from "./behaviour-scale.js";
 import { startTemplates } from "./templates.js";
 import { appFrames, appRows as tplAppRows, frameOf as tplFrameOf, postAction, postUpgrade, renderAppSection } from "./template-apps.js";
-import { addPanelTab, initPanel, setPanelTab, togglePanelCollapsed, isPanelCollapsed, foldPanelOnPhone } from "./panel.js";
+import { addPanelTab, removePanelTab, initPanel, setPanelTab, togglePanelCollapsed, isPanelCollapsed, foldPanelOnPhone } from "./panel.js";
 // #254: the carve walkthrough's stepper — everything it DECIDES is a pure
 // function in there; this file owns the fetches, the graph selection, and the
 // "carved" marker the last step leaves on a card.
@@ -152,6 +152,15 @@ import { mountDots, unmountDots, dotsCamera, dotsZoomOutFactor, dotsCarving, dot
 // Report minor 34: a cone plan's lights, on the cards and the dots (web/cone.js).
 import { cardRoot as coneCardRoot, coneLights, coneOf, resourceLight as coneResourceLight, rootLight as coneRootLight, wrapWords } from "./cone.js";
 import { carveDrawable } from "./dots-live.js";
+import { cardPairing, pairingReader } from "./pairing-view.js"; // behold#1269
+import { NEXT_TOOL, coldStartPage } from "./cold-start-page.js"; // behold#1273
+import { coldPrompt, graphUrl, coldStartKey, diffRequests, mergeDiffs, initialColdStartState, restoreColdStart, serializeColdStart } from "./cold-start-steps.js"; // behold#1273
+import { readColdStartLink, sharedIsNewer, takeShared, withoutColdStartLink } from "./cold-start-handoff.js";
+import { diffUrl } from "./index-diff.js"; // behold#1273
+import { NODE, canvasView, codeOf, coldGraph, framesLayout, layoutGraph } from "./cold-start-canvas.js"; // behold#1273
+import { clearColdGraph, paintColdFrames, paintColdGraph } from "./cold-start-canvas-paint.js"; // behold#1273
+import { coldColumn, readStop, unitDrill } from "./cold-start-layers.js"; // behold#1273
+import { renderColdColumn } from "./cold-start-column.js"; // behold#1273
 import { FLASH_MS as TG_FLASH_MS, coveredEdges as tgCoveredEdges, createReadFlash, dependsLine as tgDependsLine, hotReads as tgHotReads, nearestOn as tgNearestOn, pillSpots as tgPillSpots, readKey as tgReadKey, readerStates as tgReaderStates } from "./tg-read-pills.js"; // behold#744
 import { outsideCard as tgOutsideCard, outsideModel as tgOutsideModel, outsideSpots as tgOutsideSpots } from "./tg-outside.js"; // behold#743
 initTheme();
@@ -1174,6 +1183,9 @@ function renderBehaviourSection(section, b) {
   if (b.rightSize) add("right-size", figureWithBadge(b.rightSize.suggestion + (b.rightSize.reason ? ` — ${b.rightSize.reason}` : ""), one, meta));
 }
 
+// behold#1269: the pairing sections the graph pane holds, asked once per few seconds.
+const readPairing = pairingReader((u) => fetch(u, { headers: { accept: "application/json" } }).then(async (r) => ({ status: r.status, body: await r.json().catch(() => ({})) })));
+
 function inspect(node) {
   const panel = document.getElementById("inspect-body");
   panel.innerHTML = "<h2>inspect</h2>";
@@ -1665,6 +1677,40 @@ function inspect(node) {
         local("", `run ${r.runId} of ${r.op || "an Op"}${r.declaredBy ? ` declared in ${r.declaredBy}` : ""}${r.env ? `, env ${r.env}` : ""}.`);
       }
     }
+  }
+
+  // behold#1269: a declared Terraform card the pairing left open shows its candidates from the
+  // pairing's report, each with the pairs line that settles it. behold matches nothing itself.
+  if (!staticMode && (node.lexicon === "terraform" || node.lexicon === "choudoufu") && node.attrs && (node.attrs.address || node.id)) {
+    const address = String(node.attrs.address || node.id);
+    const holder = document.createElement("div");
+    panel.appendChild(holder);
+    readPairing().then((sections) => {
+      if (panel.dataset.node !== node.id) return;
+      const p = cardPairing(sections, address);
+      if (p.state === "unknown") return;
+      const h = document.createElement("h3");
+      h.textContent = "pairing";
+      const dl = document.createElement("dl");
+      holder.append(h, dl);
+      const row = (k, v) => {
+        const dt = document.createElement("dt");
+        dt.textContent = k;
+        const dd = document.createElement("dd");
+        setCell(dd, v);
+        dl.append(dt, dd);
+      };
+      if (p.state === "paired") return row("state", "paired with a listed resource");
+      row("state", `not paired${p.reason ? `: ${p.reason}` : ""}`);
+      if (!p.candidates.length) row("candidates", "the report names none");
+      for (const c of p.candidates) {
+        const what = `${c.listedType || "listed"} ${c.nativeId || c.node}${c.name && c.name !== c.nativeId ? ` (${c.name})` : ""}${c.owner ? `, marked by ${c.owner}` : ""}`;
+        if (c.line) {
+          row("candidate", what);
+          copyableRow(row, "pairs line", c.line, "Copy the pairs line that settles it");
+        } else row("candidate", `${what}: ${c.reason || "no import id for this type"}`);
+      }
+    });
   }
 
   // Declared attributes — the source-of-truth values / cross-resource refs.
@@ -2401,6 +2447,8 @@ function renderPanelView() {
   }
   const tools = document.getElementById("panel-viewtools");
   tools.innerHTML = "";
+  // behold#1273: the Cold start switch leads the View tab, where a person stuck without state looks first.
+  if (coldAvailable()) tools.appendChild(coldStartSwitch());
   tools.appendChild(panelHeading("graph"));
   const row = document.createElement("div");
   row.className = "prow";
@@ -7580,7 +7628,7 @@ async function initAdopt() {
   const start = () => {
     if (started) return;
     started = true;
-    startAdopt(host, { fetchJson: (url, init) => fetch(url, init).then((r) => r.json()), events, toast: showToast });
+    startAdopt(host, { fetchJson: (url, init) => fetch(url, init).then((r) => r.json()), events, toast: showToast, coldStart: () => setColdStart(true) });
   };
   const tab = document.querySelector('#panel-tabs button[data-tab="adopt"]');
   if (tab) tab.addEventListener("click", start);
@@ -8511,6 +8559,342 @@ async function loadYodelLane({ fresh = false } = {}) {
 initYodelLane();
 // #509: a control repo draws its projects from estate.json and their run views.
 initTerragucciEstate({ fetchUrl: apiFetch, copy: copyToClipboard });
+
+// --- behold#1273: the cold-start view -------------------------------------
+// Off until the person turns it on from the View tab ("Cold start"). The
+// terminal command (`behold cold-start`) drives the recovery; this page shows
+// it and changes nothing. While on, the panel is a column of the six steps
+// (web/cold-start-column.js) and the graph pane shows one node per folder,
+// its resources counted by fate (web/cold-start-canvas.js). Every second it
+// reads the run records and the guide record (GETs only); a change reads the
+// rest again.
+let coldOn = false;
+let coldDismissed = false;
+let coldState = initialColdStartState();
+let coldHost = null;
+let coldPoll = null;
+const coldFacts = { nextTool: NEXT_TOOL, files: null, graph: null, diff: null, runs: null, roots: null, guide: null, run: null, written: [], code: null };
+
+function coldShelf() {
+  try {
+    return localStorage;
+  } catch {
+    return null;
+  }
+}
+const coldAvailable = () => !staticMode && !publicMode && !previewMode;
+const coldDir = () => (projectInfo && (projectInfo.projectDir || projectInfo.dir)) || "";
+
+/** Whether the view is on, kept per project in this browser. The choices are the terminal's, read from the guide record. */
+function coldSave() {
+  coldShelf()?.setItem(coldStartKey(coldDir()), serializeColdStart(coldOn, coldState, coldDismissed));
+}
+
+/** Take the choices the terminal kept in the guide record (web/cold-start-handoff.js). */
+let coldSharedAt = "";
+function coldTakeShared(guide) {
+  if (!guide || !sharedIsNewer(guide.shared, coldSharedAt)) return;
+  coldState = takeShared(coldState, guide.shared.form);
+  coldSharedAt = guide.shared.at;
+}
+
+/** The unit a link or a click asked for: its node is ringed and in view. */
+let coldFocus = "";
+/** The finished layers opened, the parent directories unfolded, and the unit opened from the canvas. */
+const coldOpenLayers = new Set();
+const coldExpanded = new Set();
+let coldDrillKey = "";
+/** The unit whose resources the canvas shows in place of the folder graph, and the resource picked in it. */
+let coldOpenUnit = "";
+let coldPick = null;
+
+/** A link the terminal opened (`#cold-start=<step>&unit=<key>`): the view comes on with that unit in view. */
+function coldFollowLink() {
+  const link = readColdStartLink(location.hash, location.search);
+  if (!link || !coldAvailable()) return false;
+  coldFocus = link.unit || "";
+  // A unit named: its drill opens in the column too.
+  if (link.unit) coldDrillKey = link.unit;
+  coldOpenUnit = link.unit || "";
+  coldPick = null;
+  const rest = withoutColdStartLink(location.hash, location.search);
+  history.replaceState(history.state, "", location.pathname + rest.search + rest.hash);
+  setColdStart(true);
+  return true;
+}
+window.addEventListener("hashchange", () => coldFollowLink());
+// Escape leaves a folder's resources for the folder graph, as the Back button does.
+window.addEventListener("keydown", (e) => {
+  if (e.key !== "Escape" || !coldOn || !coldOpenUnit || !document.getElementById("cold-back")) return;
+  if (e.target && /^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName)) return;
+  coldBack();
+});
+// The canvas fits and centres the graph again whenever the pane changes size.
+let coldResizeAt = 0;
+window.addEventListener("resize", () => {
+  if (!coldOn || coldResizeAt) return;
+  coldResizeAt = requestAnimationFrame(() => {
+    coldResizeAt = 0;
+    markColdCards();
+  });
+});
+
+const coldStop = () => readStop(coldFacts.guide);
+const coldGraphNow = () => coldGraph(coldState, coldFacts, coldExpanded);
+
+function renderColdStart() {
+  if (!coldOn || !coldHost) return;
+  const doc = coldStop();
+  const node = coldDrillKey ? coldGraphNow().nodes.find((n) => n.key === coldDrillKey) : null;
+  renderColdColumn(coldHost, coldColumn(coldState, coldFacts, doc), { open: coldOpenLayers, drill: node ? unitDrill(node, doc, coldPick && coldPick.unit === node.key ? coldPick : null) : null }, coldActions);
+}
+
+/** A node clicked on the canvas: a parent directory unfolds; a unit opens its resources in place and its drill in the column; a resource opens its unit's drill with it named. */
+function coldOpenNode(node, resource = null) {
+  if (node.group) {
+    if (coldExpanded.has(node.parent)) coldExpanded.delete(node.parent);
+    else coldExpanded.add(node.parent);
+  } else {
+    coldDrillKey = node.key;
+    coldFocus = node.key;
+    coldOpenUnit = node.key;
+    coldPick = resource;
+    setPanelTab("coldstart");
+    renderColdStart();
+  }
+  markColdCards();
+}
+
+/** A click on the empty canvas: no resource picked. */
+function coldUnpick() {
+  if (!coldPick) return;
+  coldPick = null;
+  renderColdStart();
+  markColdCards();
+}
+
+/** Back from a unit's resources to the folder graph. */
+function coldBack() {
+  coldOpenUnit = "";
+  coldPick = null;
+  markColdCards();
+}
+
+/** behold#1273: the folder graph in the graph pane while Cold Start is on; off, the resource graph as it was. */
+function markColdCards() {
+  const host = document.getElementById("graph");
+  if (!coldOn) clearColdGraph(host);
+  else if (coldFacts.roots) {
+    const g = coldGraphNow();
+    // The unit the terminal works on now, or the one a link or a click asked for.
+    const c = coldColumn(coldState, coldFacts, coldStop()).current;
+    const want = coldFocus || (c && c.unit) || "";
+    const focus = (g.nodes.find((n) => n.key === want || (n.units || []).includes(want)) || {}).key || "";
+    // As many across as the pane holds.
+    const across = Math.max(1, Math.floor(((host ? host.clientWidth : 0) - 80 + NODE.gx) / (NODE.w + NODE.gx)) || NODE.perRow);
+    // The unit the terminal waits on: drawn with the needs-you outline and scrolled into view.
+    const waiting = c && c.kind === "waiting" && c.unit ? (g.nodes.find((n) => n.key === c.unit || (n.units || []).includes(c.unit)) || {}).key || "" : "";
+    const words = coldState.choice === "stateless" ? { done: "tagged" } : {};
+    // Few enough resources in view: the resources themselves, each folder a frame round its own.
+    const v = canvasView(g, coldOpenUnit);
+    if (v.mode === "resources") {
+      const paneWidth = Math.max(NODE.w, (host ? host.clientWidth : 0) - 80) || 1000;
+      paintColdFrames(host, framesLayout(g, v.units, coldFacts.code, { paneWidth, files: coldFacts.files, words }), { onUnit: coldOpenNode, onBack: v.back ? coldBack : null, onClear: coldUnpick, picked: coldPick ? coldPick.key : "", focus, waiting, words });
+    } else paintColdGraph(host, g, layoutGraph(g, across), { onNode: coldOpenNode, focus, waiting, words });
+  }
+  // index.html makes the panel a full-height left column and hides the status line and the tips switch.
+  if (document.documentElement.classList.contains("cold-start-on") !== coldOn) document.documentElement.classList.toggle("cold-start-on", coldOn);
+}
+
+async function coldGet(url) {
+  try {
+    const r = await apiFetch(url);
+    return r.ok ? await r.json() : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Read everything the view shows; `reread` rebuilds the graph's index once a run has ended. */
+async function coldRefresh({ reread = false } = {}) {
+  if (!coldOn) return;
+  const guide = await coldGet("/api/cold-start/guide");
+  coldTakeShared(guide);
+  const units = Object.entries(coldState.deployments || {}).flatMap(([root, d]) => (d && d.several ? (d.list || []).filter((x) => x.name).map((x) => `${root}#${x.name}`) : []));
+  const [files, graph, runs, roots] = await Promise.all([
+    coldGet("/api/cold-start"),
+    coldGet(graphUrl(reread)),
+    coldGet("/api/cold-start/runs"),
+    coldGet(`/api/cold-start/roots${units.length ? `?units=${encodeURIComponent(units.join(","))}` : ""}`),
+  ]);
+  Object.assign(coldFacts, { guide, files, graph, runs, roots, written: (roots && roots.written) || [] });
+  // The code's resources and references, as the main view reads them: read once.
+  if (!coldFacts.code) {
+    // Every instance and every reference, through variables and outputs too: the main view's stacking would hide some.
+    const g = await coldGet("/api/graph?detail=3&alike=0");
+    coldFacts.code = g && g.ir ? codeOf(g.ir) : null;
+  }
+  if (coldColumn(coldState, coldFacts, coldStop()).recovered) {
+    coldFacts.diff = mergeDiffs(await Promise.all(diffRequests(runs, graph).map((w) => coldGet(diffUrl(w.scope, w.from, w.to)))));
+    coldFacts.run = await coldGet("/api/cold-start/facts");
+  }
+  renderColdStart();
+  markColdCards();
+}
+
+/** Every second while on: the run records and the guide record; a change reads the rest again. */
+let coldSeen = "";
+let coldTicking = false;
+async function coldTick() {
+  if (!coldOn || coldTicking) return;
+  coldTicking = true;
+  try {
+    const [runs, guide] = await Promise.all([coldGet("/api/cold-start/runs"), coldGet("/api/cold-start/guide")]);
+    const states = JSON.stringify(Object.entries((runs && runs.runs) || {}).map(([k, r]) => [k, r && r.state, r && (r.endedAt || r.finishedAt || "")]));
+    const seen = `${states}|${guide && guide.stop ? guide.stop.at : ""}|${guide && guide.shared ? guide.shared.at : ""}`;
+    if (seen !== coldSeen) {
+      const ended = coldSeen && coldSeen.split("|")[0] !== states;
+      coldSeen = seen;
+      await coldRefresh({ reread: !!ended });
+    }
+  } finally {
+    coldTicking = false;
+  }
+}
+function coldWatch() {
+  if (coldOn && !coldPoll) coldPoll = setInterval(coldTick, 1000);
+  else if (!coldOn && coldPoll) {
+    clearInterval(coldPoll);
+    coldPoll = null;
+  }
+}
+
+/** The facts the report page is drawn from, as the export gathers them. */
+function coldReportFacts() {
+  const ending = coldState.choice === "state" || coldState.choice === "stateless" ? coldState.choice : "";
+  return { files: coldFacts.files, graph: coldFacts.graph, diff: coldFacts.diff, run: coldFacts.run, written: coldFacts.written, ...(ending ? { ending } : {}) };
+}
+
+/** What the column's controls do: copy a line, open a layer, close the unit, open the report. Nothing here writes. */
+const coldActions = {
+  copy(text, el) {
+    const done = () => {
+      el.dataset.copied = "1";
+      const was = el.textContent;
+      el.textContent = "copied";
+      setTimeout(() => {
+        el.textContent = was;
+      }, 1200);
+    };
+    if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(text).then(done, done);
+    else done();
+  },
+  toggle(id, open) {
+    if (open) coldOpenLayers.add(id);
+    else coldOpenLayers.delete(id);
+  },
+  closeDrill() {
+    coldDrillKey = "";
+    coldFocus = "";
+    coldPick = null;
+    renderColdStart();
+    markColdCards();
+  },
+  report() {
+    const doc = coldStartPage(coldReportFacts(), new Date().toISOString());
+    window.open(URL.createObjectURL(new Blob([doc], { type: "text/html" })), "_blank", "noopener");
+  },
+};
+
+function setColdStart(on, { open = true } = {}) {
+  coldOn = !!on;
+  document.getElementById("cold-prompt")?.remove();
+  if (coldOn) {
+    coldHost = addPanelTab("coldstart", "Cold Start", "Cold Start shows the recovery of a lost state file that behold cold-start runs in your terminal. It's for Terraform. There is no support yet for Pulumi.");
+    if (coldHost) {
+      coldHost.id = "tab-coldstart";
+      if (open) setPanelTab("coldstart");
+      renderColdStart();
+      coldRefresh();
+    }
+  } else {
+    removePanelTab("coldstart");
+    coldHost = null;
+    coldDrillKey = "";
+    coldFocus = "";
+    coldOpenUnit = "";
+    coldPick = null;
+  }
+  coldWatch();
+  markColdCards();
+  coldSave();
+}
+
+/** The one visible offer to turn the guide on: a repository whose state is on the hosted platform and not here. Dismissable, kept per project. */
+async function coldMaybePrompt() {
+  if (coldOn || coldDismissed || document.getElementById("cold-prompt")) return;
+  let files = null;
+  try {
+    const r = await apiFetch("/api/cold-start");
+    files = r.ok ? await r.json() : null;
+  } catch {
+    return;
+  }
+  const p = coldPrompt(files, { on: coldOn, dismissed: coldDismissed });
+  if (!p.show) return;
+  const box = document.createElement("div");
+  box.id = "cold-prompt";
+  box.className = "cold-prompt";
+  box.setAttribute("role", "status");
+  const text = document.createElement("p");
+  text.textContent = p.text;
+  const row = document.createElement("div");
+  row.className = "prow";
+  const yes = document.createElement("button");
+  yes.className = "act";
+  yes.textContent = "Turn on Cold Start";
+  yes.addEventListener("click", () => setColdStart(true));
+  const no = document.createElement("button");
+  no.className = "act";
+  no.textContent = "Not now";
+  no.addEventListener("click", () => {
+    coldDismissed = true;
+    coldSave();
+    box.remove();
+  });
+  row.append(yes, no);
+  box.append(text, row);
+  document.body.appendChild(box);
+}
+
+/** Bring the guide back as this project left it. */
+function restoreColdStartTab() {
+  if (!coldAvailable()) return;
+  const saved = coldShelf()?.getItem(coldStartKey(coldDir()));
+  const r = restoreColdStart(saved || "");
+  coldState = r.state;
+  coldDismissed = r.dismissed;
+  if (coldFollowLink()) return;
+  if (r.on) setColdStart(true, { open: false });
+  else void coldMaybePrompt();
+}
+
+/** The View tab's switch. */
+function coldStartSwitch() {
+  const label = document.createElement("label");
+  label.className = "eh-switch";
+  label.title = "Show Cold Start, the recovery process for a lost state file.";
+  const box = document.createElement("input");
+  box.type = "checkbox";
+  box.checked = coldOn;
+  box.addEventListener("change", () => setColdStart(box.checked));
+  label.append(box, " Cold Start");
+  return label;
+}
+window.addEventListener("focus", () => coldRefresh());
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible") coldRefresh();
+});
 
 function renderPanelCarve() {
   if (!carveMode()) return;
@@ -10164,6 +10548,7 @@ function render(ir, svg, m) {
   if (csAnswer) markChangeSetCards(); // #681: and the change set a gate binds, as a preview
   if (flAnswer) markFlagCards(); // #683: and the feature flags of each flagged member
   if (coAnswer) markCollisionCards(); // #684: and the nodes two in-flight work items touch
+  markColdCards(); // behold#1273: and each card's and folder's place in the recovery, while Cold Start is on
   syncHealth(m); // #825: and runtime health, with the records out of rotation
   applyLayout(); // #228: last, so the hand-placed deltas ride on top of every other pass
   drawTgReads(); // #568: after the layout, so the reads lines meet the cards where they now sit
@@ -11698,6 +12083,7 @@ async function initPickers() {
     renderPanelCarve();
     loadCarveReport();
   }
+  restoreColdStartTab();
   axes = { tier: info.tier || null, target: info.target || null };
   environments = info.environments || [];
   tiers = info.tiers || [];

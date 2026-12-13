@@ -2,7 +2,7 @@ import { describe, it, expect, afterEach } from "vitest";
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
-import { diagnose, formatReport, tiersRetiredCheck, executorRetiredCheck, type DoctorProbes, type DoctorReport, type DoctorCheck } from "./doctor.ts";
+import { diagnose, formatReport, indexPeerChecks, tiersRetiredCheck, executorRetiredCheck, type DoctorProbes, type DoctorReport, type DoctorCheck } from "./doctor.ts";
 import type { Kubeconfig } from "./k8s-target.ts";
 import type { Substrate } from "./substrates.ts";
 import { discoverTerraformRoots as realRoots } from "./terraform-member.ts";
@@ -69,6 +69,7 @@ const kubeconfig = (over: Partial<Kubeconfig> = {}): Kubeconfig => ({
 const probes = (over: DoctorProbes = {}): DoctorProbes => ({
   loadKubeconfig: async () => kubeconfig(),
   detectSubstrates: async () => [],
+  indexPeers: async () => undefined,
   ...over,
 });
 
@@ -721,5 +722,64 @@ describe("executorRetiredCheck (#470)", () => {
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
+  });
+});
+
+describe("the peers a real account needs (behold#1270)", () => {
+  const present = { peers: [{ pkg: "@aws-sdk/credential-providers", version: "3.1189.0" }, { pkg: "@intentius/chant-lexicon-aws", version: "0.124.108" }], graph: { ok: true }, credentialSource: "profile dev (AWS_PROFILE), through the provider chain" };
+
+  it("reports the three peers and the credential source, calling nothing", () => {
+    const checks = indexPeerChecks(present);
+    expect(checks.map((c) => [c.name, c.status])).toEqual([["credentials", "pass"], ["aws-lexicon", "pass"], ["graph-db", "pass"], ["credential-source", "pass"]]);
+    expect(checks[3]!.detail).toContain("profile dev");
+  });
+
+  it("a missing peer gives one line naming it and the install command", () => {
+    const checks = indexPeerChecks({ ...present, peers: [{ pkg: "@intentius/chant-lexicon-aws", version: "1" }] });
+    const missing = checks.filter((c) => c.status !== "pass");
+    expect(missing).toHaveLength(1);
+    expect(missing[0]!.name).toBe("credentials");
+    expect(missing[0]!.detail).toContain("@aws-sdk/credential-providers");
+    expect(missing[0]!.fix).toBe("Run `npm i @aws-sdk/credential-providers` beside behold.");
+  });
+
+  it("diagnose carries the lines, after the member lines", async () => {
+    const dir = fixture({
+      "chant.config.ts": `export default { lexicons: [], environments: [] };`,
+      ...CHANT,
+    });
+    const report = await diagnose(dir, probes({ indexPeers: async () => ({ ...present, graph: { ok: false } }) }));
+    expect(by(report, "graph-db").status).toBe("warn");
+    expect(by(report, "graph-db").fix).toContain("npm i -g @ladybugdb/core");
+    expect(report.ok).toBe(true);
+  });
+});
+
+describe("a repository served whole with estate roots (behold#1272)", () => {
+  const ROOT = `terraform {}\nprovider "aws" {}\nresource "aws_s3_bucket" "b" {}\n`;
+  const repoWithRoots = () =>
+    fixture({
+      "roots/a/main.tf": ROOT,
+      "roots/a/estate.chdf.hcl": `estate = "a"\n`,
+      "roots/b/main.tf": ROOT,
+      "roots/b/estate.chdf.hcl": `estate = "b"\n`,
+      "roots/c/main.tf": ROOT,
+    });
+
+  it("with no choudoufu on the path gives one line naming it", async () => {
+    const report = await diagnose(repoWithRoots(), probes({ choudoufu: { version: () => undefined, liveCheck: async () => ({ ok: false, refusal: { error: "x", code: "x", remedy: "x" } } as never) } }));
+    const lines = report.checks.filter((c) => c.name === "choudoufu");
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toMatchObject({ status: "warn", detail: expect.stringContaining("roots/a, roots/b") });
+    expect(lines[0]!.detail).toContain("choudoufu");
+    expect(lines[0]!.fix).toContain("Install choudoufu");
+    expect(report.ok).toBe(true);
+  });
+
+  it("the terraform line counts only the roots read from files", async () => {
+    const present = { lexicon: { pkg: "l", version: "1" }, parser: { pkg: "p", version: "1" }, from: "/x" };
+    const report = await diagnose(repoWithRoots(), probes({ choudoufu: { version: () => undefined, liveCheck: async () => ({ ok: false } as never) }, terraform: { reader: () => present, roots: (d) => realRoots(d, { withoutEstateRoots: true }) } }));
+    expect(by(report, "terraform").detail).toContain(".: 1 root (c)");
+    expect(by(report, "project").detail).toContain("2 estate roots (roots/a, roots/b) are read as choudoufu members");
   });
 });

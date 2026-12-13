@@ -3,7 +3,7 @@
  * chant project. Agent-drivable: the same read API the SPA uses is plain JSON, and
  * behold leans on chant's MCP for the underlying graph/lifecycle data (see README).
  */
-import { resolve, dirname, join } from "node:path";
+import { resolve, dirname, join, relative } from "node:path";
 import { realpathSync, existsSync, readFileSync, rmSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { spawn, spawnSync } from "node:child_process";
@@ -23,7 +23,7 @@ import { approverOptionsProblem, isForgeIdentity, resolveApproverOptions } from 
 import { prometheusAddress } from "./prometheus-metrics.ts";
 import { tempoAddress } from "./tempo-traces.ts";
 import { discoverAppliesToList } from "./discover-read.ts";
-import { servesAsEstate } from "./member-kind.ts";
+import { expandEstateRoots, servesAsEstate } from "./member-kind.ts";
 import { setChoudoufuSpawnEnv } from "./choudoufu-member.ts";
 import { readCarveReport } from "./carve-lens.ts";
 import { HCL_PARSER_PKG } from "./terraform-member.ts";
@@ -52,12 +52,12 @@ Usage:
   behold export [project-dir] [--out <dir>] [--env <name>] [--name <worker>] [--emulator]
                 [--terragucci <src> [--terragucci-project <p>] [--reports-base <rel>]] [--no-source]
                 [--yodel-report <file|dir>] [--open-env <env>] [--open-zoom <zoom>] [--note <text>] [--q <query>…]
-                [--count-by <kind|module|attr:name>] [--plan] [--graphdb]
+                [--count-by <kind|module|attr:name>] [--plan] [--graphdb] [--cold-start[=state|stateless]]
                 [--publish s3://<bucket>/<prefix>/views/<name> [--commit <sha>] [--keep <n>]]
   behold serve <project-dir…> [--port <n>] [--host <addr>] [--allow-host <name,…>] [--hud <url>] [--env <name>] [--yodel-live] [--poll <secs>] [--local]
                 [--public] [--terragucci <src> [--terragucci-project <p>] [--terragucci-poll <secs>] [--terragucci-runs <src>]]
                 [--repos <parent>] [--yodel-report <file|dir>] [--chant-report-url <url>] [--chant-demo <src>]
-                [--ci-report-url <url>] [--adopt-recorded <dir>]
+                [--ci-report-url <url>] [--adopt-recorded <dir>] [--pairs <file>…]
   behold carve <report.json> [--port <n>]
   behold shot "<query>" [project-dir] [--env <name>] [--snapshot <ref>] [-o <out.png>] [--url <serve>]
                 [--width <px>] [--height <px>] [--link-base <url>] [--view <k=v&...>]
@@ -66,8 +66,10 @@ Usage:
   behold graph [dir] [--json | --ir] [-o <file>] [--detail 0..3] [--source] [--every-card]
   behold graph --context <name> [--kubeconfig <file>] [--namespace <ns,...>] [--allow-exec-plugin]
                 (behold graph --help)
+  behold cold-start [dir] [--status] [--json] [--account <id>] [--regions <a,b>]
+                (behold cold-start --help)
   behold index <aws|azure|gcp|kubernetes> [--account|--subscription|--project|--cluster <id>]
-                [--regions <r,…>] [--types <t,…>] [--tag <k=v>]… [--endpoint <url>] [--store <spec>] [--json]
+                [--regions <r,…>] [--types <t,…>] [--tag <k=v>]… [--endpoint <url>] [--store <spec>] [--dir <terraform dir>] [--json]
                 (behold index --help)
 
   carve   Render a chant Terraform peelability report — the JSON from
@@ -128,6 +130,9 @@ Usage:
           Typing needs the cloud's chant lexicon beside behold (for aws,
           @intentius/chant-lexicon-aws); without it every node is of unknown
           kind and the command prints a note naming the package.
+          For aws, run in a directory of Terraform roots (or with --dir),
+          --types defaults to the listed types the declared aws_* resources
+          map to and --regions to the literal provider regions; a flag wins.
 
   mcp     A stdio MCP server for a coding agent: capabilities returns
           chant's capability catalog (read it first), ask returns chant's
@@ -279,6 +284,11 @@ Options:
                       Without it, a served workspace's declared
                       ci.reportUrl (chant 0.124.32 or newer) is read
                       instead; given, it overrides that (behold#818).
+  --pairs <file>      serve only, repeatable: a root's pairs file, drawn in the
+                      graph pane as the pairing between declared blocks and
+                      the listing, with the pairing's report beside it
+                      (<file>.report.json). pairs.jsonl and *.pairs.jsonl
+                      beside each root are read without it. Read only.
   --yodel-report <file|dir>
                       serve/export: mark SQL Yodeler's \`yodel report --json\`
                       output and any \`yodel drift <env> --json\` beside it
@@ -385,6 +395,12 @@ Options:
                       and LadybugDB's WebAssembly build, so the bundle's /graph
                       page answers Cypher, resolve and templates in the browser
                       with the same read-only rules as serve. Adds about 23.5 MiB.
+  --cold-start[=state|stateless]
+                      export only: write the cold-start result as a deck of
+                      pages, cold-start.html: before and after first, then each
+                      folder, the account's two listings, what is left and the
+                      detail. =state or =stateless names the ending over the
+                      one the guide kept.
   -h, --help          This text.
   -v, --version       Print the behold version.
 `;
@@ -442,6 +458,12 @@ export async function run(argv: string[]): Promise<void> {
     return exitAfterDrain(await runIndex(rest, { version: beholdVersion() }));
   }
 
+  if (cmd === "cold-start") {
+    // The cold-start guide in a terminal (src/cold-start-cli.ts). On a terminal it runs an apply only on the person's yes at its prompt.
+    const { runColdStartCli } = await import("./cold-start-cli.ts");
+    return exitAfterDrain(await runColdStartCli(rest));
+  }
+
   if (cmd === "mcp") {
     // The protocol owns stdout: nothing else is printed there.
     let runMcp: typeof import("./mcp.ts").runMcp;
@@ -476,6 +498,7 @@ export async function run(argv: string[]): Promise<void> {
   let terragucciRuns: string | undefined;
   let yodelReport: string | undefined;
   let yodelLive = false;
+  const pairsFiles: string[] = [];
   let chantReportUrl: string | undefined;
   let chantDemo: string | undefined;
   let adoptRecorded: string | undefined;
@@ -508,6 +531,7 @@ export async function run(argv: string[]): Promise<void> {
     else if (a === "--adopt-recorded") adoptRecorded = rest[++i];
     else if (a === "--yodel-report") yodelReport = rest[++i];
     else if (a === "--yodel-live") yodelLive = true;
+    else if (a === "--pairs") pairsFiles.push(rest[++i] ?? "");
     else if (a === "--env") env = rest[++i];
     else if (a === "--poll") pollSecs = Number(rest[++i]);
     else if (a === "--local") local = true;
@@ -619,6 +643,10 @@ export async function run(argv: string[]): Promise<void> {
     process.stderr.write("behold serve: --yodel-report needs the file `yodel report --json` wrote, or the directory holding it\n");
     process.exit(2);
   }
+  if (pairsFiles.some((f) => !f || f.startsWith("--"))) {
+    process.stderr.write("behold serve: --pairs needs the pairs file a pairing wrote\n");
+    process.exit(2);
+  }
   if (reposParent !== undefined && !reposParent) {
     process.stderr.write("behold serve: --repos needs the directory holding the checkouts\n");
     process.exit(2);
@@ -670,6 +698,7 @@ export async function run(argv: string[]): Promise<void> {
     ...(chantDemo ? { chantDemo } : {}),
     ...(ciReportUrl ? { ciReportUrl } : {}),
     ...(adoptRecorded ? { adoptRecorded: resolve(adoptRecorded) } : {}),
+    ...(pairsFiles.length ? { pairs: pairsFiles.map((f) => resolve(f)) } : {}),
     ...(terragucci ? { terragucci: { source: terragucci, ...(terragucciProject ? { project: terragucciProject } : {}), ...(terragucciPoll !== undefined ? { pollSecs: terragucciPoll } : {}), ...(terragucciRuns ? { runsSource: terragucciRuns } : {}) } } : {}),
   });
 }
@@ -721,6 +750,10 @@ async function serveTarget(dirs: string[], verb: "serve" | "export"): Promise<Se
     return { projectDir: drawn[0] ?? workspace.root, projectDirs: drawn, workspace, ...declared };
   }
   for (const d of dirs) warnIfNotChantProject(d);
+  // behold#1272: a repository served whole reads each root with an estate file or a `live` block as its own choudoufu member.
+  const served = expandEstateRoots(dirs);
+  if (served.length > dirs.length) process.stdout.write(`behold: reading ${served.length - dirs.length} estate root${served.length - dirs.length === 1 ? "" : "s"} through the engine: ${served.slice(dirs.length).map((d) => relative(dirs[0], d) || d).join(", ")}\n`);
+  dirs = served;
   return {
     ...declared,
     projectDir: dirs[0], // primary — ops/overlay/rollback act on it
@@ -1246,6 +1279,8 @@ async function runExportCmd(rest: string[]): Promise<void> {
   let countBy: string | undefined;
   let plan = false;
   let graphdb = false;
+  let coldStart = false;
+  let coldStartEnding: "state" | "stateless" | undefined;
   for (let i = 0; i < rest.length; i++) {
     const a = rest[i];
     if (a === "--out") {
@@ -1256,6 +1291,16 @@ async function runExportCmd(rest: string[]): Promise<void> {
     else if (a === "--count-by") countBy = rest[++i] ?? "";
     else if (a === "--plan") plan = true;
     else if (a === "--graphdb") graphdb = true;
+    else if (a === "--cold-start") coldStart = true;
+    else if (a.startsWith("--cold-start=")) {
+      const e = a.slice("--cold-start=".length);
+      if (e !== "state" && e !== "stateless") {
+        process.stderr.write(`behold export: --cold-start=${e}: the ending is state or stateless\n`);
+        process.exit(2);
+      }
+      coldStart = true;
+      coldStartEnding = e;
+    }
     else if (a === "--note") note = rest[++i] ?? "";
     else if (a === "--open-env") openEnv = rest[++i] ?? "";
     else if (a === "--open-zoom") openZoom = rest[++i] ?? "";
@@ -1313,8 +1358,8 @@ async function runExportCmd(rest: string[]): Promise<void> {
   if (singleFile !== undefined) {
     const bad = !singleFile
       ? "--single-file needs the path of the file to write"
-      : outGiven || publish !== undefined || terragucci || yodelReport || graphdb
-        ? "--single-file writes one file and nothing else, so it takes no --out, --publish, --terragucci, --yodel-report or --graphdb"
+      : outGiven || publish !== undefined || terragucci || yodelReport || graphdb || coldStart
+        ? "--single-file writes one file and nothing else, so it takes no --out, --publish, --terragucci, --yodel-report, --graphdb or --cold-start"
         : undefined;
     if (bad) {
       process.stderr.write(`behold export: ${bad}\n`);
@@ -1397,6 +1442,8 @@ async function runExportCmd(rest: string[]): Promise<void> {
       ...(settledCountBy.countBy ? { countBy: settledCountBy.countBy } : {}),
       ...(plan ? { plan } : {}),
       ...(graphdb ? { graphdb } : {}),
+      ...(coldStart ? { coldStart } : {}),
+      ...(coldStartEnding ? { coldStartEnding } : {}),
       ...(destination ? { history: true } : {}),
       ...(commit && !("error" in commit) ? { rev: commit.sha } : {}),
     },

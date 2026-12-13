@@ -34,6 +34,9 @@ import type { LbugModule } from "./peer.ts";
 import { LOCAL_INDEX_DIR } from "./sources.ts";
 import { applies, engineRefusals } from "./template-rules.ts";
 import { PROJECT_TEMPLATES_FILE } from "./chant-templates.ts";
+import { nodesOf } from "../cold-start.ts";
+// @ts-expect-error the stepper's decisions are plain browser ESM
+import { closingCount } from "../../web/cold-start-steps.js";
 
 const HERE = import.meta.dirname;
 const ROOT = join(HERE, "..", "..");
@@ -88,6 +91,23 @@ function project(): string {
   const scopeDir = join(dir, LOCAL_INDEX_DIR, ...idx.stamp.scopeKey.split("/"));
   mkdirSync(scopeDir, { recursive: true });
   writeFileSync(join(scopeDir, "20261026T120000Z-e2f92b265a4d.json"), JSON.stringify(idx));
+  // behold#1269: a pairs file and its report beside the project.
+  const node = "aws/000000000000/us-east-1/AWS::S3::Bucket/web-logs";
+  writeFileSync(join(dir, "pairs.jsonl"), `{"pairs":"v1"}\n${JSON.stringify({ address: "aws_s3_bucket.logs", id: "web-logs", from: `index:${node}` })}\n`);
+  writeFileSync(
+    join(dir, "pairs.jsonl.report.json"),
+    JSON.stringify({
+      pairing: "v1",
+      pairs_file: "pairs.jsonl",
+      index: { scope: idx.stamp.scopeKey, version: "20261026T120000Z-e2f92b265a4d.json" },
+      paired: [{ address: "aws_s3_bucket.logs", type: "aws_s3_bucket", id: "web-logs", node, listed_type: "AWS::S3::Bucket", native_id: "web-logs" }],
+      ambiguous: [{ address: "aws_instance.web", type: "aws_instance", reason: "two candidates", candidates: [{ node, listed_type: "AWS::EC2::Instance", native_id: "i-0abc", id: "i-0abc" }] }],
+      unmatched: [],
+      unclaimed: [],
+      not_listed: [],
+      counts: { declared: 2, paired: 1, ambiguous: 1 },
+    }),
+  );
   mkdirSync(join(dir, ".chant"), { recursive: true });
   writeFileSync(join(dir, PROJECT_TEMPLATES_FILE), JSON.stringify(OWN_TEMPLATES, null, 2));
   return dir;
@@ -249,6 +269,27 @@ describe("graphdb.json", () => {
     const origins = new Set(f.catalog.templates.map((t) => t.origin));
     expect(origins).toEqual(new Set(["chant", "project"]));
     expect(f.catalog.fields).toMatchObject({ "bucket-users": expect.stringMatching(/query\.text$/) });
+  });
+
+  it("carries what the cold-start stepper's closing count reads: each declared instance with its owner, and the pairing's reasons (behold#1273)", () => {
+    const f = JSON.parse(readFileSync(join(graphOut, GRAPHDB_FILE), "utf8")) as GraphDbFile;
+    const nodes = nodesOf(f.rows);
+    expect(nodes.length).toBeGreaterThan(0);
+    const count = closingCount(nodes, f.rows.pairing);
+    expect(count.declared).toBe(nodes.length);
+    expect(count.owned + count.leftOut.length).toBe(count.declared);
+    // Each instance the engine does not call bound is named, with a reason.
+    for (const l of count.leftOut) expect(l.reason).not.toBe("");
+    expect(count.line).toBe(`${count.owned} of ${count.declared} declared resource${count.declared === 1 ? "" : "s"} tagged${count.leftOut.length ? `, ${count.leftOut.length} left out` : ""}`);
+  });
+
+  it("carries the pairing section and the edge it drew (behold#1269)", () => {
+    const f = JSON.parse(readFileSync(join(graphOut, GRAPHDB_FILE), "utf8")) as GraphDbFile & { status: { pairing?: unknown[] } };
+    const section = f.rows.pairing?.[0];
+    expect(section).toMatchObject({ file: "pairs.jsonl", rule: "pairs:pairs.jsonl", pairs: { lines: 1, edges: 1 } });
+    expect(section?.report?.ambiguous[0]).toMatchObject({ address: "aws_instance.web", candidates: [expect.objectContaining({ id: "i-0abc", line: expect.stringContaining('"from":"hand"') })] });
+    expect(f.status.pairing).toHaveLength(1);
+    expect(f.rows.refs.filter((r) => r.rule === "pairs:pairs.jsonl")).toEqual([expect.objectContaining({ from: expect.stringMatching(/aws_s3_bucket\.logs$/), origin: "derived" })]);
   });
 });
 

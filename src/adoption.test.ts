@@ -6,6 +6,8 @@ import { describe, expect, it, vi } from "vitest";
 import {
   ADOPTION_WAITS,
   adoptionReportOf,
+  COLD_START_POINTER,
+  TERRAFORM_ADOPTER,
   adoptionRoutes,
   promoteApproveLine,
   promoteStartArgv,
@@ -95,6 +97,11 @@ describe("what adoption offers (behold#999)", () => {
     expect(by.net.gains.join(" ")).toMatch(/marker tags/);
     expect(by.net.limits.join(" ")).toMatch(/MISSING, UNTAGGABLE and UNADMITTED_TYPE/);
     expect(by.edge.start).toMatchObject({ offered: false, why: expect.stringMatching(/no terraform\.tfstate in edge/) });
+    // behold#1273: with no state file the offer points to the cold-start stepper in place of the state requirement.
+    expect(by.edge.start).toMatchObject({ coldStart: true, why: expect.stringContaining(COLD_START_POINTER) });
+    expect(by.edge.stateHint).toBe(COLD_START_POINTER);
+    expect(by.edge.start.why).not.toContain(TERRAFORM_ADOPTER.state);
+    expect(by.net.stateHint).toBe(TERRAFORM_ADOPTER.state);
     // P-L4 landed: the pulumi member is offered to plunge (src/pulumi-adoption.test.ts covers it). This one has no Pulumi.yaml, so no start.
     expect(by.stack).toMatchObject({ member: "stack", kind: "pulumi", offered: true, engine: "plunge", start: { offered: false } });
     expect(ADOPTION_WAITS).toEqual({});

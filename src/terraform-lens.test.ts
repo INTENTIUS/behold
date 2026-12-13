@@ -120,6 +120,22 @@ describe("groupTerraformByRoot — the roots are the boxes (#380)", () => {
     expect((groupTerraformByRoot(ir).groups.byStack as Record<string, string[]>).prod).toEqual(["prod/aws_vpc.main"]);
   });
 
+  it("puts an instance card in its block's root, not the member's box", () => {
+    const ir: GraphIR = {
+      nodes: [
+        { id: "repo/messaging/aws_sns_topic.this", kind: "aws_sns_topic", lexicon: "terraform", attrs: { address: "aws_sns_topic.this", root: "messaging" } },
+        { id: 'repo/messaging/aws_sns_topic.this["a"]', kind: "aws_sns_topic", lexicon: "terraform", attrs: { block: "resource" }, instanceOf: "messaging/aws_sns_topic.this" } as GraphIR["nodes"][number],
+        { id: "repo/messaging/module.q/aws_sqs_queue.main", kind: "aws_sqs_queue", lexicon: "terraform", attrs: { address: "aws_sqs_queue.main", root: "messaging" } },
+        { id: 'repo/messaging/module.q/aws_sqs_queue.main["b"]', kind: "aws_sqs_queue", lexicon: "terraform", attrs: { block: "resource" }, instanceOf: "messaging/module.q/aws_sqs_queue.main" } as GraphIR["nodes"][number],
+      ],
+      edges: [],
+      groups: { byStack: { repo: ["repo/messaging/aws_sns_topic.this", 'repo/messaging/aws_sns_topic.this["a"]', "repo/messaging/module.q/aws_sqs_queue.main", 'repo/messaging/module.q/aws_sqs_queue.main["b"]'] } },
+    };
+    const boxes = groupTerraformByRoot(ir).groups.byStack as Record<string, string[]>;
+    expect(boxes.messaging).toEqual(["repo/messaging/aws_sns_topic.this", 'repo/messaging/aws_sns_topic.this["a"]', "repo/messaging/module.q/aws_sqs_queue.main", 'repo/messaging/module.q/aws_sqs_queue.main["b"]']);
+    expect(boxes.repo).toBeUndefined();
+  });
+
   it("leaves an IR alone once something upstream groups by root — chant#2266 retires this pass", () => {
     const ir = groupTerraformByRoot(normalizeTerraformNodes(twoRoots()));
     const after = JSON.stringify(ir.groups);

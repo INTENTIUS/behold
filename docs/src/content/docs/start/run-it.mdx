@@ -1,19 +1,30 @@
 ---
 title: Run it in five minutes
-description: Two demos that need no cloud account, one AWS and one Kubernetes.
+description: Open your own project with one command. Two demos need no cloud account.
 ---
 
 import { Aside, Steps, Tabs, TabItem } from '@astrojs/starlight/components';
 
-To watch behold before you install anything, open [the ask demo](/behold/using/ask-demo/). It plays a coding agent asking an estate questions that behold answers in Cypher, then runs your own query in the browser. It needs no install.
+## Your project
 
-Both demos below need **Docker** and nothing else. No cloud account, no credentials, no cost. Each ends with a resource changing colour while you watch, which is the thing worth seeing.
+```sh
+cd my-project
+npx @intentius/behold preview
+```
+
+behold serves your project's graph at **http://localhost:4600**. It needs Node and nothing installed first. [Open your own project](/behold/start/your-project/) covers the live view.
+
+## The demos
+
+To watch behold with no install, open [the ask demo](/behold/using/ask-demo/) in your browser.
+
+The two demos below need **Docker**. They need no cloud account and cost nothing. Each ends with a resource changing colour while you watch.
 
 <Aside type="tip">
-If you would rather not follow steps, hand [the agent prompt on the front page](/behold/) to a coding agent and let it do this.
+A coding agent can run these for you. Hand it [the agent prompt on the front page](/behold/).
 </Aside>
 
-## The AWS demo: your first apply
+### The AWS demo: your first apply
 
 One S3 bucket, deployed to a local [Floci](https://github.com/lex00/floci) emulator through the CloudFormation API.
 
@@ -22,14 +33,10 @@ One S3 bucket, deployed to a local [Floci](https://github.com/lex00/floci) emula
 1. Start it:
 
    ```sh
-   git clone https://github.com/INTENTIUS/behold && cd behold
-   npm install
-   npm run demo
+   npx @intentius/behold demo
    ```
 
-   That installs the bundled `example-writes` project's dependencies, boots its emulator, and serves it at **http://localhost:4600**.
-
-   No checkout? `npx @intentius/behold demo` runs the same demo from npm, copying the example project to `./behold-demo` (yours to edit).
+   It copies the example project to `./behold-demo`, boots its emulator and serves it at **http://localhost:4600**.
 
 2. Look at the graph. The bucket and its TLS policy are **blue**: declared in source, not yet deployed.
 
@@ -41,10 +48,10 @@ One S3 bucket, deployed to a local [Floci](https://github.com/lex00/floci) emula
 
 That is the whole loop: declared → applied → observed. Nothing was mocked, and behold did not do the applying. It triggered an Op the project committed.
 
-## The Kubernetes demo, and three things only k8s can show
+### The Kubernetes demo, and three things only k8s can show
 
 ```sh
-npm run demo:k8s
+npx @intentius/behold demo k8s
 ```
 
 Brings up a single-node [k3d](https://k3d.io) cluster, serves an nginx Deployment + Service, and tears the cluster back down on Ctrl-C. Same blue → **▶ Deploy** → green loop, applied server-side with chant's own field manager.
@@ -63,6 +70,5 @@ behold still serves the source graph and tells you what to start. It never dies 
 
 ## Then what
 
-- Point it at [your own project](/behold/start/your-project/).
 - Learn [what the colours and zoom tiers mean](/behold/using/reading-the-graph/).
 - [Freeze a snapshot](/behold/using/export/) into a static site you can share.

@@ -60,6 +60,52 @@ describe("runExport, end to end (#489)", () => {
     expect(graph.ir.nodes.length).toBeGreaterThan(0);
   });
 
+  // behold#1273: the cold-start closing step is a page on request, and a plain export carries none.
+  it("writes cold-start.html only with --cold-start, and names it in the manifest", { timeout: 60_000 }, async () => {
+    vi.mocked(graphIr).mockImplementation((async () => fixture()) as never);
+    const project = mkdtempSync(join(tmpdir(), "behold-export-src-"));
+    const plain = join(mkdtempSync(join(tmpdir(), "behold-export-out-")), "bundle");
+    const cold = join(mkdtempSync(join(tmpdir(), "behold-export-out-")), "bundle");
+    made.push(project, dirname(plain), dirname(cold));
+    const write = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+    try {
+      await runExport({ projectDir: project, port: 0 }, plain);
+      await runExport({ projectDir: project, port: 0 }, cold, { coldStart: true });
+    } finally {
+      write.mockRestore();
+    }
+    expect(existsSync(join(plain, "cold-start.html"))).toBe(false);
+    expect(JSON.parse(readFileSync(join(plain, "manifest.json"), "utf8")).coldStart).toBeUndefined();
+    const page = readFileSync(join(cold, "cold-start.html"), "utf8");
+    expect(page).toContain("Terraform state recovery</title>");
+    // The report names no product but its own maker, in the provenance line.
+    expect(page.toLowerCase()).not.toContain("terragucci");
+    // The mocked chant read declares two resource blocks (and variables, outputs and the like, which are not counted). The guide has run nothing, so nothing is proven.
+    expect(page).toContain("<span>Not proven. No import is on record.</span>");
+    expect(page).toMatch(/data-row="resources">Resources<\/div><div class="b"><span class="big">0 of 2<\/span>/);
+    expect(page).toContain('<code>aws_iam_policy.boundary</code></td><td data-h="Folder">baseline</td><td data-h="Why">No match is on record.</td>');
+    expect(page).not.toContain("<code>var.owner</code>");
+    const manifest = JSON.parse(readFileSync(join(cold, "manifest.json"), "utf8")) as { coldStart: string; files: string[] };
+    expect(manifest.coldStart).toBe("cold-start.html");
+    expect(manifest.files).toContain("cold-start.html");
+    // --cold-start=stateless names the ending over the one the guide kept.
+    const write3 = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+    try {
+      await runExport({ projectDir: project, port: 0 }, cold, { coldStart: true, coldStartEnding: "stateless" });
+    } finally {
+      write3.mockRestore();
+    }
+    expect(readFileSync(join(cold, "cold-start.html"), "utf8")).toContain('<span class="big">New backend</span>');
+    // The same folder exported again without the flag drops the page.
+    const write2 = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+    try {
+      await runExport({ projectDir: project, port: 0 }, cold);
+    } finally {
+      write2.mockRestore();
+    }
+    expect(existsSync(join(cold, "cold-start.html"))).toBe(false);
+  });
+
   // #827: a single project is still named after its directory, and the view
   // it opens on rides in the manifest only when the export chose one.
   it("names a single project's bundle after its directory, and writes the opening view it was given", { timeout: 60_000 }, async () => {

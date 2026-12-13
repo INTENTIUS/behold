@@ -152,6 +152,22 @@ export function addPanelTab(id, label, title) {
   return section;
 }
 
+/**
+ * behold#1273: take a tab added with {@link addPanelTab} away again, for a tab
+ * a switch turns on and off (the Cold start guide). When it was the open tab
+ * the panel goes back to View. A no-op when the tab is not there.
+ */
+export function removePanelTab(id) {
+  if (!panel) return;
+  const b = panel.querySelector(`#panel-tabs button[data-tab="${id}"]`);
+  const s = panel.querySelector(`#panel-body section[data-tab="${id}"]`);
+  if (!b && !s) return;
+  b?.remove();
+  s?.remove();
+  if (state.tab === id) setPanelTab("view", { expand: false });
+  else applyPosition();
+}
+
 function setCollapsed(on) {
   state.collapsed = !!on;
   panel.classList.toggle("collapsed", state.collapsed);

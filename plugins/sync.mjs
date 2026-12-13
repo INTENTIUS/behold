@@ -71,8 +71,9 @@ put(
   `# behold for Claude Code\n\n${listing.paragraph}\n\n` +
     `## Install\n\n` +
     "```\nclaude plugin marketplace add INTENTIUS/behold\nclaude plugin install behold@behold\n```\n\n" +
-    `The plugin registers the \`behold\` MCP server (\`npx @intentius/behold@${version} mcp\`) and adds one skill, ` +
-    `\`open-in-behold\`, which starts \`${listing.command}\` in the background and prints the URL. ` +
+    `The plugin registers the \`behold\` MCP server (\`npx @intentius/behold@${version} mcp\`) and adds two skills: ` +
+    `\`open-in-behold\`, which starts \`${listing.command}\` in the background and prints the URL, and ` +
+    `\`cold-start\`, which runs \`behold cold-start\` to get a lost state back and hands the person each apply. ` +
     `Claude Code does not render MCP App views, so the graph opens in a browser tab.\n\n` +
     `## Try it\n\nIn a folder of Terraform, ask Claude to open the repo in behold.\n`,
 );
@@ -122,8 +123,9 @@ put(
     `## Install\n\n` +
     `Install behold from the Cursor Marketplace. To try it from a clone of this repository, copy ` +
     "\`plugins/cursor\` to \`~/.cursor/plugins/local/behold\` and run Developer: Reload Window.\n\n" +
-    `The plugin registers the \`behold\` MCP server (\`npx @intentius/behold@${version} mcp\`) and adds one skill, ` +
-    `\`open-in-behold\`, which starts \`${listing.command}\` in the background and prints the URL. ` +
+    `The plugin registers the \`behold\` MCP server (\`npx @intentius/behold@${version} mcp\`) and adds two skills: ` +
+    `\`open-in-behold\`, which starts \`${listing.command}\` in the background and prints the URL, and ` +
+    `\`cold-start\`, which runs \`behold cold-start\` to get a lost state back and hands the person each apply. ` +
     `The server's tools are \`ask\`, \`show\`, \`shot\` and \`capabilities\`; they return text and a link, ` +
     `so the graph opens in a browser tab.\n\n` +
     `## Try it\n\nIn a folder of Terraform, ask the agent to open the repo in behold.\n`,

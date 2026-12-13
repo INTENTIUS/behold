@@ -8,7 +8,7 @@ npx @intentius/behold serve .
 
 Run it in a folder of Terraform and it finds each root and draws it as a box of resources, with an edge for each reference the configuration states. It needs no state file or cloud account, and it runs no `terraform` binary. It writes nothing into the folder it reads. The same command draws a Pulumi program and the Kubernetes manifests in a plain directory, since their lexicons come with the install. behold works beside the tools a repo already uses.
 
-![Two Terraform roots, app and net, drawn as boxes of resources with an edge for each reference](https://raw.githubusercontent.com/INTENTIUS/behold/main/docs/public/readme/two-roots.png)
+![Two Terraform roots, app and net, drawn as boxes of resources with an edge for each reference](https://intentius.io/behold/readme/two-roots.png)
 
 The [documentation](https://intentius.io/behold/) covers each command and view in full. This README is the map.
 
@@ -164,7 +164,7 @@ npx @intentius/behold index aws --account <id> --regions us-east-1,eu-west-1
 npx @intentius/behold index kubernetes --context <name>
 ```
 
-`behold index <aws|azure|gcp|kubernetes>` lists one account, subscription, project or cluster through that cloud's inventory API, types the result through chant, adds derived edges, and writes one stamped index version to the index store (by default `$XDG_DATA_HOME/behold`, else `~/.local/share/behold`; `--store` names another). It needs no project, starts no server and refuses every action flag. `behold index --help` lists the scope and filter flags. An aws index is typed by the optional peer `@intentius/chant-lexicon-aws`; install it beside behold, or the resources are kept as nodes of unknown kind.
+`behold index <aws|azure|gcp|kubernetes>` lists one account, subscription, project or cluster through that cloud's inventory API, types the result through chant, adds derived edges, and writes one stamped index version to the index store (by default `$XDG_DATA_HOME/behold`, else `~/.local/share/behold`; `--store` names another). It needs no project, starts no server and refuses every action flag. `behold index --help` lists the scope and filter flags. An aws index is typed by the optional peer `@intentius/chant-lexicon-aws`; install it beside behold, or the resources are kept as nodes of unknown kind. A profile or SSO login works through `@aws-sdk/credential-providers`, which behold installs. Run in a directory of Terraform roots (or pass `--dir <path>`), `behold index aws` lists the types the declared `aws_*` resources map to and the regions the `provider "aws"` blocks set as literals; `--types` and `--regions` win. A declared type with no listed counterpart is named in a note and reads as not observed. `behold doctor` reports the credential peer, the AWS lexicon, the graph database peer and where credentials would come from, without calling the cloud.
 
 The graph pane at `/graph` on a served page loads every member's IR, engine graph document, index version and cloud listing it finds into one read-only database, and answers Cypher queries and templates over it (`GET /api/graphdb/*`). The query side needs the optional peer `@ladybugdb/core`. [The graph database](https://intentius.io/behold/using/graph-database/) describes the tables, the routes and the limits.
 

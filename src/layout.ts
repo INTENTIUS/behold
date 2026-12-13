@@ -131,15 +131,27 @@ export function lensFromQuery(params: URLSearchParams): string {
 
 /** The OS's per-user cache directory (not behold's own subdirectory). */
 export function userCacheDir(platform: NodeJS.Platform = process.platform, env: NodeJS.ProcessEnv = process.env, home: string = homedir()): string {
+  const xdg = env.XDG_CACHE_HOME;
+  // XDG_CACHE_HOME counts wherever it is set, macOS included.
+  if (platform !== "win32" && xdg && isAbsolute(xdg)) return xdg;
   if (platform === "darwin") return join(home, "Library", "Caches");
   if (platform === "win32") return env.LOCALAPPDATA || join(home, "AppData", "Local");
-  const xdg = env.XDG_CACHE_HOME;
-  return xdg && isAbsolute(xdg) ? xdg : join(home, ".cache");
+  return join(home, ".cache");
 }
 
-/** behold's cache root: `BEHOLD_CACHE_DIR`, else `<user cache>/behold`. */
-export function beholdCacheDir(): string {
-  return process.env.BEHOLD_CACHE_DIR || join(userCacheDir(), "behold");
+/**
+ * behold's cache root: `BEHOLD_CACHE_DIR`, else `<user cache>/behold`. On
+ * macOS a cache made before XDG_CACHE_HOME counted there stays in use while
+ * the new place has none: for a project, its cold-start folder decides.
+ */
+export function beholdCacheDir(projectDir?: string, env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform, home: string = homedir()): string {
+  if (env.BEHOLD_CACHE_DIR) return env.BEHOLD_CACHE_DIR;
+  const now = join(userCacheDir(platform, env, home), "behold");
+  if (platform !== "darwin") return now;
+  const old = join(home, "Library", "Caches", "behold");
+  if (old === now) return now;
+  const sub = projectDir ? join("cold-start", layoutKey(projectDir)) : "";
+  return existsSync(join(old, sub)) && !existsSync(join(now, sub)) ? old : now;
 }
 
 /** Where the layout files live. */

@@ -10,6 +10,7 @@
  * (reclassify / prune / value-match / composite-deps / radial all included), no
  * logic duplicated.
  */
+import { secretIdsUnder } from "./cold-start-values.ts";
 import { mkdirSync, writeFileSync, copyFileSync, cpSync, readFileSync, readdirSync, existsSync, realpathSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, dirname, basename, relative, resolve, sep } from "node:path";
@@ -17,6 +18,10 @@ import { createHash } from "node:crypto";
 import { S3Error, S3Object } from "./s3-object.ts";
 import { fileURLToPath } from "node:url";
 import { beholdVersion, createApp, graphSessionOf, type ServerOptions } from "./server.ts";
+import { COLD_START_PAGE_FILE, coldStartPage } from "../web/cold-start-page.js";
+// @ts-expect-error plain browser ESM, shared with the page
+import { mergeDiffs } from "../web/cold-start-steps.js";
+import { readColdStartFacts } from "./cold-start-run.ts";
 import { GRAPHDB_FILE, GRAPHDB_MODULE_FILE, LBUG_MODULE_FILE, LBUG_WORKER_FILE } from "./graph-db/graphdb-file.ts";
 import { GraphDbExportRefusal, WASM_LICENSE_FILE, WASM_PACKAGE, browserModule, checkAssetSize, findWasmCore, graphDbFile, staticGraphHtml, type GraphBundle, type WasmCore } from "./graph-db/export-graphdb.ts";
 import { documentOptions } from "./graph-document-context.ts";
@@ -318,6 +323,12 @@ export interface ExportOptions {
   viewer?: SingleFileViewer;
   /** behold#1162: `--graphdb`: carry the graph pane's rows and LadybugDB's WebAssembly build, so the bundle's /graph page answers Cypher. */
   graphdb?: boolean;
+  /** behold#1273: `--cold-start`: write the cold-start result as a deck of pages (`cold-start.html`): before and after first, then each folder, the account's two listings, what is left, and the detail. */
+  coldStart?: boolean;
+  /** behold#1273: `--cold-start=state|stateless`: the ending the deck reports, over the one the guide kept. */
+  coldStartEnding?: "state" | "stateless";
+  /** Each variable's value and where it came from, from the cold-start command; sensitive ones carry no value. */
+  coldStartValues?: { name: string; value?: string; source: string; sensitive?: boolean }[];
 }
 
 /** behold#1162: the web files only a `--graphdb` bundle carries. */
@@ -468,6 +479,8 @@ export async function runExport(cfg: ServerOptions, outDir: string, opts: Export
     }
   }
   for (const f of GRAPHDB_FILES) rmSync(join(outDir, f), { force: true });
+  rmSync(join(outDir, COLD_START_PAGE_FILE), { force: true });
+  if (opts.coldStart && cfg.public) throw new ExportRefusal("--cold-start reads the listing and the engine's verdicts, and a public view shows the declared source only");
 
   // A snapshot's name is its body's hash, so a re-export into the same folder
   // would leave every body that changed beside its replacement. Start clean.
@@ -541,6 +554,8 @@ export async function runExport(cfg: ServerOptions, outDir: string, opts: Export
     ...(graph && viewer ? { viewer: SINGLE_FILE_NAME } : {}),
     // behold#1162: the graph pane's rows, which the /graph page answers Cypher over.
     ...(opts.graphdb ? { graphdb: GRAPHDB_FILE } : {}),
+    // behold#1273: the cold-start closing step, as a page.
+    ...(opts.coldStart ? { coldStart: COLD_START_PAGE_FILE } : {}),
     axes,
     keyToFile,
   };
@@ -605,6 +620,27 @@ export async function runExport(cfg: ServerOptions, outDir: string, opts: Export
     writeFileSync(join(outDir, "graph.html"), staticGraphHtml(readFileSync(join(webDir(), "graph.html"), "utf8"), bundle));
     graphdbLine = `  Graph DB: ${join(outDir, GRAPHDB_FILE)} (${file.rows.resources.length} resources, ${file.rows.refs.length} edges; ${LBUG_WORKER_FILE} ${(wasm.workerBytes / 1024 / 1024).toFixed(1)} MiB, ${WASM_PACKAGE} ${wasm.version})\n`;
   }
+  // behold#1273: the closing step as a page, from the same reads the stepper makes.
+  let coldStartLine = "";
+  if (opts.coldStart) {
+    const get = async (url: string): Promise<unknown> => {
+      const r = await app.request(url);
+      return r.ok ? await r.json() : null;
+    };
+    const files = await get("/api/cold-start");
+    const graph = (await get("/api/graphdb")) as { sources?: { source?: string; scopeKey?: string; indexVersion?: string }[] } | null;
+    if (!files || !graph) throw new ExportRefusal("--cold-start: the repository's files or the graph pane did not load");
+    // Every listed scope's comparison (each family's listings), as one: the report's changes cover them all.
+    const scopes = [...new Set((graph.sources ?? []).filter((x) => x.source === "index" && x.scopeKey).map((x) => String(x.scopeKey)))];
+    const diff = mergeDiffs(await Promise.all(scopes.map((scope) => get(`/api/graphdb/index-diff?scope=${encodeURIComponent(scope)}`))));
+    // What the guide's runs proved, and the files it wrote for the undo line. Each may be absent: the deck then says only what the listings prove.
+    const run = await readColdStartFacts(cfg.projectDir).catch(() => null);
+    const roots = (await get("/api/cold-start/roots")) as { written?: unknown } | null;
+    const git = roots ? await get("/api/cold-start/git") : null;
+    const facts = { files, graph, diff, run, ...(roots && roots.written ? { written: roots.written, git } : {}), ...(opts.coldStartEnding ? { ending: opts.coldStartEnding } : {}), ...(opts.coldStartValues && opts.coldStartValues.length ? { values: opts.coldStartValues } : {}) };
+    writeFileSync(join(outDir, COLD_START_PAGE_FILE), scrub(coldStartPage(facts, new Date().toISOString())));
+    coldStartLine = `  Cold Start: ${join(outDir, COLD_START_PAGE_FILE)}\n`;
+  }
   writeFileSync(join(outDir, "README.md"), BUNDLE_README);
   // #394: the bundle redistributes what the SPA vendors — the iTerm2 colour
   // schemes in themes.js, the CNCF artwork and Kubernetes icons under
@@ -639,6 +675,7 @@ export async function runExport(cfg: ServerOptions, outDir: string, opts: Export
       (graph ? `  Graph:  ${join(outDir, GRAPH_FILE)} (${graph.nodes.length} nodes, ${graph.edges.length} edges)\n` : "") +
       (graph && viewer ? `  Viewer: ${join(outDir, SINGLE_FILE_NAME)}\n` : "") +
       graphdbLine +
+      coldStartLine +
       `  View:   npx serve ${outDir}\n` +
       `  Deploy: cd ${outDir} && npx wrangler deploy   → https://${name}.<your-account>.workers.dev\n`,
   );
@@ -791,8 +828,11 @@ export function exportScrubber(
     for (const p of [resolve(d), safeRealpath(d)]) if (p && p !== "/") pairs.set(p, basename(p));
   }
   const ordered = [...pairs].sort((a, b) => b[0].length - a[0].length);
+  // A secret written as a literal import id (a password) is masked wherever the export would carry it.
+  const secrets = [cfg.projectDir, ...(cfg.projectDirs ?? [])].filter((d): d is string => !!d).flatMap((d) => secretIdsUnder(d)).flatMap((v) => [JSON.stringify(v).slice(1, -1), v]);
   return (text) => {
     let out = text;
+    for (const v of secrets) out = out.split(v).join("(sensitive value)");
     for (const [from, to] of ordered) out = out.split(from).join(to);
     if (home && home !== "/") out = out.split(home).join("~");
     return out;

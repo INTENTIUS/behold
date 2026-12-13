@@ -23,6 +23,7 @@
  *   GET /api/graphdb/templates    the template catalog (chant's and the project's), with the refused project entries
  *   GET /api/graphdb/template     ?name=&node=&in.<input>=: one template filled for one node, run when it is Cypher
  *   GET /graph                    the pane's page (web/graph.html)
+ *                                 and `pairing`, one section per pairs file (behold#1269)
  *   GET /api/graphdb/index-versions, /api/graphdb/index-diff
  *                                 behold#1028: two reads of one index scope diffed, drawn as an overlay (./index-diff-routes.ts)
  *   GET /api/graphdb/estate-merge behold#1246: two sets of members side by side with the cloud ids they share (./estate-merge-routes.ts)
@@ -38,6 +39,7 @@
  * A public serve (`--public`) refuses the pane: engine documents and index
  * versions hold cloud ids, and a public view shows the declared source only.
  */
+import { resolve } from "node:path";
 import type { Hono, Context } from "hono";
 import type { GraphIR } from "@intentius/chant";
 import { GraphDb, graphDbDir } from "./db.ts";
@@ -47,7 +49,10 @@ import { emptyRows, finishRows, rowsFromChantIr, rowsFromEngineGraph, rowsFromIn
 import { ESTATE_MERGE_ROUTES, mountEstateMerge } from "./estate-merge-routes.ts";
 import { INDEX_DIFF_ROUTES, mountIndexDiff } from "./index-diff-routes.ts";
 import { activeLayout, type ActiveLayout } from "./layout.ts";
-import { findDocuments, type EngineRunner, type Git, type MemberRef } from "./sources.ts";
+import { findPairs } from "./pairing-files.ts";
+import { discoverTerraformRoots } from "../terraform-member.ts";
+import { applyPairs } from "./pairing-rows.ts";
+import { findDocuments, localIndexSignature, localIndexVersions, type EngineRunner, type Git, type LocalIndexVersion, type MemberRef } from "./sources.ts";
 import { catalogFor, withEngineRefusals, type Template, type TemplateCatalog } from "./templates.ts";
 
 export { subgraphOf, viewLinkFor } from "./answers.ts";
@@ -77,6 +82,10 @@ export interface GraphPaneDeps {
   env?: NodeJS.ProcessEnv;
   home?: string;
   public?: boolean;
+  /** behold#1269: pairs files named on the command line (`serve --pairs <file>`); the ones beside each root are always read. */
+  pairs?: () => readonly string[];
+  /** Where a pairs file's report is kept when it is not beside it. */
+  reportFor?: (pairsPath: string) => string | undefined;
   now?: () => Date;
   /** The layout the database is built with (behold#1031); absent, the installed chant's schema when it ships one, else behold's vendored copy. */
   layout?: () => ActiveLayout;
@@ -95,6 +104,10 @@ interface Built {
   rows: LoadedRows;
   layout: ActiveLayout;
   builtAt: string;
+  /** behold#1271: the local index versions the rows were built from. */
+  localVersions: LocalIndexVersion[];
+  /** Why this build happened: the first read, a project switch, a request, or a new local index version. */
+  reason: "first" | "project" | "rebuild" | "new-index-version";
 }
 
 /** One served project's loaded rows, and its database once a Cypher query needs it. */
@@ -112,18 +125,34 @@ export class GraphSession {
     return (this.deps.now?.() ?? new Date()).toISOString();
   }
 
-  /** The rows, loaded on first use and again when the project changed or a rebuild was asked. */
+  /** The local stores' latest version per scope, read now: directories only. */
+  private localVersions(project: string): LocalIndexVersion[] {
+    return localIndexVersions({ projectDir: project, ...(this.deps.env ? { env: this.deps.env } : {}), ...(this.deps.home ? { home: this.deps.home } : {}) });
+  }
+
+  /**
+   * The rows, loaded on first use and again when the project changed, a
+   * rebuild was asked (`GET /api/graphdb?rebuild=1`, the pane's "Read again"),
+   * or a local store holds a different latest version of some scope than the
+   * rows were built from (behold#1271).
+   */
   async rows(rebuild = false): Promise<Built> {
     const project = this.deps.projectDir();
-    if (!rebuild && this.built?.project === project) return this.built;
+    let reason: Built["reason"] = this.built ? (this.built.project === project ? "rebuild" : "project") : "first";
+    if (!rebuild && this.built?.project === project) {
+      const now = this.localVersions(project);
+      if (localIndexSignature(now) === localIndexSignature(this.built.localVersions)) return this.built;
+      reason = "new-index-version";
+    }
     if (!rebuild && this.building) return this.building;
     if (rebuild) this.cat = undefined;
-    this.building = this.load(project).finally(() => (this.building = undefined));
+    this.building = this.load(project, reason).finally(() => (this.building = undefined));
     this.built = await this.building;
     return this.built;
   }
 
-  private async load(project: string): Promise<Built> {
+  private async load(project: string, reason: Built["reason"]): Promise<Built> {
+    const localVersions = this.localVersions(project);
     const readAt = this.now();
     const layout = (this.deps.layout ?? activeLayout)();
     const rows = emptyRows(layout.from === "chant" ? layout.layout : undefined);
@@ -149,7 +178,14 @@ export class GraphSession {
       else rowsFromListing(d.doc, { readAt, from: d.from }, rows);
     }
     finishRows(rows);
-    return { project, rows, layout, builtAt: readAt };
+    // behold#1269: the pairs files beside each root, or named, as REF edges and the pairing section.
+    const members = this.deps.members();
+    // Every Terraform root the scan finds is looked at too, a member or not: terragucci writes a root's pairs file beside it, and a person may write one before the root has an estate file.
+    const roots = discoverTerraformRoots(project).roots.map((r) => resolve(project, r.dir));
+    const pairs = findPairs({ projectDir: project, dirs: [...members.map((m) => m.dir), ...roots], named: this.deps.pairs?.() ?? [], ...(this.deps.reportFor ? { reportFor: this.deps.reportFor } : {}) });
+    rows.notes.push(...pairs.notes);
+    applyPairs(rows, pairs.sources, { projectDir: project, members, readAt });
+    return { project, rows, layout, builtAt: readAt, localVersions, reason };
   }
 
   /** The database for the current rows, built read-only on first use. Throws GraphPeerMissing without the peer. */
@@ -278,6 +314,8 @@ export function mountGraphPane(app: Hono, deps: GraphPaneDeps): GraphSession {
     return c.json({
       peer: await session.peerState(),
       builtAt: built.builtAt,
+      builtBecause: built.reason,
+      indexVersions: built.localVersions,
       counts: countsOf(r),
       tables: built.layout.layout.tables.map((t) => t.name),
       layout: {
@@ -288,6 +326,7 @@ export function mountGraphPane(app: Hono, deps: GraphPaneDeps): GraphSession {
         chantCommit: built.layout.layout.source.commit,
       },
       sources: stamps(r),
+      pairing: r.pairing ?? [],
       notes: r.notes,
     });
   });

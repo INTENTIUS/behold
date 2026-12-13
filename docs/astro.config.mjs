@@ -98,6 +98,7 @@ export default defineConfig({
 						{ label: 'Export a snapshot', slug: 'using/export' },
 						{ label: 'The graph document', slug: 'using/graph-document' },
 						{ label: 'The graph database', slug: 'using/graph-database' },
+						{ label: 'Cold Start', slug: 'using/cold-start' },
 						{ label: 'Two estates side by side', slug: 'using/estate-merge' },
 						{ label: 'Publish to GitHub Pages', slug: 'using/pages' },
 						{ label: 'A graph in TechDocs', slug: 'using/techdocs' },

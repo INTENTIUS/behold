@@ -14,6 +14,7 @@
  * and a few seconds after a fresh result set (web/engine-badge.js).
  */
 import { bindEngineBadge } from "./engine-badge.js";
+import { pairingHtml } from "./pairing-view.js";
 
 /** The route URL for a Cypher query and its parameters. */
 export function queryUrl(cypher, params) {
@@ -50,7 +51,7 @@ export function sourceLines(sources) {
   return (sources ?? []).map((s) => {
     const what = `${s.member ? `${s.member}: ` : ""}${s.name}${s.version ? ` ${s.version}` : ""} (${s.source}, ${s.scopeKey})`;
     const when = s.observedAt ? `observed ${s.observedAt}` : "declared source, not observed";
-    return `${what}: ${when}; loaded ${s.readAt}; ${s.nodes} nodes, ${s.edges} edges`;
+    return `${what}${s.indexVersion ? `, version ${s.indexVersion}` : ""}: ${when}; loaded ${s.readAt}; ${s.nodes} nodes, ${s.edges} edges`;
   });
 }
 
@@ -238,7 +239,15 @@ const esc = (s) => String(s).replace(/[&<>"']/g, (ch) => ({ "&": "&amp;", "<": "
 const clip = (s, n) => (s.length > n ? `${s.slice(0, Math.max(1, n - 3))}...` : s);
 
 /** The words an edge's hover title gives: its ends, the row column or attribute that made it, and a derived edge's rule. */
-const edgeTitle = (e) => `${e.from} -> ${e.to}${e.column ? ` (the answer's ${e.column} column)` : ""}${e.viaAttr ? ` via ${e.viaAttr}` : ""}${e.origin === "derived" ? ` (derived: ${e.rule})` : ""}`;
+const edgeTitle = (e) => `${e.from} -> ${e.to}${e.column ? ` (the answer's ${e.column} column)` : ""}${e.viaAttr ? ` via ${e.viaAttr}` : ""}${e.origin === "derived" ? ` (${isPairs(e) ? "paired" : "derived"}: ${e.rule})` : ""}`;
+
+/** behold#1269: an edge the pairing drew (rule `pairs:<file>`), drawn solid; every other derived edge is dashed. */
+export const isPairs = (e) => e.origin === "derived" && typeof e.rule === "string" && e.rule.startsWith("pairs:");
+
+/** What the legend says of a solid edge: the pairs files it came from. */
+export function pairsLegend(files) {
+  return `solid: paired by ${files.join(", ")}, a line of the pairs file`;
+}
 
 /** What the legend under a drawing says of its dashed edges: the attributes they were derived from. */
 export function derivedLegend(attrs) {
@@ -305,7 +314,8 @@ export function drawLayout(draw, size = 520) {
       return { ...e, path, apex, line: same ? null : { x1: a.x, y1: a.y, x2: b.x, y2: b.y } };
     });
   // A derived edge's attribute is written on it when no other derived edge shares it; the legend names them all.
-  const derived = edges.filter((e) => e.origin === "derived");
+  const paired = edges.filter(isPairs);
+  const derived = edges.filter((e) => e.origin === "derived" && !isPairs(e));
   const attrs = [...new Set(derived.map((e) => e.viaAttr).filter(Boolean))];
   for (const e of derived) {
     if (!e.viaAttr || derived.filter((d) => d.viaAttr === e.viaAttr).length > 1) continue;
@@ -318,13 +328,14 @@ export function drawLayout(draw, size = 520) {
     if (l) labels.push(put(l));
   }
   const legend = derived.length ? derivedLegend(attrs) : "";
+  const pairsNote = paired.length ? pairsLegend([...new Set(paired.map((e) => e.rule.slice("pairs:".length)))]) : "";
   // The view fits what is drawn, every name whole, with a margin.
   const boxes = [...labels.map(labelBox), ...Object.values(at).map((p) => ({ x0: p.x - 10, y0: p.y - 10, x1: p.x + 10, y1: p.y + 10 }))];
   const m = 8;
   const box = { x: Math.floor(Math.min(...boxes.map((b) => b.x0)) - m), y: Math.floor(Math.min(...boxes.map((b) => b.y0)) - m) };
   box.width = Math.ceil(Math.max(...boxes.map((b) => b.x1)) + m - box.x);
   box.height = Math.ceil(Math.max(...boxes.map((b) => b.y1)) + m - box.y);
-  return { box, at, edges, labels, legend };
+  return { box, at, edges, labels, legend, pairsLegend: pairsNote };
 }
 
 /**
@@ -338,7 +349,7 @@ export function drawSvg(draw, size = 520, lit = []) {
   const edges = lay.edges
     .map((e) => {
       const label = e.column ? ` data-label="${esc(e.column)}"` : "";
-      const attrs = `class="g-edge${e.origin === "derived" ? " derived" : ""}${e.origin === "row" ? " row" : ""}"${label}`;
+      const attrs = `class="g-edge${e.origin === "derived" ? " derived" : ""}${isPairs(e) ? " pairs" : ""}${e.origin === "row" ? " row" : ""}"${label}`;
       const tip = `<title>${esc(edgeTitle(e))}</title>`;
       return e.line
         ? `<line ${attrs} x1="${e.line.x1}" y1="${e.line.y1}" x2="${e.line.x2}" y2="${e.line.y2}" marker-end="url(#g-arrow)">${tip}</line>`
@@ -357,15 +368,16 @@ export function drawSvg(draw, size = 520, lit = []) {
       return `<g class="g-node ${esc(n.source)}${on.has(n.key) ? " lit" : ""}" data-key="${esc(n.key)}"><circle cx="${p.x}" cy="${p.y}" r="7"><title>${esc(`${n.key} (${n.kind}, ${n.scopeKey})`)}</title></circle>${text(name.get(n.key))}<title>${esc(n.key)}</title>${esc(name.get(n.key).text)}</text></g>`;
     })
     .join("");
-  // The legend sits under the drawing, with a dashed sample of what it explains.
+  // The legend sits under the drawing, with a dashed sample of what it explains, and a solid one for the pairing's edges.
   const { x, y, width } = lay.box;
   const bottom = y + lay.box.height;
-  const legendWidth = lay.legend ? 44 + lay.legend.length * LABEL_CHAR + 8 : 0;
-  const legend = lay.legend
-    ? `<g class="g-legend"><line x1="${x + 8}" y1="${bottom + 6}" x2="${x + 36}" y2="${bottom + 6}"/><text class="g-edge-label" x="${x + 44}" y="${bottom + 10}">${esc(lay.legend)}</text></g>`
-    : "";
+  const rowsOf = [lay.legend ? { text: lay.legend, cls: "" } : null, lay.pairsLegend ? { text: lay.pairsLegend, cls: " pairs" } : null].filter(Boolean);
+  const legendWidth = rowsOf.length ? 44 + Math.max(...rowsOf.map((r) => r.text.length)) * LABEL_CHAR + 8 : 0;
+  const legend = rowsOf
+    .map((r, i) => `<g class="g-legend${r.cls}"><line x1="${x + 8}" y1="${bottom + 6 + i * 18}" x2="${x + 36}" y2="${bottom + 6 + i * 18}"/><text class="g-edge-label" x="${x + 44}" y="${bottom + 10 + i * 18}">${esc(r.text)}</text></g>`)
+    .join("");
   const w = Math.ceil(Math.max(width, legendWidth));
-  const h = lay.box.height + (lay.legend ? 24 : 0);
+  const h = lay.box.height + (rowsOf.length ? 6 + rowsOf.length * 18 : 0);
   return `<svg viewBox="${x} ${y} ${w} ${h}" width="${w}" height="${h}" role="img" aria-label="answer graph"><defs><marker id="g-arrow" viewBox="0 0 10 10" refX="16" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0,0 L10,5 L0,10 z" class="g-arrowhead"/></marker></defs>${edges}${words}${dots}${legend}</svg>`;
 }
 
@@ -464,15 +476,33 @@ export function initGraphPane(doc = document, fetchJson = (u) => fetch(u, { head
       link.hidden = false;
     } else link.hidden = true;
   };
-  const status = async () => {
-    const s = await fetchJson("/api/graphdb");
+  const status = async (rebuild = false) => {
+    const s = await fetchJson(rebuild ? "/api/graphdb?rebuild=1" : "/api/graphdb");
     if (s.status !== 200) return show(s);
     const peer = s.body.peer;
     $("g-peer").textContent = peer?.available ? `LadybugDB ${peer.version ?? ""}`.trim() : refusalText(peer?.refusal);
     $("g-counts").textContent = `${s.body.counts.resources} resources, ${s.body.counts.refs} edges (${s.body.counts.derived} derived), ${s.body.counts.cloudIds} cloud ids`;
     $("g-sources").textContent = sourceLines(s.body.sources).join("\n");
     $("g-notes").textContent = noteLines(s.body.notes).join("\n");
+    // behold#1269: the pairing between declared blocks and the listing, one block per pairs file.
+    if ($("g-pairing")) $("g-pairing").innerHTML = pairingHtml(s.body.pairing);
   };
+  // behold#1271: a new local index version is picked up on the next read; this asks for one by hand.
+  // A bundle's page holds a fixed set of rows: nothing to read again.
+  if (opts.bundle && $("g-read-again")) $("g-read-again").hidden = true;
+  $("g-read-again")?.addEventListener("click", async () => {
+    const b = $("g-read-again");
+    b.disabled = true;
+    try {
+      await status(true);
+    } finally {
+      b.disabled = false;
+    }
+  });
+  // Coming back to the tab reads the status again, which picks up an index written meanwhile.
+  doc.addEventListener?.("visibilitychange", () => {
+    if (doc.visibilityState === "visible") status();
+  });
   $("g-cypher-form").addEventListener("submit", async (ev) => {
     ev.preventDefault();
     let params;

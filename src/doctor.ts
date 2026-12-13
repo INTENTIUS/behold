@@ -53,6 +53,8 @@ import { detectSubstrates, type Substrate } from "./substrates.ts";
 import { discoverEstateOps, type OpInfo } from "./ops.ts";
 import { beholdVersion } from "./server.ts";
 import { stackChecks } from "./doctor-stacks.ts";
+import { AWS_LEXICON_PEER, CREDENTIAL_PEER, awsCredentialSource, indexPeers, type PeerState } from "./index-defaults.ts";
+import { LADYBUG_INSTALL, LADYBUG_PACKAGE, loadLadybug } from "./graph-db/peer.ts";
 import { NO_AMBIENT_TARGET, SUBSTRATE_TARGET_VARS } from "./targets.ts";
 
 export type CheckStatus = "pass" | "warn" | "fail";
@@ -61,7 +63,7 @@ export type CheckStatus = "pass" | "warn" | "fail";
  * on it); `detail` is what behold found; `fix` is the single next step, set
  * whenever the status isn't a pass. */
 export interface DoctorCheck {
-  name: "project" | "chant" | "lexicons" | "targets" | "envs" | "kube" | "substrates" | "floor" | "ops" | "choudoufu" | "terraform" | "tiers" | "executor" | "stacks";
+  name: "project" | "chant" | "lexicons" | "targets" | "envs" | "kube" | "substrates" | "floor" | "ops" | "choudoufu" | "terraform" | "tiers" | "executor" | "stacks" | "credentials" | "aws-lexicon" | "graph-db" | "credential-source";
   status: CheckStatus;
   detail: string;
   fix?: string;
@@ -99,6 +101,43 @@ export interface DoctorProbes {
   /** #464: the workspace listing (`chant workspace ls --json`), injectable so a
    * test needs no chant that writes the workspace contract. */
   readWorkspace?: (root: string) => Promise<WorkspaceRead>;
+  /** behold#1270: the three peers a real account and the graph pane need, and where AWS credentials would come from. Undefined skips the lines. */
+  indexPeers?: () => Promise<IndexPeers | undefined>;
+}
+
+/** What `behold doctor` reads for the peer lines, without calling any cloud. */
+export interface IndexPeers {
+  /** The credential peer and the AWS lexicon, as resolved beside behold. */
+  peers: PeerState[];
+  /** The graph pane's database peer: loaded or not, and why not. */
+  graph: { ok: boolean; detail?: string };
+  /** Where `behold index aws` would take credentials from. */
+  credentialSource: string;
+}
+
+/** The real probe: resolves the packages beside behold and loads the graph peer, as the pane does. */
+export async function realIndexPeers(): Promise<IndexPeers> {
+  const graph = await loadLadybug();
+  return { peers: indexPeers(), graph: graph.ok ? { ok: true } : { ok: false, ...(graph.refusal.detail ? { detail: graph.refusal.detail } : {}) }, credentialSource: awsCredentialSource() };
+}
+
+/** behold#1270: one line per peer and one for the credential source. A missing peer is a warn: behold serves, and the part that needs it names the install. */
+export function indexPeerChecks(p: IndexPeers): DoctorCheck[] {
+  const find = (pkg: string): PeerState | undefined => p.peers.find((x) => x.pkg === pkg);
+  const line = (name: DoctorCheck["name"], pkg: string, what: string): DoctorCheck => {
+    const v = find(pkg)?.version;
+    return v
+      ? { name, status: "pass", detail: `${pkg} ${v}` }
+      : { name, status: "warn", detail: `${pkg} is not installed beside behold: ${what}`, fix: `Run \`npm i ${pkg}\` beside behold.` };
+  };
+  return [
+    line("credentials", CREDENTIAL_PEER, "`behold index aws` cannot use a profile or SSO login, only keys in the environment"),
+    line("aws-lexicon", AWS_LEXICON_PEER, "`behold index aws` keeps every listed object as a node of unknown kind"),
+    p.graph.ok
+      ? { name: "graph-db", status: "pass", detail: `${LADYBUG_PACKAGE} loads` }
+      : { name: "graph-db", status: "warn", detail: `${LADYBUG_PACKAGE} does not load: the graph pane answers 503 graph-peer-missing${p.graph.detail ? ` (${p.graph.detail})` : ""}`, fix: `Run \`${LADYBUG_INSTALL}\` (or install it beside behold).` },
+    { name: "credential-source", status: "pass", detail: `\`behold index aws\` would read credentials from ${p.credentialSource}; nothing was called to check` },
+  ];
 }
 
 const list = (xs: readonly string[]): string => xs.join(", ");
@@ -569,7 +608,7 @@ export async function diagnose(dir: string, probes: DoctorProbes = {}): Promise<
   // line says what it is rather than "estate of 1 members (npm workspaces)".
   const estateDetail =
     shape.membersFrom === "itself"
-      ? `a ${members[0]!.kind} member — the directory itself, no member list`
+      ? `a ${members[0]!.kind} member — the directory itself, no member list${shape.estateRoots?.length ? `; its ${shape.estateRoots.length} estate root${shape.estateRoots.length === 1 ? "" : "s"} (${list(shape.estateRoots)}) are read as choudoufu members` : ""}`
       : `estate of ${members.length} members (${membersFrom}): ${memberList}`;
   const projectCheck: DoctorCheck = workspace
     ? workspaceCheck(workspace, !!loadBeholdConfig(root).members)
@@ -618,17 +657,30 @@ export async function diagnose(dir: string, probes: DoctorProbes = {}): Promise<
   ];
   const choudoufuMembers = members.filter((m) => m.kind === "choudoufu");
   if (choudoufuMembers.length) {
-    checks.push(await choudoufuCheck(root, choudoufuMembers, probes.choudoufu ?? { version: () => choudoufuVersion(), liveCheck: (d) => readLiveCheck(d) }));
+    const probe = probes.choudoufu ?? { version: () => choudoufuVersion(), liveCheck: (d: string) => readLiveCheck(d) };
+    // behold#1272: roots found under a repository served whole are read from files alone without the engine, so its absence is a warn there.
+    const found = new Set(shape.estateRoots ?? []);
+    if (choudoufuMembers.every((m) => found.has(m.dir)) && !probe.version()) {
+      checks.push({
+        name: "choudoufu",
+        status: "warn",
+        detail: `${choudoufuMembers.length} estate root${choudoufuMembers.length === 1 ? "" : "s"} under the served directory (${list(choudoufuMembers.map((m) => m.dir))}) would be read through the engine, and no choudoufu answers: \`${choudoufuBinary()}\` does not answer \`version -json\`, so they are read from files alone`,
+        fix: `Install choudoufu ${CHOUDOUFU_FLOOR} or newer (https://github.com/INTENTIUS/choudoufu) and put it on PATH, or point CHOUDOUFU_BIN at a build from main.`,
+      });
+    } else checks.push(await choudoufuCheck(root, choudoufuMembers, probe));
   }
   const terraformMembers = members.filter((m) => m.kind === "terraform");
   if (terraformMembers.length) {
-    checks.push(terraformCheck(terraformMembers, probes.terraform ?? { reader: () => terraformReaderState(), roots: (d) => discoverTerraformRoots(d) }));
+    checks.push(terraformCheck(terraformMembers, probes.terraform ?? { reader: () => terraformReaderState(), roots: (d) => discoverTerraformRoots(d, { withoutEstateRoots: true }) }));
   }
 
   // behold#1245: a cloudformation member that names deployed stacks needs a region and credentials on this machine.
   if (workspace) {
     checks.push(...stackChecks(workspace.members.filter((m) => m.kind === "cloudformation").map((m) => ({ name: m.name, dir: m.dir, abs: m.abs })), { root, chantVersion: resolveChant(root).version }));
   }
+
+  const peers = await (probes.indexPeers ?? realIndexPeers)();
+  if (peers) checks.push(...indexPeerChecks(peers));
 
   const retired = tiersRetiredCheck(root, chantTargets);
   if (retired) checks.push(retired);
