@@ -1430,7 +1430,7 @@ describe("reading a saved plan", () => {
         },
       ],
     };
-    expect(readPlanJson(doc)!.importReplaces).toEqual([{ address: "x_topic.t", type: "x_topic", attrs: ["name"], generated: false, forced: true, read: { name: "old" } }]);
+    expect(readPlanJson(doc)!.importReplaces).toEqual([{ address: "x_topic.t", type: "x_topic", attrs: ["name"], generated: false, forced: true, read: { name: "old" }, forcingPaths: ['["name"]'] }]);
   });
 
   it("keeps each in-place change's old and new value, and only \"(secret)\" for a sensitive one, through to the kept guide", () => {
@@ -2883,8 +2883,8 @@ describe("an import an EKS setting would replace, and what follows it", () => {
       ],
     })!;
     expect(r.importReplaces).toEqual([
-      { address: "aws_eks_cluster.main", type: "aws_eks_cluster", attrs: ["access_config"], generated: false, forced: true },
-      { address: "aws_iam_openid_connect_provider.cluster", type: "aws_iam_openid_connect_provider", attrs: ["url"], generated: false, knockOn: true, forced: true },
+      { address: "aws_eks_cluster.main", type: "aws_eks_cluster", attrs: ["access_config"], generated: false, forced: true, forcingPaths: ['["access_config",0,"bootstrap_cluster_creator_admin_permissions"]'] },
+      { address: "aws_iam_openid_connect_provider.cluster", type: "aws_iam_openid_connect_provider", attrs: ["url"], generated: false, knockOn: true, forced: true, forcingPaths: ['["url"]'] },
     ]);
   });
 });

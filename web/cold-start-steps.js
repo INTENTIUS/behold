@@ -1364,6 +1364,27 @@ export function planQuiet(d) {
   return engineQuiet(d && d.importsRun);
 }
 
+/**
+ * The engine's proof for each argument forcing a replace (its
+ * unread_replace_paths), by address: each forcing path as the plan gives it
+ * (`key`, as planPathKey makes it: a set element's step null), the reference the engine
+ * names it by (`path`, as `access_config[0].enabled`), and whether the
+ * provider is shown to keep it in state alone (`proven`). Null when the
+ * engine gave none.
+ */
+export function replaceUnread(d) {
+  const c = appliedClass(d);
+  const doc = c ? c.doc : d && d.importsRun;
+  const l = doc && typeof doc === "object" && doc.plan && Array.isArray(doc.plan.unread_replace_paths) ? doc.plan.unread_replace_paths : null;
+  if (!l) return null;
+  const key = (steps) => JSON.stringify(steps.map((x) => (typeof x === "string" || typeof x === "number" ? x : null)));
+  return new Map(
+    l
+      .filter((x) => x && typeof x.address === "string" && Array.isArray(x.paths))
+      .map((x) => [x.address, x.paths.filter((p) => p && Array.isArray(p.steps) && typeof p.path === "string").map((p) => ({ key: key(p.steps), path: p.path, proven: p.proven === true }))]),
+  );
+}
+
 /** A unit's classification: the one kept beside its plan (every surface reads it), else this session's own. */
 export function classOf(state, u) {
   const d = u && u.data;
@@ -1376,11 +1397,12 @@ export function notRunOf(c) {
   return p && p.ran === false && typeof p.not_run === "string" && p.not_run ? p.not_run : "";
 }
 
-/** Units whose newest plan changes something and has no classification yet: the panel and the terminal ask for these. */
+/** Units whose newest plan changes something, or replaces an import over the arguments it names, and has no classification yet: the panel and the terminal ask for these. */
 export function toClassify(state, facts) {
   return unitsOf(state, facts).filter((u) => {
     const d = u.data;
     if (!d || !d.planAt || !d.planFile || (d.planClass && d.planClass.at === d.planAt)) return false;
+    if (d.planRead && (d.planRead.importReplaces || []).some((x) => x && x.forced)) return true;
     return ((d.plan && Number(d.plan.change)) || (d.planRead && (d.planRead.updates || []).length) || 0) > 0;
   });
 }

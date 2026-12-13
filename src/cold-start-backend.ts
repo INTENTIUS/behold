@@ -885,6 +885,13 @@ export interface ImportReplace {
   read?: Record<string, string | number | boolean>;
   /** A forcing argument is marked sensitive: no value of it is shown or written. */
   sensitive?: boolean;
+  /** Each forcing path in full, as the plan's replace_paths gives it, as planPathKey keys it: what the engine's proof is matched by. */
+  forcingPaths?: string[];
+}
+
+/** A plan path (an entry of replace_paths) as the engine names it: attribute names, map keys and indexes kept, and a set element's step (its whole value) null, so the key holds no value. */
+export function planPathKey(steps: unknown): string {
+  return JSON.stringify((Array.isArray(steps) ? steps : []).map((x) => (typeof x === "string" || typeof x === "number" ? x : null)));
 }
 
 export interface PlanRead {
@@ -1011,6 +1018,7 @@ export function readPlanJson(doc: unknown): PlanRead | undefined {
   const changes: PlanChange[] = [];
   const providerOf = new Map<string, string>();
   const forcing = new Map<string, string[]>();
+  const forcingPaths = new Map<string, string[]>();
   // A replace forced only by values known after the apply follows another resource's replace: a knock-on.
   const knockOn = new Set<string>();
   // Per replace, what the import read of each forcing argument that is a plain top-level value, and whether a forcing argument is sensitive.
@@ -1025,6 +1033,8 @@ export function readPlanJson(doc: unknown): PlanRead | undefined {
     if (Array.isArray(ch.replace_paths)) {
       const tops = [...new Set(ch.replace_paths.map((p) => (Array.isArray(p) && typeof p[0] === "string" ? p[0] : "")).filter(Boolean))].sort();
       if (tops.length) forcing.set(rc.address, tops);
+      const full = ch.replace_paths.filter((p) => Array.isArray(p) && p.length > 0).map(planPathKey);
+      if (full.length) forcingPaths.set(rc.address, [...new Set(full)]);
       const unknown = isRec(ch.after_unknown) ? ch.after_unknown : {};
       if (tops.length && tops.every((t) => marked(unknown[t]))) knockOn.add(rc.address);
       const before = isRec(ch.before) ? ch.before : {};
@@ -1106,7 +1116,7 @@ export function readPlanJson(doc: unknown): PlanRead | undefined {
     deletes: changes.filter((c) => c.action === "delete").map((c) => c.address),
     replaces: changes.filter((c) => c.action === "replace" && !c.importing).map((c) => c.address),
     // The attributes that force the replace (the plan's replace_paths), not every attribute the plan shows changing.
-    importReplaces: changes.filter((c) => c.action === "replace" && c.importing).map((c) => ({ address: c.address, type: c.type, attrs: forcing.get(c.address) ?? c.attrs, generated: !!valueProvider(c.type, providerOf.get(c.address)), ...(knockOn.has(c.address) ? { knockOn: true } : {}), ...(forcing.has(c.address) ? { forced: true } : {}), ...(readOf.has(c.address) ? { read: readOf.get(c.address) } : {}), ...(secretForcing.has(c.address) ? { sensitive: true } : {}) })),
+    importReplaces: changes.filter((c) => c.action === "replace" && c.importing).map((c) => ({ address: c.address, type: c.type, attrs: forcing.get(c.address) ?? c.attrs, generated: !!valueProvider(c.type, providerOf.get(c.address)), ...(knockOn.has(c.address) ? { knockOn: true } : {}), ...(forcing.has(c.address) ? { forced: true } : {}), ...(readOf.has(c.address) ? { read: readOf.get(c.address) } : {}), ...(secretForcing.has(c.address) ? { sensitive: true } : {}), ...(forcingPaths.has(c.address) ? { forcingPaths: forcingPaths.get(c.address) } : {}) })),
     ...(Object.keys(addReaders).length ? { addReaders } : {}),
     imports: changes.filter((c) => c.importing).length,
     generated,
@@ -1277,6 +1287,13 @@ function ignoreParts(src: string, open: number) {
 }
 
 /**
+ * A reference ignore_changes takes: an argument name, then attribute names,
+ * list indexes and quoted map keys (`access_config[0].enabled`,
+ * `tags["Name"]`).
+ */
+const IGNORE_REF = /^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*|\[\d+\]|\["(?:[^"\\,]|\\.)*"\])*$/;
+
+/**
  * The edit that adds `attrs` to a resource's lifecycle ignore_changes: into
  * the list where the block has one, a new line where its lifecycle block has
  * none, else a new lifecycle block at the end of the resource. A resource in a
@@ -1284,7 +1301,7 @@ function ignoreParts(src: string, open: number) {
  */
 export function ignoreChangesEdit(projectDir: string, root: string, address: string, attrs: readonly string[]): FileEdit | { none: string } {
   if (address.startsWith("module.")) return { none: `${address} is declared in a module. An edit there changes every use of the module, so the guide leaves it to you.` };
-  const names = [...new Set(attrs.filter((a) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(a)))];
+  const names = [...new Set(attrs.filter((a) => IGNORE_REF.test(a)))];
   if (!names.length) return { none: "No argument to leave out." };
   const dir = join(projectDir, root);
   const b = resourceBlock(dir, address);
@@ -1301,7 +1318,8 @@ export function ignoreChangesEdit(projectDir: string, root: string, address: str
     if (src.slice(p.ic.at, p.ic.end).trim() === "all") return { none: `${address} ignores every change already.` };
     if (!p.list) return { none: `behold could not read the ignore_changes list of ${address}.` };
     const have = new Set(p.list.items.map(p.text));
-    const add = names.filter((n) => !have.has(n));
+    // An argument the list ignores already covers every reference inside it.
+    const add = names.filter((n) => ![...have].some((h) => n === h || n.startsWith(`${h}.`) || n.startsWith(`${h}[`)));
     if (!add.length) return { none: `${address} leaves ${names.join(", ")} out already.` };
     const last = p.list.items[p.list.items.length - 1];
     if (!last) after = src.slice(0, p.list.open + 1) + add.join(", ") + src.slice(p.list.open + 1);
