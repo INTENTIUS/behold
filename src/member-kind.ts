@@ -37,7 +37,8 @@ import type { GraphIR } from "@intentius/chant";
 import { choudoufuSpec } from "./choudoufu-live.ts";
 import type { MemberVia } from "./member-ir.ts";
 import { chantConfigPath } from "./project.ts";
-import { terraformSpec } from "./terraform-member.ts";
+import { estateRootsIn, terraformSpec } from "./terraform-member.ts";
+import { join } from "node:path";
 
 /** The vocabulary `.behold.json` may use. Closed on purpose: a kind is a
  * contract behold knows how to read, not a label a project invents.
@@ -235,3 +236,25 @@ registerMemberKind(choudoufuSpec);
  * the choudoufu estate it is — the tag-owned reading is the richer one, and
  * both would otherwise probe true. */
 registerMemberKind(terraformSpec);
+
+/**
+ * behold#1272: the directories a serve reads, with each estate root of a
+ * repository served whole added as a directory of its own. A directory read
+ * as a terraform member whose roots carry an estate file or a `live` block
+ * is followed by those roots, which probe as choudoufu members and take the
+ * engine read, ownership colours and graph-pane document they get when
+ * served by name. The repository stays a member for the roots without one.
+ * Directories already in the list are not added twice.
+ */
+export function expandEstateRoots(dirs: readonly string[]): string[] {
+  const out: string[] = [];
+  for (const d of dirs) if (!out.includes(d)) out.push(d);
+  for (const d of dirs) {
+    if (memberKindOf(d) !== "terraform") continue;
+    for (const rel of estateRootsIn(d)) {
+      const abs = join(d, rel);
+      if (!out.includes(abs)) out.push(abs);
+    }
+  }
+  return out;
+}

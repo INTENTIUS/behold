@@ -258,12 +258,12 @@ export const ROOMS = [
 			"Docker and `terraform` on PATH for the demo's `--live` tier",
 		],
 		first: {
-			command: 'chant carve advise --from ./terraform --report carve.json\nnpx behold carve carve.json',
+			command: 'chant carve advise --from ./terraform --report carve.json\nnpx @intentius/behold carve carve.json',
 			link: { label: 'Hand resources between Terraform and chant', href: 'using/carve' },
 		},
 		task: [
 			'Run `chant carve advise --from <terraform dir> --report carve.json`.',
-			'Then serve the report with `npx behold carve carve.json` and tell me the URL.',
+			'Then serve the report with `npx @intentius/behold carve carve.json` and tell me the URL.',
 			'List the resources in the carve now band, and hand me the runbook commands to run myself.',
 		],
 		proof: ['example-carve'],

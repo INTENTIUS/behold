@@ -182,9 +182,21 @@ export function groupTerraformByRoot(ir: GraphIR): GraphIR {
   /** Each root's nodes, keyed by the composed member prefix its ids carry
    * (`""` when nothing composed them) together with the root name. */
   const roots = new Map<string, { prefix: string; root: string; ids: string[] }>();
+  // An instance card (`count`/`for_each`) carries no root of its own: it sits
+  // in its block's. `instanceOf` names the block as `<root>/<address>`.
+  const blockRoot = new Map<string, string>();
+  for (const n of ir.nodes) {
+    const r = n.attrs?.root;
+    if (n.lexicon !== TERRAFORM_LEXICON || typeof r !== "string" || !r) continue;
+    blockRoot.set(n.id, r);
+    // The same id without a composed member's prefix: `<root>/<module path>/<address>`.
+    const at = n.id.indexOf(`/${r}/`);
+    blockRoot.set(at >= 0 ? n.id.slice(at + 1) : `${r}/${n.attrs.address}`, r);
+  }
   for (const n of ir.nodes) {
     if (n.lexicon !== TERRAFORM_LEXICON) continue;
-    const root = typeof n.attrs.root === "string" && n.attrs.root ? n.attrs.root : n.id.includes("/") ? n.id.slice(0, n.id.indexOf("/")) : undefined;
+    const own = typeof n.attrs.root === "string" && n.attrs.root ? n.attrs.root : n.instanceOf ? blockRoot.get(n.instanceOf) : undefined;
+    const root = own ?? (n.id.includes("/") ? n.id.slice(0, n.id.indexOf("/")) : undefined);
     if (!root) continue;
     // `<member>/<root>/<address>` once composed, `<root>/<address>` otherwise.
     const at = n.id.indexOf(`/${root}/`);

@@ -1,0 +1,1791 @@
+/**
+ * behold#1273: the "get my state back" ending of the cold-start guide. A
+ * folder whose `terraform` block holds a `cloud` block keeps its state on the
+ * hosted platform. To keep it elsewhere, that one block is replaced with a
+ * `backend` block naming where the state will live: an S3 bucket the person
+ * names, or a local file. behold shows the edit as a diff first and writes it
+ * only when the person confirms, and only if the file is still the one the
+ * diff was made from (its sha256 travels with the confirmation).
+ *
+ * No HCL is parsed: the block is found by its opening line and matched to its
+ * closing brace, skipping strings and comments, the same regex-depth read the
+ * rest of behold uses for Terraform files.
+ *
+ * Also here: reading terraform plan's summary line, which says whether a
+ * folder's import blocks cover everything (`N to import, 0 to add, 0 to
+ * change, 0 to destroy`) and, after the person's apply, that there is nothing
+ * left to do (`No changes.`).
+ */
+import { createHash } from "node:crypto";
+import { readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join, relative } from "node:path";
+import { tfFiles } from "./index-defaults.ts";
+
+export interface CloudBlock {
+  /** The file name, in the folder. */
+  file: string;
+  /** Offsets of the block in the file: from the start of its line to just past its closing brace. */
+  start: number;
+  end: number;
+  /** The leading whitespace of its first line. */
+  indent: string;
+}
+
+let maskOf: { src: string; k: string } = { src: "", k: "" };
+
+/**
+ * `src` with the text of every string, template and heredoc as `~` and every
+ * comment as `@`, line breaks kept: offsets match `src`, and a brace, bracket,
+ * `=` or name left in it is HCL's own. Quotes stay, so a string still shows.
+ */
+export function codeMask(src: string): string {
+  if (maskOf.src === src) return maskOf.k;
+  const n = src.length;
+  const out = src.split("");
+  const fill = (a: number, b: number, ch: string) => {
+    for (let j = a; j < b && j < n; j++) if (src[j] !== "\n" && src[j] !== "\r") out[j] = ch;
+  };
+  // A template's `${ }` or `%{ }` from just past its opener: the index past its `}`.
+  const expr = (j: number): number => {
+    let depth = 0;
+    while (j < n) {
+      const c = src[j]!;
+      if (c === '"') j = str(j);
+      else if (c === "{") (depth++, j++);
+      else if (c === "}") {
+        if (depth-- === 0) return j + 1;
+        j++;
+      } else j++;
+    }
+    return n;
+  };
+  // A quoted string from its opening quote: the index past its closing quote (the line's end when it has none).
+  const str = (i: number): number => {
+    let j = i + 1;
+    while (j < n) {
+      const c = src[j]!;
+      if (c === "\\") j += 2;
+      else if (c === '"') return j + 1;
+      else if (c === "\n") return j;
+      else if ((c === "$" || c === "%") && src[j + 1] === c && src[j + 2] === "{") j += 3;
+      else if ((c === "$" || c === "%") && src[j + 1] === "{") j = expr(j + 2);
+      else j++;
+    }
+    return n;
+  };
+  let i = 0;
+  while (i < n) {
+    const c = src[i]!;
+    if (c === '"') {
+      const e = str(i);
+      fill(i + 1, src[e - 1] === '"' && e - 1 > i ? e - 1 : e, "~");
+      i = e;
+    } else if (c === "#" || (c === "/" && src[i + 1] === "/")) {
+      let e = src.indexOf("\n", i);
+      if (e < 0) e = n;
+      fill(i, e, "@");
+      i = e;
+    } else if (c === "/" && src[i + 1] === "*") {
+      const at = src.indexOf("*/", i + 2);
+      const e = at < 0 ? n : at + 2;
+      fill(i, e, "@");
+      i = e;
+    } else if (c === "<" && src[i + 1] === "<") {
+      const h = /^<<-?([A-Za-z_][A-Za-z0-9_-]*)[ \t]*\r?\n/.exec(src.slice(i, i + 200));
+      if (!h) {
+        i += 2;
+        continue;
+      }
+      let at = i + h[0].length;
+      let e = n;
+      while (at < n) {
+        let eol = src.indexOf("\n", at);
+        if (eol < 0) eol = n;
+        if (src.slice(at, eol).trim() === h[1]) {
+          e = eol;
+          break;
+        }
+        at = eol + 1;
+      }
+      fill(i, e, "~");
+      i = e;
+    } else i++;
+  }
+  const k = out.join("");
+  maskOf = { src, k };
+  return k;
+}
+
+/** In a masked text, the index of the `}` closing the `{` at `open`; -1 when unbalanced. */
+function braceIn(k: string, open: number): number {
+  let depth = 0;
+  for (let i = open; i < k.length; i++) {
+    const c = k[i];
+    if (c === "{") depth++;
+    else if (c === "}" && --depth === 0) return i;
+  }
+  return -1;
+}
+
+/** The index of the `}` closing the `{` at `open`, skipping strings, templates, heredocs and comments; -1 when unbalanced. */
+export function closingBrace(src: string, open: number): number {
+  return braceIn(codeMask(src), open);
+}
+
+/** One argument or nested block at the top level of a block's body, as offsets in the file. */
+interface Child {
+  name: string;
+  /** The name's first character. */
+  start: number;
+  /** An argument: where its value starts. A block: its `{`. */
+  at: number;
+  /** An argument: just past its value, a trailing comment left out. A block: just past its `}`. */
+  end: number;
+  block: boolean;
+}
+
+/** The arguments and nested blocks at the top level of the block whose braces are at `open` and `close`. */
+function childrenOf(k: string, open: number, close: number): Child[] {
+  const out: Child[] = [];
+  let i = open + 1;
+  const name = /[A-Za-z0-9_-]/;
+  while (i < close) {
+    const c = k[i]!;
+    if (/[A-Za-z_]/.test(c) && (i === open + 1 || /\s/.test(k[i - 1]!))) {
+      let j = i;
+      while (j < close && name.test(k[j]!)) j++;
+      let p = j;
+      while (p < close && (k[p] === " " || k[p] === "\t")) p++;
+      if (k[p] === "=" && k[p + 1] !== "=") {
+        let q = p + 1;
+        let depth = 0;
+        for (; q < close; q++) {
+          const ch = k[q]!;
+          if ("([{".includes(ch)) depth++;
+          else if (")]}".includes(ch)) depth--;
+          else if (ch === "\n" && depth <= 0) break;
+        }
+        while (q > p + 1 && /[ \t\r@]/.test(k[q - 1]!)) q--;
+        out.push({ name: k.slice(i, j), start: i, at: p + 1, end: q, block: false });
+        i = q;
+        continue;
+      }
+      while (p < close && /[ \t"~A-Za-z0-9_-]/.test(k[p]!)) p++;
+      if (k[p] === "{") {
+        const e = braceIn(k, p);
+        if (e < 0 || e > close) return out;
+        out.push({ name: k.slice(i, j), start: i, at: p, end: e + 1, block: true });
+        i = e + 1;
+        continue;
+      }
+      i = j;
+      continue;
+    }
+    i++;
+  }
+  return out;
+}
+
+/** The last character before `at` that is not white space: code, a string or a comment. */
+function prevSig(k: string, at: number): number {
+  let i = at - 1;
+  while (i >= 0 && /\s/.test(k[i]!)) i--;
+  return i;
+}
+
+/** The leading white space of the line `at` is on. */
+function indentAt(src: string, at: number): string {
+  return /^[ \t]*/.exec(src.slice(src.lastIndexOf("\n", at - 1) + 1))![0];
+}
+
+/** The line break a file uses. */
+const eolOf = (src: string): string => (src.includes("\r\n") ? "\r\n" : "\n");
+
+/** A block laid out on lines: nothing but a comment after its `{`, nothing before its `}` on that line. */
+function onLines(k: string, open: number, close: number): boolean {
+  const afterOpen = k.slice(open + 1, k.indexOf("\n", open) < 0 ? close : Math.min(close, k.indexOf("\n", open)));
+  const beforeClose = k.slice(k.lastIndexOf("\n", close - 1) + 1, close);
+  return /^[\s@]*$/.test(afterOpen) && /^[ \t]*$/.test(beforeClose) && k.lastIndexOf("\n", close - 1) > open;
+}
+
+/** A list value `[ ... ]` from `at`: its brackets and its elements' offsets, comments left out. */
+function listAt(k: string, at: number): { open: number; close: number; items: { start: number; end: number }[] } | undefined {
+  let open = at;
+  while (open < k.length && /\s/.test(k[open]!)) open++;
+  if (k[open] !== "[") return undefined;
+  const items: { start: number; end: number }[] = [];
+  let depth = 0;
+  let from = open + 1;
+  const push = (a: number, b: number) => {
+    while (a < b && /[\s@]/.test(k[a]!)) a++;
+    while (b > a && /[\s@]/.test(k[b - 1]!)) b--;
+    if (b > a) items.push({ start: a, end: b });
+  };
+  for (let i = open; i < k.length; i++) {
+    const c = k[i]!;
+    if ("([{".includes(c)) depth++;
+    else if (")]}".includes(c)) {
+      if (--depth === 0) {
+        push(from, i);
+        return { open, close: i, items };
+      }
+    } else if (c === "," && depth === 1) {
+      push(from, i);
+      from = i + 1;
+    }
+  }
+  return undefined;
+}
+
+const TERRAFORM_BLOCK = /^[ \t]*terraform\s*\{/gm;
+/** The block that sends the state to the hosted platform: `cloud`, or the legacy `backend "remote"`. */
+const CLOUD = /^([ \t]*)(?:cloud|backend\s+"remote")\s*\{/m;
+/** Any other backend block. */
+const BACKEND = /^([ \t]*)backend\s+"([A-Za-z0-9_-]+)"\s*\{/m;
+
+/** The `cloud` block inside a `terraform` block of `src`, or undefined. */
+export function cloudBlockIn(src: string): { start: number; end: number; indent: string } | undefined {
+  for (let m = TERRAFORM_BLOCK.exec(src); m; m = TERRAFORM_BLOCK.exec(src)) {
+    const open = m.index + m[0].length - 1;
+    const close = closingBrace(src, open);
+    if (close < 0) continue;
+    const body = src.slice(open + 1, close);
+    const c = CLOUD.exec(body);
+    if (!c) continue;
+    const start = open + 1 + c.index;
+    const brace = start + c[0].length - 1;
+    const end = closingBrace(src, brace);
+    if (end < 0) continue;
+    TERRAFORM_BLOCK.lastIndex = 0;
+    return { start, end: end + 1, indent: c[1] ?? "" };
+  }
+  TERRAFORM_BLOCK.lastIndex = 0;
+  return undefined;
+}
+
+/** A `backend "<type>"` block other than "remote" inside a `terraform` block of `src`, with its plain string settings. */
+export function backendBlockIn(src: string): { start: number; end: number; indent: string; type: string; settings: Record<string, string> } | undefined {
+  for (let m = TERRAFORM_BLOCK.exec(src); m; m = TERRAFORM_BLOCK.exec(src)) {
+    const open = m.index + m[0].length - 1;
+    const close = closingBrace(src, open);
+    if (close < 0) continue;
+    const c = BACKEND.exec(src.slice(open + 1, close));
+    if (!c || c[2] === "remote") continue;
+    const start = open + 1 + c.index;
+    const end = closingBrace(src, start + c[0].length - 1);
+    if (end < 0) continue;
+    TERRAFORM_BLOCK.lastIndex = 0;
+    const body = src.slice(start, end);
+    const settings = Object.fromEntries([...body.matchAll(/^[ \t]*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*"([^"]*)"/gm)].map((x) => [x[1]!, x[2]!]));
+    return { start, end: end + 1, indent: c[1] ?? "", type: c[2]!, settings };
+  }
+  TERRAFORM_BLOCK.lastIndex = 0;
+  return undefined;
+}
+
+/** The folder's backend block other than the hosted platform's, in the first `.tf` file that has one. */
+export function findBackendBlock(dir: string): (CloudBlock & { type: string; settings: Record<string, string> }) | undefined {
+  for (const path of tfFiles(dir)) {
+    let src: string;
+    try {
+      src = readFileSync(path, "utf8");
+    } catch {
+      continue;
+    }
+    const b = backendBlockIn(src);
+    if (b) return { file: path.slice(dir.length + 1), ...b };
+  }
+  return undefined;
+}
+
+/** A `.tf.json` file of the folder whose `terraform` object sends the state to the hosted platform: behold does not edit JSON. */
+export function hostedJsonFile(dir: string): string | undefined {
+  let names: string[] = [];
+  try {
+    names = readdirSync(dir).filter((f) => f.endsWith(".tf.json")).sort();
+  } catch {
+    return undefined;
+  }
+  for (const f of names) {
+    let doc: unknown;
+    try {
+      doc = JSON.parse(readFileSync(join(dir, f), "utf8"));
+    } catch {
+      continue;
+    }
+    const t = (doc as { terraform?: unknown })?.terraform;
+    for (const x of Array.isArray(t) ? t : [t]) {
+      const o = x as { cloud?: unknown; backend?: unknown } | undefined;
+      if (!o || typeof o !== "object") continue;
+      const backends = Array.isArray(o.backend) ? o.backend : [o.backend];
+      if (o.cloud !== undefined || backends.some((b) => b && typeof b === "object" && "remote" in (b as object))) return f;
+    }
+  }
+  return undefined;
+}
+
+/** The backend the guide writes, as the JSON a person puts in a `.tf.json` file's `terraform` object. */
+export function backendJson(place: StatePlace, root: string, several = false): string {
+  const keys = several && place.layout !== "workspaces";
+  const body = place.kind === "local" ? { local: {} } : { s3: { bucket: place.bucket, ...(keys ? {} : { key: stateKey(place.prefix, root) }), region: place.region, ...(place.lockfile ? { use_lockfile: true } : {}) } };
+  return `"backend": ${JSON.stringify(body, null, 2)}`;
+}
+
+/** The folder's `cloud` block, in the first `.tf` file that has one. */
+/**
+ * The backend a folder's code names, in a few words for the line that says it
+ * may still hold a state: a cloud block or a backend "remote" names its
+ * hostname (terraform's default, app.terraform.io, when it names none) and
+ * its organisation; another backend names its type and what identifies its
+ * state (s3://bucket/key, gs://bucket/prefix, or the type with its settings).
+ * "" when the code names no backend.
+ */
+export function oldBackendHost(dir: string): string {
+  const keyed = (type: string, st: Record<string, string>): string => {
+    if (type === "s3" && st.bucket) return `s3://${st.bucket}/${st.key ?? ""}`;
+    if (type === "gcs" && st.bucket) return `gs://${st.bucket}/${st.prefix ?? ""}`;
+    if (type === "azurerm" && st.storage_account_name) return `azurerm ${[st.storage_account_name, st.container_name, st.key].filter(Boolean).join("/")}`;
+    const shown = Object.entries(st).filter(([k]) => !/token|secret|password|access_key|credentials/i.test(k));
+    return `the ${type} backend${shown.length ? ` (${shown.map(([k, v]) => `${k} ${v}`).join(", ")})` : ""}`;
+  };
+  for (const path of tfFiles(dir)) {
+    let src: string;
+    try {
+      src = readFileSync(path, "utf8");
+    } catch {
+      continue;
+    }
+    const c = cloudBlockIn(src);
+    const r = /^\s*backend\s+"remote"\s*\{/m.exec(src);
+    const body = c ? src.slice(c.start, c.end) : r ? src.slice(r.index, Math.max(r.index, closingBrace(src, r.index + r[0].length - 1)) + 1) : "";
+    if (body) {
+      const host = /^\s*hostname\s*=\s*"([^"]+)"/m.exec(body)?.[1] || "app.terraform.io";
+      const org = /^\s*organization\s*=\s*"([^"]+)"/m.exec(body)?.[1];
+      return org ? `${host} (organisation ${org})` : host;
+    }
+    const b = backendBlockIn(src);
+    if (b && b.type !== "local") return keyed(b.type, b.settings);
+  }
+  return "";
+}
+
+export function findCloudBlock(dir: string): CloudBlock | undefined {
+  for (const path of tfFiles(dir)) {
+    let src: string;
+    try {
+      src = readFileSync(path, "utf8");
+    } catch {
+      continue;
+    }
+    const b = cloudBlockIn(src);
+    if (b) return { file: path.slice(dir.length + 1), ...b };
+  }
+  return undefined;
+}
+
+/**
+ * Where the state will live. `lockfile` writes `use_lockfile = true` (S3's
+ * own locking, terraform 1.10 and later). `layout` is for a folder deployed
+ * more than once: "keys" gives each deployment its own key, passed to
+ * `terraform init` with -backend-config so the block names none; "workspaces"
+ * keeps one key and terraform's workspaces put each deployment under it.
+ */
+export type StatePlace = { kind: "s3"; bucket: string; prefix: string; region: string; lockfile?: boolean; layout?: "keys" | "workspaces" } | { kind: "local"; layout?: "keys" | "workspaces" };
+
+/**
+ * The state key for a folder: `<prefix>/<folder>/terraform.tfstate`, the
+ * folder `.` as the prefix alone. A deployment's is
+ * `<prefix>/<folder>/terraform.<deployment>.tfstate`, as its local file is
+ * named: a folder's key always ends in `/terraform.tfstate`, so no
+ * deployment's key is ever another folder's.
+ */
+export function stateKey(prefix: string, root: string, deployment = ""): string {
+  const parts = [prefix.replace(/^\/+|\/+$/g, ""), root === "." ? "" : root.replace(/^\/+|\/+$/g, "")].filter(Boolean);
+  return [...parts, deployment ? `terraform.${deployment}.tfstate` : "terraform.tfstate"].join("/");
+}
+
+/** The local state path for a deployment with its own file; "" for the default terraform.tfstate. */
+export function localStatePath(deployment = ""): string {
+  return deployment ? `terraform.${deployment}.tfstate` : "";
+}
+
+/** The backend block that takes the cloud block's place, at its indent. `several`: the folder has deployments with a key each, given at init. */
+export function backendBlock(place: StatePlace, root: string, indent: string, several = false): string {
+  const i2 = `${indent}  `;
+  const keys = several && place.layout !== "workspaces";
+  if (place.kind === "local") return `${indent}backend "local" {}`;
+  return [
+    `${indent}backend "s3" {`,
+    `${i2}bucket = "${place.bucket}"`,
+    ...(keys ? [`${i2}# each deployment's key is given to terraform init with -backend-config=key=...`] : [`${i2}key    = "${stateKey(place.prefix, root)}"`]),
+    `${i2}region = "${place.region}"`,
+    ...(place.lockfile ? [`${i2}use_lockfile = true`] : []),
+    `${indent}}`,
+  ].join("\n");
+}
+
+/** Whether a terraform version supports S3's own lock file (`use_lockfile`): 1.10 and later. */
+export function supportsLockfile(version: string): boolean {
+  const m = /(\d+)\.(\d+)\.(\d+)/.exec(version);
+  if (!m) return false;
+  const [maj, min] = [Number(m[1]), Number(m[2])];
+  return maj > 1 || (maj === 1 && min >= 10);
+}
+
+export interface BackendEdit {
+  root: string;
+  file: string;
+  /** The guard over the file the edit was made from and the diff shown ({@link editSha}); the write is refused when either changed since. */
+  sha: string;
+  before: string;
+  after: string;
+  /** The changed lines, `- ` removed and `+ ` added. */
+  diff: string[];
+}
+
+const sha = (s: string) => createHash("sha256").update(s).digest("hex");
+
+/**
+ * The guard an edit's confirmation carries: the file it was made from and the
+ * diff shown, together. A write works the edit out again from its own inputs;
+ * it goes ahead only when both are what the person read.
+ */
+export const editSha = (src: string, diff: readonly string[]): string => sha(`${src}\u0000${diff.join("\n")}`);
+
+/** The edit for one folder, or why there is none. */
+export function backendEdit(projectDir: string, root: string, place: StatePlace, several = false, replaceExisting = false): BackendEdit | { none: string } {
+  const dir = join(projectDir, root);
+  const rel = (f: string) => (root === "." ? f : `${root}/${f}`);
+  const other = findBackendBlock(dir);
+  // A folder already on a backend of its own: replaced only when the person says the state there is the lost one.
+  const b = findCloudBlock(dir) ?? (replaceExisting ? other : undefined);
+  if (!b) {
+    const json = hostedJsonFile(dir);
+    if (json) return { none: `${rel(json)} sends the state to the hosted platform. behold does not edit .tf.json files. In its "terraform" object, replace "cloud" with this:\n${backendJson(place, root, several)}` };
+    if (other) {
+      const said = ["bucket", "key", "path", "prefix", "container_name"].filter((k) => other.settings[k]).map((k) => `${k} ${other.settings[k]}`);
+      return { none: `${rel(other.file)} keeps its state with backend "${other.type}"${said.length ? ` (${said.join(", ")})` : ""}.` };
+    }
+    return { none: `${root} has no cloud block: its state does not go to the hosted platform, so nothing needs to change here.` };
+  }
+  const src = readFileSync(join(dir, b.file), "utf8");
+  const removed = src.slice(b.start, b.end);
+  const added = backendBlock(place, root, b.indent, several);
+  if (added === removed) return { none: `${rel(b.file)} already keeps its state where you chose.` };
+  const after = src.slice(0, b.start) + added + src.slice(b.end);
+  const diff = [...removed.split("\n").map((l) => `- ${l}`), ...added.split("\n").map((l) => `+ ${l}`)];
+  return { root, file: root === "." ? b.file : `${root}/${b.file}`, sha: editSha(src, diff), before: src, after, diff };
+}
+
+/** Write the edit, if the file is still the one it was made from. */
+export function applyBackendEdit(projectDir: string, root: string, place: StatePlace, fromSha: string, several = false, replaceExisting = false): { ok: true; file: string } | { ok: false; status: 409; error: string } {
+  const e = backendEdit(projectDir, root, place, several, replaceExisting);
+  if ("none" in e) return { ok: false, status: 409, error: e.none };
+  if (e.sha !== fromSha) return { ok: false, status: 409, error: `${e.file} changed since the edit was shown. Look at the new edit and confirm it again.` };
+  writeFileSync(join(projectDir, e.file), e.after);
+  return { ok: true, file: e.file };
+}
+
+export interface PlanSummary {
+  noChanges: boolean;
+  import: number;
+  add: number;
+  change: number;
+  destroy: number;
+  /** Addresses the plan would create, replace or destroy, read off its lines. */
+  creates: string[];
+  destroys: string[];
+  replaces: string[];
+}
+
+/** terraform plan's summary, read off its text; undefined when it printed none (it failed before planning). */
+export function planSummary(text: string): PlanSummary | undefined {
+  const clean = text.replace(/\u001b\[[0-9;]*m/g, "");
+  const pick = (re: RegExp) => [...clean.matchAll(re)].map((m) => m[1]!);
+  const creates = pick(/^\s*# (\S+) will be created$/gm);
+  const destroys = pick(/^\s*# (\S+) will be destroyed$/gm);
+  const replaces = pick(/^\s*# (\S+) must be replaced$/gm);
+  if (/^No changes\./m.test(clean)) return { noChanges: true, import: 0, add: 0, change: 0, destroy: 0, creates, destroys, replaces };
+  const m = /Plan: (?:(\d+) to import, )?(\d+) to add, (\d+) to change, (\d+) to destroy/.exec(clean);
+  if (!m) return undefined;
+  return { noChanges: false, import: Number(m[1] ?? 0), add: Number(m[2]), change: Number(m[3]), destroy: Number(m[4]), creates, destroys, replaces };
+}
+
+// ---------------------------------------------------------------------------
+// Several deployments of one folder. A folder whose cloud block picks its
+// workspaces by tags or by a name prefix was deployed more than once.
+// ---------------------------------------------------------------------------
+
+/** Whether the folder's cloud block names its workspaces by `tags` or `prefix` (several deployments), and the file. */
+export function deploymentHint(dir: string): { hint: "tags" | "prefix"; file: string } | undefined {
+  const b = findCloudBlock(dir);
+  if (!b) return undefined;
+  let src: string;
+  try {
+    src = readFileSync(join(dir, b.file), "utf8");
+  } catch {
+    return undefined;
+  }
+  const body = src.slice(b.start, b.end);
+  if (/^\s*tags\s*=/m.test(body)) return { hint: "tags", file: b.file };
+  if (/^\s*prefix\s*=/m.test(body)) return { hint: "prefix", file: b.file };
+  return undefined;
+}
+
+/** The workspace name a cloud block gives, when it gives one literal name. */
+export function cloudWorkspaceName(dir: string): string | undefined {
+  const b = findCloudBlock(dir);
+  if (!b) return undefined;
+  try {
+    const body = readFileSync(join(dir, b.file), "utf8").slice(b.start, b.end);
+    return /^\s*name\s*=\s*"([^"$]+)"/m.exec(body)?.[1];
+  } catch {
+    return undefined;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Cross-folder reads: `data "terraform_remote_state"` and `data "tfe_outputs"`.
+// Found the same way as the cloud block: by their opening line, matched to the
+// closing brace. Nothing is evaluated.
+// ---------------------------------------------------------------------------
+
+export interface RemoteRead {
+  kind: "terraform_remote_state" | "tfe_outputs";
+  /** The data source's name: `data.terraform_remote_state.<name>`. */
+  name: string;
+  address: string;
+  file: string;
+  line: number;
+  /** `remote`, `s3`, `local`, ... for terraform_remote_state; "" for tfe_outputs. */
+  backend: string;
+  /** The workspace it names, interpolations left as written. */
+  workspace: string;
+  /** For an s3 or local read: the key or path it names. */
+  key: string;
+  /** The outputs the folder's code reads from it, by name. */
+  outputs: string[];
+}
+
+const DATA_BLOCK = /^[ \t]*data\s+"(terraform_remote_state|tfe_outputs)"\s+"([^"]+)"\s*\{/gm;
+const lineAt = (src: string, at: number) => src.slice(0, at).split("\n").length;
+
+/** Every remote read in a folder, with the outputs the folder's code reads from each. */
+export function remoteReads(dir: string): RemoteRead[] {
+  const out: RemoteRead[] = [];
+  const texts: string[] = [];
+  for (const path of tfFiles(dir)) {
+    let src: string;
+    try {
+      src = readFileSync(path, "utf8");
+    } catch {
+      continue;
+    }
+    texts.push(src);
+    for (let m = DATA_BLOCK.exec(src); m; m = DATA_BLOCK.exec(src)) {
+      const open = m.index + m[0].length - 1;
+      const close = closingBrace(src, open);
+      if (close < 0) continue;
+      const body = src.slice(open + 1, close);
+      const kind = m[1] as RemoteRead["kind"];
+      const ws = kind === "tfe_outputs" ? /^\s*workspace\s*=\s*"([^"]*)"/m.exec(body)?.[1] : /workspaces\s*=?\s*\{[^}]*?\bname\s*=\s*"([^"]*)"/s.exec(body)?.[1];
+      out.push({
+        kind,
+        name: m[2]!,
+        address: `data.${kind}.${m[2]}`,
+        file: path.slice(dir.length + 1),
+        line: lineAt(src, m.index + (m[0].length - m[0].trimStart().length)),
+        backend: kind === "tfe_outputs" ? "" : (/^\s*backend\s*=\s*"([^"]+)"/m.exec(body)?.[1] ?? ""),
+        workspace: ws ?? "",
+        key: /\b(?:key|path)\s*=\s*"([^"]*)"/.exec(body)?.[1] ?? "",
+        outputs: [],
+      });
+    }
+    DATA_BLOCK.lastIndex = 0;
+  }
+  const all = texts.join("\n");
+  for (const r of out) {
+    const field = r.kind === "tfe_outputs" ? "(?:nonsensitive_)?values" : "outputs";
+    const base = `data\\.${r.kind}\\.${r.name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\.${field}`;
+    const names = new Set<string>();
+    for (const m of all.matchAll(new RegExp(`${base}\\.([A-Za-z_][A-Za-z0-9_-]*)`, "g"))) names.add(m[1]!);
+    for (const m of all.matchAll(new RegExp(`${base}\\[\\s*"([^"]+)"\\s*\\]`, "g"))) names.add(m[1]!);
+    // A local that holds the whole outputs object: `network = data.terraform_remote_state.network.outputs`.
+    for (const m of all.matchAll(new RegExp(`^\\s*([A-Za-z_][A-Za-z0-9_-]*)\\s*=\\s*${base}\\s*$`, "gm"))) {
+      for (const n of all.matchAll(new RegExp(`\\blocal\\.${m[1]}\\.([A-Za-z_][A-Za-z0-9_-]*)`, "g"))) names.add(n[1]!);
+    }
+    r.outputs = [...names].sort();
+  }
+  return out;
+}
+
+/** A folder as a read can name it: its path, and the workspace or state key it kept its state under before. */
+export interface ReadTarget {
+  dir: string;
+  workspace?: string;
+  key?: string;
+}
+
+const escapeRe = (t: string) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+/**
+ * The folders a read may name, among `roots`, best first. A read names a folder
+ * by the workspace or key that folder kept its state under before: a literal
+ * workspace or key matches one folder's own; a workspace with interpolations
+ * matches every folder whose workspace fits its pattern. Only when no folder's
+ * own identity fits does the folder's name count. Several fits are narrowed by
+ * the reading folder: the fit whose varying part its own workspace carries,
+ * then the fits nearest it in the tree. More than one left is for the person.
+ */
+export function upstreamCandidates(read: Pick<RemoteRead, "name" | "workspace" | "key">, roots: readonly ReadTarget[], self: string): string[] {
+  const others = roots.filter((r) => r.dir !== self);
+  const me = roots.find((r) => r.dir === self);
+  const base = (d: string) => d.split("/").pop() ?? d;
+  let fits: { dir: string; part: string }[] = [];
+  if (read.workspace) {
+    const parts = read.workspace.split(/\$\{[^}]*\}/);
+    const pattern = new RegExp(`^${parts.map(escapeRe).join("(.+?)")}$`);
+    fits = others.flatMap((r) => {
+      const m = r.workspace ? pattern.exec(r.workspace) : null;
+      return m ? [{ dir: r.dir, part: m.slice(1).join("-") }] : [];
+    });
+    if (!fits.length) {
+      const literal = read.workspace.replace(/\$\{[^}]*\}/g, "").replace(/^[-_]+|[-_]+$/g, "");
+      fits = others.filter((r) => base(r.dir) === literal || (r.workspace && r.workspace.replace(/[-_](dev|stage|staging|prod|production|test)$/, "") === literal)).map((r) => ({ dir: r.dir, part: "" }));
+    }
+  }
+  if (!fits.length && read.key) {
+    fits = others.filter((r) => r.key && r.key === read.key).map((r) => ({ dir: r.dir, part: "" }));
+    if (!fits.length) fits = others.filter((r) => read.key.split("/").includes(base(r.dir))).map((r) => ({ dir: r.dir, part: "" }));
+  }
+  if (!fits.length) fits = others.filter((r) => base(r.dir) === read.name).map((r) => ({ dir: r.dir, part: "" }));
+  if (fits.length < 2) return fits.map((f) => f.dir);
+  // The reading folder's own workspace carries the varying part: app-prod reads network-prod.
+  const mine = me?.workspace ? fits.filter((f) => f.part && me.workspace!.split(/[-_/]/).includes(f.part)) : [];
+  if (mine.length === 1) return [mine[0]!.dir];
+  const pool = mine.length ? mine : fits;
+  // Then the fits nearest the reading folder: the most leading path segments in common.
+  const shared = (d: string) => {
+    const a = d.split("/");
+    const b = self.split("/");
+    let n = 0;
+    while (n < a.length - 1 && n < b.length && a[n] === b[n]) n++;
+    return n;
+  };
+  const best = Math.max(...pool.map((f) => shared(f.dir)));
+  const near = pool.filter((f) => shared(f.dir) === best);
+  return (near.length === 1 ? near : pool).map((f) => f.dir);
+}
+
+/** The folder a read names, among `roots`: the one fit of upstreamCandidates. "" when none fits, or several do and the person chooses. */
+export function upstreamOf(read: Pick<RemoteRead, "name" | "workspace" | "key">, roots: readonly ReadTarget[], self: string): string {
+  const c = upstreamCandidates(read, roots, self);
+  return c.length === 1 ? c[0]! : "";
+}
+
+/**
+ * The folders in an order where each comes after every folder it reads:
+ * folders that read nothing first, then the ones that read only those, and
+ * so on; found order within each tier. A cycle keeps the rest in found order.
+ * web/cold-start-steps.js has the same order for the guide.
+ */
+export function folderOrder(dirs: readonly string[], waits: Record<string, readonly string[]>): string[] {
+  const depth = new Map<string, number>();
+  const visiting = new Set<string>();
+  const visit = (d: string): number => {
+    const known = depth.get(d);
+    if (known !== undefined) return known;
+    if (visiting.has(d)) return 0;
+    visiting.add(d);
+    let n = 0;
+    for (const u of waits[d] ?? []) if (u !== d && dirs.includes(u)) n = Math.max(n, visit(u) + 1);
+    visiting.delete(d);
+    depth.set(d, n);
+    return n;
+  };
+  for (const d of dirs) visit(d);
+  return dirs
+    .map((d, i) => [d, i] as const)
+    .sort((a, b) => depth.get(a[0])! - depth.get(b[0])! || a[1] - b[1])
+    .map(([d]) => d);
+}
+
+/** The backend and config that point a read at the state an upstream folder now keeps. */
+export function remoteStateBody(place: StatePlace, upstream: string, indent: string, reader: string, deployment = ""): string {
+  const i2 = `${indent}  `;
+  if (place.kind === "local") {
+    const up = upstream === "." ? [] : upstream.split("/");
+    const from = reader === "." ? [] : reader.split("/");
+    const rel = [...from.map(() => ".."), ...up, "terraform.tfstate"].join("/");
+    return [`${indent}backend = "local"`, "", `${indent}config = {`, `${i2}path = "${rel}"`, `${indent}}`].join("\n");
+  }
+  return [`${indent}backend = "s3"`, "", `${indent}config = {`, `${i2}bucket = "${place.bucket}"`, `${i2}key    = "${stateKey(place.prefix, upstream, deployment)}"`, `${i2}region = "${place.region}"`, `${indent}}`].join("\n");
+}
+
+/**
+ * The edit that points one `terraform_remote_state` read at the state its
+ * upstream folder now keeps: inside that one data block, its `backend`
+ * attribute and its `config` (and a `workspace` attribute, which the new
+ * state does not use) give way to the new backend and config. Everything else
+ * in the block and the file stays as it is.
+ */
+export function remoteStateEdit(projectDir: string, root: string, name: string, place: StatePlace, upstream: string, deployment = ""): BackendEdit | { none: string } {
+  const dir = join(projectDir, root);
+  for (const path of tfFiles(dir)) {
+    let src: string;
+    try {
+      src = readFileSync(path, "utf8");
+    } catch {
+      continue;
+    }
+    const re = new RegExp(`^[ \\t]*data\\s+"terraform_remote_state"\\s+"${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}"\\s*\\{`, "m");
+    const m = re.exec(src);
+    if (!m) continue;
+    const open = m.index + m[0].length - 1;
+    const close = closingBrace(src, open);
+    if (close < 0) return { none: `the block of data.terraform_remote_state.${name} does not close` };
+    const body = src.slice(open + 1, close);
+    const backend = /^([ \t]*)backend\s*=\s*"[^"]*"[ \t]*\n?/m.exec(body);
+    const config = /^([ \t]*)config\s*=\s*\{/m.exec(body);
+    if (!backend || !config) return { none: `data.terraform_remote_state.${name} has no backend and config to change by text; change it by hand` };
+    const cOpen = config.index + config[0].length - 1;
+    const cClose = closingBrace(body, cOpen);
+    if (cClose < 0) return { none: `the config of data.terraform_remote_state.${name} does not close` };
+    const indent = backend[1] ?? "  ";
+    // The new backend and config go where the backend line was; the old config (and its line end) goes.
+    const cEnd = body[cClose + 1] === "\n" ? cClose + 2 : cClose + 1;
+    const spans = [
+      { from: backend.index, to: backend.index + backend[0].length, put: `${remoteStateBody(place, upstream, indent, root, deployment)}\n` },
+      { from: config.index, to: cEnd, put: "" },
+    ].sort((x, y) => y.from - x.from);
+    let newBody = body;
+    for (const sp of spans) newBody = newBody.slice(0, sp.from) + sp.put + newBody.slice(sp.to);
+    newBody = newBody.replace(/^[ \t]*workspace\s*=\s*"[^"]*"[ \t]*\n/m, "").replace(/\n{3,}/g, "\n\n").replace(/\n[ \t]*\n([ \t]*)$/, "\n$1");
+    const after = src.slice(0, open + 1) + newBody + src.slice(close);
+    const file = path.slice(dir.length + 1);
+    const diff = lineDiff(src.slice(open + 1, close), newBody);
+    return { root, file: root === "." ? file : `${root}/${file}`, sha: editSha(src, diff), before: src, after, diff };
+  }
+  return { none: `${root} has no data.terraform_remote_state.${name}` };
+}
+
+/** Write a read's edit, if the file is still the one it was made from. */
+export function applyRemoteStateEdit(projectDir: string, root: string, name: string, place: StatePlace, upstream: string, fromSha: string, deployment = ""): { ok: true; file: string } | { ok: false; status: 409; error: string } {
+  const e = remoteStateEdit(projectDir, root, name, place, upstream, deployment);
+  if ("none" in e) return { ok: false, status: 409, error: e.none };
+  if (e.sha !== fromSha) return { ok: false, status: 409, error: `${e.file} changed since the edit was shown. Look at the new edit and confirm it again.` };
+  writeFileSync(join(projectDir, e.file), e.after);
+  return { ok: true, file: e.file };
+}
+
+/** The lines that differ between two texts: the common head and tail kept out, `- ` removed and `+ ` added. */
+export function lineDiff(before: string, after: string): string[] {
+  const a = before.split("\n");
+  const b = after.split("\n");
+  let head = 0;
+  while (head < a.length && head < b.length && a[head] === b[head]) head++;
+  let tail = 0;
+  while (tail < a.length - head && tail < b.length - head && a[a.length - 1 - tail] === b[b.length - 1 - tail]) tail++;
+  return [...a.slice(head, a.length - tail).map((l) => `- ${l}`), ...b.slice(head, b.length - tail).map((l) => `+ ${l}`)];
+}
+
+// ---------------------------------------------------------------------------
+// Reading a saved plan (`terraform show -json <plan>`): what it would do to
+// each resource, the attributes an in-place change touches, and the values
+// that lived only in the lost state.
+// ---------------------------------------------------------------------------
+
+/**
+ * The providers whose resources hold a value that existed only in the state:
+ * a fresh one is made on create, and flows into whatever uses it. A data
+ * list, read by provider source address; `imports` names the types that take
+ * an import id and what the id is. Add a provider here, nowhere else.
+ */
+type ValueProvider = { source: string; prefix: string; imports: Record<string, string>; hints?: Record<string, string> };
+export const VALUE_PROVIDERS: readonly ValueProvider[] = Object.freeze<ValueProvider[]>([
+  {
+    source: "registry.terraform.io/hashicorp/random",
+    prefix: "random_",
+    imports: {
+      random_password: "the password itself",
+      random_string: "the string itself",
+      random_id: "the id's base64url value (b64_url)",
+      random_integer: "the value, min and max, as value,min,max",
+      random_uuid: "the uuid itself",
+    },
+    hints: {
+      random_password: "An import sets special, upper, lower and numeric to true. If the code sets one of them to false, the plan replaces the value. Add that argument to the block's lifecycle ignore_changes, then plan again.",
+      random_string: "An import sets special, upper, lower and numeric to true. If the code sets one of them to false, the plan replaces the value. Add that argument to the block's lifecycle ignore_changes, then plan again.",
+      random_id: "A name built from it shows its hex value. This line turns the hex into the import id: printf '%s' <hex> | xxd -r -p | base64 | tr '+/' '-_' | tr -d '='",
+    },
+  },
+  { source: "registry.terraform.io/hashicorp/tls", prefix: "tls_", imports: {} },
+  { source: "registry.terraform.io/hashicorp/time", prefix: "time_", imports: { time_static: "the time, in RFC 3339", time_offset: "the base time and offsets, as the provider's import documentation says", time_rotating: "the base time and the rotation, as the provider's import documentation says" } },
+  { source: "registry.terraform.io/hashicorp/null", prefix: "null_", imports: {} },
+  { source: "terraform.io/builtin/terraform", prefix: "terraform_data", imports: {} },
+]);
+
+/** The value provider a resource belongs to, by its provider source (else its type's prefix). */
+export function valueProvider(type: string, provider = ""): (typeof VALUE_PROVIDERS)[number] | undefined {
+  const p = provider.replace(/^provider\[?"?|"?\]?$/g, "");
+  return VALUE_PROVIDERS.find((v) => (p && (p === v.source || p.endsWith(`/${v.source.split("/").slice(1).join("/")}`))) || (!p && type.startsWith(v.prefix)));
+}
+
+export interface PlanChange {
+  address: string;
+  type: string;
+  /** create, update, delete, replace, import (an import with nothing else), read, no-op. */
+  action: string;
+  importing: boolean;
+  /** For an update or replace: the attribute names that change. */
+  attrs: string[];
+  /** For an import that also updates: the changed attributes the import read no value for (null before). The cloud held nothing for them. */
+  unread?: string[];
+  /**
+   * For an update: changed attributes whose new value the plan already shows
+   * live, each with the attribute that shows it. A provider's `effective_*`
+   * attribute reads back what the cloud holds; when it is unchanged and equals
+   * the new value, the update writes only the state.
+   */
+  liveEqual?: Record<string, string>;
+  /** The live object's own name or id, as the plan read it before the change, when it has one. */
+  id?: string;
+  /** For an update: the sensitive attributes the apply sets, as the plan marks them. A secret overwritten in place. */
+  sensitive?: string[];
+  /** Changed attributes that only go unknown: computed, set by the provider after the apply. */
+  unknownOnly?: string[];
+  /** For each of {@link sensitive}: what its expression in the code refers to (`var.x`, `random_password.p.result`). */
+  sensitiveRefs?: Record<string, string[]>;
+  /** For an update: each changed attribute's old and new value, as {@link planValues} reads them. */
+  values?: PlanValues;
+}
+
+export interface GeneratedValue {
+  address: string;
+  type: string;
+  provider: string;
+  /** What the provider takes as its import id, when it takes one. */
+  importId: string;
+  /** How to get that id from what the cloud shows, when there is a way. */
+  importHint?: string;
+  /** The resources whose configuration refers to it, and what the plan does to each. */
+  consumers: { address: string; action: string; attrs: string[]; id?: string }[];
+}
+
+export interface PlanRead {
+  changes: PlanChange[];
+  creates: string[];
+  updates: { address: string; attrs: string[]; unknownOnly?: string[]; unread?: string[]; liveEqual?: Record<string, string>; sensitive?: string[]; sensitiveRefs?: Record<string, string[]>; values?: PlanValues }[];
+  deletes: string[];
+  replaces: string[];
+  /** Replaces of an object the plan also imports: the import set these arguments otherwise than the code. */
+  importReplaces: { address: string; type: string; attrs: string[]; generated: boolean; knockOn?: boolean }[];
+  imports: number;
+  generated: GeneratedValue[];
+  /** Generated values (a random_password and its kind) this plan imports: an import carries whatever id it was given. */
+  importedValues: string[];
+}
+
+const isRec = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
+
+function changedAttrs(before: unknown, after: unknown, unknown: unknown): string[] {
+  const b = isRec(before) ? before : {};
+  const a = isRec(after) ? after : {};
+  const u = isRec(unknown) ? unknown : {};
+  const keys = new Set([...Object.keys(b), ...Object.keys(a), ...Object.keys(u)]);
+  return [...keys].filter((k) => k !== "tags_all" && (u[k] === true || (isRec(u[k]) && Object.keys(u[k] as object).length > 0) || JSON.stringify(b[k] ?? null) !== JSON.stringify(a[k] ?? null))).sort();
+}
+
+function actionOf(actions: unknown, importing: boolean): string {
+  const a = Array.isArray(actions) ? actions.join(",") : "";
+  if (a === "delete,create" || a === "create,delete") return "replace";
+  if (a === "no-op" && importing) return "import";
+  return a || "no-op";
+}
+
+/** Every reference to `target` (a configuration address, no index) in a module's resource expressions, walked to any depth. */
+function refersTo(expr: unknown, target: string): boolean {
+  if (Array.isArray(expr)) return expr.some((e) => refersTo(e, target));
+  if (!isRec(expr)) return false;
+  if (Array.isArray(expr.references) && expr.references.some((r) => typeof r === "string" && (r === target || r.startsWith(`${target}.`) || r.startsWith(`${target}[`)))) return true;
+  return Object.values(expr).some((v) => refersTo(v, target));
+}
+
+const configAddress = (address: string) => address.replace(/\[[^\]]*\]/g, "");
+
+/** What redactPlanJson puts on a change, worked out before it masks: the sensitive attributes whose value the apply changes. */
+export const SENSITIVE_CHANGED = "behold_sensitive_changed";
+
+/** The mask redactPlanJson writes for a sensitive value. */
+export const SENSITIVE_MASK = "(sensitive value)";
+
+const marked = (mark: unknown): boolean => mark === true || (isRec(mark) && Object.values(mark).some(marked)) || (Array.isArray(mark) && mark.some(marked));
+
+/**
+ * The top-level attributes of a change that a sensitivity mark covers and
+ * whose value the apply sets anew: different before and after, unknown after,
+ * or masked on both sides with nothing to tell them apart (then it is taken
+ * to change).
+ */
+export function sensitiveChanged(change: unknown): string[] {
+  if (!isRec(change)) return [];
+  if (Array.isArray(change[SENSITIVE_CHANGED])) return (change[SENSITIVE_CHANGED] as unknown[]).filter((x): x is string => typeof x === "string").sort();
+  const b = isRec(change.before) ? change.before : {};
+  const a = isRec(change.after) ? change.after : {};
+  const u = isRec(change.after_unknown) ? change.after_unknown : {};
+  const bs = isRec(change.before_sensitive) ? change.before_sensitive : {};
+  const as = isRec(change.after_sensitive) ? change.after_sensitive : {};
+  const keys = new Set([...Object.keys(bs), ...Object.keys(as)].filter((k) => marked(bs[k]) || marked(as[k])));
+  return [...keys]
+    .filter((k) => marked(u[k]) || JSON.stringify(b[k] ?? null) !== JSON.stringify(a[k] ?? null) || (b[k] === SENSITIVE_MASK && a[k] === SENSITIVE_MASK))
+    .sort();
+}
+
+/** Every reference an expression makes, walked to any depth. */
+function referencesOf(expr: unknown, out: Set<string> = new Set()): Set<string> {
+  if (Array.isArray(expr)) for (const e of expr) referencesOf(e, out);
+  else if (isRec(expr)) {
+    if (Array.isArray(expr.references)) for (const r of expr.references) if (typeof r === "string") out.add(r);
+    for (const [k, v] of Object.entries(expr)) if (k !== "references") referencesOf(v, out);
+  }
+  return out;
+}
+
+/** Old and new value per changed attribute, as text: a short scalar only, and "(secret)" for both sides of a sensitive one. */
+export type PlanValues = Record<string, { before?: string; after?: string }>;
+
+/** The changed attributes whose new value an unchanged `effective_*` attribute already reads back from the cloud. */
+export function liveEqualAttrs(ch: Record<string, unknown>, attrs: string[]): Record<string, string> {
+  const b = isRec(ch.before) ? ch.before : {};
+  const a = isRec(ch.after) ? ch.after : {};
+  const u = isRec(ch.after_unknown) ? ch.after_unknown : {};
+  const same = (x: unknown, y: unknown) => JSON.stringify(x ?? null) === JSON.stringify(y ?? null);
+  const witnesses = Object.keys(b).filter((k) => k.startsWith("effective_") && !marked(u[k]) && same(b[k], a[k]) && b[k] !== null && b[k] !== undefined);
+  const out: Record<string, string> = {};
+  for (const k of attrs) {
+    if (marked(u[k]) || a[k] === null || a[k] === undefined) continue;
+    const w = witnesses.find((x) => same(b[x], a[k]));
+    if (w) out[k] = w;
+  }
+  return out;
+}
+
+function planValues(ch: Record<string, unknown>, attrs: string[], sensitive: string[]): PlanValues {
+  const b = isRec(ch.before) ? ch.before : {};
+  const a = isRec(ch.after) ? ch.after : {};
+  const u = isRec(ch.after_unknown) ? ch.after_unknown : {};
+  const bs = isRec(ch.before_sensitive) ? ch.before_sensitive : {};
+  const as = isRec(ch.after_sensitive) ? ch.after_sensitive : {};
+  const text = (v: unknown) => ((typeof v === "string" || typeof v === "number" || typeof v === "boolean") && String(v).length <= 80 && !/[\r\n]/.test(String(v)) ? String(v) : undefined);
+  const out: PlanValues = {};
+  for (const k of attrs) {
+    if (sensitive.includes(k) || marked(bs[k]) || marked(as[k])) out[k] = { before: "(secret)", after: "(secret)" };
+    else {
+      const x = { ...(text(b[k]) !== undefined ? { before: text(b[k]) } : {}), ...(!marked(u[k]) && text(a[k]) !== undefined ? { after: text(a[k]) } : {}) };
+      if (Object.keys(x).length) out[k] = x;
+    }
+  }
+  return out;
+}
+
+/** A saved plan's JSON, read. Undefined when it is not one. */
+export function readPlanJson(doc: unknown): PlanRead | undefined {
+  if (!isRec(doc) || !Array.isArray(doc.resource_changes)) return undefined;
+  const changes: PlanChange[] = [];
+  const providerOf = new Map<string, string>();
+  const forcing = new Map<string, string[]>();
+  // A replace forced only by values known after the apply follows another resource's replace: a knock-on.
+  const knockOn = new Set<string>();
+  for (const rc of doc.resource_changes) {
+    if (!isRec(rc) || typeof rc.address !== "string" || rc.mode === "data") continue;
+    const ch = isRec(rc.change) ? rc.change : {};
+    const importing = isRec(ch.importing);
+    const action = actionOf(ch.actions, importing);
+    providerOf.set(rc.address, typeof rc.provider_name === "string" ? rc.provider_name : "");
+    if (Array.isArray(ch.replace_paths)) {
+      const tops = [...new Set(ch.replace_paths.map((p) => (Array.isArray(p) && typeof p[0] === "string" ? p[0] : "")).filter(Boolean))].sort();
+      if (tops.length) forcing.set(rc.address, tops);
+      const unknown = isRec(ch.after_unknown) ? ch.after_unknown : {};
+      if (tops.length && tops.every((t) => marked(unknown[t]))) knockOn.add(rc.address);
+    }
+    const attrs = action === "update" || action === "replace" ? changedAttrs(ch.before, ch.after, ch.after_unknown) : [];
+    const before = isRec(ch.before) ? ch.before : {};
+    const unread = importing && action === "update" ? attrs.filter((a) => before[a] === null || before[a] === undefined || before[a] === "") : [];
+    const idv = [before.bucket, before.name, before.id].find((x) => typeof x === "string" && x);
+    const sensitive = action === "update" ? sensitiveChanged(ch) : [];
+    const shown = [...new Set([...attrs, ...sensitive])].sort();
+    const values = action === "update" ? planValues(ch, shown, sensitive) : {};
+    const liveEqual = action === "update" ? liveEqualAttrs(ch, attrs) : {};
+    // Attributes that change only by going unknown: computed, set by the provider after the apply, never by the code.
+    const unknownOnly = action === "update" ? attrs.filter((k) => isRec(ch.after_unknown) && marked((ch.after_unknown as Record<string, unknown>)[k]) && !sensitive.includes(k)) : [];
+    changes.push({ address: rc.address, type: typeof rc.type === "string" ? rc.type : "", action, importing, attrs: shown, ...(unknownOnly.length ? { unknownOnly } : {}), ...(unread.length ? { unread } : {}), ...(Object.keys(liveEqual).length ? { liveEqual } : {}), ...(typeof idv === "string" ? { id: idv } : {}), ...(sensitive.length ? { sensitive } : {}), ...(Object.keys(values).length ? { values } : {}) });
+  }
+  // Configuration resources with their module path, to find who refers to whom.
+  const configs: { address: string; expressions: unknown }[] = [];
+  const walk = (mod: unknown, prefix: string) => {
+    if (!isRec(mod)) return;
+    for (const r of Array.isArray(mod.resources) ? mod.resources : []) if (isRec(r) && typeof r.address === "string") configs.push({ address: `${prefix}${r.address}`, expressions: r.expressions });
+    if (isRec(mod.module_calls)) for (const [n, c] of Object.entries(mod.module_calls)) if (isRec(c)) walk(c.module, `${prefix}module.${n}.`);
+  };
+  walk(isRec(doc.configuration) ? doc.configuration.root_module : undefined, "");
+  // An attribute the code sets is not computed-only, however unknown its new value is.
+  for (const c of changes) {
+    if (!c.unknownOnly) continue;
+    const conf = configs.find((x) => x.address === configAddress(c.address));
+    const ex = conf && isRec(conf.expressions) ? conf.expressions : {};
+    const left = c.unknownOnly.filter((k) => !(k in ex));
+    if (left.length) c.unknownOnly = left;
+    else delete c.unknownOnly;
+  }
+  // What each overwritten secret's expression refers to: a variable read back from this resource, or a generated value.
+  for (const c of changes) {
+    if (!c.sensitive) continue;
+    const conf = configs.find((x) => x.address === configAddress(c.address));
+    const ex = conf && isRec(conf.expressions) ? conf.expressions : {};
+    c.sensitiveRefs = Object.fromEntries(c.sensitive.map((k) => [k, [...referencesOf(ex[k])].sort()]));
+  }
+  const generated: GeneratedValue[] = [];
+  for (const c of changes) {
+    if (c.action !== "create" && (c.action !== "replace" || c.importing)) continue;
+    const vp = valueProvider(c.type, providerOf.get(c.address));
+    if (!vp) continue;
+    const target = configAddress(c.address);
+    const local = target.replace(/^(module\.[^.]+\.)*/, "");
+    const modPrefix = target.slice(0, target.length - local.length);
+    const users = configs.filter((x) => x.address !== target && x.address.startsWith(modPrefix) && !x.address.slice(modPrefix.length).includes("module.") && refersTo(x.expressions, local)).map((x) => x.address);
+    const consumers = changes.filter((x) => users.includes(configAddress(x.address))).map((x) => ({ address: x.address, action: x.action, attrs: x.attrs, ...(x.id ? { id: x.id } : {}) }));
+    const hint = vp.hints?.[c.type];
+    generated.push({ address: c.address, type: c.type, provider: vp.source, importId: vp.imports[c.type] ?? "", ...(hint ? { importHint: hint } : {}), consumers });
+  }
+  return {
+    changes,
+    creates: changes.filter((c) => c.action === "create").map((c) => c.address),
+    updates: changes.filter((c) => c.action === "update").map((c) => ({ address: c.address, attrs: c.attrs, ...(c.unknownOnly ? { unknownOnly: c.unknownOnly } : {}), ...(c.unread ? { unread: c.unread } : {}), ...(c.liveEqual ? { liveEqual: c.liveEqual } : {}), ...(c.sensitive ? { sensitive: c.sensitive, sensitiveRefs: c.sensitiveRefs ?? {} } : {}), ...(c.values ? { values: c.values } : {}) })),
+    deletes: changes.filter((c) => c.action === "delete").map((c) => c.address),
+    replaces: changes.filter((c) => c.action === "replace" && !c.importing).map((c) => c.address),
+    // The attributes that force the replace (the plan's replace_paths), not every attribute the plan shows changing.
+    importReplaces: changes.filter((c) => c.action === "replace" && c.importing).map((c) => ({ address: c.address, type: c.type, attrs: forcing.get(c.address) ?? c.attrs, generated: !!valueProvider(c.type, providerOf.get(c.address)), ...(knockOn.has(c.address) ? { knockOn: true } : {}) })),
+    imports: changes.filter((c) => c.importing).length,
+    generated,
+    importedValues: changes.filter((c) => c.importing && !!valueProvider(c.type, providerOf.get(c.address))).map((c) => c.address),
+  };
+}
+
+/** In-place updates read off plan text, with the attribute names each `~` line names: the fallback when no saved plan could be read. */
+export function updatesFromText(text: string): { address: string; attrs: string[]; sensitive?: string[] }[] {
+  const clean = text.replace(/\u001b\[[0-9;]*m/g, "");
+  const out: { address: string; attrs: string[]; sensitive?: string[] }[] = [];
+  const re = /^\s*# (\S+) will be updated in-place$/gm;
+  const heads = [...clean.matchAll(re)];
+  heads.forEach((h, i) => {
+    const from = h.index! + h[0].length;
+    const to = i + 1 < heads.length ? heads[i + 1]!.index! : clean.indexOf("\nPlan:", from) >= 0 ? clean.indexOf("\nPlan:", from) : clean.length;
+    const block = clean.slice(from, to);
+    // The resource's own `~ resource "t" "n" {` line opens the block; attributes are one level in.
+    const attrs = new Set<string>();
+    const sensitive = new Set<string>();
+    for (const m of block.matchAll(/^\s{6}[~+-]\s+("?[A-Za-z0-9_-]+"?)\s*(=|\{)(.*)$/gm)) {
+      const name = m[1]!.replace(/"/g, "");
+      attrs.add(name);
+      // terraform prints a secret it changes as "(sensitive value)" on the line it changes.
+      if (/\(sensitive( value)?\)/.test(m[3] ?? "")) sensitive.add(name);
+    }
+    attrs.delete("tags_all");
+    out.push({ address: h[1]!, attrs: [...attrs].sort(), ...(sensitive.size ? { sensitive: [...sensitive].sort() } : {}) });
+  });
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// Three more edits the guide makes on a button, each shown as a diff first and
+// written only from the file it was made from: the values a folder needs in
+// its variables file, a resource's lifecycle ignore_changes, and a module's
+// source pointed at its copy in the repository. Same regex-depth read as the
+// cloud block: no HCL is parsed.
+// ---------------------------------------------------------------------------
+
+/** An edit of one file in a folder, made new or changed. */
+export interface FileEdit {
+  root: string;
+  /** Project-relative. */
+  file: string;
+  /** The guard over the file the edit was made from ("" when it is new) and the diff shown ({@link editSha}). */
+  sha: string;
+  created: boolean;
+  after: string;
+  diff: string[];
+}
+
+const readOr = (path: string): string | undefined => {
+  try {
+    return readFileSync(path, "utf8");
+  } catch {
+    return undefined;
+  }
+};
+
+const relOf = (root: string, f: string) => (root === "." ? f : `${root}/${f}`);
+
+const HCL_ESCAPES: Record<string, string> = { "\\": "\\\\", '"': '\\"', "\n": "\\n", "\r": "\\r", "\t": "\\t" };
+
+/** A text as an HCL quoted string, `${` and `%{` escaped so it stays text. */
+function hclString(v: string): string {
+  const body = v.replace(/[\\"\n\r\t\u0000-\u001f\u007f]/g, (c) => HCL_ESCAPES[c] ?? `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
+  return `"${body.replace(/([$%])\{/g, (_m, s: string) => `${s}${s}{`)}"`;
+}
+
+/**
+ * A typed value as HCL for a variable of `type` (its declared type's keyword:
+ * string, number, bool, list, map, ...; undefined when none is declared). A
+ * number or bool is written bare only for a variable of that type, a list or
+ * object as typed for any type but string; everything else is a quoted string.
+ */
+export function hclValue(v: string, type?: string): string {
+  const t = v.trim();
+  if (type === "string") return hclString(v);
+  if (type === "number") return /^-?\d+(\.\d+)?([eE][+-]?\d+)?$/.test(t) ? t : hclString(v);
+  if (type === "bool") return t === "true" || t === "false" ? t : hclString(v);
+  if (/^\[[\s\S]*\]$/.test(t) || /^\{[\s\S]*\}$/.test(t)) return t;
+  return hclString(v);
+}
+
+/** The keyword of each declared variable's type in a folder: `string`, `number`, `list`, ...; absent when none is declared. */
+function variableTypes(dir: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const b of blocksOf(dir, "variable")) {
+    const t = /^[ \t]*type\s*=\s*([A-Za-z]+)/m.exec(b.body)?.[1];
+    if (b.labels[0] && t) out[b.labels[0]] = t;
+  }
+  return out;
+}
+
+/** The mask a secret value shows as in a diff. */
+export const MASK = '"********"';
+
+/**
+ * The edit that puts `values` into a variables file in the folder: a line
+ * `name = value` replaced where the file has one, else added at the end.
+ * `masked` names the values the diff shows as {@link MASK}.
+ */
+export function valuesEdit(projectDir: string, root: string, file: string, values: Readonly<Record<string, string>>, masked: ReadonlySet<string> = new Set()): FileEdit {
+  const path = join(projectDir, root, file);
+  const had = readOr(path);
+  const before = had ?? "";
+  let after = before;
+  let shown = before;
+  const types = variableTypes(join(projectDir, root));
+  for (const [name, value] of Object.entries(values)) {
+    const line = `${name} = ${hclValue(value, types[name])}`;
+    const show = `${name} = ${masked.has(name) ? MASK : hclValue(value, types[name])}`;
+    const re = new RegExp(`^[ \\t]*${name.replace(/-/g, "\\-")}[ \\t]*=.*$`, "m");
+    if (re.test(after)) {
+      after = after.replace(re, () => line);
+      shown = shown.replace(re, () => show);
+    } else {
+      const lead = after && !after.endsWith("\n") ? "\n" : "";
+      after = `${after}${lead}${line}\n`;
+      shown = `${shown}${lead}${show}\n`;
+    }
+  }
+  const diff = lineDiff(maskAll(before, masked), shown);
+  return { root, file: relOf(root, file), sha: editSha(before, diff), created: had === undefined, after, diff };
+}
+
+function maskAll(text: string, masked: ReadonlySet<string>): string {
+  let out = text;
+  for (const name of masked) out = out.replace(new RegExp(`^([ \\t]*${name.replace(/-/g, "\\-")}[ \\t]*=).*$`, "gm"), `$1 ${MASK}`);
+  return out;
+}
+
+/** A resource's block in the folder's own files: `type.name`, an index or key dropped. */
+export function resourceBlock(dir: string, address: string): { file: string; src: string; start: number; open: number; close: number } | undefined {
+  const m = /^([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]+)(\[.*\])?$/.exec(address);
+  if (!m) return undefined;
+  return blockIn(dir, new RegExp(`^[ \\t]*resource\\s+"${m[1]}"\\s+"${m[2]}"\\s*\\{`, "gm"));
+}
+
+/** The first block whose head `re` (global, multiline, from the line's start) matches in code, not in a string, heredoc or comment. `start` is its line's start. */
+function blockIn(dir: string, re: RegExp): { file: string; src: string; start: number; open: number; close: number } | undefined {
+  for (const path of tfFiles(dir)) {
+    const src = readOr(path);
+    if (src === undefined) continue;
+    const k = codeMask(src);
+    for (const hit of src.matchAll(re)) {
+      const word = hit.index! + /^\s*/.exec(hit[0])![0].length;
+      if (k[word] !== src[word]) continue;
+      const open = hit.index! + hit[0].length - 1;
+      const close = braceIn(k, open);
+      if (close < 0) return undefined;
+      return { file: path.slice(dir.length + 1), src, start: src.lastIndexOf("\n", word - 1) + 1, open, close };
+    }
+  }
+  return undefined;
+}
+
+/** A resource's lifecycle block, its ignore_changes argument and that argument's list, read from the file. */
+function ignoreParts(src: string, open: number) {
+  const k = codeMask(src);
+  const close = braceIn(k, open);
+  const lc = close < 0 ? undefined : childrenOf(k, open, close).find((c) => c.block && c.name === "lifecycle");
+  const lcClose = lc ? lc.end - 1 : -1;
+  const ic = lc ? childrenOf(k, lc.at, lcClose).find((c) => !c.block && c.name === "ignore_changes") : undefined;
+  const list = ic ? listAt(k, ic.at) : undefined;
+  return { k, close, lc, lcClose, ic, list, text: (x: { start: number; end: number }) => src.slice(x.start, x.end).replace(/^"(.*)"$/, "$1") };
+}
+
+/**
+ * The edit that adds `attrs` to a resource's lifecycle ignore_changes: into
+ * the list where the block has one, a new line where its lifecycle block has
+ * none, else a new lifecycle block at the end of the resource. A resource in a
+ * module, or one that ignores all changes already, gets no edit and says why.
+ */
+export function ignoreChangesEdit(projectDir: string, root: string, address: string, attrs: readonly string[]): FileEdit | { none: string } {
+  if (address.startsWith("module.")) return { none: `${address} is declared in a module. An edit there changes every use of the module, so the guide leaves it to you.` };
+  const names = [...new Set(attrs.filter((a) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(a)))];
+  if (!names.length) return { none: "No argument to leave out." };
+  const dir = join(projectDir, root);
+  const b = resourceBlock(dir, address);
+  if (!b) return { none: `behold did not find the block of ${address} in ${root}.` };
+  const src = b.src;
+  const eol = eolOf(src);
+  const outer = indentAt(src, b.start);
+  const inner = `${outer}  `;
+  const p = ignoreParts(src, b.open);
+  const { k } = p;
+  const line = (ind: string) => `${ind}ignore_changes = [${names.join(", ")}]`;
+  let after: string;
+  if (p.lc && p.ic) {
+    if (src.slice(p.ic.at, p.ic.end).trim() === "all") return { none: `${address} ignores every change already.` };
+    if (!p.list) return { none: `behold could not read the ignore_changes list of ${address}.` };
+    const have = new Set(p.list.items.map(p.text));
+    const add = names.filter((n) => !have.has(n));
+    if (!add.length) return { none: `${address} leaves ${names.join(", ")} out already.` };
+    const last = p.list.items[p.list.items.length - 1];
+    if (!last) after = src.slice(0, p.list.open + 1) + add.join(", ") + src.slice(p.list.open + 1);
+    else {
+      // Each new element goes after the last one with its own comma, so the undo takes exactly that back out.
+      const sep = k.slice(p.list.open, p.list.close).includes("\n") ? `,${eol}${indentAt(src, last.start)}` : ", ";
+      after = src.slice(0, last.end) + add.map((a) => `${sep}${a}`).join("") + src.slice(last.end);
+    }
+  } else if (p.lc) {
+    const lcIndent = indentAt(src, p.lc.start);
+    if (onLines(k, p.lc.at, p.lcClose)) after = `${src.slice(0, p.lc.at + 1)}${eol}${line(`${lcIndent}  `)}${src.slice(p.lc.at + 1)}`;
+    else {
+      // A one-line block holds one argument at most: it gets its own lines.
+      const body = src.slice(p.lc.at + 1, p.lcClose).trim();
+      after = `${src.slice(0, p.lc.at + 1)}${eol}${line(`${lcIndent}  `)}${eol}${body ? `${lcIndent}  ${body}${eol}` : ""}${lcIndent}${src.slice(p.lcClose)}`;
+    }
+  } else {
+    const block = `${inner}lifecycle {${eol}${line(`${inner}  `)}${eol}${inner}}`;
+    if (onLines(k, b.open, b.close)) {
+      const at = prevSig(k, b.close) + 1;
+      after = `${src.slice(0, at)}${eol}${at === b.open + 1 ? "" : eol}${block}${src.slice(at)}`;
+    } else {
+      const body = src.slice(b.open + 1, b.close).trim();
+      after = `${src.slice(0, b.open + 1)}${eol}${body ? `${inner}${body}${eol}${eol}` : ""}${block}${eol}${outer}${src.slice(b.close)}`;
+    }
+  }
+  return fileEditOf(root, b.file, src, after);
+}
+
+/** A module call in the folder's own files: its block, its source and version. */
+function moduleBlock(dir: string, name: string): { file: string; src: string; open: number; close: number; source: string; children: Child[] } | undefined {
+  const b = blockIn(dir, new RegExp(`^[ \\t]*module\\s+"${name.replace(/[^A-Za-z0-9_-]/g, "")}"\\s*\\{`, "gm"));
+  if (!b) return undefined;
+  const children = childrenOf(codeMask(b.src), b.open, b.close);
+  const s = children.find((c) => !c.block && c.name === "source");
+  const source = s ? (/^"([^"]*)"$/.exec(b.src.slice(s.at, s.end).trim())?.[1] ?? "") : "";
+  return { ...b, source, children };
+}
+
+/** The folder in the module a source names after `//` (`ns/name/provider//modules/x`): "" when none, undefined when it leaves the module. */
+export function moduleSubdir(source: string): string | undefined {
+  const bare = source.replace(/^([a-z0-9]+::)?[a-z0-9+.-]+:\/\//i, "");
+  const at = bare.indexOf("//");
+  if (at < 0) return "";
+  const rest = bare.slice(at + 2).split("?")[0]!.replace(/\/+$/, "");
+  return rest.split("/").some((p) => p === ".." || p === ".") ? undefined : rest;
+}
+
+/**
+ * The folders a module call can point at in the repository: each copy of the
+ * module (see {@link moduleCopies}), at the source's `//subdir` when it names
+ * one. A copy without that subdir, or a subdir that leaves the module, is no
+ * target: the module root is a different module.
+ */
+export function moduleCopyTargets(projectDir: string, source: string, roots: readonly string[]): string[] {
+  const sub = moduleSubdir(source);
+  if (sub === undefined) return [];
+  const copies = moduleCopies(projectDir, registryName(source), roots);
+  if (!sub) return copies;
+  return copies.map((c) => `${c}/${sub}`).filter((t) => !roots.includes(t) && tfFiles(join(projectDir, t)).length > 0);
+}
+
+/** The module calls in a folder whose source is not a local path, by name. */
+export function remoteModules(dir: string): { name: string; source: string; file: string }[] {
+  const out: { name: string; source: string; file: string }[] = [];
+  for (const path of tfFiles(dir)) {
+    const src = readOr(path);
+    if (src === undefined) continue;
+    for (const m of src.matchAll(/^[ \t]*module\s+"([^"]+)"\s*\{/gm)) {
+      const b = moduleBlock(dir, m[1]!);
+      if (b && b.source && !/^\.\.?\//.test(b.source)) out.push({ name: m[1]!, source: b.source, file: b.file });
+    }
+  }
+  return out;
+}
+
+/** The module's own name in a registry source: `host/namespace/NAME/provider` or `namespace/NAME/provider`. */
+export function registryName(source: string): string {
+  const parts = source.split("//")[0]!.split("/");
+  return parts.length >= 3 ? parts[parts.length - 2]! : "";
+}
+
+/**
+ * Folders in the repository that may hold a module's source: a folder named as
+ * the module, with .tf files, that is not one of the roots. Project-relative.
+ */
+export function moduleCopies(projectDir: string, name: string, roots: readonly string[], depth = 4): string[] {
+  const out: string[] = [];
+  if (!name) return out;
+  const walk = (rel: string, d: number) => {
+    let entries: string[] = [];
+    try {
+      entries = readdirSync(join(projectDir, rel), { withFileTypes: true }).filter((e) => e.isDirectory() && !e.name.startsWith(".") && e.name !== "node_modules").map((e) => e.name);
+    } catch {
+      return;
+    }
+    for (const e of entries.sort()) {
+      const r = rel ? `${rel}/${e}` : e;
+      if (e === name && !roots.includes(r) && tfFiles(join(projectDir, r)).length) out.push(r);
+      if (d > 0) walk(r, d - 1);
+    }
+  };
+  walk("", depth);
+  return out;
+}
+
+/** The edit that points a module call at its copy in the repository: `source` becomes the relative path, and `version`, which a local source does not take, goes. */
+export function moduleSourceEdit(projectDir: string, root: string, name: string, copy: string): FileEdit | { none: string } {
+  const dir = join(projectDir, root);
+  const b = moduleBlock(dir, name);
+  if (!b) return { none: `behold did not find module "${name}" in ${root}.` };
+  const target = relative(dir, join(projectDir, copy)).split("\\").join("/");
+  const local = target.startsWith(".") ? target : `./${target}`;
+  const src = b.src;
+  const s = b.children.find((c) => !c.block && c.name === "source");
+  if (!s) return { none: `module "${name}" in ${root} names no source.` };
+  if (b.source === local) return { none: `module "${name}" already reads ${local}.` };
+  const v = b.children.find((c) => !c.block && c.name === "version");
+  let after = src;
+  // Back to front, so the earlier offsets hold. The version line goes whole, its comment included.
+  const cuts: Array<[number, number, string]> = [[s.at + /^\s*/.exec(src.slice(s.at))![0].length, s.end, `"${local}"`]];
+  if (v) {
+    const ls = src.lastIndexOf("\n", v.start - 1) + 1;
+    const le = src.indexOf("\n", v.end);
+    cuts.push(/^[ \t]*$/.test(src.slice(ls, v.start)) && le >= 0 ? [ls, le + 1, ""] : [prevSig(codeMask(src), v.start) + 1, v.end, ""]);
+  }
+  for (const [a, z, put] of cuts.sort((x, y) => y[0] - x[0])) after = after.slice(0, a) + put + after.slice(z);
+  return fileEditOf(root, b.file, b.src, after);
+}
+
+/** An edit of a file that is there: the whole file before and after, its diff, and the guard over both. */
+function fileEditOf(root: string, file: string, src: string, after: string): FileEdit {
+  const diff = lineDiff(src, after);
+  return { root, file: relOf(root, file), sha: editSha(src, diff), created: false, after, diff };
+}
+
+/** Write a file edit, if the file and the edit are still the ones shown. */
+export function writeFileEdit(projectDir: string, e: FileEdit, fromSha: string): { ok: true; file: string; created: boolean } | { ok: false; status: 409; error: string } {
+  const now = readOr(join(projectDir, e.file)) ?? "";
+  if (editSha(now, e.diff) !== fromSha || e.sha !== fromSha) return { ok: false, status: 409, error: `${e.file} changed since the edit was shown. Look at the new edit and confirm it again.` };
+  writeFileSync(join(projectDir, e.file), e.after);
+  return { ok: true, file: e.file, created: e.created };
+}
+
+// ---------------------------------------------------------------------------
+// Versions, before terraform init: the installed terraform against the code's
+// required_version, and the lock file's providers against the code's
+// constraints. Only what terraform itself would refuse holds the run.
+// ---------------------------------------------------------------------------
+
+const vparts = (v: string): number[] => (/(\d+)(?:\.(\d+))?(?:\.(\d+))?/.exec(v) ?? []).slice(1, 4).map((x) => Number(x ?? 0));
+const vcmp = (a: number[], b: number[]): number => {
+  for (let i = 0; i < 3; i++) if ((a[i] ?? 0) !== (b[i] ?? 0)) return (a[i] ?? 0) - (b[i] ?? 0);
+  return 0;
+};
+
+/** Whether `version` meets a terraform version constraint (`>= 1.6, < 2.0`, `~> 1.5.0`, `= 1.5.7`, `1.5.7`). Undefined when the constraint cannot be read. */
+export function meetsConstraint(version: string, constraint: string): boolean | undefined {
+  if (!/\d/.test(version)) return undefined;
+  const v = vparts(version);
+  for (const raw of constraint.split(",").map((x) => x.trim()).filter(Boolean)) {
+    const m = /^(>=|<=|!=|~>|>|<|=)?\s*v?(\d+(?:\.\d+){0,2})(?:-[\w.]+)?$/.exec(raw);
+    if (!m) return undefined;
+    const op = m[1] ?? "=";
+    const want = vparts(m[2]!);
+    const given = m[2]!.split(".").length;
+    const c = vcmp(v, want);
+    if (op === "=" && c !== 0) return false;
+    if (op === "!=" && c === 0) return false;
+    if (op === ">" && c <= 0) return false;
+    if (op === ">=" && c < 0) return false;
+    if (op === "<" && c >= 0) return false;
+    if (op === "<=" && c > 0) return false;
+    if (op === "~>") {
+      if (c < 0) return false;
+      // ~> 1.5.0 allows 1.5.x; ~> 1.5 allows 1.x.
+      const fixed = Math.max(1, given - 1);
+      for (let i = 0; i < fixed; i++) if ((v[i] ?? 0) !== (want[i] ?? 0)) return false;
+    }
+  }
+  return true;
+}
+
+/** The providers a folder's terraform blocks require: local name, source and version constraint. */
+export function requiredProviders(dir: string): { name: string; source: string; version: string }[] {
+  const out: { name: string; source: string; version: string }[] = [];
+  for (const path of tfFiles(dir)) {
+    const src = readOr(path);
+    if (src === undefined) continue;
+    for (const m of src.matchAll(/^[ \t]*required_providers\s*\{/gm)) {
+      const open = m.index! + m[0].length - 1;
+      const close = closingBrace(src, open);
+      if (close < 0) continue;
+      const body = src.slice(open + 1, close);
+      for (const p of body.matchAll(/^[ \t]*([A-Za-z0-9_-]+)\s*=\s*\{([^}]*)\}/gm)) {
+        const source = /source\s*=\s*"([^"]+)"/.exec(p[2]!)?.[1] ?? `hashicorp/${p[1]}`;
+        const version = /version\s*=\s*"([^"]+)"/.exec(p[2]!)?.[1] ?? "";
+        out.push({ name: p[1]!, source, version });
+      }
+    }
+  }
+  return out;
+}
+
+/** The provider versions a folder's .terraform.lock.hcl holds, by source without the registry host. */
+export function lockedProviders(dir: string): Record<string, string> {
+  const text = readOr(join(dir, ".terraform.lock.hcl"));
+  const out: Record<string, string> = {};
+  if (!text) return out;
+  for (const m of text.matchAll(/^provider\s+"([^"]+)"\s*\{[^}]*?^\s*version\s*=\s*"([^"]+)"/gms)) out[m[1]!.replace(/^registry\.(terraform|opentofu)\.io\//, "")] = m[2]!;
+  return out;
+}
+
+/**
+ * What the versions say before terraform init, one line each: a fail when
+ * terraform itself would refuse, else a warn when the installed version or a
+ * locked provider differs from what the code pins. Nothing when nothing is pinned.
+ */
+export function versionNotes(dir: string, installed: string, required: string): { status: "warn" | "fail"; text: string }[] {
+  const out: { status: "warn" | "fail"; text: string }[] = [];
+  const upgrades = "A newer version can show changes that are only upgrades.";
+  if (required && installed) {
+    const ok = meetsConstraint(installed, required);
+    if (ok === false) out.push({ status: "fail", text: `This computer has terraform ${installed}. The code asks for ${required}. terraform will refuse to run. Install a version the code accepts.` });
+    else if (ok === true && !/^=?\s*v?\d+\.\d+\.\d+$/.test(required.trim())) out.push({ status: "warn", text: `This computer has terraform ${installed}. The code asks for ${required}. ${upgrades}` });
+  }
+  const locked = lockedProviders(dir);
+  for (const p of requiredProviders(dir)) {
+    const lock = locked[p.source] ?? locked[`hashicorp/${p.name}`];
+    if (!p.version || !lock) continue;
+    const ok = meetsConstraint(lock, p.version);
+    if (ok === false) out.push({ status: "fail", text: `The lock file holds ${p.name} ${lock}. The code asks for ${p.version}. terraform init will refuse until the two agree.` });
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// What the recovery leaves behind for an expert to check.
+// ---------------------------------------------------------------------------
+
+/** The arguments a resource's lifecycle ignore_changes names now: [] when none, null when the block is not found. */
+export function ignoredNow(projectDir: string, root: string, address: string): string[] | null {
+  const b = resourceBlock(join(projectDir, root), address);
+  if (!b) return null;
+  const p = ignoreParts(b.src, b.open);
+  return p.list ? p.list.items.map(p.text).filter((x) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(x)) : [];
+}
+
+/**
+ * The edit that takes `attrs` back out of a resource's lifecycle ignore_changes.
+ * An emptied list goes, and so does a lifecycle block left empty.
+ */
+export function removeIgnoreEdit(projectDir: string, root: string, address: string, attrs: readonly string[]): FileEdit | { none: string } {
+  const b = resourceBlock(join(projectDir, root), address);
+  if (!b) return { none: `behold did not find the block of ${address} in ${root}.` };
+  const first = ignoreParts(b.src, b.open);
+  if (!first.ic || !first.list) return { none: `${address} ignores no changes.` };
+  if (!first.list.items.some((x) => attrs.includes(first.text(x)))) return { none: `${address} does not ignore ${attrs.join(", ")}.` };
+  // The inverse of ignoreChangesEdit, one element at a time: an element goes with the comma and space before it, an
+  // emptied argument with the line break before it, and so does a lifecycle block left empty.
+  let after = b.src;
+  const cut = (a: number, z: number) => (after = after.slice(0, a) + after.slice(z));
+  for (;;) {
+    const p = ignoreParts(after, b.open);
+    if (!p.ic || !p.list || !p.lc) break;
+    const items = p.list.items;
+    const i = items.findIndex((x) => attrs.includes(p.text(x)));
+    if (i < 0) break;
+    if (items.length > 1) {
+      if (i > 0) cut(items[i - 1]!.end, items[i]!.end);
+      else cut(items[0]!.start, items[1]!.start);
+      continue;
+    }
+    cut(prevSig(p.k, p.ic.start) + 1, p.list.close + 1);
+    const q = ignoreParts(after, b.open);
+    if (q.lc && /^\s*$/.test(q.k.slice(q.lc.at + 1, q.lcClose))) cut(prevSig(q.k, q.lc.start) + 1, q.lc.end);
+    break;
+  }
+  return fileEditOf(root, b.file, b.src, after);
+}
+
+/**
+ * Addresses whose last run in an old CI log may not have finished: an operation
+ * started ("Creating...", "Destroying...", "Modifying...") with no completion
+ * line, in a log that has an error after it.
+ */
+export function unfinishedOps(text: string): string[] {
+  const open = new Map<string, number>();
+  const lines = text.split(/\r?\n/);
+  let lastError = -1;
+  lines.forEach((raw, i) => {
+    const l = raw.replace(/\x1b\[[0-9;]*m/g, "");
+    const start = /^\s*(?:\S+\s+)?([A-Za-z0-9_.\-"[\]]+): (Creating|Destroying|Modifying)\.\.\./.exec(l);
+    if (start) open.set(start[1]!, i);
+    const done = /^\s*(?:\S+\s+)?([A-Za-z0-9_.\-"[\]]+): (Creation|Destruction|Modifications) complete/.exec(l);
+    if (done) open.delete(done[1]!);
+    if (/(^|\s)Error: /.test(l)) lastError = i;
+  });
+  return [...open.entries()].filter(([, at]) => lastError > at).map(([a]) => a);
+}
+
+/** A name's stem: the first two dash-separated parts of the last path or ARN segment, as "qfl-prod-". */
+function stemOf(id: string): string {
+  const last = id.split(/[/:]/).filter(Boolean).pop() ?? "";
+  const parts = last.split("-");
+  return parts.length >= 3 && parts[0]!.length >= 2 ? `${parts[0]}-${parts[1]}-` : "";
+}
+
+/** The name stem most matched objects share, or "" when none covers half of them. */
+export function commonStem(ids: readonly string[]): string {
+  const n = new Map<string, number>();
+  for (const id of ids) {
+    const s = stemOf(id);
+    if (s) n.set(s, (n.get(s) ?? 0) + 1);
+  }
+  const best = [...n.entries()].sort((a, b) => b[1] - a[1])[0];
+  return best && best[1] * 2 >= ids.length ? best[0] : "";
+}
+
+/** Where an old service still holds this repository: its cloud blocks, remote backends and the reads of its workspaces. */
+export interface OldServiceHit {
+  file: string;
+  line: number;
+  kind: "cloud" | "backend" | "read";
+  text: string;
+}
+
+const CI_FILES = /^(\.github\/workflows\/[^/]+\.ya?ml|\.gitlab-ci\.ya?ml|\.forgejo\/workflows\/[^/]+\.ya?ml|\.circleci\/config\.ya?ml|azure-pipelines\.ya?ml|Jenkinsfile|bitbucket-pipelines\.yml|atlantis\.yaml)$/;
+
+/** Search the working tree's .tf files and CI config files for what still names the old service. `files` are paths relative to `projectDir`. */
+export function oldServiceHits(projectDir: string, files: readonly string[]): OldServiceHit[] {
+  const out: OldServiceHit[] = [];
+  for (const f of files) {
+    const tf = f.endsWith(".tf");
+    if (!tf && !CI_FILES.test(f)) continue;
+    let src: string;
+    try {
+      src = readFileSync(join(projectDir, f), "utf8");
+    } catch {
+      continue;
+    }
+    src.split("\n").forEach((l, i) => {
+      if (tf && /^\s*cloud\s*\{/.test(l)) out.push({ file: f, line: i + 1, kind: "cloud", text: l.trim() });
+      else if (tf && /^\s*backend\s+"remote"\s*\{/.test(l)) out.push({ file: f, line: i + 1, kind: "backend", text: l.trim() });
+      else if (tf && /^\s*backend\s*=\s*"remote"/.test(l)) out.push({ file: f, line: i + 1, kind: "read", text: l.trim() });
+      else if (!tf && /TF_TOKEN_|TF_CLOUD|terraform login|app\.terraform\.io|cloud\s*\{|tfe_/i.test(l)) out.push({ file: f, line: i + 1, kind: "cloud", text: l.trim().slice(0, 160) });
+    });
+  }
+  return out;
+}
+
+/** A folder's output names, read from its .tf files. */
+export function outputNames(dir: string): string[] {
+  const out: string[] = [];
+  for (const path of tfFiles(dir)) {
+    let src = "";
+    try {
+      src = readFileSync(path, "utf8");
+    } catch {
+      continue;
+    }
+    for (const m of src.matchAll(/^[ \t]*output\s+"([^"]+)"\s*\{/gm)) out.push(m[1]!);
+  }
+  return [...new Set(out)].sort();
+}
+
+/** A position in a folder's code: the file relative to the folder, and the 1-based line. */
+export interface CodeSpot {
+  file: string;
+  line: number;
+}
+
+/** Each block `<kind> "<label>"...` in a folder's .tf files, with its body and where it starts. */
+function blocksOf(dir: string, kind: string): Array<{ labels: string[]; body: string; file: string; line: number; bodyLine: number }> {
+  const out: Array<{ labels: string[]; body: string; file: string; line: number; bodyLine: number }> = [];
+  const head = new RegExp(`^[ \\t]*${kind}((?:\\s+"[^"]*")*)\\s*\\{`, "gm");
+  for (const path of tfFiles(dir)) {
+    const src = readOr(path);
+    if (src === undefined) continue;
+    for (const m of src.matchAll(head)) {
+      const open = m.index! + m[0].length - 1;
+      const close = closingBrace(src, open);
+      if (close < 0) continue;
+      const line = src.slice(0, m.index!).split("\n").length + (m[0].match(/^\n*/)?.[0].length ?? 0);
+      out.push({ labels: [...m[1]!.matchAll(/"([^"]*)"/g)].map((x) => x[1]!), body: src.slice(open + 1, close), file: relative(dir, path), line, bodyLine: src.slice(0, open + 1).split("\n").length });
+    }
+  }
+  return out;
+}
+
+/** The line in a block body where `name = ` is set at its top level, as a line of the file; 0 when not set. */
+function argLine(b: { body: string; bodyLine: number }, name: string): number {
+  const m = new RegExp(`^[ \\t]*${name.replace(/[^A-Za-z0-9_-]/g, "")}\\s*=`, "m").exec(b.body);
+  return m ? b.bodyLine + b.body.slice(0, m.index).split("\n").length - 1 : 0;
+}
+
+/** Variables declared `sensitive = true`, with where a literal default sets a value in the code. */
+export function sensitiveVariables(dir: string): Array<{ name: string } & CodeSpot & { defaultLine: number }> {
+  const out: Array<{ name: string } & CodeSpot & { defaultLine: number }> = [];
+  for (const b of blocksOf(dir, "variable")) {
+    if (!/^[ \t]*sensitive\s*=\s*true\b/m.test(b.body) || !b.labels[0]) continue;
+    // A literal: a quoted string with no interpolation, or a number. null and empty strings hold nothing.
+    const lit = /^[ \t]*default\s*=\s*(?:"(?:[^"\\$]|\\.)+"|-?\d[\d.]*)\s*$/m.test(b.body);
+    out.push({ name: b.labels[0], file: b.file, line: b.line, defaultLine: lit ? argLine(b, "default") : 0 });
+  }
+  return out;
+}
+
+/** The lines of a folder's variables files (*.tfvars, *.auto.tfvars) that set one of `names`. */
+export function tfvarsSetting(dir: string, names: readonly string[]): Array<{ name: string } & CodeSpot> {
+  const out: Array<{ name: string } & CodeSpot> = [];
+  let files: string[] = [];
+  try {
+    files = readdirSync(dir).filter((n) => /\.tfvars$/.test(n)).sort();
+  } catch {
+    return out;
+  }
+  for (const f of files) {
+    const src = readOr(join(dir, f)) ?? "";
+    src.split("\n").forEach((l, i) => {
+      const m = /^[ \t]*([A-Za-z_][A-Za-z0-9_-]*)\s*=/.exec(l);
+      if (m && names.includes(m[1]!)) out.push({ name: m[1]!, file: f, line: i + 1 });
+    });
+  }
+  return out;
+}
+
+/** What a plan's JSON says about secrets: the addresses being imported with a value the provider or the code marks sensitive, and the count of sensitive values in the planned state. Never a value. */
+export function planSecrets(doc: unknown): { importedSensitive: string[]; sensitiveCount: number } {
+  const out = { importedSensitive: [] as string[], sensitiveCount: 0 };
+  if (!doc || typeof doc !== "object") return out;
+  const d = doc as { resource_changes?: unknown[] };
+  const leaves = (v: unknown): number => (v === true ? 1 : Array.isArray(v) ? v.reduce((n: number, x) => n + leaves(x), 0) : v && typeof v === "object" ? Object.values(v).reduce((n: number, x) => n + leaves(x), 0) : 0);
+  for (const rc of Array.isArray(d.resource_changes) ? d.resource_changes : []) {
+    const r = rc as { address?: string; mode?: string; change?: { after_sensitive?: unknown; importing?: unknown; actions?: string[] } };
+    if (!r.address || r.mode !== "managed" || !r.change) continue;
+    if (r.change.actions?.includes("delete") && !r.change.actions.includes("create")) continue;
+    const s = r.change.after_sensitive;
+    const n = leaves(s);
+    out.sensitiveCount += n;
+    if (n && r.change.importing) out.importedSensitive.push(r.address);
+  }
+  return out;
+}
+
+/** The provider local name a resource block uses: its `provider = name[.alias]`, else its type's prefix. */
+function providerOfBlock(type: string, body: string): string {
+  const m = /^[ \t]*provider\s*=\s*([A-Za-z0-9_-]+)/m.exec(body);
+  return m ? m[1]! : type.split("_")[0]!;
+}
+
+/** A folder's providers by local name, with their source (from required_providers; `hashicorp/<name>` when unnamed). */
+function providerSources(dir: string): Map<string, string> {
+  const out = new Map<string, string>();
+  for (const p of requiredProviders(dir)) out.set(p.name, p.source.replace(/^registry\.(terraform|opentofu)\.io\//, ""));
+  return out;
+}
+
+/**
+ * The resources of providers no listed scope belongs to. A provider belongs
+ * to a listed scope (a substrate the listing read, as "aws") when its local
+ * name or its source's last part is that substrate. Each with the kept
+ * resources in the folder that reference it: one of those cannot be set aside.
+ */
+export function outsideResources(dir: string, listed: readonly string[]): Array<{ address: string; provider: string; file: string; line: number; referencedBy: string[] }> {
+  if (!listed.length) return [];
+  const sources = providerSources(dir);
+  const inScope = (name: string) => listed.includes(name) || listed.includes((sources.get(name) ?? "").split("/").pop() ?? "");
+  const blocks = blocksOf(dir, "resource").filter((b) => b.labels.length >= 2);
+  const out: Array<{ address: string; provider: string; file: string; line: number; referencedBy: string[] }> = [];
+  for (const b of blocks) {
+    const provider = providerOfBlock(b.labels[0]!, b.body);
+    if (inScope(provider)) continue;
+    out.push({ address: `${b.labels[0]}.${b.labels[1]}`, provider, file: b.file, line: b.line, referencedBy: [] });
+  }
+  // A reference is `type.name` in another block's body: `type.name.`, `type.name[`, or bare as in depends_on. Setting the reader aside first frees it.
+  for (const o of out) {
+    const re = new RegExp(`(^|[^A-Za-z0-9_.])${o.address.replace(/\./g, "\\.")}(?![A-Za-z0-9_-])`);
+    for (const b of blocks) {
+      const a = `${b.labels[0]}.${b.labels[1]}`;
+      if (a !== o.address && re.test(b.body)) o.referencedBy.push(a);
+    }
+    for (const b of [...blocksOf(dir, "output"), ...blocksOf(dir, "module"), ...blocksOf(dir, "data")]) if (re.test(b.body)) o.referencedBy.push(`${b.file}:${b.line}`);
+  }
+  return out;
+}
+
+/** The marker the guide writes above a resource it set aside, so the edit can be undone. */
+export const SET_ASIDE_MARK = "# Set aside by the cold-start guide until after the import: ";
+
+/** The edit that comments a resource block out, with the marker above it. Never deletes a line. */
+export function setAsideEdit(projectDir: string, root: string, address: string): FileEdit | { none: string } {
+  const b = resourceBlock(join(projectDir, root), address);
+  if (!b) return { none: `behold did not find the block of ${address} in ${root}.` };
+  const lineStart = b.start;
+  const end = b.close + 1;
+  const block = b.src.slice(lineStart, end);
+  const commented = block.split("\n").map((l) => `# ${l}`).join("\n");
+  const after = `${b.src.slice(0, lineStart)}${SET_ASIDE_MARK}${address}${eolOf(b.src)}${commented}${b.src.slice(end)}`;
+  return fileEditOf(root, b.file, b.src, after);
+}
+
+/** The edit that puts a set-aside resource back: the marker line goes and its block is uncommented. */
+export function putBackEdit(projectDir: string, root: string, address: string): FileEdit | { none: string } {
+  const dir = join(projectDir, root);
+  const mark = new RegExp(`^${(SET_ASIDE_MARK + address).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\r?\\n`, "m");
+  for (const path of tfFiles(dir)) {
+    const src = readOr(path);
+    if (src === undefined) continue;
+    const m = mark.exec(src);
+    if (!m) continue;
+    const at = m.index;
+    const rest = src.slice(at + m[0].length).split("\n");
+    // The commented block runs to the line that closes its first brace, read as HCL: strings, heredocs and comments hold no brace.
+    let n = 0;
+    let text = "";
+    for (; n < rest.length; n++) {
+      if (!rest[n]!.startsWith("#")) return { none: `behold could not read the set-aside block of ${address} in ${root}.` };
+      text += `${rest[n]!.replace(/^# ?/, "")}\n`;
+      const k = codeMask(text);
+      const open = k.indexOf("{");
+      if (open >= 0 && braceIn(k, open) >= 0) break;
+    }
+    if (n === rest.length) return { none: `behold could not read the set-aside block of ${address} in ${root}.` };
+    const restored = rest.slice(0, n + 1).map((l) => l.replace(/^# ?/, ""));
+    const after = src.slice(0, at) + [...restored, ...rest.slice(n + 1)].join("\n");
+    return fileEditOf(root, path.slice(dir.length + 1), src, after);
+  }
+  return { none: `${address} is not set aside in ${root}.` };
+}

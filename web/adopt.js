@@ -13,6 +13,7 @@
 // classification, and the confirm command is shown for a person to run. The
 // answer's refusal (the Terraform half's chant floor) never holds a pulumi card.
 import { renderPulumiCard } from "./adopt-pulumi.js";
+import { START_LINE } from "./cold-start-layers.js";
 
 /** The tab's first line. */
 export const ADOPT_LEGEND =
@@ -92,7 +93,23 @@ export function renderAdopt(host, s, ui) {
     for (const g of o.limits || []) limits.appendChild(el("li", null, g));
     card.appendChild(el("div", "ad-label", "What it does not"));
     card.appendChild(limits);
-    if (!o.recorded && o.state && !o.state.present) card.appendChild(el("div", "tg-legend", o.stateHint || ""));
+    if (!o.recorded && o.state && !o.state.present) {
+      // behold#1273: a member with its state lost is pointed at Cold Start: the line to run, and the view of it here.
+      const lost = el("div", "ad-row ad-cold-start");
+      lost.dataset.coldStart = o.member;
+      lost.appendChild(el("span", null, "State is lost. Cold start it:"));
+      lost.appendChild(code(START_LINE));
+      if (ui.coldStart) {
+        const on = el("a", null, "Show Cold Start");
+        on.href = "#";
+        on.addEventListener("click", (e) => {
+          e.preventDefault();
+          ui.coldStart();
+        });
+        lost.appendChild(on);
+      }
+      card.appendChild(lost);
+    }
 
     const row = el("div", "ad-row");
     const read = el("button", null, s.reports[o.member] ? "Read the report again" : "Read the report");
@@ -155,7 +172,7 @@ export function renderAdopt(host, s, ui) {
 }
 
 /** Mount the tab. `fetchJson(url, init)` answers parsed JSON. */
-export function startAdopt(host, { fetchJson, events, toast = () => {} }) {
+export function startAdopt(host, { fetchJson, events, toast = () => {}, coldStart = null }) {
   const s = { answer: null, reports: {}, reading: {}, runs: {}, starting: false };
   const ids = {};
   const redraw = () => renderAdopt(host, s, ui);
@@ -170,6 +187,7 @@ export function startAdopt(host, { fetchJson, events, toast = () => {} }) {
     redraw();
   };
   const ui = {
+    ...(coldStart ? { coldStart } : {}),
     read: async (member) => {
       s.reading[member] = true;
       redraw();

@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "templates": [
+    {
+      "id": "unmarked-listed",
+      "title": "Listed resources with no ownership marker",
+      "question": "Which resources in this listing carry no tofu-estate tag?",
+      "sources": ["index", "cloud"],
+      "inputs": [{ "name": "node", "kind": "resource", "description": "a listed resource, for its listing" }],
+      "reads": "session",
+      "query": { "kind": "cypher", "text": "MATCH (a:Resource {key: $key}), (r:Resource) WHERE r.scopeKey = a.scopeKey AND NOT r.tags CONTAINS 'tofu-estate' RETURN r.key AS key ORDER BY key" }
+    },
+    {
+      "id": "unpaired-declared",
+      "title": "Declared blocks with no edge to a listed node",
+      "question": "Which declared resources beside this one have no edge to a listed node?",
+      "sources": ["chant", "engine"],
+      "inputs": [{ "name": "node", "kind": "resource", "description": "a declared resource, for its member" }],
+      "reads": "session",
+      "query": { "kind": "cypher", "text": "MATCH (a:Resource {key: $key}), (d:Resource) WHERE d.scopeKey = a.scopeKey AND d.source IN ['chant', 'engine'] AND NOT EXISTS { MATCH (d)-[:REF]->(l:Resource) WHERE l.source IN ['index', 'cloud'] } RETURN d.key AS key ORDER BY key" }
+    }
+  ]
+}

@@ -134,6 +134,46 @@ export function findIndexDir(root: string, found: Found): void {
   for (const rel of latestVersions(walk(root))) fromFile(join(root, rel), found, { version: basename(rel) });
 }
 
+/** One scope's latest version in a local store. */
+export interface LocalIndexVersion {
+  /** Which store: the project's `.chant/store/index/`, or behold's per-user one. */
+  store: "project" | "user";
+  /** The scope's directory under the store's root, POSIX-separated. */
+  scope: string;
+  /** The version's file name. */
+  version: string;
+}
+
+function scanLocal(root: string, store: LocalIndexVersion["store"], rel: string[], out: LocalIndexVersion[]): void {
+  const dir = join(root, ...rel);
+  let entries;
+  try {
+    entries = readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  const latest = entries.filter((e) => e.isFile() && VERSION_NAME.test(e.name)).map((e) => e.name).sort().pop();
+  if (latest) out.push({ store, scope: rel.join("/"), version: latest });
+  for (const e of entries.sort((a, b) => (a.name < b.name ? -1 : 1))) if (e.isDirectory()) scanLocal(root, store, [...rel, e.name], out);
+}
+
+/**
+ * behold#1271: the latest version of each scope in the two local stores the
+ * pane reads, the project's and the user's. Reads directories only, so the
+ * pane can ask on every page load and rebuild when the answer changed.
+ */
+export function localIndexVersions(o: { projectDir: string; env?: NodeJS.ProcessEnv; home?: string }): LocalIndexVersion[] {
+  const out: LocalIndexVersion[] = [];
+  scanLocal(join(o.projectDir, LOCAL_INDEX_DIR), "project", [], out);
+  scanLocal(userIndexDir(o.env, o.home), "user", [], out);
+  return out;
+}
+
+/** A string that changes exactly when {@link localIndexVersions} does. */
+export function localIndexSignature(versions: readonly LocalIndexVersion[]): string {
+  return versions.map((v) => `${v.store}:${v.scope}/${v.version}`).join("\n");
+}
+
 export type Git = (args: string[], cwd: string) => string;
 
 const realGit: Git = (args, cwd) => execFileSync("git", args, { cwd, encoding: "utf8", timeout: 20_000, maxBuffer: 64 * 1024 * 1024, stdio: ["ignore", "pipe", "ignore"] });

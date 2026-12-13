@@ -8,7 +8,7 @@ import { Hono } from "hono";
 import { describe, expect, it } from "vitest";
 import { diffIndexVersionRefs, diffIndexVersions, IndexScopeMismatch, readIndexVersionRef } from "@intentius/chant/lifecycle/index-diff";
 import type { IndexDocument } from "@intentius/chant/lifecycle/index-document";
-import { chantIndexStore, diffFromStores, listIndexVersions, mountIndexDiff, overlayFor, type ChantIndexStore, type ChantIndexStoreApi, type DiffDocument } from "./index-diff-routes.ts";
+import { chantIndexStore, diffFromStores, listIndexVersions, mountIndexDiff, overlayFor, tagChangesOf, type ChantIndexStore, type ChantIndexStoreApi, type DiffDocument } from "./index-diff-routes.ts";
 import { LOCAL_INDEX_DIR } from "./sources.ts";
 
 const DIR = join(import.meta.dirname, "__fixtures__", "index-diff");
@@ -309,5 +309,47 @@ describe("behold#1034: versions read through chant's store API", () => {
     const api = await chantIndexStore(empty());
     expect(api?.store.kind).toBeTypeOf("string");
     expect(api?.diffIndexVersionRefs).toBe(diffIndexVersionRefs);
+  });
+});
+
+describe("tag changes as their own kind of change (behold#1271)", () => {
+  const from = load(V1);
+  const bump = (doc: DiffDocument, edit: (tags: Record<string, string>) => Record<string, string>): DiffDocument => {
+    const c = JSON.parse(JSON.stringify(doc)) as DiffDocument;
+    c.stamp = { ...c.stamp, digest: "f".repeat(64), observedAt: "2026-10-26T14:00:00Z" };
+    const n = c.graph.nodes.find((x) => x.id === B("web-logs"))!;
+    n.tags = edit({ ...(n.tags ?? {}) });
+    return c;
+  };
+
+  it("two versions differing only in one node's tags report one tag change for that node and nothing else", () => {
+    const to = bump(from, (t) => ({ ...t, "tofu-estate": "prod", "tofu-address": "aws_s3_bucket.logs" }));
+    const d = diffIndexVersions(from, to);
+    expect(d.nodes.added).toEqual([]);
+    expect(d.nodes.removed).toEqual([]);
+    expect(d.nodes.changed.map((n) => n.key)).toEqual([B("web-logs")]);
+    const tags = tagChangesOf(d, from, to);
+    expect(tags).toEqual([
+      expect.objectContaining({ key: B("web-logs"), added: [{ tag: "tofu-address", after: "aws_s3_bucket.logs" }, { tag: "tofu-estate", after: "prod" }], removed: [], changed: [] }),
+    ]);
+    const draw = overlayFor(d, from, to, tags);
+    expect(draw.nodes.filter((n) => n.change !== "same").map((n) => [n.key, n.change])).toEqual([[B("web-logs"), "tags-changed"]]);
+  });
+
+  it("names a removed and a changed tag, and a node with a property change keeps its change kind", () => {
+    const to = bump(from, (t) => {
+      const [first] = Object.keys(t);
+      return first ? { ...t, [first]: "moved" } : { env: "moved" };
+    });
+    const tags = tagChangesOf(diffIndexVersions(from, to), from, to);
+    expect(tags).toHaveLength(1);
+    expect(tags[0]!.changed).toEqual([{ tag: "env", before: "dev", after: "moved" }]);
+    const both = JSON.parse(JSON.stringify(to)) as DiffDocument;
+    both.graph.nodes.find((x) => x.id === B("web-logs"))!.attrs = { ...(both.graph.nodes.find((x) => x.id === B("web-logs"))!.attrs ?? {}), VersioningConfiguration: { Status: "Enabled" } };
+    const d = diffIndexVersions(from, both);
+    const draw = overlayFor(d, from, both);
+    const node = draw.nodes.find((n) => n.key === B("web-logs"))!;
+    expect(node.change).toBe("changed");
+    expect(node.detail).toContain("tags ~env");
   });
 });

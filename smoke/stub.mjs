@@ -815,6 +815,8 @@ export function startStub(port, { carve = false, nonChant = false, choudoufu = f
    * what window" is exactly what the smoke needs to be able to check. */
   const logGets = [];
   const doctorGets = [];
+  /** behold#1271: the search of every GET /api/graphdb. */
+  const graphdbGets = [];
   /** #234 join 3: the operator strip's state, mutable so the re-poll after an
    * approve can answer with the gate gone — chant would drop it from
    * `pendingGates` once a resolution newer than the gated tick exists. */
@@ -839,6 +841,12 @@ export function startStub(port, { carve = false, nonChant = false, choudoufu = f
     // #421: answered in every mode. The SPA asks after each load settles, so a
     // mode that did not answer it would turn every load in that mode into a 404
     // in the console — which is exactly how this smoke run caught it.
+    // behold#1271: the graph pane's status, answered in every mode; the smoke clicks "Read again" and reads what was asked.
+    if (path === "/api/graphdb") {
+      graphdbGets.push(url.search);
+      res.writeHead(200, { "content-type": "application/json" });
+      return res.end(JSON.stringify({ peer: { available: false, refusal: { error: "stub", code: "graph-peer-missing" } }, builtAt: new Date().toISOString(), builtBecause: url.searchParams.get("rebuild") === "1" ? "rebuild" : "first", indexVersions: [], counts: { resources: 0, refs: 0, derived: 0, cloudIds: 0, knownAs: 0 }, tables: [], sources: [], notes: [] }));
+    }
     if (path === "/api/doctor") {
       // `?reads=1` is the cheap half (#421): the bare route also runs the full
       // diagnosis, whose substrate probes spawn docker/gh/helm/k3d with no
@@ -1259,6 +1267,7 @@ export function startStub(port, { carve = false, nonChant = false, choudoufu = f
   server.signalPosts = signalPosts; // what the pending gate card sent (#284 item 2)
   server.approvePosts = approvePosts; // what the converge gate card sent (#234 join 1)
   server.logGets = logGets; // when the converge history was read (#234, chant#2029)
+  server.graphdbGets = graphdbGets; // behold#1271: the graph pane's "Read again"
   server.doctorGets = doctorGets; // that the SPA asks what the last read cost (#421)
   server.whyGets = whyGets; // when a why was read (#471)
   server.viewPosts = viewPosts; // what POST /api/view answered (#914)

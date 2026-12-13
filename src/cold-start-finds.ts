@@ -1,0 +1,611 @@
+/**
+ * Where a variable's value may already be, before the guide asks a person for
+ * it. Generic over providers and names: it reads the code's own shape.
+ *
+ *   - live: an argument whose whole expression is the variable, on a resource
+ *     the match paired. Its live value is the value (all such arguments must
+ *     agree). Read from the listing, else by a read of the one resource.
+ *   - file: a variables file in the folder that sets it.
+ *   - log: a CI log given with --log: a -var or TF_VAR_ line, or the plan's
+ *     echo of an argument that is the variable.
+ *   - name: a string that is the variable inside literal text, matched
+ *     against a literal the repository writes or a name in the listing. Only
+ *     one value across every such match counts.
+ *
+ * A sensitive variable is never looked for here.
+ */
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { join, relative, resolve } from "node:path";
+
+export interface Found {
+  value: string;
+  /** The words that say where: "on the live aws_vpc.main", "in notifications/prod.tfvars", "in the CI log", "from the workspace name network-prod". */
+  source: string;
+  route: "live" | "file" | "log" | "name" | "env";
+}
+
+/**
+ * A provider argument that names the scope the code runs in, to the kind of
+ * scope it names. Data: a provider block whose argument is exactly the
+ * variable (or a one-item list of it) makes the variable a scope variable.
+ */
+export const SCOPE_ARGS: Readonly<Record<string, ScopeKind>> = { project: "project", subscription_id: "subscription", allowed_account_ids: "account", account_id: "account" };
+export type ScopeKind = "project" | "subscription" | "account";
+
+/** The scope kinds a variable feeds through provider blocks of these folders. */
+export function scopeKindsOf(dirs: string[], name: string): ScopeKind[] {
+  const out = new Set<ScopeKind>();
+  const re = new RegExp(`^\\s*([A-Za-z_][A-Za-z0-9_]*)\\s*=\\s*\\[?\\s*var\\.${name.replace(/[-]/g, "\\-")}\\s*\\]?\\s*$`);
+  for (const dir of dirs) {
+    for (const file of tfFilesIn(dir)) {
+      let level = 0;
+      let inProvider = false;
+      for (const { code, raw } of lines(read(file))) {
+        if (level === 0) inProvider = /^\s*provider\s+"[^"]+"\s*\{/.test(raw);
+        if (level === 1 && inProvider) {
+          const m = re.exec(code);
+          const kind = m ? SCOPE_ARGS[m[1]!] : undefined;
+          if (kind) out.add(kind);
+        }
+        for (const ch of code) {
+          if (ch === "{") level++;
+          else if (ch === "}") level--;
+        }
+      }
+    }
+  }
+  return [...out];
+}
+
+/** What the environment already implies for a scope variable: a candidate with its source, never a value set without an answer. */
+export function fromScope(dirs: string[], name: string, probe: (kind: ScopeKind) => { value: string; source: string } | undefined): Found[] {
+  const out: Found[] = [];
+  for (const kind of scopeKindsOf(dirs, name)) {
+    const p = probe(kind);
+    if (p && p.value && !out.some((f) => f.value === p.value)) out.push({ value: p.value, source: p.source, route: "env" });
+  }
+  return out;
+}
+
+/** A resource argument whose whole expression is the variable: `arg = var.x`. */
+export interface VarUse {
+  address: string;
+  arg: string;
+}
+
+const VAR = /^[A-Za-z_][A-Za-z0-9_-]*$/;
+
+function tfFilesIn(dir: string): string[] {
+  try {
+    return readdirSync(dir)
+      .filter((f) => f.endsWith(".tf"))
+      .sort()
+      .map((f) => join(dir, f));
+  } catch {
+    return [];
+  }
+}
+
+function read(path: string): string {
+  try {
+    return readFileSync(path, "utf8");
+  } catch {
+    return "";
+  }
+}
+
+/** The code without comments, and with each quoted string's text kept apart so braces inside it do not count. */
+function lines(src: string): { code: string; raw: string }[] {
+  const out: { code: string; raw: string }[] = [];
+  let block = false;
+  for (const raw of src.split("\n")) {
+    let code = "";
+    let quote = false;
+    for (let i = 0; i < raw.length; i++) {
+      const ch = raw[i]!;
+      if (block) {
+        if (ch === "*" && raw[i + 1] === "/") {
+          block = false;
+          i++;
+        }
+        continue;
+      }
+      if (quote) {
+        if (ch === "\\") {
+          i++;
+          continue;
+        }
+        if (ch === '"') {
+          quote = false;
+          code += '"';
+        }
+        continue;
+      }
+      if (ch === '"') {
+        quote = true;
+        code += '"';
+        continue;
+      }
+      if (ch === "#" || (ch === "/" && raw[i + 1] === "/")) break;
+      if (ch === "/" && raw[i + 1] === "*") {
+        block = true;
+        i++;
+        continue;
+      }
+      code += ch;
+    }
+    out.push({ code, raw });
+  }
+  return out;
+}
+
+/**
+ * The arguments of a folder's resources that are exactly a variable, each
+ * variable to its uses. Through a module call too: an input that is exactly
+ * the variable, read in a local module the same way, gives module.<name>.<address>.
+ */
+export function varUses(dir: string): Map<string, VarUse[]> {
+  return usesIn(dir, 0);
+}
+
+/** varUses at a depth of module calls. Braces count on the code with its quoted text emptied; names come from the raw line. */
+function usesIn(dir: string, depth: number): Map<string, VarUse[]> {
+  const out = new Map<string, VarUse[]>();
+  const add = (name: string, u: VarUse) => {
+    const list = out.get(name) ?? [];
+    if (!list.some((x) => x.address === u.address && x.arg === u.arg)) list.push(u);
+    out.set(name, list);
+  };
+  for (const file of tfFilesIn(dir)) {
+    let level = 0;
+    let at: { kind: "resource"; address: string } | { kind: "module"; name: string; inputs: Map<string, string>; source: string } | undefined;
+    for (const { code, raw } of lines(read(file))) {
+      if (level === 0) {
+        const r = /^\s*resource\s+"([^"]+)"\s+"([^"]+)"\s*\{/.exec(raw);
+        const m = /^\s*module\s+"([^"]+)"\s*\{/.exec(raw);
+        if (r) at = { kind: "resource", address: `${r[1]}.${r[2]}` };
+        else if (m) at = { kind: "module", name: m[1]!, inputs: new Map(), source: "" };
+      }
+      if (level === 1 && at) {
+        const a = /^\s*([A-Za-z_][A-Za-z0-9_-]*)\s*=\s*var\.([A-Za-z_][A-Za-z0-9_-]*)\s*$/.exec(code);
+        if (a) {
+          if (at.kind === "resource") add(a[2]!, { address: at.address, arg: a[1]! });
+          else at.inputs.set(a[1]!, a[2]!);
+        }
+        const src = /^\s*source\s*=\s*"(\.{1,2}\/[^"]*)"\s*$/.exec(raw);
+        if (src && at.kind === "module") at.source = src[1]!;
+      }
+      for (const ch of code) {
+        if (ch === "{") level++;
+        else if (ch === "}") {
+          level--;
+          if (level === 0) {
+            if (at && at.kind === "module" && at.source && depth < 3) {
+              const sub = resolve(dir, at.source);
+              if (existsSync(sub) && statSync(sub).isDirectory()) {
+                const inner = usesIn(sub, depth + 1);
+                for (const [input, name] of at.inputs) for (const u of inner.get(input) ?? []) add(name, { address: `module.${at.name}.${u.address}`, arg: u.arg });
+              }
+            }
+            at = undefined;
+          }
+        }
+      }
+    }
+  }
+  return out;
+}
+
+/** The quoted strings of a folder that are literal text around one ${var.<name>}. */
+export function templates(dir: string, name: string): { prefix: string; suffix: string; where: string }[] {
+  const out: { prefix: string; suffix: string; where: string }[] = [];
+  const re = new RegExp(`"([^"$]*)\\$\\{var\\.${name.replace(/[-]/g, "\\-")}\\}([^"$]*)"`, "g");
+  for (const file of tfFilesIn(dir)) {
+    for (const { raw } of lines(read(file))) {
+      for (const m of raw.matchAll(re)) {
+        const prefix = m[1]!;
+        const suffix = m[2]!;
+        // Text around the variable that says something: a bare "${var.x}" matches anything.
+        if (prefix.length + suffix.length >= 3) out.push({ prefix, suffix, where: relative(dir, file) });
+      }
+    }
+  }
+  return out;
+}
+
+/** Every quoted string with no interpolation in the .tf files of these folders, with whether it is a workspace name. */
+export function literals(dirs: string[]): { text: string; workspace: boolean }[] {
+  const out: { text: string; workspace: boolean }[] = [];
+  const seen = new Set<string>();
+  for (const dir of dirs) {
+    for (const file of tfFilesIn(dir)) {
+      let inWorkspaces = 0;
+      let level = 0;
+      for (const { code, raw } of lines(read(file))) {
+        if (/^\s*workspaces\s*(=\s*)?\{/.test(code)) inWorkspaces = level + 1;
+        const ws = inWorkspaces > 0 && /^\s*name\s*=/.test(code);
+        for (const m of raw.matchAll(/"([^"$\\]+)"/g)) {
+          const key = `${m[1]}\u0000${ws}`;
+          if (seen.has(key)) continue;
+          seen.add(key);
+          out.push({ text: m[1]!, workspace: ws });
+        }
+        for (const ch of code) {
+          if (ch === "{") level++;
+          else if (ch === "}") {
+            level--;
+            if (inWorkspaces && level < inWorkspaces) inWorkspaces = 0;
+          }
+        }
+      }
+    }
+  }
+  return out;
+}
+
+const VALUE = /^[A-Za-z0-9][A-Za-z0-9_.-]*$/;
+
+/**
+ * The variable's value from names: each template of it matched in full
+ * against the repository's literals and the listing's names. Answers one
+ * value only when every match gives the same one.
+ */
+export function fromNames(dirs: string[], name: string, repoDirs: string[], listed: string[]): Found[] {
+  const ts = dirs.flatMap((d) => templates(d, name));
+  if (!ts.length) return [];
+  const lits = literals(repoDirs);
+  const hits: { value: string; text: string; workspace: boolean; live: boolean }[] = [];
+  for (const t of ts) {
+    const test = (text: string) => {
+      if (!text.startsWith(t.prefix) || !text.endsWith(t.suffix) || text.length <= t.prefix.length + t.suffix.length) return "";
+      const v = text.slice(t.prefix.length, text.length - t.suffix.length);
+      // The value holds none of the separators around it: "qfl-${var.env}" reads prod from qfl-prod, nothing from qfl-prod-public-a.
+      const seps = new Set((t.prefix + t.suffix).replace(/[A-Za-z0-9]/g, ""));
+      return VALUE.test(v) && ![...v].some((ch) => seps.has(ch)) ? v : "";
+    };
+    for (const l of lits) {
+      const v = test(l.text);
+      if (v) hits.push({ value: v, text: l.text, workspace: l.workspace, live: false });
+    }
+    for (const l of listed) {
+      const v = test(l);
+      if (v) hits.push({ value: v, text: l, workspace: false, live: true });
+    }
+  }
+  const values = [...new Set(hits.map((h) => h.value))];
+  if (values.length !== 1) return [];
+  const best = hits.find((h) => h.workspace) ?? hits.find((h) => h.live) ?? hits[0]!;
+  return [{ value: values[0]!, source: best.workspace ? `from the workspace name ${best.text}` : best.live ? `from the live name ${best.text}` : `from the name ${best.text} in the code`, route: "name" }];
+}
+
+/** A scalar a variables file sets: a string, a number or a bool. */
+function scalar(raw: string): string | undefined {
+  const s = raw.trim();
+  const q = /^"((?:[^"\\]|\\.)*)"$/.exec(s);
+  if (q) return q[1]!.replace(/\\(.)/g, "$1");
+  if (/^-?\d+(\.\d+)?$/.test(s) || s === "true" || s === "false") return s;
+  return undefined;
+}
+
+/** The variables files of a folder (not the ones terraform reads by itself) that set it, each value with its file. */
+export function fromFiles(project: string, dir: string, name: string, only?: string): Found[] {
+  const out: Found[] = [];
+  let files: string[] = [];
+  try {
+    files = readdirSync(dir).filter((f) => /\.tfvars(\.json)?$/.test(f));
+  } catch {
+    return [];
+  }
+  for (const f of files.sort()) {
+    if (only && f !== only) continue;
+    const path = join(dir, f);
+    const text = read(path);
+    let v: string | undefined;
+    if (f.endsWith(".json")) {
+      try {
+        const doc = JSON.parse(text) as Record<string, unknown>;
+        const x = doc[name];
+        if (typeof x === "string" || typeof x === "number" || typeof x === "boolean") v = String(x);
+      } catch {
+        v = undefined;
+      }
+    } else {
+      for (const { code, raw } of lines(text)) {
+        const m = new RegExp(`^\\s*${name}\\s*=\\s*(.+?)\\s*$`).exec(code.includes('"') ? raw.replace(/\s+#.*$/, "") : code);
+        if (m) v = scalar(m[1]!);
+      }
+    }
+    if (v !== undefined) out.push({ value: v, source: `in ${relative(project, path)}`, route: "file" });
+  }
+  return out;
+}
+
+const ANSI = /\x1b\[[0-9;]*[A-Za-z]/g;
+
+/** The CI logs' values: a -var or TF_VAR_ line, or the plan's echo of an argument that is the variable. */
+export function fromLogs(logs: string[], name: string, uses: VarUse[]): Found[] {
+  const values = new Set<string>();
+  const esc = name.replace(/[-]/g, "\\-");
+  for (const file of logs) {
+    const text = read(file).replace(ANSI, "").replace(/\r/g, "");
+    if (!text) continue;
+    for (const m of text.matchAll(new RegExp(`(?:-var[ =]+['"]?|TF_VAR_)${esc}=("([^"]*)"|'([^']*)'|([^\\s'"]+))`, "g"))) values.add(m[2] ?? m[3] ?? m[4] ?? "");
+    const ls = text.split("\n");
+    for (const u of uses) {
+      const head = new RegExp(`^\\s*# ${u.address.replace(/[.[\]"()]/g, "\\$&")} (will be|must be)`);
+      for (let i = 0; i < ls.length; i++) {
+        if (!head.test(ls[i]!)) continue;
+        for (let j = i + 1; j < ls.length && j < i + 400; j++) {
+          if (/^\s*# \S+ (will be|must be)/.test(ls[j]!) || /^Plan: /.test(ls[j]!)) break;
+          const m = new RegExp(`^\\s*[+~-]?\\s*${u.arg}\\s*=\\s*(?:"([^"]*)"|(-?\\d+(?:\\.\\d+)?|true|false))\\s*$`).exec(ls[j]!);
+          if (m) {
+            values.add(m[1] ?? m[2]!);
+            break;
+          }
+        }
+      }
+    }
+  }
+  values.delete("");
+  return [...values].map((value) => ({ value, source: "in the CI log", route: "log" }));
+}
+
+/** snake_case to the listing's PascalCase, compared loosely: cidr_block and CidrBlock are one key. */
+const loose = (k: string) => k.replace(/[_-]/g, "").toLowerCase();
+
+function scalarOf(x: unknown): string | undefined {
+  return typeof x === "string" || typeof x === "number" || typeof x === "boolean" ? String(x) : undefined;
+}
+
+/** The node an index holds under this id, from the newest version that has it. */
+export function indexNode(indexDir: string, id: string): { attrs: Record<string, unknown>; listedType: string; nativeId: string; location: string } | undefined {
+  const parts = id.split("/");
+  if (parts.length < 3) return undefined;
+  const base = join(indexDir, "cloud", parts[0]!, parts[1]!);
+  let dirs: string[] = [];
+  try {
+    dirs = readdirSync(base).map((d) => join(base, d));
+  } catch {
+    return undefined;
+  }
+  const files = dirs.flatMap((d) => {
+    try {
+      return readdirSync(d)
+        .filter((f) => /^\d{8}T\d{6}Z-[0-9a-f]{12}\.json$/.test(f))
+        .map((f) => join(d, f));
+    } catch {
+      return [];
+    }
+  });
+  files.sort((a, b) => (a.split("/").pop()! < b.split("/").pop()! ? 1 : -1));
+  for (const f of files) {
+    const text = read(f);
+    if (!text.includes(JSON.stringify(id).slice(1, -1))) continue;
+    try {
+      const doc = JSON.parse(text) as { graph?: { nodes?: Array<Record<string, unknown>> } };
+      const n = (doc.graph?.nodes ?? []).find((x) => x.id === id);
+      if (n) return { attrs: (n.attrs as Record<string, unknown>) ?? {}, listedType: String(n.listedType ?? n.kind ?? ""), nativeId: String(n.nativeId ?? n.physicalId ?? ""), location: String(n.location ?? "") };
+    } catch {
+      continue;
+    }
+  }
+  return undefined;
+}
+
+/** A resource's properties read once from the cloud: the listing's type and id. Answers {} when the read is not possible. */
+export type CloudRead = (listedType: string, nativeId: string, location: string) => Record<string, unknown>;
+
+/**
+ * The live route: each use's paired resource and the argument's value on it,
+ * from the listing, else from one read of the resource. Every use must give
+ * the same value; a use with no paired resource or no value does not count.
+ */
+export function fromLive(dir: string, reportFile: string, uses: VarUse[], indexDir: string, readCloud: CloudRead): Found[] {
+  let report: { paired?: Array<{ address?: string; node?: string }> } = {};
+  try {
+    report = JSON.parse(read(reportFile)) as typeof report;
+  } catch {
+    return [];
+  }
+  const values: { value: string; address: string }[] = [];
+  for (const u of uses) {
+    const p = (report.paired ?? []).find((x) => x.address === u.address || (x.address ?? "").replace(/\[[^\]]*\]$/, "") === u.address);
+    if (!p || !p.node) continue;
+    const n = indexNode(indexDir, p.node);
+    if (!n) continue;
+    const pick = (attrs: Record<string, unknown>) => {
+      const k = Object.keys(attrs).find((x) => loose(x) === loose(u.arg));
+      return k ? scalarOf(attrs[k]) : undefined;
+    };
+    let v = pick(n.attrs);
+    if (v === undefined && n.listedType && n.nativeId) v = pick(readCloud(n.listedType, n.nativeId, n.location));
+    if (v !== undefined) values.push({ value: v, address: u.address });
+  }
+  const distinct = [...new Set(values.map((x) => x.value))];
+  if (distinct.length !== 1) return distinct.length > 1 ? values.map((x) => ({ value: x.value, source: `on the live ${x.address}`, route: "live" as const })) : [];
+  return [{ value: distinct[0]!, source: `on the live ${values[0]!.address}`, route: "live" }];
+}
+
+/** The finds of every route, one per value: its route the first one's, its words every source's in turn. */
+export function merge(...lists: Found[][]): Found[] {
+  const out: Found[] = [];
+  for (const f of lists.flat()) {
+    const had = out.find((x) => x.value === f.value);
+    if (!had) out.push({ ...f });
+    else if (!had.source.split(", ").includes(f.source)) had.source = `${had.source}, ${f.source}`;
+  }
+  return out;
+}
+
+/** The names the listing holds: native ids and Name tags, for the name route. */
+export function listedNames(indexDir: string, scopeKeys: string[]): string[] {
+  const out = new Set<string>();
+  for (const key of scopeKeys) {
+    const dir = join(indexDir, key);
+    let files: string[] = [];
+    try {
+      files = readdirSync(dir).filter((f) => /^\d{8}T\d{6}Z-[0-9a-f]{12}\.json$/.test(f)).sort();
+    } catch {
+      continue;
+    }
+    const f = files[files.length - 1];
+    if (!f) continue;
+    try {
+      const doc = JSON.parse(read(join(dir, f))) as { graph?: { nodes?: Array<Record<string, unknown>> } };
+      for (const n of doc.graph?.nodes ?? []) {
+        const id = scalarOf(n.nativeId);
+        if (id) out.add(id.replace(/^.*\//, ""));
+        const tags = (n.attrs as Record<string, unknown> | undefined)?.Tags ?? n.tags;
+        if (Array.isArray(tags)) for (const t of tags) if (t && (t as { Key?: string }).Key === "Name") out.add(String((t as { Value?: unknown }).Value));
+        if (tags && !Array.isArray(tags) && typeof tags === "object" && typeof (tags as Record<string, unknown>).Name === "string") out.add(String((tags as Record<string, unknown>).Name));
+      }
+    } catch {
+      continue;
+    }
+  }
+  return [...out];
+}
+
+export const isVarName = (n: string): boolean => VAR.test(n);
+
+/** The body of `variable "<name>"` in these folders' .tf files, as raw text. */
+function variableBlocks(dirs: string[], name: string): string[] {
+  const out: string[] = [];
+  for (const dir of dirs) {
+    for (const file of tfFilesIn(dir)) {
+      const ls = lines(read(file));
+      for (let i = 0; i < ls.length; i++) {
+        if (!new RegExp(`^\\s*variable\\s+"${name.replace(/-/g, "\\-")}"\\s*\\{`).test(ls[i]!.raw)) continue;
+        let level = 0;
+        const body: string[] = [];
+        for (let j = i; j < ls.length; j++) {
+          body.push(ls[j]!.raw);
+          for (const ch of ls[j]!.code) level += ch === "{" ? 1 : ch === "}" ? -1 : 0;
+          if (level <= 0 && j > i) break;
+          if (level <= 0 && /\}\s*$/.test(ls[j]!.code)) break;
+        }
+        out.push(body.join("\n"));
+      }
+    }
+  }
+  return out;
+}
+
+/** The literals a variable's validation allows: contains([...], var.x), or var.x == "..." chains. */
+export function fromValidation(dirs: string[], name: string): Found[] {
+  const values = new Set<string>();
+  const esc = name.replace(/-/g, "\\-");
+  for (const b of variableBlocks(dirs, name)) {
+    for (const m of b.matchAll(new RegExp(`contains\\(\\s*\\[([^\\]]*)\\]\\s*,\\s*var\\.${esc}\\s*\\)`, "g"))) for (const q of m[1]!.matchAll(/"([^"]*)"/g)) values.add(q[1]!);
+    for (const m of b.matchAll(new RegExp(`var\\.${esc}\\s*==\\s*"([^"]*)"`, "g"))) values.add(m[1]!);
+  }
+  return [...values].filter(Boolean).map((value) => ({ value, source: "allowed by its validation", route: "file" as const }));
+}
+
+/** The variable's declared type, as written: "bool", "string", "number", "list(string)", or "". */
+export function varType(dirs: string[], name: string): string {
+  for (const b of variableBlocks(dirs, name)) {
+    const m = /^\s*type\s*=\s*(.+?)\s*$/m.exec(b);
+    if (m) return m[1]!;
+  }
+  return "";
+}
+
+/** How many listed names hold the variable's text with this value in it: the evidence a name gives. */
+export function liveNameCount(dirs: string[], name: string, value: string, listed: string[]): number {
+  const ts = dirs.flatMap((d) => templates(d, name));
+  if (!ts.length) return 0;
+  const parts = [...new Set(ts.map((t) => `${t.prefix}${value}${t.suffix}`))];
+  return listed.filter((l) => parts.some((p) => l.includes(p))).length;
+}
+
+/** One read-only `aws` call: its exit status and output. Tests stand in. */
+export type AwsCall = (args: string[]) => { status: number; stdout: string };
+
+export interface BucketPick {
+  name: string;
+  region: string;
+  created: string;
+}
+
+/** The buckets the caller can list, newest first, each with its region (read when the listing omits it). At most `cap`, and the count of the rest. */
+export function listBuckets(aws: AwsCall, cap = 12, keep: (name: string) => boolean = () => true): { buckets: BucketPick[]; more: number } {
+  const r = aws(["s3api", "list-buckets", "--output", "json"]);
+  if (r.status !== 0) return { buckets: [], more: 0 };
+  let doc: { Buckets?: Array<{ Name?: string; CreationDate?: string; BucketRegion?: string }> } = {};
+  try {
+    doc = JSON.parse(r.stdout) as typeof doc;
+  } catch {
+    return { buckets: [], more: 0 };
+  }
+  const all = (doc.Buckets ?? []).filter((b) => b.Name && keep(b.Name)).sort((a, b) => String(b.CreationDate ?? "").localeCompare(String(a.CreationDate ?? "")));
+  const shown = all.slice(0, cap).map((b) => {
+    let region = b.BucketRegion ?? "";
+    if (!region) {
+      const loc = aws(["s3api", "get-bucket-location", "--bucket", b.Name!, "--output", "json"]);
+      try {
+        region = loc.status === 0 ? String((JSON.parse(loc.stdout) as { LocationConstraint?: string | null }).LocationConstraint || "us-east-1") : "";
+      } catch {
+        region = "";
+      }
+    }
+    return { name: b.Name!, region, created: String(b.CreationDate ?? "").slice(0, 10) };
+  });
+  return { buckets: shown, more: Math.max(0, all.length - cap) };
+}
+
+/** Whether the bucket holds objects under the prefix; undefined when it cannot be read. */
+export function prefixHolds(aws: AwsCall, bucket: string, prefix: string, region: string): boolean | undefined {
+  const r = aws(["s3api", "list-objects-v2", "--bucket", bucket, "--prefix", prefix, "--max-keys", "1", ...(region ? ["--region", region] : []), "--output", "json"]);
+  if (r.status !== 0) return undefined;
+  try {
+    return Number((JSON.parse(r.stdout || "{}") as { KeyCount?: number }).KeyCount ?? 0) > 0;
+  } catch {
+    return undefined;
+  }
+}
+
+/** The partition's regions, the default first. From `aws ec2 describe-regions`; empty when it cannot be read. */
+export function listRegions(aws: AwsCall, first: string): string[] {
+  const r = aws(["ec2", "describe-regions", "--query", "Regions[].RegionName", "--output", "json", ...(first ? ["--region", first] : [])]);
+  let names: string[] = [];
+  try {
+    names = r.status === 0 ? (JSON.parse(r.stdout) as string[]).filter((x) => typeof x === "string").sort() : [];
+  } catch {
+    names = [];
+  }
+  return first ? [first, ...names.filter((x) => x !== first)] : names;
+}
+
+/** Every value the templates of a variable read from these names, bounded by their separators as in fromNames: the values names could give. */
+export function nameValues(dirs: string[], name: string, names: string[]): string[] {
+  const out = new Set<string>();
+  for (const t of dirs.flatMap((d) => templates(d, name))) {
+    const seps = new Set((t.prefix + t.suffix).replace(/[A-Za-z0-9]/g, ""));
+    for (const text of names) {
+      if (!text.startsWith(t.prefix) || !text.endsWith(t.suffix) || text.length <= t.prefix.length + t.suffix.length) continue;
+      const v = text.slice(t.prefix.length, text.length - t.suffix.length);
+      if (VALUE.test(v) && ![...v].some((ch) => seps.has(ch))) out.add(v);
+    }
+    // A name that runs on past the template: the part up to the next separator.
+    if (!t.suffix && t.prefix) {
+      for (const text of names) {
+        if (!text.startsWith(t.prefix)) continue;
+        const v = text.slice(t.prefix.length).split(/[^A-Za-z0-9]/)[0]!;
+        if (v) out.add(v);
+      }
+    }
+  }
+  return [...out];
+}
+
+/** Whether the bucket keeps versions: true, false (never enabled, or suspended), or undefined when it cannot be read. */
+export function bucketVersioned(aws: AwsCall, bucket: string, region: string): boolean | undefined {
+  const r = aws(["s3api", "get-bucket-versioning", "--bucket", bucket, ...(region ? ["--region", region] : []), "--output", "json"]);
+  if (r.status !== 0) return undefined;
+  try {
+    return (JSON.parse(r.stdout || "{}") as { Status?: string }).Status === "Enabled";
+  } catch {
+    return undefined;
+  }
+}

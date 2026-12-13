@@ -115,6 +115,7 @@ import {
   terraformElisionNote,
   terraformElisionNoteShort,
 } from "./terraform-lens.ts";
+import { isChoudoufuEstate } from "./choudoufu-member.ts";
 import { SCRATCH_PREFIX, assertScratch } from "./scratch.ts";
 import { attachLintFindings, terraformLintNote } from "./terraform-lint.ts";
 import { redactSensitiveSources } from "./terraform-redact.ts";
@@ -234,14 +235,13 @@ function tfSources(dir: string): string[] {
  * basenames collide both take their full relative path with `/` → `-`, so a
  * name is never quietly given to one of them.
  */
-export function discoverTerraformRoots(estate: string): TerraformRootScan {
+export function discoverTerraformRoots(estate: string, opts: { withoutEstateRoots?: boolean } = {}): TerraformRootScan {
   const root = resolve(estate);
   const found: { rel: string; skip?: string }[] = [];
   const walk = (dir: string, depth: number): void => {
     const rel = relative(root, dir).split(sep).join("/") || ".";
     const sources = tfSources(dir);
     if (sources.length) found.push({ rel, skip: notARoot(rel, sources) });
-    if (depth >= ROOT_SCAN_DEPTH) return;
     let entries;
     try {
       entries = readdirSync(dir, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : 1));
@@ -250,12 +250,20 @@ export function discoverTerraformRoots(estate: string): TerraformRootScan {
     }
     for (const e of entries) {
       if (!e.isDirectory() || SKIP_DIRS.has(e.name) || e.name.startsWith(".")) continue;
+      if (depth >= ROOT_SCAN_DEPTH) {
+        // behold#1272: not entered, and said so when it holds Terraform of its own (a module directory is never a root, so it is not named).
+        const childRel = rel === "." ? e.name : `${rel}/${e.name}`;
+        if (!childRel.split("/").includes(MODULES_SEGMENT) && tfSources(join(dir, e.name)).length) found.push({ rel: childRel, skip: `not entered: more than ${ROOT_SCAN_DEPTH} levels below the served directory; serve it by name to read it` });
+        continue;
+      }
       walk(join(dir, e.name), depth + 1);
     }
   };
   walk(root, 0);
 
-  const rootRels = found.filter((f) => !f.skip).map((f) => f.rel);
+  // behold#1272: a root with an estate file or a `live` block is its own choudoufu member; the terraform member leaves it out.
+  const claimed = opts.withoutEstateRoots ? new Set(estateRootsIn(root)) : new Set<string>();
+  const rootRels = found.filter((f) => !f.skip && !claimed.has(f.rel)).map((f) => f.rel);
   const shortOf = (rel: string): string => (rel === "." ? basename(root) : rel.slice(rel.lastIndexOf("/") + 1));
   const counts = new Map<string, number>();
   for (const rel of rootRels) counts.set(shortOf(rel), (counts.get(shortOf(rel)) ?? 0) + 1);
@@ -263,6 +271,24 @@ export function discoverTerraformRoots(estate: string): TerraformRootScan {
     roots: rootRels.map((rel) => ({ name: counts.get(shortOf(rel))! > 1 ? rel.split("/").join("-") : shortOf(rel), dir: rel })),
     skipped: found.filter((f) => !!f.skip).map((f) => ({ dir: f.rel, why: f.skip! })),
   };
+}
+
+/**
+ * behold#1272: the roots under `dir`, relative to it, that carry an estate
+ * file (`estate.chdf.hcl`) or a `live` block: each is read as its own
+ * choudoufu member when `dir` is served whole. The served directory itself is
+ * never one of them (it would be a choudoufu member to begin with).
+ */
+export function estateRootsIn(dir: string): string[] {
+  const root = resolve(dir);
+  return discoverTerraformRoots(root)
+    .roots.filter((r) => r.dir !== "." && !r.unit && isChoudoufuEstate(join(root, r.dir)))
+    .map((r) => r.dir);
+}
+
+/** `2 roots read through the engine, 1 from files alone`: what a served repository's note says of its estate roots. */
+export function estateRootsNote(engine: number, files: number): string {
+  return `${engine} root${engine === 1 ? "" : "s"} read through the engine, ${files} from files alone`;
 }
 
 /** Does `dir` hold at least one Terraform root? */
@@ -606,7 +632,13 @@ export function terraformMemberScan(dir: string): { scan: TerraformRootScan; com
   // behold#571: a Terragrunt repo's roots are its units, read from their modules.
   const terragrunt = terragruntOf(dir, components);
   if (terragrunt) return { scan: terragruntRootScan(terragrunt), terragrunt, ...(components ? { components } : {}) };
-  return components ? { scan: declaredRootScan(components), components } : { scan: discoverTerraformRoots(dir) };
+  // behold#1272: the roots that are choudoufu members of their own are not read here.
+  if (components) {
+    const claimed = new Set(estateRootsIn(dir).map((r) => resolve(dir, r)));
+    const scan = declaredRootScan(components);
+    return { scan: claimed.size ? { ...scan, roots: scan.roots.filter((r) => !claimed.has(resolve(dir, r.dir))) } : scan, components };
+  }
+  return { scan: discoverTerraformRoots(dir, { withoutEstateRoots: true }) };
 }
 
 /** #571: write the scratch project for a terraform member and return it, with
@@ -762,6 +794,8 @@ export async function readTerraformMember(dir: string, opts: GraphOptions, state
   const { scan, components, terragrunt } = terraformMemberScan(dir);
   // behold#571: a Terragrunt repo with no module behold can read is drawn from its units alone.
   if (terragrunt && !scan.roots.length) return addTerragruntUnits({ version: 1, nodes: [], edges: [], groups: {} } as unknown as GraphIR, terragrunt);
+  // behold#1272: every root is a choudoufu member of its own; this member draws nothing and its note says so.
+  if (!scan.roots.length && estateRootsIn(dir).length) return { version: 1, nodes: [], edges: [], groups: {} } as unknown as GraphIR;
   if (!scan.roots.length) {
     throw new TerraformReadError(
       {
@@ -836,13 +870,14 @@ const terraformPasses: MemberPasses = {
       // note, which is about the same estate's zoom — what is drawn, then what
       // is not.
       note(dirs) {
-        const scans = dirs.map((d) => discoverTerraformRoots(d));
+        const scans = dirs.map((d) => discoverTerraformRoots(d, { withoutEstateRoots: true }));
+        const engine = dirs.map((d) => estateRootsIn(d).length);
         // behold#571: a Terragrunt repo says which units it drew, and from what.
         const units = dirs.map((d) => terragruntOf(d)).filter((p): p is TerragruntPicture => !!p);
         const unitShort = (p: TerragruntPicture) => `${p.units.length} unit${p.units.length === 1 ? "" : "s"}`;
         const bad = unparsedNote(unparsed, scans.reduce((n, sc) => n + sc.roots.length, 0));
-        const note = [...scans.map(terraformRootsNote), bad.note, ...units.map(terragruntNote), terraformElisionNote(elision, detail), lint.note].filter(Boolean).join("; ");
-        const short = [...scans.map(terraformRootsNoteShort), bad.noteShort, ...units.map(unitShort), terraformElisionNoteShort(elision), lint.noteShort].filter(Boolean).join(" · ");
+        const note = [...scans.map((sc, i) => [engine[i]! ? estateRootsNote(engine[i]!, sc.roots.length) : undefined, terraformRootsNote(sc)].filter(Boolean).join("; ")), bad.note, ...units.map(terragruntNote), terraformElisionNote(elision, detail), lint.note].filter(Boolean).join("; ");
+        const short = [...scans.map((sc, i) => [engine[i]! ? `${engine[i]} via engine` : undefined, terraformRootsNoteShort(sc)].filter(Boolean).join(" · ")), bad.noteShort, ...units.map(unitShort), terraformElisionNoteShort(elision), lint.noteShort].filter(Boolean).join(" · ");
         return note ? { note, ...(short && short !== note ? { noteShort: short } : {}) } : {};
       },
     };

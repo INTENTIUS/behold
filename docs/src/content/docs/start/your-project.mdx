@@ -10,8 +10,8 @@ behold opens any [chant](https://github.com/INTENTIUS/chant) project. There is n
 ## The source graph, with nothing set up
 
 ```sh
-npx behold preview                  # the current directory
-npx behold preview ../my-project    # somewhere else
+npx @intentius/behold preview                  # the current directory
+npx @intentius/behold preview ../my-project    # somewhere else
 ```
 
 That serves your project's declared graph at **http://localhost:4600**. It shells your project's own `chant` binary, so what you see is what your project builds.
@@ -23,8 +23,8 @@ That serves your project's declared graph at **http://localhost:4600**. It shell
 ## If it doesn't look right: `behold doctor`
 
 ```sh
-npx behold doctor                   # the current directory
-npx behold doctor ../my-project --json
+npx @intentius/behold doctor                   # the current directory
+npx @intentius/behold doctor ../my-project --json
 ```
 
 A read-only diagnosis of everything behold needs to serve the project well.
@@ -46,7 +46,7 @@ cluster binding, an emulator that isn't up.
 To colour the graph by what is actually deployed, name an environment:
 
 ```sh
-npx behold serve . --env prod
+npx @intentius/behold serve . --env prod
 ```
 
 That needs whatever credentials reading your estate needs; behold uses your ambient environment and holds nothing of its own. Nodes become green (managed), amber (foreign), or blue (declared, not yet observed).
@@ -56,7 +56,7 @@ If a read fails, the affected nodes report **unobserved** rather than being pain
 ## Watching for drift
 
 ```sh
-npx behold serve . --env prod --poll 30
+npx @intentius/behold serve . --env prod --poll 30
 ```
 
 Re-queries every 30 seconds and pushes updates to the browser. Add `--auto-sync` to trigger a committed Op when drift appears: `apply` heals toward source, `pull-request` opens a PR adopting live into source. It is off by default and never approves a gate.

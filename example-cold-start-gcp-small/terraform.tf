@@ -1,0 +1,28 @@
+terraform {
+  required_version = ">= 1.6.0"
+
+  cloud {
+    hostname     = "platform.example.com"
+    organization = "quillfield"
+
+    workspaces {
+      name = "small-prod"
+    }
+  }
+
+  required_providers {
+    google = {
+      source  = "hashicorp/google"
+      version = "8.6.0"
+    }
+  }
+}
+
+provider "google" {
+  project = var.project
+  region  = "us-central1"
+
+  default_labels = {
+    demo = "cs1"
+  }
+}

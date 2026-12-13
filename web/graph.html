@@ -44,6 +44,12 @@
       /* The drawing places its labels for these sizes (web/graph-query.js drawLayout), so none overlaps. */
       .g-edge-label { fill: var(--muted); font: italic 12px var(--font-mono); paint-order: stroke; stroke: var(--bg); stroke-width: 4px; stroke-linejoin: round; }
       .g-legend line { stroke: var(--foreign); stroke-width: 1.4; stroke-dasharray: 5 4; }
+      /* behold#1269: the pairing's edges are solid; every other derived edge stays dashed. */
+      .g-edge.derived.pairs { stroke-dasharray: none; stroke: var(--managed); }
+      .g-legend.pairs line { stroke: var(--managed); stroke-dasharray: none; }
+      .g-pairing h3 { font-size: 13px; margin: 10px 0 4px; }
+      .g-pairing details { margin: 2px 0; font: 12px/1.4 var(--font-mono); }
+      .g-pairing code { background: var(--well); padding: 1px 4px; border-radius: 4px; user-select: all; }
       .g-arrowhead { fill: var(--edge); }
       .g-node circle { fill: var(--managed); }
       .g-node.engine circle { fill: var(--runtime); }
@@ -53,6 +59,7 @@
       .g-node.d-added circle { fill: var(--managed); }
       .g-node.d-removed circle { fill: var(--degraded); }
       .g-node.d-changed circle { fill: var(--foreign); }
+      .g-node.d-tags-changed circle { fill: var(--runtime); }
       .g-node.d-not-observed circle { fill: none; stroke: var(--muted); stroke-dasharray: 3 2; }
       .g-node.d-same circle { fill: var(--edge); }
       .g-edge.d-added { stroke: var(--managed); }
@@ -81,6 +88,7 @@
         <h1>Graph</h1>
         <span id="g-peer" class="g-muted"></span>
         <span id="g-counts" class="g-muted"></span>
+        <button id="g-read-again" type="button" title="Read the project and the local index stores again" style="margin: 0">Read again</button>
         <a id="g-back" href="/">Back to the estate</a>
       </header>
       <section>
@@ -112,6 +120,7 @@
         <h2 style="margin-top: 14px">Sources, and when each was read</h2>
         <pre id="g-sources"></pre>
         <pre id="g-notes"></pre>
+        <div id="g-pairing"></div>
       </section>
       <section id="m-section" hidden>
         <h2>Two estates side by side</h2>

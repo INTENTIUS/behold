@@ -7,14 +7,21 @@ When `behold serve` serves an estate, the graph pane at `/graph` loads everythin
 
 ## What it holds
 
-The pane loads its rows on the first request to it, from four kinds of source:
+The pane loads its rows on the first request to it, from five kinds of source:
 
 - every member's chant IR, the same read the estate view draws;
 - engine graph documents: `engine-graph.json` beside a member, any `*.json` under `.behold/graph/`, and for a choudoufu member the output of `choudoufu live-graph -json .`, which reads no cloud;
 - the latest index version of each scope, from the project's `.chant/store/index/`, from `_index/` on `refs/chant/snapshots`, and from behold's per-user index store, where `behold index` writes;
-- cloud listings dropped under `.behold/graph/`.
+- cloud listings dropped under `.behold/graph/`;
+- a root's pairs file and the pairing's report, which draw the pairing between declared blocks and the listing (see [The pairing](#the-pairing)).
 
 Every attribute value is masked with chant's list of secret-bearing keys before it becomes a row, whatever its source. The database itself is built on the first Cypher query, in a file under `$BEHOLD_GRAPH_DIR` (else `$XDG_DATA_HOME/behold/graph`, else `~/.local/share/behold/graph`), and is then closed and opened again read-only. Nothing is written in the project. A project switch, or `GET /api/graphdb?rebuild=1`, reads every source again, and the next query builds a new database and removes the old file.
+
+A new index version is picked up without a restart. When the page asks for rows, behold lists the latest version of each scope in the two local stores it reads, the project's `.chant/store/index/` and behold's per-user index store, which is one directory read per scope and opens no file. If any scope's latest version differs from the one the rows were built from, the rows are read again, and the next query builds a new database. So `behold index` run while `behold serve` is open shows up on the next load of the pane. The sources section names the version each index scope shows (`version <file name>`) and when behold read it, and `GET /api/graphdb` says why the rows were last built (`builtBecause`: `first`, `project`, `rebuild` or `new-index-version`) and lists the local versions they came from (`indexVersions`). The "Read again" control in the pane's header does what `?rebuild=1` does, for a source the check does not cover: the git ref store, a configured store, or a document dropped under `.behold/graph/`. Nothing is written to any store.
+
+### Tag changes in the index diff
+
+"What changed between two reads" names tag changes per node, as their own kind of change. A node whose only change is its tags is drawn in its own colour, and the summary lists each tag as added (`+`), removed (`-`) or changed (`~`). Two listings around an adoption show the marker tags the approval wrote on each resource, such as `tofu-estate` and `tofu-address`, plus `tofu-slot` for a `count` member and `tofu-address-2` to `-4` when an address is long. `GET /api/graphdb/index-diff` carries the same list as `tagChanges`, one entry per changed node with `added`, `removed` and `changed` by tag name.
 
 Every answer carries `sources`: for each source, where behold found it, how many nodes and edges it gave, when it read the world (`observedAt`, null for a declared source) and when behold read it (`readAt`).
 
@@ -98,9 +105,10 @@ Open `/graph` on a running serve. The header shows the engine's version and the 
 - a Cypher box with a parameters field that takes a JSON object, such as `{"k": "aws_s3_bucket"}` for `$k`;
 - Start from a resource, which takes a name, an IR id, a block address or a cloud id, lists the candidates, and offers the templates that apply to the one it lands on;
 - What changed between two reads, which diffs two versions of one index scope, also from the project's configured chant snapshot store, and draws what changed;
-- Sources, and when each was read, with any notes from loading.
+- Sources, and when each was read, with any notes from loading;
+- the pairing section, one block per pairs file (see [The pairing](#the-pairing)).
 
-An answer shows its rows and draws the resources it holds with the edges between them. When a row pairs two resources the drawing names, it also draws an edge from the first to the second, labelled with the column that names the second, written once above the resources it reaches; that edge is the answer's row, not a join behold made. A derived edge is dashed, and a line under the drawing names the attribute it was derived from. Its "open in the estate view" link goes to the estate view with those members in front.
+An answer shows its rows and draws the resources it holds with the edges between them. When a row pairs two resources the drawing names, it also draws an edge from the first to the second, labelled with the column that names the second, written once above the resources it reaches; that edge is the answer's row, not a join behold made. A derived edge is dashed, and a line under the drawing names the attribute it was derived from; an edge the pairing drew is solid. Its "open in the estate view" link goes to the estate view with those members in front.
 
 ### HTTP
 
@@ -137,6 +145,95 @@ curl -sG http://127.0.0.1:4600/api/graphdb/query \
 ```
 
 The answer is the route's, with `drawn: false`: `ask` never moves the person's tab; `show` with the `node` and `focus` from the answer's `link` draws it there. With no serve running, behold answers in the tool's own process. [Driving it from an agent](/behold/using/agents/) covers the other tools.
+
+## The pairing
+
+A cold-start repository has Terraform roots, live resources and nothing that says which is which. The pairing is a file that says it, one line per resource, and behold draws it. A pairs file is JSON Lines written by choudoufu's pairing (`pairs v1`): the first line is `{"pairs":"v1"}`, then
+
+```json
+{"address":"module.net.aws_vpc.main","id":"vpc-0abc","from":"index:<node id>"}
+```
+
+with the address of a declared resource, the id the engine imports it by, and optionally where the pair came from (`index:<node id>`, `log:<file>:<line>`, `show-json:<file>`, `hand`). The id is the one the engine imports by. For most types that is the listed object's native id, and for some it is a translation of it, which is why a pair can name its node with `from` and a report can name one too.
+
+behold reads two files beside each root, and writes neither. A root is a member or any other Terraform root under the served directory, and a pairs file belongs to the root it sits beside, so two roots may pair the same address. A directory run with several instances keeps one file per instance, `<instance>.pairs.jsonl`, and each is read:
+
+- `pairs.jsonl`, or any `*.pairs.jsonl` in the same directory, or a file named with `behold serve <dir> --pairs <file>` (repeatable);
+- the pairing's JSON report, the pairs file's name followed by `.report.json`, such as `pairs.jsonl.report.json`.
+
+Each pair becomes a `REF` from the declared node for its address to a listed node, with `origin: "derived"` and `rule: "pairs:<file name>"`. The declared node is the engine's node for the address, else chant's; an address with an instance key (`aws_s3_bucket.assets["a"]`) falls back to the block's node when nothing holds the instance. The listed node is found in this order: the pair's `from` when it is `index:<node id>`, else the node the report names for that address, else a listed node whose native id or cloud id equals the pair's id. A pair that finds no node is listed as not in the listing and draws no edge. A pair whose address has no declared node is a note, and so is a report made against an index version other than the one loaded. The report names its version the way the store does, by the version's file name (`20261026T120000Z-e2f92b265a4d.json`), and is compared with the loaded one by that exact name.
+
+The pairing's edges are drawn solid, and every other derived edge stays dashed. A line under a drawing says which is which, and the edge's tooltip names its rule. To see them in Cypher:
+
+```cypher
+MATCH (d:Resource)-[e:REF]->(l:Resource)
+WHERE e.rule STARTS WITH 'pairs:'
+RETURN d.key AS declared, l.key AS listed
+```
+
+### The pairing section
+
+The graph pane shows one block per pairs file, from its report: how many declared resources are paired, which have several candidates, which have no counterpart, which listed resources no block claims, and which declared types the index version did not list, each with its reason. A block with no report beside it says so and shows the pairs file's own counts. `GET /api/graphdb` carries the same blocks as `pairing`, and `behold export --graphdb` carries them in the bundle.
+
+A declared card that the report leaves unpaired shows its candidates in the inspector, each with the `pairs v1` line that would settle it. The line is the report's own, with `"from":"hand"`. A candidate whose type has no import id has no line and the card says why. To use one, add the line to that root's pairs file and run the pairing again.
+
+behold matches nothing of its own. What it shows is what the report holds, and what it draws is what the pairs file says.
+
+### Two templates for the pairing
+
+A project can ask the two questions the pairing raises as templates of its own. Put this in `.chant/templates.json`:
+
+```json
+{
+  "version": 1,
+  "templates": [
+    {
+      "id": "unmarked-listed",
+      "title": "Listed resources with no ownership marker",
+      "question": "Which resources in this listing carry no tofu-estate tag?",
+      "sources": [
+        "index",
+        "cloud"
+      ],
+      "inputs": [
+        {
+          "name": "node",
+          "kind": "resource",
+          "description": "a listed resource, for its listing"
+        }
+      ],
+      "reads": "session",
+      "query": {
+        "kind": "cypher",
+        "text": "MATCH (a:Resource {key: $key}), (r:Resource) WHERE r.scopeKey = a.scopeKey AND NOT r.tags CONTAINS 'tofu-estate' RETURN r.key AS key ORDER BY key"
+      }
+    },
+    {
+      "id": "unpaired-declared",
+      "title": "Declared blocks with no edge to a listed node",
+      "question": "Which declared resources beside this one have no edge to a listed node?",
+      "sources": [
+        "chant",
+        "engine"
+      ],
+      "inputs": [
+        {
+          "name": "node",
+          "kind": "resource",
+          "description": "a declared resource, for its member"
+        }
+      ],
+      "reads": "session",
+      "query": {
+        "kind": "cypher",
+        "text": "MATCH (a:Resource {key: $key}), (d:Resource) WHERE d.scopeKey = a.scopeKey AND d.source IN ['chant', 'engine'] AND NOT EXISTS { MATCH (d)-[:REF]->(l:Resource) WHERE l.source IN ['index', 'cloud'] } RETURN d.key AS key ORDER BY key"
+      }
+    }
+  ]
+}
+```
+
+The first lists the resources in a listed node's scope that carry no `tofu-estate` tag, so no estate owns them yet. The second lists the declared resources beside a declared node that have no edge to a listed node, whether the edge is a pair or a derived identity edge.
 
 ## Templates
 

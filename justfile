@@ -30,8 +30,17 @@ test:
 build:
     npm run build
 
-# tsc + tests + build — the fast local gate.
-check: tsc test build
+# Fail when a tracked picture, video or PDF is not an LFS pointer, or a binary
+# blob added since origin/main is over 512 KB. Pass BASE HEAD to check a commit.
+lfs-check *args:
+    bash scripts/lfs-check.sh {{args}}
+
+# Pack the npm package and fail when a picture or PDF in it is an LFS pointer.
+pack-lfs-check:
+    bash scripts/pack-lfs-check.sh
+
+# tsc + tests + build + the two LFS checks — the fast local gate.
+check: tsc test build lfs-check pack-lfs-check
 
 # Start behold's release train: dispatch release.yml, chant release's train
 # workflow, from main. It takes main's head once its checks are green and
@@ -339,3 +348,36 @@ argocd-extension:
 
 argocd-extension-e2e:
     bash surfaces/argocd-behold/e2e/argocd-e2e.sh
+
+# The behold container images (images/): Debian (Dockerfile.behold) and
+# Chainguard (Dockerfile.beholdChainguard), declared in images/src and
+# rendered by chant. `just images-render` writes them; `just images-check`
+# fails when a committed Dockerfile differs from the declaration.
+images-render:
+    cd images && npm ci --no-audit --no-fund && npm run build
+
+images-check:
+    cd images && npm ci --no-audit --no-fund && npm run check
+
+# Build one image set into the local daemon from unreleased work, tagged
+# ghcr.io/intentius/behold:local (or local-chainguard); nothing is pushed.
+# `inputs` is a directory holding intentius-behold-*.tgz (npm pack of behold),
+# optionally intentius-chant-*.tgz (npm pack of chant's core), and
+# engine/choudoufu (the engine built for linux and this machine's arch).
+image-local inputs set="debian":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    in="$(cd "{{inputs}}" && pwd)"
+    mkdir -p "$in/images"
+    cp images/entrypoint.sh images/terraform.mjs "$in/images/"
+    behold="$(cd "$in" && ls intentius-behold-*.tgz | head -n1)"
+    chant="$(cd "$in" && ls intentius-chant-*.tgz 2>/dev/null | head -n1 || true)"
+    file=images/Dockerfile.behold; tag=local
+    if [ "{{set}}" = chainguard ]; then file=images/Dockerfile.beholdChainguard; tag=local-chainguard; fi
+    engine=""; [ -x "$in/engine/choudoufu" ] && engine=engine/choudoufu
+    docker buildx build -f "$file" \
+      --build-arg CHANT_RELEASE_LABEL=local \
+      --build-arg BEHOLD_PACKAGE="/ctx/$behold" \
+      --build-arg BEHOLD_EXTRA="${chant:+/ctx/$chant}" \
+      --build-arg ENGINE_FILE="$engine" \
+      -t "ghcr.io/intentius/behold:$tag" --load "$in"

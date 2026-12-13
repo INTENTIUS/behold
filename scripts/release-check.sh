@@ -35,3 +35,7 @@ if [ -n "$missing" ]; then
   exit 1
 fi
 echo "tarball: $(wc -l < "$dir/files" | tr -d ' ') files, all four checked present" >&2
+
+# web/*.png and the licence PDF are LFS files. A checkout without them packs
+# the pointers, and the panel would serve a pointer as its share image.
+bash scripts/pack-lfs-check.sh "$dir/$tarball"

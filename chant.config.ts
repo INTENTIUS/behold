@@ -17,10 +17,18 @@
 // commit bumps a version before a release. The MCP Registry listing runs after
 // this workflow, in mcp-registry.yml. See
 // https://intentius.io/chant/guide/release-a-monorepo/
+//
+// The setup step fetches the Git LFS files after the checkout. The npm package
+// carries web/*.png and the licence PDF, and the cut's release check fails on
+// a packed LFS pointer.
 export default {
   release: {
     green: "forge-checks",
     train: { env: "release" },
-    workflow: { trigger: "dispatch", file: ".github/workflows/release.yml" },
+    workflow: {
+      trigger: "dispatch",
+      file: ".github/workflows/release.yml",
+      setup: [{ run: "git lfs install --local && git lfs pull" }],
+    },
   },
 };

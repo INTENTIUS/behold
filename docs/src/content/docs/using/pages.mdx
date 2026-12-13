@@ -196,7 +196,7 @@ With either set, the step prints a warning and the job carries on.
 The template exports with `--no-source`. That leaves out each root's source file and every attribute value that is source text: heredoc bodies, multi-line strings, multi-line expressions with their comments, `for_each` and `count` expressions, and single-line strings over 120 characters. A card shows `value left out (--no-source)` in their place. Names, types, addresses, references, edges, numbers and short single-line literals stay in the snapshots, `graph.json` and `behold.html`. [What it leaves out](/behold/using/export/#what-it-leaves-out) lists the rule. A Pages site is read by anyone with the URL, and a state of the graph is enough for most links. The flag does not look for secrets: a short literal value is published as written. To check it, put a distinctive line in a heredoc and a comment in a `for_each` expression in a `.tf` file, export the way the workflow does, and search the folder:
 
 ```sh
-npx behold export . --no-source --out _site
+npx @intentius/behold export . --no-source --out _site
 grep -r "my-marker-comment" _site || echo "no source text in the bundle"
 ```
 

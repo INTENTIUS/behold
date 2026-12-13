@@ -1,0 +1,2863 @@
+// The cold-start guide (behold#1273): the panel's "Cold start" tab. It carries
+// someone who has a repository of Terraform folders, live resources in an AWS
+// account and no state, to a state file or tags again.
+//
+// Six steps: open, list, check, pair, choose, done. The first four only read
+// (and write the pairs files on this computer). At step 5 the person chooses
+// how to own the resources, before anything is written anywhere:
+//
+//   - Get my state back (the default): import blocks from the pairs, the
+//     folder's cloud block replaced with a backend the person names (shown as
+//     a diff and confirmed), terraform init and plan run here, and terraform
+//     apply run by the person. No tag is written and no bucket of ours is
+//     needed.
+//   - Move to a new backend: the state moves to marker tags on
+//     every resource and a records bucket for what tags cannot hold. No state
+//     file, no state lock. It needs a records bucket the person creates and
+//     permission to tag, and the person runs the one line per folder that
+//     writes the tags.
+//
+// behold runs every step that only reads, or writes files on this computer, on
+// a button, folder by folder, with the output shown as it comes
+// (src/cold-start-run.ts holds the fixed table). It never runs an apply or the
+// line that writes tags: those lines are shown to copy and have no button.
+// Every run's line sits beside its button, so a person who prefers their
+// terminal loses nothing.
+//
+// Same discipline as web/carve-steps.js: everything the guide DECIDES lives in
+// a pure function that takes data and returns data, tested next door in
+// cold-start-steps.test.js; the DOM half at the bottom is the smoke test's.
+// What the guide keeps itself is client-side (the step, the values typed, the
+// choice, the names given to folders and the two ticks, per project in the
+// browser's storage). Runs and their output are kept by the server, so a
+// closed browser or a restarted behold loses neither.
+
+import { pairingCounts, pairingGroups } from "./pairing-view.js";
+import { drawOverlaySvg } from "./index-diff.js";
+import { afterTag, outputReads, outputsHold, statelessDone } from "./cold-start-outputs.js";
+
+/** The six steps, in order. `id` is the stable handle (tests, the smoke). */
+export const COLD_START_STEPS = [
+  { id: "open", label: "Open", blurb: "Stop the service that held your state from running on this repository. Then see the folders of Terraform code behold found." },
+  { id: "list", label: "List", blurb: "behold lists the resources in your cloud account. It needs read access only." },
+  { id: "check", label: "Check", blurb: "Find the lines in each folder that still use the service that held your state. Each comes with its fix." },
+  { id: "pair", label: "Match", blurb: "Match each resource in your code to the one in your account. Each folder gets a file of matches." },
+  { id: "choose", label: "Choose", blurb: "Choose how terraform keeps track of your resources from now on. Your cloud account is as you found it." },
+  { id: "done", label: "Done", blurb: "List your account again and compare it with the first listing." },
+];
+
+/** The two endings, the first the default. */
+export const ENDINGS = [
+  {
+    id: "state",
+    label: "Get my state back",
+    text: "terraform imports every matched resource into a new state in an S3 bucket of yours or a local file. You run terraform as before. Your resources stay as they are.",
+    needs: "terraform on this computer. Credentials that read the resources. A place for the state.",
+    changes: "Each folder gets an imports file. Its cloud block becomes the backend you name. You see each edit first. Your terraform apply writes the new state.",
+  },
+  {
+    id: "stateless",
+    label: "Move to a new backend",
+    text: "Your state moves to a new backend. It lives on the resources as two tags: tofu-estate and tofu-address. A records bucket holds what tags cannot. There is no state file to lose. There is no state lock. The tool runs your plans from then on.",
+    needs: "Permission to tag every resource. A records bucket you create.",
+    changes: "Each folder gets an estate.chdf.hcl. The line you run writes the tags on every matched resource. Your plans then run on that tool.",
+  },
+];
+
+/** The listing's prefix: the scoped package name, so it runs with nothing installed. */
+export const BEHOLD = "npx @intentius/behold";
+
+/** What step 1 asks to be ticked before anything is written. */
+export const CUT_OFF = [
+  { key: "platform", text: "I removed the hosted platform's webhook or app from the repositories." },
+  { key: "role", text: "I removed the hosted platform's cloud role or its permission to change these resources." },
+];
+
+/** A fresh guide: at step one, with nothing typed and nothing ticked. */
+export function initialColdStartState() {
+  return {
+    step: 0,
+    choice: "",
+    inputs: { account: "", regions: "", log: "", stateWhere: "s3", stateBucket: "", statePrefix: "", stateRegion: "", bucket: "", bucketRegion: "", stateLayout: "keys" },
+    estates: {},
+    leftOut: {},
+    cut: { platform: false, role: false },
+    // Go on with the writes although git is not clean, or there is no git.
+    gitAck: false,
+    // Per folder: { asked, several, list: [{ name, varFile, vars, account, estate }] }.
+    deployments: {},
+    // Per unit: the plan (its time) whose in-place changes the person has read.
+    readChanges: {},
+    ticks: {},
+    // Per unit: the plan (its time) and the secrets the person chose to overwrite in it. Nothing else answers these.
+    overwrites: {},
+    // Per unit: a variables file the person pointed at, for a folder deployed once.
+    varFiles: {},
+    // Per unit, per address: what to do about a value that lived only in the state ("import", "accept", "leave").
+    generated: {},
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Units. A folder deployed more than once (dev, stage, prod on the hosted
+// platform) is one unit per deployment everywhere in the guide: its own
+// pairing, pairs file, check, imports file, state and status. A folder
+// deployed once is one unit, keyed by the folder.
+// ---------------------------------------------------------------------------
+
+/** A deployment's name: it goes into file names and a state key. */
+export const DEPLOYMENT = /^[a-z0-9][a-z0-9_-]{0,62}$/;
+
+/** A unit's key: the folder, or `<folder>#<deployment>`. */
+export const unitKeyOf = (root, deployment = "") => (deployment ? `${root}#${deployment}` : root);
+
+/** The pairs file of a unit, as the pairing view finds it beside the folder. */
+export const pairsFileOf = (deployment = "") => (deployment ? `${deployment}.pairs.jsonl` : "pairs.jsonl");
+export const importsFileOf = (deployment = "") => (deployment ? `imports.${deployment}.tf` : "imports.tf");
+
+/** Whether to ask if a folder was deployed more than once: its cloud block hints at it, it has more than one variables file, or the person already said so. */
+export function asksDeployments(state, root) {
+  const d = (state.deployments && state.deployments[root.dir]) || {};
+  return !!(root.deploymentHint || (Array.isArray(root.tfvars) && root.tfvars.length > 1) || d.several);
+}
+
+/** What the person said of a folder's deployments, with the question still open when the code hints at several. */
+export function deploymentsOf(state, root) {
+  const d = (state.deployments && state.deployments[root.dir]) || {};
+  const list = (d.list || []).filter((x) => x && DEPLOYMENT.test(x.name || ""));
+  const hint = root.deploymentHint || null;
+  const several = !!(d.several || hint);
+  return {
+    asked: !!d.asked || !!hint,
+    several,
+    hint,
+    list: several ? list : [],
+    // A hint means names are required: the folder cannot go on as one unit.
+    open: several && !list.length,
+  };
+}
+
+/** The question for a folder, in plain words, or "" when none is asked. */
+export function deploymentQuestion(root, facts) {
+  const name = folderLabel(root.dir, facts);
+  if (root.deploymentHint === "tags") return `${name} picks its workspaces by tags. That means several deployments. Name each one.`;
+  if (root.deploymentHint === "prefix") return `${name} picks its workspaces by a name prefix. That means several deployments. Name each one.`;
+  return `Was ${name} deployed more than once?`;
+}
+
+/** A server unit's facts: the folder's own for its one deployment, else the deployment's. */
+function unitData(root, deployment) {
+  if (!deployment) return { ...root, deployment: "", pairs: "pairs.jsonl", imports: "imports.tf" };
+  const u = (root.units && root.units[deployment]) || {};
+  return { pairsFile: null, importsFile: false, plan: null, planUpdates: [], planRead: null, dryRun: null, importsRun: null, release: null, prepared: false, pairs: pairsFileOf(deployment), imports: importsFileOf(deployment), ...u, deployment, dir: root.dir, root };
+}
+
+/** Every unit, folder by folder: { key, dir, deployment, dep, label, data }. */
+/** A folder as a person names it: the repository root by the repository's own directory name, never ".". */
+export function folderLabel(dir, facts) {
+  if (dir !== "." && dir) return dir;
+  const repo = String((facts && facts.files && facts.files.dir) || "").replace(/[\\/]+$/, "").split(/[\\/]/).pop();
+  return repo || "the repository root";
+}
+
+export function unitsOf(state, facts) {
+  const out = [];
+  for (const r of rootsOf(facts)) {
+    const d = deploymentsOf(state, r);
+    const name = folderLabel(r.dir, facts);
+    if (d.several && d.list.length) {
+      for (const dep of d.list) out.push({ key: unitKeyOf(r.dir, dep.name), dir: r.dir, deployment: dep.name, dep, label: `${name} (${dep.name})`, data: unitData(r, dep.name), root: r });
+    } else out.push({ key: r.dir, dir: r.dir, deployment: "", dep: null, label: name, data: unitData(r, ""), root: r });
+  }
+  return out;
+}
+
+/** Has the hosted platform been cut off, as far as the two ticks say? */
+export function cutOffDone(cut) {
+  return !!(cut && CUT_OFF.every((c) => cut[c.key] === true));
+}
+
+// ---------------------------------------------------------------------------
+// What a person types. Only a value of the shape its flag takes is used;
+// anything else leaves the placeholder and says why.
+// ---------------------------------------------------------------------------
+
+const ACCOUNT = /^\d{12}$/;
+const REGION = /^[a-z]{2}(?:-[a-z]+)+-\d$/;
+const BUCKET = /^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/;
+// The marker grammar: a folder's name goes on every resource it owns as a tag.
+const ESTATE = /^[a-z][a-z0-9-]{0,127}$/;
+
+/** The patterns the server checks too (src/cold-start-run.ts); its test holds the two equal. */
+export const COLD_START_PATTERNS = { ACCOUNT, REGION, BUCKET, ESTATE };
+
+/** Regions as a list: commas or spaces between them. */
+export function regionList(text) {
+  return String(text || "")
+    .split(/[\s,]+/)
+    .filter(Boolean);
+}
+
+/** What is wrong with the typed values, by field. An empty field is not wrong, only not given. */
+export function inputProblems(inputs, estates = {}) {
+  const out = {};
+  const i = inputs || {};
+  const bucket = (v) => String(v || "").replace(/^s3:\/\//, "");
+  if (i.account && !ACCOUNT.test(i.account)) out.account = "An AWS account id is twelve digits.";
+  if (i.regions && !regionList(i.regions).every((r) => REGION.test(r))) out.regions = "Regions are names like us-east-1 with commas between them.";
+  if (i.bucket && !BUCKET.test(bucket(i.bucket))) out.bucket = "A bucket name is 3 to 63 characters: lowercase letters with digits, dots and hyphens.";
+  if (i.stateBucket && !BUCKET.test(bucket(i.stateBucket))) out.stateBucket = "A bucket name is 3 to 63 characters: lowercase letters with digits, dots and hyphens.";
+  if (i.bucketRegion && !REGION.test(i.bucketRegion)) out.bucketRegion = "A region is a name like us-east-1.";
+  if (i.stateRegion && !REGION.test(i.stateRegion)) out.stateRegion = "A region is a name like us-east-1.";
+  for (const [root, name] of Object.entries(estates || {})) if (name && !ESTATE.test(name)) out[`estate:${root}`] = "A name starts with a lowercase letter. It holds lowercase letters with digits and hyphens.";
+  return out;
+}
+
+const given = (inputs, field, pattern) => {
+  const v = (inputs && inputs[field]) || "";
+  return v && pattern.test(v) ? v : "";
+};
+
+/** The account the newest listing is of (`cloud/aws/<account>/...`), or "". */
+export function listedAccount(graph) {
+  const src = indexSources(graph)[0];
+  const a = src ? String(src.scopeKey).split("/")[2] : "";
+  return ACCOUNT.test(a || "") ? a : "";
+}
+
+/** The account for a command: typed, else the newest listing's, else "". */
+export function accountFor(inputs, graph) {
+  return given(inputs, "account", ACCOUNT) || listedAccount(graph);
+}
+
+/** Regions for the listing: typed, else the repository's literal provider regions (behold#1270). */
+export function listRegions(inputs, files) {
+  const typed = regionList(inputs && inputs.regions);
+  if (typed.length && typed.every((r) => REGION.test(r))) return typed;
+  return (files && files.declared && files.declared.regions) || [];
+}
+
+/** The regions field's hint: the regions the code names, else the region of the person's own AWS setup, else none. */
+export function regionsHint(inputs, files) {
+  const declared = listRegions(inputs, files);
+  if (declared.length) return declared.join(",");
+  return (files && files.declared && files.declared.callerRegion) || "";
+}
+
+/** The values a run is sent with: the typed ones, with the account and regions as the lines show them, and the unit's own when it is a deployment. */
+export function runInputs(state, files, graph, unit = null) {
+  const i = state.inputs || {};
+  const first = listRegions(i, files)[0] || "";
+  const dep = unit && unit.dep;
+  return {
+    account: (dep && ACCOUNT.test(dep.account || "") && dep.account) || accountFor(i, graph),
+    deployment: dep ? dep.name : "",
+    varFile: (dep && dep.varFile) || (unit && state.varFiles && state.varFiles[unit.key]) || "",
+    vars: (dep && dep.vars) || "",
+    stateLayout: i.stateLayout === "workspaces" ? "workspaces" : "keys",
+    estate: unit ? estateForUnit(state, unit) : "",
+    regions: listRegions(i, files).join(","),
+    log: i.log || "",
+    stateWhere: i.stateWhere || "s3",
+    stateBucket: String(i.stateBucket || "").replace(/^s3:\/\//, ""),
+    statePrefix: i.statePrefix || "",
+    stateRegion: given(i, "stateRegion", REGION) || first,
+    bucket: String(i.bucket || "").replace(/^s3:\/\//, ""),
+    bucketRegion: given(i, "bucketRegion", REGION) || first,
+  };
+}
+
+/** The name a folder is marked with: typed for it, else the one behold suggests. */
+export function estateFor(state, root) {
+  return (state.estates && state.estates[root.dir]) || root.suggestedEstate || "";
+}
+
+/** The name a unit's resources are marked with: a deployment's own (typed, else the folder's with the deployment after it). */
+export function estateForUnit(state, unit) {
+  if (!unit.deployment) return unit.root && unit.root.estateFile && unit.root.estateFile.estate ? unit.root.estateFile.estate : estateFor(state, unit.root || { dir: unit.dir });
+  return (unit.dep && unit.dep.estate) || (state.estates && state.estates[unit.key]) || `${(unit.root && unit.root.suggestedEstate) || unit.dir}-${unit.deployment}`.slice(0, 128);
+}
+
+// ---------------------------------------------------------------------------
+// The lines. Exactly the ones the steps show.
+// ---------------------------------------------------------------------------
+
+/** Steps 2 and 6: `npx @intentius/behold index aws --account <id> --regions <regions>`. */
+export function indexCommand(inputs, files, graph) {
+  const regions = listRegions(inputs, files);
+  return `${BEHOLD} index aws --account ${accountFor(inputs, graph) || "<id>"} --regions ${regions.length ? regions.join(",") : "<regions>"}`;
+}
+
+/** What a person types for the tool that marks resources: its name on PATH, else its full path. */
+export function engineCommand(runs) {
+  return (runs && runs.engine && runs.engine.command) || "choudoufu";
+}
+
+/** One argument as a person pastes it into bash or zsh: as is when every character is plain, else in single quotes. */
+export const shellWord = (w) => (/^[A-Za-z0-9_./:@%+=,-]+$/.test(String(w)) && !String(w).startsWith("=") ? String(w) : `'${String(w).replace(/'/g, `'\\''`)}'`);
+
+const inRoot = (root, line) => (root === "." || !root ? line : `cd ${shellWord(root)} && ${line}`);
+
+/** A deployment's variables flags, as the person types them (typed values have no file in the folder, so they are named). */
+function varFlags(dep) {
+  if (!dep) return "";
+  return `${dep.varFile ? ` ${shellWord(`-var-file=${dep.varFile}`)}` : ""}${dep.vars && dep.vars.trim() ? " -var-file=<a file with the values you typed>" : ""}`;
+}
+
+/**
+ * Get the state back, per unit: the apply the person runs. With a saved plan
+ * it applies exactly the plan the guide read; terraform refuses it if anything
+ * changed since. Else the folder's plain apply, with a deployment's variables
+ * and workspace.
+ */
+export function applyLine(root, unit = null, planFile = "") {
+  if (planFile) return inRoot(root, `${unit && unit.deployment && unit.layout === "workspaces" ? `TF_WORKSPACE=${shellWord(unit.deployment)} ` : ""}terraform apply ${shellWord(planFile)}`);
+  const dep = unit && unit.dep;
+  return inRoot(root, `${dep && unit.layout === "workspaces" ? `TF_WORKSPACE=${dep.name} ` : ""}terraform apply${varFlags(dep)}`);
+}
+
+const estateFlag = (unit, estate) => (unit && unit.deployment && estate ? ` -estate=${estate}` : "");
+
+/** The setting that points the engine at its data home (src/cold-start-run.ts ENGINE_DATA_HOME). */
+export const ENGINE_DATA_HOME = "CHOUDOUFU_DATA_HOME";
+
+
+/**
+ * The environment a person's engine line needs to find what behold's runs
+ * prepared: the unit's data home, where its providers and modules are. ""
+ * before the server names it.
+ */
+export function engineEnv(unit) {
+  const home = unit && unit.data && unit.data.engineHome;
+  return home ? `${ENGINE_DATA_HOME}=${shellWord(home)} ` : "";
+}
+
+/** The values a person's engine line needs set, by name only: the ones behold's dry run got as TF_VAR_<name>. "" when none. */
+export function engineVarsLine(names) {
+  const n = [...(names || [])].sort();
+  return n.length ? `Before it, set ${n.map((x) => `TF_VAR_${x}`).join(", ")} in that shell to the values you gave behold. The dry run had them.` : "";
+}
+
+/** Move to a new backend, per unit: the one line that writes tags, for the person to run, with the data home its dry run used. */
+export function approveLine(root, runs, unit = null, estate = "") {
+  return inRoot(root, `${engineEnv(unit)}${engineCommand(runs)} live-import -ids=${pairsFileOf(unit && unit.deployment)}${estateFlag(unit, estate)}${varFlags(unit && unit.dep)} -approve`);
+}
+
+/** Move to a new backend, per unit: the plan from now on. */
+export function planLine(root, runs, unit = null, estate = "") {
+  return inRoot(root, `${engineCommand(runs)} plan${estateFlag(unit, estate)}${varFlags(unit && unit.dep)}`);
+}
+
+/** Move to a new backend, per unit: the apply from now on, with the same name and values as its plan. */
+export function engineApplyLine(root, runs, unit = null, estate = "") {
+  return inRoot(root, `${engineCommand(runs)} apply${estateFlag(unit, estate)}${varFlags(unit && unit.dep)}`);
+}
+
+/** Move to a new backend, the way back: the dry run that lists what would be removed, and the line that removes it (the person's). */
+export function releaseLines(root, runs, unit = null, estate = "") {
+  const base = `${engineEnv(unit)}${engineCommand(runs)} live-release${estateFlag(unit, estate)}${varFlags(unit && unit.dep)}`;
+  return { dry: inRoot(root, base), approve: inRoot(root, `${base} -approve`) };
+}
+
+/** The line that makes a bucket. behold never runs it: it is a cloud write. */
+export function createBucketLine(bucket, region) {
+  const b = bucket || "<bucket>";
+  const r = region || "<region>";
+  return `aws s3api create-bucket --bucket ${b} --region ${r}${r !== "us-east-1" && r !== "<region>" ? ` --create-bucket-configuration LocationConstraint=${r}` : ""}`;
+}
+
+/** The days a records bucket keeps an overwritten or deleted record: the lifecycle rule's NoncurrentDays. */
+export const RECORDS_RECOVERY_DAYS = 30;
+
+/**
+ * The lines that make a records bucket the engine takes: the bucket,
+ * versioning on, a lifecycle rule that expires noncurrent versions, and the
+ * public access block. behold never runs them: they are cloud writes.
+ */
+export function recordsBucketLines(bucket, region, days = RECORDS_RECOVERY_DAYS) {
+  const b = bucket || "<bucket>";
+  const at = region ? ` --region ${region}` : "";
+  const rule = JSON.stringify({ Rules: [{ ID: "records-recovery-window", Status: "Enabled", Filter: { Prefix: "" }, NoncurrentVersionExpiration: { NoncurrentDays: days } }] });
+  return [
+    createBucketLine(bucket, region),
+    `aws s3api put-bucket-versioning --bucket ${b}${at} --versioning-configuration Status=Enabled`,
+    `aws s3api put-bucket-lifecycle-configuration --bucket ${b}${at} --lifecycle-configuration '${rule}'`,
+    `aws s3api put-public-access-block --bucket ${b}${at} --public-access-block-configuration BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true`,
+  ];
+}
+
+/** Said with the bucket lines: what the lifecycle rule's days mean. */
+export const RECORDS_RECOVERY_LINE = `The ${RECORDS_RECOVERY_DAYS} days in the lifecycle rule are the recovery window: a record deleted or overwritten by mistake comes back from its old version for that long.`;
+
+/** The records bucket check, read: "" when the engine takes the bucket, else what it refused, one line per setting. */
+export function bucketProblems(record) {
+  const c = record && record.bucketCheck;
+  if (!c || c.correct) return [];
+  return c.failing.length ? c.failing.map((f) => `${f.setting}: ${f.found}.`) : ["The engine refuses the bucket as it is."];
+}
+
+/** Get the state back, at the end: the line that removes what the pairing and the import left in a folder. */
+export function cleanupLine(root, files) {
+  return files && files.length ? inRoot(root, `rm ${files.join(" ")}`) : "";
+}
+
+/** The closing page. */
+export const EXPORT_COMMAND = `${BEHOLD} export --cold-start`;
+
+/** A `pairs v1` hand line, or undefined when either half is empty. */
+export function handPairLine(address, id) {
+  const a = String(address || "").trim();
+  const i = String(id || "").trim();
+  if (!a || !i) return undefined;
+  return JSON.stringify({ address: a, id: i, from: "hand" });
+}
+
+/** Whether `text` is one valid line of a pairs v1 file. */
+export function isPairsLine(text) {
+  let v;
+  try {
+    v = JSON.parse(text);
+  } catch {
+    return false;
+  }
+  if (!v || typeof v !== "object" || Array.isArray(v)) return false;
+  if (typeof v.address !== "string" || !v.address || typeof v.id !== "string" || !v.id) return false;
+  if (v.from !== undefined && !(typeof v.from === "string" && /^(hand|config|index:.+|log:.+|show-json:.+)$/.test(v.from))) return false;
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// Git, before the first write in the repository. behold never commits: it
+// shows the lines, and the person can go on anyway.
+// ---------------------------------------------------------------------------
+
+/** The runs that write in the repository (the rest only read, or write in behold's cache). */
+export const WRITE_RUNS = ["logpairs", "pair", "imports", "pairimports", "tfinit"];
+
+/** Files the guide never changes, said with the git check. */
+export const NEVER_CHANGED = ".terraform.lock.hcl or any file outside the list of what it wrote";
+
+/** The guide's own files, which do not count as someone's uncommitted work. */
+const guideFile = (file, written) => (written || []).some((w) => w.file === file) || /(^|\/)((?:[a-z0-9_-]+\.)?pairs\.jsonl(\.report\.json)?|imports(\.[a-z0-9_-]+)?\.tf|estate\.chdf\.hcl)$/.test(file);
+
+/**
+ * Where git stands before a write, and what to do. `ok` is true when writes
+ * may go on: everything committed, or the person ticked to go on anyway.
+ * Statuses: unknown (not read yet), no-repo, dirty, clean, acked.
+ */
+export function gitGate(git, state, written = []) {
+  const acked = !!(state && state.gitAck);
+  if (!git) return { status: acked ? "acked" : "unknown", ok: acked, text: "Checking git...", lines: [], files: [] };
+  if (!git.repo) {
+    return {
+      status: acked ? "acked" : "no-repo",
+      ok: acked,
+      text: git.why ? `behold could not read git here (${git.why}). An undo of the guide's writes may be hard.` : "This folder is outside git. An undo of the guide's writes will be hard.",
+      fix: "Make it a repository with the lines below. Or tick to go on anyway.",
+      lines: ["git init", 'git add -A && git commit -m "Before the cold start"'],
+      files: [],
+    };
+  }
+  const files = (git.changes || []).filter((c) => !guideFile(c.file, written)).map((c) => c.file);
+  const branchLine = `git switch -c cold-start`;
+  if (files.length) {
+    return {
+      status: acked ? "acked" : "dirty",
+      ok: acked,
+      text: `${files.length} file${files.length === 1 ? " has" : "s have"} changes not committed: ${files.slice(0, 8).join(", ")}${files.length > 8 ? `, and ${files.length - 8} more` : ""}. Commit them and start a branch before the guide writes. Its changes then stand apart. Run these yourself:`,
+      fix: "Then check again. Or tick to go on anyway.",
+      lines: ['git add -A && git commit -m "Before the cold start"', branchLine],
+      files,
+    };
+  }
+  const onMain = /^(main|master|trunk)$/.test(git.branch || "");
+  return { status: "clean", ok: true, text: `Everything is committed${git.branch ? ` on ${git.branch}` : ""}.${onMain ? " Start a branch first:" : ""}`, lines: onMain ? [branchLine] : [], files: [] };
+}
+
+/** The block a write run shows while git is not settled, or "". */
+export function gitBlock(run, gate) {
+  if (!WRITE_RUNS.includes(run) || !gate || gate.ok) return "";
+  return gate.status === "unknown" ? "" : gate.text;
+}
+
+/** Every file the guide wrote: the git line that puts back what git tracks, and each new file by name. */
+export function undoFacts(written, git) {
+  const list = written || [];
+  const repo = !!(git && git.repo);
+  const changes = git && Array.isArray(git.changes) ? git.changes : null;
+  // git puts back only a file it tracks; without its list of changes, an edited file counts as tracked. Never a deleting command: new files are named.
+  const tracked = (file) => repo && (!changes || changes.some((c) => c && c.file === file && /[MDR]/.test(String(c.status)) && !/\?/.test(String(c.status))));
+  const edited = list.filter((w) => w.how === "edited").map((w) => w.file);
+  const back = edited.filter(tracked);
+  const created = [...list.filter((w) => w.how === "created").map((w) => w.file), ...(repo && changes ? edited.filter((f) => !tracked(f)) : [])];
+  return {
+    files: list,
+    removed: list.filter((w) => w.how === "removed").map((w) => w.file),
+    back,
+    line: back.length ? `git checkout -- ${back.map(shellWord).join(" ")}` : "",
+    created,
+    note: !list.length ? "The guide's list of written files is empty." : !repo && edited.length ? `Git is absent here. To put ${edited.join(" and ")} back from the copies behold kept: behold cold-start --undo --restore` : "",
+  };
+}
+
+/** Said once, before the first apply line of the stock ending. */
+export const OLD_STATE_NOTE = "Keep any old copy of the state file you find. The new state goes in a new place.";
+
+// ---------------------------------------------------------------------------
+// Reads of another folder's state. A folder that reads another's outputs
+// waits for that folder: the order puts each folder after the ones it reads.
+// ---------------------------------------------------------------------------
+
+const READ_KINDS = ["remote_state", "outputs_read"];
+
+/**
+ * Per folder: what it reads and from which folder, in plain words; and the
+ * order to do the folders in. Reads come from the code (each root's `reads`);
+ * a finding of the check names a read the code reading missed, by file and line.
+ */
+export function readsFacts(facts) {
+  const roots = rootsOf(facts);
+  const dirs = roots.map((r) => r.dir);
+  const per = {};
+  const waits = {};
+  for (const r of roots) {
+    const reads = (r.reads || []).map((x) => ({ address: x.address, kind: x.kind, file: x.file, line: x.line, upstream: x.upstream || "", outputs: x.outputs || [], backend: x.backend || "", key: x.key || "" }));
+    for (const f of r.findings || []) {
+      if (!READ_KINDS.includes(f.kind)) continue;
+      if (reads.some((x) => (f.address && x.address === f.address) || (x.file === f.file && x.line === f.line))) continue;
+      reads.push({ address: f.address || "", kind: f.kind, file: f.file, line: f.line, upstream: "", outputs: [], backend: "", key: "" });
+    }
+    const ups = [...new Set(reads.map((x) => x.upstream).filter(Boolean))];
+    waits[r.dir] = ups;
+    per[r.dir] = {
+      reads: reads.map((x) => ({
+        ...x,
+        values: x.outputs.map((o) => `${x.address}.${x.kind === "tfe_outputs" ? "values" : "outputs"}.${o}`),
+        text: x.upstream ? `${x.address} (${x.file}${x.line ? `:${x.line}` : ""}) reads values from ${x.upstream}.` : `${x.address || "A read"} (${x.file}${x.line ? `:${x.line}` : ""}) reads a workspace's state from outside this repository. Pass the values it reads as variables.`,
+      })),
+      waitsFor: ups,
+      line: ups.length ? `This folder reads values from ${ups.join(" and ")}; finish ${ups.length === 1 ? ups[0] : "those"} first.` : "",
+    };
+  }
+  const order = folderOrder(dirs, waits);
+  return { per, order, waits, line: order.length > 1 && Object.values(waits).some((w) => w.length) ? `Do the folders in this order: ${order.join(", ")}.` : "" };
+}
+
+/**
+ * The folders, each after every folder it reads. Folders that read nothing
+ * come first, then the ones that read only those, and so on; found order
+ * within each tier. A cycle keeps the rest in found order.
+ */
+export function folderOrder(dirs, waits) {
+  const depth = new Map();
+  const visiting = new Set();
+  const visit = (d) => {
+    if (depth.has(d)) return depth.get(d);
+    if (visiting.has(d)) return 0;
+    visiting.add(d);
+    let n = 0;
+    for (const u of waits[d] || []) if (u !== d && dirs.includes(u)) n = Math.max(n, visit(u) + 1);
+    visiting.delete(d);
+    depth.set(d, n);
+    return n;
+  };
+  for (const d of dirs) visit(d);
+  return dirs.map((d, i) => [d, i]).sort((a, b) => depth.get(a[0]) - depth.get(b[0]) || a[1] - b[1]).map(([d]) => d);
+}
+
+/** The variables a reading folder can take instead of the read, each named as the code reads it. */
+export function readVariables(read) {
+  if (!read.values.length) return `Find each place the code reads ${read.address || "the read"} and pass that value as a variable.`;
+  return `Pass each value it reads as a variable to do this folder before ${read.upstream || "the folder it reads"}: ${read.values.join(", ")}.`;
+}
+
+/**
+ * The engine's machine-readable reasons a plan could not run because of a
+ * read: `plan.blocked` with condition remote_state_unreachable and its reads,
+ * and, tolerated, a list of {kind:"remote_state", address, file, line, message}.
+ */
+export function blockedReads(doc) {
+  if (!doc || typeof doc !== "object") return [];
+  const plan = doc.plan || {};
+  const out = [];
+  if (plan.blocked && plan.blocked.condition === "remote_state_unreachable") for (const r of plan.blocked.reads || []) out.push({ address: r.address || "", file: r.file || "", line: r.line || 0, reason: r.reason || "" });
+  for (const c of [...(Array.isArray(doc.conditions) ? doc.conditions : []), ...(Array.isArray(plan.conditions) ? plan.conditions : [])]) {
+    if (c && c.kind === "remote_state" && !out.some((o) => o.address === c.address)) out.push({ address: c.address || "", file: c.file || "", line: c.line || 0, reason: c.message || "" });
+  }
+  return out;
+}
+
+/** A blocked read in words: which folder to finish first, never a failure. */
+export function blockedText(b, reads, stateless = false) {
+  const read = (reads || []).find((x) => x.address === b.address) || null;
+  const up = read && read.upstream;
+  const where = `${b.address}${b.file ? ` (${b.file}${b.line ? `:${b.line}` : ""})` : ""}`;
+  if (stateless && up && read.kind === "terraform_remote_state") return `${where} reads ${up}'s state. Move ${up} first. Then behold moves this read onto the outputs ${up} publishes.`;
+  if (stateless) return `${where} reads ${up || "another folder"}'s state. Pass the values it reads as variables. Then dry run again.${read && read.values.length ? ` The values: ${read.values.join(", ")}.` : ""}`;
+  return up ? `Finish ${up} first, or repoint the read: ${where} reads ${up}'s state.` : `${where} reads a state out of behold's reach. Pass the values it reads as variables.`;
+}
+
+// ---------------------------------------------------------------------------
+// Where the state will live, checked before the backend edit.
+// ---------------------------------------------------------------------------
+
+/** The state target's answer in words: refused when the key holds something. */
+export function targetView(answer) {
+  if (!answer) return null;
+  if (answer.error) return { status: "error", refused: false, text: answer.error, checks: [] };
+  const t = answer.target;
+  if (!t) return null;
+  const fail = (t.checks || []).find((c) => c.status === "fail");
+  return { status: fail ? "refused" : "ok", refused: t.empty === false || !!fail, occupied: t.empty === false, where: t.where, lockfile: !!t.lockfile, text: fail ? fail.text : `The state will be at ${t.where}.`, fix: fail ? fail.fix || "" : "", checks: t.checks || [] };
+}
+
+// ---------------------------------------------------------------------------
+// A run, as the guide shows it: one headline and exactly one next action for
+// every state.
+// ---------------------------------------------------------------------------
+
+/** The button's words for each run. */
+export const RUN_LABELS = {
+  list: "List the account",
+  check: "Check the folder",
+  logpairs: "Read matches from the log",
+  pair: "Match the folder",
+  imports: "Write imports.tf",
+  pairimports: "Match and write imports.tf",
+  tfinit: "terraform init",
+  tfplan: "terraform plan",
+  tfshow: "Read the plan",
+  generate: "Write code with terraform's generator",
+  install: "Put the tool in place",
+  bucket: "Check the bucket",
+  init: "Prepare the folder",
+  dryrun: "Dry run",
+  releasedry: "List what the way back removes",
+  outputs: "Read the published outputs",
+  outputsplan: "Plan the folder",
+  relist: "List the account again",
+  audit: "Audit this repository",
+  auditreport: "Save the audit report",
+};
+
+const minutes = (ms) => Math.max(1, Math.round(ms / 60000));
+
+/** What a failed run means in plain words, and what fixes it, read from the tool's own last lines (always shown beside this). */
+export function failureHelp(run, record, inputs = {}) {
+  const text = [record && record.startError, ...((record && record.tail) || [])].filter(Boolean).join("\n");
+  const has = (re) => re.test(text);
+  if (record && record.startError && /ENOENT|not found|EACCES/.test(record.startError)) {
+    if (run === "list" || run === "relist") return { what: "behold could not start the listing.", fix: "Install Node.js. Then restart behold.", action: { kind: "retry", label: "Run it again" } };
+    if (run === "tfinit" || run === "tfplan") return { what: "terraform could not be started.", fix: "Install terraform. Restart behold from a terminal where terraform runs. Then run this again.", action: { kind: "retry", label: "Run it again" } };
+    return { what: "The tool that matches your resources could not be started.", fix: "Put it in place. Then run this again.", action: { kind: "run", run: "install", label: RUN_LABELS.install } };
+  }
+  if (has(/ExpiredToken|token has expired|expired.*(token|credential|session)|InvalidClientTokenId|UnrecognizedClient|could not load credentials|Unable to locate credentials|credentials did not resolve|No valid credential sources/i)) {
+    return { what: "The cloud credentials have expired or could not be found.", fix: "Log in again in your terminal. Restart behold from a terminal with fresh credentials when they come from environment variables. Then run this again.", action: { kind: "retry", label: "Run it again" } };
+  }
+  if (run === "bucket" && has(/NoSuchBucket|does not exist|not found|404/i)) {
+    return { what: "The records bucket is missing.", fix: "Create it with the line below in your terminal. Then check again.", line: createBucketLine(inputs.bucket, inputs.bucketRegion), action: { kind: "retry", label: "Check again" } };
+  }
+  if ((run === "dryrun" || run === "releasedry" || run === "init") && has(/NoSuchBucket/)) {
+    return { what: "The records bucket is missing.", fix: "Create it with the line below in your terminal. Then run it again.", line: createBucketLine(inputs.bucket, inputs.bucketRegion), action: { kind: "retry", label: "Run it again" } };
+  }
+  if (run === "tfinit" && has(/NoSuchBucket|bucket does not exist|S3 bucket .* does not exist/i)) {
+    return { what: "The bucket for the state is missing.", fix: "Create it with the line below in your terminal. Then run terraform init again.", line: createBucketLine(inputs.stateBucket, inputs.stateRegion), action: { kind: "retry", label: "Run it again" } };
+  }
+  if ((run === "tfinit" || run === "init") && has(/Migrating state from|-migrate-state|Backend configuration changed|cloud backend to another backend/i)) {
+    return { what: "terraform init tried to move the state from the hosted platform. That needs the access you lost.", fix: "Run terraform init -reconfigure in this folder. It sets up the new place for the state and leaves the old one alone.", action: { kind: "retry", label: "Run it again" } };
+  }
+  if (has(/AccessDenied|not authorized|UnauthorizedOperation|Forbidden|403/i)) {
+    return { what: "The credentials lack a read this needs.", fix: "Use credentials that read every resource in the account. Then run this again.", action: { kind: "retry", label: "Run it again" } };
+  }
+  if ((run === "pair" || run === "pairimports") && has(/no (account )?listing|index-store|no index/i)) {
+    return { what: "The folder is matched against a listing of its account. That listing is missing.", fix: "List the account in step 2. Then match again.", action: { kind: "go", step: 1, label: "Go to step 2" } };
+  }
+  if (has(/listing of another account|another account/i)) {
+    return { what: "The listing on this computer is of a different account from the one this folder deploys to.", fix: "List the account this folder deploys to in step 2. Then match again.", action: { kind: "go", step: 1, label: "Go to step 2" } };
+  }
+  if ((run === "tfinit" || run === "init") && has(/provider|registry|could not connect|dial tcp|timeout|module/i)) {
+    return { what: "The folder's providers or modules could not be downloaded.", fix: "Check this computer's internet connection and each module source. Then run it again.", action: { kind: "retry", label: "Run it again" } };
+  }
+  if ((run === "imports" || run === "pairimports") && has(/flag provided but not defined|imports-out/i)) {
+    return { what: "The tool on this computer predates import blocks.", fix: "Put a newer copy in place. Then run this again.", action: { kind: "run", run: "install", label: RUN_LABELS.install } };
+  }
+  if (run === "tfplan" && has(/terraform_remote_state|remote state|Unable to find remote state|No stored state was found/i)) {
+    return { what: "The plan stopped at a read of another folder's state.", fix: "Finish the folder it reads first. Then point the read at its new state with the edit shown here. Then plan again.", action: { kind: "retry", label: "Plan again" } };
+  }
+  if (run === "install" && has(/sha256|checksum|SHA256SUMS/i)) {
+    return { what: "The downloaded tool failed its checksum. behold kept it out.", fix: "Run it again. A second failure means installing the tool from its release page onto PATH.", action: { kind: "retry", label: "Run it again" } };
+  }
+  const exit = record && record.exit !== undefined && record.exit !== null ? `exit ${record.exit}` : "an error";
+  return { what: `It stopped with ${exit}.`, fix: "The tool's own message is below. Fix what it names and run it again.", action: { kind: "retry", label: "Run it again" } };
+}
+
+/**
+ * The state of one run and its one next action. Kinds: start, run (another
+ * run fixes it), fix (a typed value), go (another step), recheck, wait,
+ * cancel, retry, next. `next` is the action after a success.
+ */
+export function runView(run, entry, record, check, block = "", now = Date.now(), next = null, inputs = {}) {
+  const label = RUN_LABELS[run] || run;
+  if (record && record.state === "running") {
+    const ms = now - Date.parse(record.startedAt);
+    const slow = entry && ms > entry.slowMs;
+    // The command runs it in a terminal: this page shows it, and only the terminal stops it.
+    if (record.elsewhere) {
+      const unit = record.root !== undefined ? `${record.root}${record.deployment ? `#${record.deployment}` : ""}` : "";
+      const took = ms < 60000 ? `${Math.max(0, Math.round(ms / 1000))} seconds` : `${minutes(ms)} minutes`;
+      return {
+        status: "running",
+        headline: `Running in your terminal: ${label}${unit ? ` for ${unit}` : ""}.`,
+        detail: `Started ${took} ago. Its result shows here when it ends. Ctrl-C in the terminal stops it.`,
+        action: { kind: "wait", label: "Running in your terminal" },
+      };
+    }
+    return {
+      status: "running",
+      headline: `Running for ${ms < 60000 ? `${Math.max(0, Math.round(ms / 1000))} seconds` : `${minutes(ms)} minutes`}.`,
+      detail: slow
+        ? run === "list" || run === "relist"
+          ? "Still going. A big account takes many minutes. The listing prints its count at the end. It keeps running while you leave this page."
+          : "Still going. The output below is what it has printed so far. It keeps running while you leave this page."
+        : "",
+      action: { kind: "cancel", label: "Cancel" },
+    };
+  }
+  if (block && /^Step \d/.test(block)) return { status: "blocked", headline: block, action: { kind: "go", step: blockStep(block), label: `Go to step ${blockStep(block) + 1}` } };
+  // Held by the order: another folder's state comes back first. Nothing to press here yet.
+  if (block && !(record && record.state === "succeeded")) return { status: "held", headline: block, action: { kind: "wait", label: "Held" } };
+  if (record && record.state === "succeeded") {
+    const merged = record.merged ? ` Added ${record.merged.added} line${record.merged.added === 1 ? "" : "s"} to the pairs file${record.merged.skipped.length ? `; left out ${record.merged.skipped.length}, each named below` : ""}.` : "";
+    const left = record.leftOut && record.leftOut.length ? record.leftOut : null;
+    if (left) {
+      const names = left.map((l) => l.address).join(", ");
+      const why = left.map((l) => `${l.address}: ${l.reason || "the engine gave no reason"}`);
+      return { status: "left-out", headline: `Done, and ${left.length} match${left.length === 1 ? " got" : "es got"} no import block: ${names}. The plan shows ${left.length === 1 ? "it" : "them"} as to add.`, detail: ["behold cold-start offers a choice for each, by its cause.", ...why].join("\n"), action: { kind: "go", step: 3, label: "Go to step 4" } };
+    }
+    return { status: "done", headline: `Done${record.endedAt ? ` at ${new Date(record.endedAt).toLocaleTimeString()}` : ""}.${merged}`, detail: entry ? entry.again : "", action: next || { kind: "retry", label: "Run it again" } };
+  }
+  if (record && record.state === "failed") {
+    const help = failureHelp(run, record, inputs);
+    return { status: "failed", headline: help.what, detail: help.fix, line: help.line, tail: record.tail || [], action: help.action };
+  }
+  if (record && record.state === "cancelled") return { status: "cancelled", headline: "Cancelled. Everything it had started was stopped.", detail: entry ? entry.again : "", tail: record.tail || [], action: { kind: "retry", label: "Run it again" } };
+  if (record && record.state === "interrupted") return { status: "interrupted", headline: "behold stopped while this ran. The run stopped with it.", detail: entry ? entry.again : "", action: { kind: "retry", label: "Run it again" } };
+  if (record && record.state === "timed-out") return { status: "timed-out", headline: `Stopped after ${minutes(entry ? entry.timeoutMs : 0)} minutes without finishing.`, detail: "Run it again. A second stop means running its line in your terminal.", tail: record.tail || [], action: { kind: "retry", label: "Run it again" } };
+  if (!check) return { status: "checking", headline: "Checking what this needs...", action: { kind: "wait", label: "Checking" } };
+  const fail = (check.checks || []).find((c) => c.status === "fail");
+  if (fail) {
+    if (fail.field) return { status: "blocked", headline: fail.text, detail: fail.fix || "", action: { kind: "fix", field: fail.field, label: "Correct it above" } };
+    if (fail.run) return { status: "blocked", headline: fail.text, detail: fail.fix || "", action: { kind: "run", run: fail.run, label: RUN_LABELS[fail.run] || fail.run } };
+    if (fail.key === "busy") return { status: "blocked", headline: fail.text, detail: fail.fix || "", action: { kind: "wait", label: "Waiting for the other run" } };
+    return { status: "blocked", headline: fail.text, detail: fail.fix || "", action: { kind: "recheck", label: "Check again" } };
+  }
+  const warn = (check.checks || []).find((c) => c.status === "warn");
+  return { status: "ready", headline: warn ? warn.text : "Ready.", detail: warn ? warn.fix || "" : "", action: { kind: "start", label } };
+}
+
+/** A write run that git has not cleared yet: the gate's words and lines, and one next action, to check again; a tick beside it goes on anyway. */
+export function gitView(v, gate, run) {
+  const text = gitBlock(run, gate);
+  if (!text || !["ready", "checking"].includes(v.status)) return v;
+  return { status: "git", headline: text, detail: gate.fix || "", lines: gate.lines || [], action: { kind: "recheck", label: "Check again" } };
+}
+
+function blockStep(block) {
+  const m = /^Step (\d)/.exec(block);
+  return m ? Number(m[1]) - 1 : 0;
+}
+
+/** Which step comes first, for a run, as one sentence; "" when none does. `unit`: the unit the run is for. */
+export function orderBlock(run, state, facts, unit = null) {
+  const f = { ...facts, cut: state.cut };
+  if (run === "list") return completed(f, "open", state) ? "" : "Step 1 comes first: cut the hosted platform off and tick both boxes.";
+  if (run === "check") return completed(f, "list", state) ? "" : "Step 2 comes first: list the account.";
+  if (run === "pair" || run === "logpairs") {
+    if (!completed(f, "list", state)) return "Step 2 comes first: list the account.";
+    const acct = unit && unit.dep && ACCOUNT.test(unit.dep.account || "") ? unit.dep.account : "";
+    if (acct && !indexSources(facts.graph).some((s) => String(s.scopeKey).split("/")[2] === acct)) return `Step 2 comes first: list account ${acct} for ${unit.label}.`;
+    return "";
+  }
+  if (["imports", "tfinit", "tfplan", "tfshow", "install", "bucket", "init", "dryrun", "releasedry", "outputs", "outputsplan"].includes(run)) {
+    if (!completed(f, "check", state)) return "Step 3 comes first: clear what each folder still asks of the hosted platform.";
+    if (!completed(f, "pair", state)) return "Step 4 comes first: match every folder.";
+    return holdFor(run, state, facts, unit);
+  }
+  if (run === "relist") return completed(f, "choose", state) ? "" : "Step 5 comes first: finish the ending you chose.";
+  return "";
+}
+
+// ---------------------------------------------------------------------------
+// What each step shows. `facts`: files (GET /api/cold-start), graph (GET
+// /api/graphdb), diff (GET /api/graphdb/index-diff), runs (GET
+// /api/cold-start/runs), roots (GET /api/cold-start/roots), edits (GET
+// /api/cold-start/backend-edit by folder), each possibly null.
+// ---------------------------------------------------------------------------
+
+/** Step 1: the folders and the resources the files declare. */
+export function openFacts(files) {
+  const roots = (files && files.roots) || [];
+  const blocks = (files && files.declared && files.declared.blocks) || 0;
+  return {
+    roots: roots.length,
+    blocks,
+    rows: roots.map((r) => ({ dir: r.dir, blocks: r.blocks })),
+    line: roots.length ? `${roots.length} folder${roots.length === 1 ? "" : "s"}, ${blocks} resource${blocks === 1 ? "" : "s"} declared` : "no Terraform folder found in this repository",
+    open: roots.length ? [] : ["The guide starts from a folder of .tf files with a provider and a resource. Open a repository that has one."],
+    cutOff: CUT_OFF,
+  };
+}
+
+/**
+ * The graph the guide reads. After a run, or on "read again", it is rebuilt:
+ * the pairs files a match writes reach the graph only on a rebuild, and step 4
+ * counts from them.
+ */
+export function graphUrl(reread = false) {
+  return reread ? "/api/graphdb?rebuild=1" : "/api/graphdb";
+}
+
+/** The index sources in a /api/graphdb answer, newest version first. */
+export function indexSources(graph) {
+  return ((graph && graph.sources) || [])
+    .filter((s) => s.source === "index")
+    .sort((a, b) => String(b.indexVersion || "").localeCompare(String(a.indexVersion || "")));
+}
+
+function scopeFor(sources, account) {
+  if (!account) return sources[0];
+  return sources.find((s) => String(s.scopeKey).split("/")[2] === account) || sources[0];
+}
+
+/** The account the credentials are for, as the listing's check read it, or "". */
+export function credentialsAccount(checks) {
+  const c = (((checks || {}).list || {}).checks || []).find((x) => x.key === "account");
+  return c && typeof c.account === "string" && ACCOUNT.test(c.account) ? c.account : "";
+}
+
+/** Step 2: the listing, once a version loads, beside the declared count. `matched`: matching has run for some folder. */
+export function listFacts(inputs, files, graph, matched = false) {
+  const src = scopeFor(indexSources(graph), given(inputs, "account", ACCOUNT));
+  const declared = (files && files.declared) || { blocks: 0, unmapped: [], types: [] };
+  const open = [];
+  const notCovered = src && src.coverage && src.coverage.declaredUnlisted ? src.coverage.declaredUnlisted : declared.unmapped || [];
+  // Said once matching has run: before that the Match step may still find them.
+  if (matched) for (const t of notCovered) open.push(`${t} is declared and outside the listing. Match its resources by hand in the Match step.`);
+  if (src && src.coverage && src.coverage.notObserved) open.push(`${src.coverage.notObserved} kind${src.coverage.notObserved === 1 ? "" : "s"} of resource per region could not be read in the last listing.`);
+  return {
+    command: indexCommand(inputs, files, graph),
+    loaded: !!src,
+    version: src ? src.indexVersion || "" : "",
+    nodes: src ? src.nodes : 0,
+    declared: declared.blocks || 0,
+    line: src ? `${src.nodes} resources listed beside ${declared.blocks || 0} declared` : `nothing listed yet; ${declared.blocks || 0} resources declared`,
+    open,
+  };
+}
+
+/** Counts of declared instances by owner: bound, unowned, pending, foreign; anything else unknown. */
+export function ownerCounts(nodes) {
+  const out = { total: 0, bound: 0, unowned: 0, pending: 0, foreign: 0, unknown: 0 };
+  for (const n of nodes || []) {
+    out.total++;
+    const o = n.ownership;
+    if (o === "bound" || o === "unowned" || o === "pending" || o === "foreign") out[o]++;
+    else out.unknown++;
+  }
+  return out;
+}
+
+/** What fixes each kind of finding. */
+export const FIX_BY_KIND = {
+  module_source: "Copy the module into the repository and point source at the copy.",
+  nested_module_source: "Copy the module into the repository and point source at the copy.",
+  remote_state: "Pass the values it reads as variables.",
+  outputs_read: "Pass the values it reads as variables.",
+  provider_resource: "Remove it.",
+  unset_variable: "Set it in terraform.tfvars or as TF_VAR_<name> in behold's environment.",
+  sensitive_variable: "Set it in terraform.tfvars or as TF_VAR_<name> in behold's environment.",
+  provider_credentials: "Set the provider's credentials in the environment behold runs in.",
+};
+
+/**
+ * The values a unit needs: each variable its check found with no value, the
+ * file the guide writes the plain ones to, and for a secret where the engine
+ * found it still live. `live` is the engine's live_values list (from the
+ * imports run); `secrets` is the browser's in-memory map of names filled.
+ */
+export function valuesFacts(row, state, live = [], secrets = {}, recovered = []) {
+  const u = row.unit || row;
+  // A variable the engine declared for a generated secret's import is filled from where it was found: never asked for, never written to a file.
+  const skip = new Set((recovered || []).map((x) => x.variable).filter(Boolean));
+  const file = (u.dep && u.dep.varFile) || (u.deployment ? `${u.deployment}.tfvars` : (state.varFiles && state.varFiles[row.key]) || "terraform.tfvars");
+  const vars = (row.findings || [])
+    .filter((f) => f.kind === "unset_variable" || f.kind === "sensitive_variable")
+    .map((f) => {
+      const name = String(f.address || "").replace(/^var\./, "") || (/Variable "([^"]+)"/.exec(String(f.message)) || [])[1] || "";
+      const secret = f.kind === "sensitive_variable";
+      const at = (live || []).find((x) => x && x.variable === name);
+      const where = at ? (at.read === "returned" ? `The value is still in your account, in ${at.address}.` : `The value is in ${at.address}. Reading it back gave nothing. Type it.`) : secret ? "Type it. The guide keeps it in this page only." : "";
+      return { name, secret, filled: !!(secrets && secrets[name]), readable: !!(at && at.read === "returned"), where };
+    })
+    .filter((v) => v.name && !skip.has(v.name));
+  return { file, vars, plain: vars.filter((v) => !v.secret), secret: vars.filter((v) => v.secret), canSaveSecret: !u.deployment };
+}
+
+/**
+ * The generated values the engine read back out of the resources that use them,
+ * from an imports run's document or a match run's imports_out. A secret's value
+ * never appears here: its import reads a variable the guide fills in memory.
+ */
+export function recoveredValues(doc) {
+  if (!doc || typeof doc !== "object") return [];
+  const list = Array.isArray(doc.recovered) ? doc.recovered : doc.imports_out && Array.isArray(doc.imports_out.recovered) ? doc.imports_out.recovered : [];
+  const rows = list
+    .filter((x) => x && typeof x.address === "string")
+    .map((x) => ({
+      address: x.address,
+      foundIn: x.found_in && typeof x.found_in.address === "string" ? x.found_in.address : "",
+      attribute: x.found_in && typeof x.found_in.attribute === "string" ? x.found_in.attribute : "",
+      secret: x.secret === true,
+      importId: typeof x.import_id === "string" ? x.import_id : "",
+      variable: typeof x.import_id_variable === "string" ? x.import_id_variable : "",
+      error: typeof x.error === "string" ? x.error : "",
+    }));
+  // A generated secret matched another way (a log, a hand line) is asked about too: its pair's id may not be the live value.
+  const entries = Array.isArray(doc.entries) ? doc.entries : doc.imports_out && Array.isArray(doc.imports_out.entries) ? doc.imports_out.entries : [];
+  for (const e of entries) {
+    if (!e || typeof e.address !== "string" || !SECRET_TYPES.has(e.type || e.address.replace(/^(module\.[^.]+\.)*/, "").split(".")[0]) || rows.some((r) => r.address === e.address)) continue;
+    rows.push({ address: e.address, foundIn: "", attribute: "", secret: true, importId: "", variable: "", error: `Its match came from ${String(e.from || "a line in the pairs file").split(":")[0]}. No resource in this folder was read for its value.` });
+  }
+  return rows;
+}
+
+/** Generated values whose result is a secret: their import id is the secret itself. */
+export const SECRET_TYPES = new Set(["random_password"]);
+
+/** The two courses for a generated secret found in a matched resource. Neither is taken without the person's choice. */
+export const SECRET_COURSES = {
+  import: { label: "Import its value", cost: "terraform prints the value once in the plan and apply output." },
+  out: { label: "Leave it out of state", cost: "The state gets a new value that nothing reads. The resource that holds the value ignores it in the code and keeps the live one." },
+};
+
+/**
+ * One line per recovered value; the secrets still to choose a course for; and
+ * the secrets to fill before a plan (only those whose course is import).
+ * `courses`: the unit's choices by address ("import" or "out").
+ */
+export function recoveredView(list, secrets = {}, courses = {}) {
+  const rows = (list || []).map((v) => {
+    // A secret whose pair names another value than the live one: its import would not carry the live value, so the person chooses.
+    if (v.error && v.secret) {
+      const course = courses[v.address] === "import" || courses[v.address] === "out" ? courses[v.address] : "";
+      const text =
+        course === "out"
+          ? `${v.address}: left out of state.${v.foundIn ? ` ${v.foundIn} keeps its live value.` : ""}`
+          : course === "import"
+            ? `${v.address}: imported with the id its pair names. ${v.error} The plan shows whether that changes a live secret.`
+            : `${v.address}: its import may not carry the live value. ${v.error} Choose: leave it out of state, or import it anyway.`;
+      return { ...v, ok: true, course, filled: true, text };
+    }
+    if (v.error) return { ...v, ok: false, text: `${v.address}: no matched resource gave its value. ${v.error} The plan shows the other choices.` };
+    if (!v.secret) return { ...v, ok: true, text: `${v.address}: found in ${v.foundIn}. It imports as ${v.importId}.` };
+    const course = courses[v.address] === "import" || courses[v.address] === "out" ? courses[v.address] : "";
+    const filled = !!secrets[v.variable];
+    const text =
+      course === "import"
+        ? `${v.address}: found in ${v.foundIn}. It is read from there into memory when you plan. It is never written to disk.`
+        : course === "out"
+          ? `${v.address}: left out of state. ${v.foundIn} keeps its live value.`
+          : `${v.address}: found in ${v.foundIn}. Choose: import its value, or leave it out of state.`;
+    return { ...v, ok: true, course, filled, text };
+  });
+  return {
+    rows,
+    toChoose: rows.filter((r) => r.ok && r.secret && !r.course),
+    toFill: rows.filter((r) => r.ok && r.secret && r.course === "import" && r.variable && !r.filled).map((r) => r.variable),
+  };
+}
+
+/** The engine's live_values from an imports run's document, or a match run's imports_out. */
+export function liveValues(doc) {
+  if (!doc || typeof doc !== "object") return [];
+  const list = Array.isArray(doc.live_values) ? doc.live_values : doc.imports_out && Array.isArray(doc.imports_out.live_values) ? doc.imports_out.live_values : [];
+  return list.filter((x) => x && typeof x.variable === "string" && typeof x.address === "string").map((x) => ({ variable: x.variable, address: x.address, attribute: String(x.attribute || ""), read: x.read === "returned" ? "returned" : "empty" }));
+}
+
+/** One sentence of action for a finding: where it is, what it asks, what to do. */
+export function needText(x) {
+  const where = `${x.file || "the configuration"}${x.line ? `:${x.line}` : ""}`;
+  const message = String(x.message).replace(/[.\s]+$/, "");
+  return `${where}: ${message}. ${x.replacement ? `Replace it with: ${x.replacement}` : FIX_BY_KIND[x.kind] || "Replace it with a direct reference to the cloud resource."}`;
+}
+
+const rec = (runs, run, unit) => (runs && runs.runs && runs.runs[unit === undefined ? run : `${run}@${unit}`]) || null;
+/** A listing run, AWS's or else the first other provider family's (`list:kubernetes`). */
+const listingRec = (runs, run) => rec(runs, run) || Object.entries((runs && runs.runs) || {}).find(([k]) => k.startsWith(`${run}:`))?.[1] || null;
+export const rootsOf = (facts) => (facts.roots && facts.roots.roots) || [];
+
+/** A finding that waits for another folder of this repository rather than asking for an edit now. */
+function waitsOnFolder(f, reads) {
+  if (!READ_KINDS.includes(f.kind)) return false;
+  return (reads || []).some((x) => x.upstream && ((f.address && x.address === f.address) || (x.file === f.file && x.line === f.line)));
+}
+
+/** Step 3: per unit, what it still asks of the hosted platform, the folders it reads, and per folder whether it was deployed more than once. */
+export function checkFacts(state, facts) {
+  const reads = readsFacts(facts);
+  const folders = rootsOf(facts).map((r) => ({ dir: r.dir, question: deploymentQuestion(r, facts), deployments: deploymentsOf(state, r), reads: reads.per[r.dir] || { reads: [], line: "" } }));
+  const rows = unitsOf(state, facts).map((u) => {
+    const raw = u.deployment ? u.data.findings : u.root.findings;
+    const checked = raw !== null && raw !== undefined;
+    const findings = raw || [];
+    // A variable a matched resource gives (facts.later, the terminal's) waits for Match: it is asked after it.
+    const later = (facts && facts.later) || [];
+    const blocking = findings.filter((f) => !waitsOnFolder(f, (reads.per[u.dir] || {}).reads) && !(f.kind === "unset_variable" && later.includes(String(f.address || "").replace(/^var\./, "") || (/Variable "([^"]+)"/.exec(String(f.message)) || [])[1])));
+    const open = (folders.find((f) => f.dir === u.dir) || {}).deployments;
+    return { key: u.key, dir: u.dir, deployment: u.deployment, label: u.label, unit: u, checked, findings: blocking, waits: findings.length - blocking.length, ready: checked && blocking.length === 0 && !(open && open.open) };
+  });
+  const out = [];
+  for (const f of folders) if (f.deployments.open) out.push(`${folderLabel(f.dir, facts)}: name each deployment.`);
+  for (const r of rows) {
+    if (!r.checked) out.push(`${r.label}: check it.`);
+    for (const x of r.findings) out.push(`${r.label}/${needText(x)}`);
+  }
+  return { rows, folders, order: reads.order, orderLine: reads.line, readyRoots: rows.filter((r) => r.ready).length, open: out };
+}
+
+/** The pairing section of one unit: the graph's section for its pairs file beside its folder. */
+function sectionOf(sections, u) {
+  const name = pairsFileOf(u.deployment);
+  return sections.find((s) => s.root === u.dir && String(s.file || "").split("/").pop() === name) || null;
+}
+
+/** The kind of thing a listed type names, in plain words: AWS::SNS::Subscription is a "subscription". */
+function kindWords(c) {
+  const t = String(c.listedType || "").split("::").pop() || String(c.type || "").replace(/^[a-z0-9]+_/, "");
+  return t.replace(/([a-z])([A-Z])/g, "$1 $2").replace(/_/g, " ").toLowerCase().replace(/(gress)$/, "$1 rule") || "resource";
+}
+
+/** What tells one candidate from the others: a tag that differs, the parent its ARN names, or its region. */
+export function candidateFact(c, all) {
+  const tags = (x) => (x && x.tags && typeof x.tags === "object" ? x.tags : {});
+  const keys = [...new Set(all.flatMap((x) => Object.keys(tags(x))))].sort();
+  const k = keys.find((key) => new Set(all.map((x) => tags(x)[key] ?? "")).size > 1);
+  if (k) return tags(c)[k] !== undefined ? `tagged ${k}=${tags(c)[k]}` : `no ${k} tag`;
+  const parent = (x) => {
+    const id = String(x.nativeId || x.id || "");
+    const parts = id.startsWith("arn:") ? id.split(":") : [];
+    return parts.length > 6 ? parts[parts.length - 2] : "";
+  };
+  if (new Set(all.map(parent)).size > 1 && parent(c)) return `on ${parent(c)}`;
+  const region = (x) => String(x.node || "").split("/")[2] || "";
+  if (new Set(all.map(region)).size > 1 && region(c)) return `in ${region(c)}`;
+  return "";
+}
+
+/** A short name for a candidate: its own name, else the tail of its id. */
+function candidateName(c) {
+  const id = String(c.name || c.nativeId || c.id || c.node || "");
+  return id.startsWith("arn:") ? id.split(":").pop() : id;
+}
+
+/**
+ * One resource the listing could not settle, for someone new to it: how many
+ * candidates, each by name with the one fact that tells it apart, and what to do.
+ */
+export function strangerItem(raw) {
+  const cands = Array.isArray(raw.candidates) ? raw.candidates : [];
+  if (!cands.length) return null;
+  const kind = kindWords(cands[0]);
+  const n = cands.length;
+  const facts = cands.map((c) => candidateFact(c, cands));
+  return {
+    text: `${raw.address} could be ${n === 2 ? "either of two" : `any of ${n}`} ${kind.endsWith("s") ? `${kind}es` : /[^aeiou]y$/.test(kind) ? `${kind.slice(0, -1)}ies` : `${kind}s`} in your account.`,
+    reason: `Nothing in its code tells them apart. Pick the one this code made.${facts.some(Boolean) ? "" : " The listing shows only their ids. The AWS console shows more about each one."}`,
+    candidates: cands.map((c, i) => {
+      const fact = facts[i];
+      return { text: `${candidateName(c)}${fact ? `, ${fact}` : ""}`, ...(c.line ? { line: c.line } : { reason: "This one has no import id the guide can write. Match it by hand below." }) };
+    }),
+  };
+}
+
+/** The ambiguous and unmatched groups, with every item that has candidates rewritten for a stranger. */
+function strangerGroup(g, report) {
+  if (!report || (g.key !== "ambiguous" && g.key !== "unmatched")) return g;
+  const raws = report[g.key] || [];
+  return { ...g, items: g.items.map((i, n) => (raws[n] && strangerItem(raws[n])) || i) };
+}
+
+/**
+ * Generated values the engine read back out of the object that uses them: each imports as is, with no typing.
+ * The engine says where in its `on` line: import id read from <address>'s id "<id>".
+ */
+export function foundGenerated(report) {
+  const out = [];
+  for (const p of (report && report.paired) || []) {
+    const m = /^import id read from (\S+?)'s /.exec(String(p.on || ""));
+    if (m) out.push({ address: p.address, from: m[1], text: `${p.address}: found in ${m[1]}. Its import goes in the imports file as is.` });
+  }
+  return out;
+}
+
+/** What the guide says of resources of providers the listing does not cover. */
+export const OUTSIDE_LINE = "This guide lists AWS. Match each of these by hand, or set it aside until after the import.";
+
+/** A unit's resources outside the listing, grouped by provider, each with what can be done with it. */
+export function outsideView(list) {
+  const groups = new Map();
+  for (const o of list || []) {
+    if (!groups.has(o.provider)) groups.set(o.provider, []);
+    const course = o.course === "hand" ? "matched by hand" : o.course === "set-aside" ? "set aside until after the import" : "open";
+    groups.get(o.provider).push({
+      address: o.address,
+      course: o.course,
+      text: `${o.address}: ${course}.`,
+      importId: o.importId ? `Its import id: ${o.importId}.` : "",
+      canSetAside: o.course === "open" && !(o.referencedBy || []).length,
+      held: o.course === "open" && (o.referencedBy || []).length ? `${o.referencedBy.join(", ")} read${o.referencedBy.length === 1 ? "s" : ""} it. Match it by hand.` : "",
+    });
+  }
+  return [...groups.entries()].map(([provider, items]) => ({ provider, title: `Outside this guide: provider ${provider}`, items }));
+}
+
+/** The resources set aside in each unit, for Done's "Put back". */
+export function setAsideList(facts) {
+  const out = [];
+  for (const r of rootsOf(facts)) for (const o of r.outside || []) if (o.course === "set-aside") out.push({ dir: r.dir, address: o.address });
+  return out;
+}
+
+/** Step 4: per unit, its pairing. Ready when nothing is left open, or the person leaves the rest out knowingly. */
+/** Declared addresses the report leaves with no pairs line and no question of their own: not listed, or picked by tags alone. */
+export function unpairedAddresses(report) {
+  const have = new Set([...(report.paired || []), ...(report.kept || [])].map((x) => x && x.address).filter(Boolean));
+  const out = [];
+  // An engine at 0.36.0 or later lists every unpaired address once, with its group: read that.
+  if (Array.isArray(report.unpaired)) {
+    for (const u of report.unpaired) if (u && (u.status === "not_listed" || u.status === "needs_confirmation") && u.address && !have.has(u.address) && !out.includes(u.address) && !(u.status === "not_listed" && GENERATED_TYPE.test(u.address.replace(/^(module\.[^.]+\.)*/, "")))) out.push(u.address);
+    return out;
+  }
+  // A generated value has no cloud object to list: the plan asks about it instead.
+  for (const n of report.notListed || report.not_listed || []) for (const a of (n && n.addresses) || []) if (!have.has(a) && !out.includes(a) && !GENERATED_TYPE.test(a.replace(/^(module\.[^.]+\.)*/, ""))) out.push(a);
+  for (const c of report.needsConfirmation || report.needs_confirmation || []) if (c && c.address && !have.has(c.address) && !out.includes(c.address)) out.push(c.address);
+  return out;
+}
+
+/**
+ * The declared resources whose kind the listing tried and could not read:
+ * whether each exists cannot be told, so none is matched, left out, set aside
+ * or planned as new. Each with the kinds and what the lister said of them.
+ */
+export function cannotTellOf(report) {
+  if (!report || typeof report !== "object") return [];
+  const have = new Set([...(report.paired || []), ...(report.kept || [])].map((x) => x && x.address).filter(Boolean));
+  const list = Array.isArray(report.cannot_tell) ? report.cannot_tell : Array.isArray(report.unpaired) ? report.unpaired.filter((u) => u && u.status === "cannot_tell") : [];
+  const unobserved = Array.isArray(report.unobserved_kinds) ? report.unobserved_kinds : [];
+  const out = [];
+  for (const x of list) {
+    if (!x || !x.address || have.has(x.address) || out.some((o) => o.address === x.address)) continue;
+    const kinds = Array.isArray(x.kinds) && x.kinds.length ? x.kinds : [];
+    const seen = unobserved.filter((u) => u && kinds.includes(u.listed_type));
+    const words = kinds.map((k) => {
+      const u = seen.find((y) => y.listed_type === k);
+      return u ? `${k}${u.location ? ` in ${u.location}` : ""} (${u.detail || u.verdict})` : k;
+    });
+    const what = words.length ? words.join(", ") : "its kind";
+    out.push({ address: x.address, type: x.type || "", kinds, reason: x.reason || "", text: `${x.address}: the listing could not read ${what}. behold cannot tell whether it exists.` });
+  }
+  return out;
+}
+
+export function pairFacts(state, facts) {
+  const sections = (facts.graph && facts.graph.pairing) || [];
+  const listed = indexSources(facts.graph).map((s) => String(s.scopeKey).split("/")[2]);
+  // A folder that reads another folder's state: its open matches wait for that state, then it is matched again.
+  const upstream = upstreamWaits(state, facts);
+  const rows = unitsOf(state, facts).map((u) => {
+    const section = sectionOf(sections, u);
+    const counts = section ? pairingCounts(section) : null;
+    // Resources of providers the listing does not cover have their own group: a hand match or a set-aside settles each.
+    const outside = (u.data && u.data.outside) || [];
+    const outsideAt = new Set(outside.map((o) => o.address));
+    const groups = section ? pairingGroups(section).map((g) => strangerGroup(g, section.report)).map((g) => ({ ...g, file: section.file, items: (g.items || []).filter((x) => !outsideAt.has(x.text)) })).map((g) => ({ ...g, count: g.key === "unmatched" ? g.items.length : g.count })) : [];
+    const unmatchedOutside = section && section.report ? (section.report.unmatched || []).filter((x) => x && outsideAt.has(x.address)).length : 0;
+    const outsideOpen = outside.filter((o) => o.course === "open").length;
+    // A declared address with no pairs line is open, whatever group the engine put it in: not listed, or picked by tags alone.
+    const unpaired = section && section.report ? unpairedAddresses(section.report).filter((a) => !outsideAt.has(a)) : [];
+    // A kind the listing could not read: its resources stop Match, whatever else is answered.
+    const cannotTell = section && section.report ? cannotTellOf(section.report) : [];
+    const open = (counts ? counts.ambiguous + counts.unmatched + counts.undetermined - unmatchedOutside : 0) + outsideOpen + unpaired.length + cannotTell.length;
+    const leftOut = !!(state.leftOut && state.leftOut[u.key]);
+    const hasPairs = !!u.data.pairsFile;
+    // Lines taken out of the pairs file since the match: the report still counts them.
+    const reported = section && section.report ? new Set([...(section.report.paired || []), ...(section.report.kept || [])].map((x) => x && x.address).filter(Boolean)).size : 0;
+    const stale = hasPairs && reported > 0 && typeof u.data.pairsFile.lines === "number" && u.data.pairsFile.lines < reported;
+    const hasReport = hasPairs && !!section && !!section.report && !stale;
+    const up = open > 0 && !leftOut ? upstream(u) : { waiting: [], rematch: "" };
+    const waiting = hasReport ? up.waiting : [];
+    const rematch = hasReport && !waiting.length ? up.rematch : "";
+    const ready = ((hasReport && !rematch && outsideOpen === 0 && (open === 0 || leftOut)) || (hasReport && waiting.length > 0)) && !cannotTell.length;
+    const account = u.dep && ACCOUNT.test(u.dep.account || "") ? u.dep.account : "";
+    return { key: u.key, dir: u.dir, deployment: u.deployment, label: u.label, unit: u, pairs: u.data.pairs, hasPairs, stale, section, counts, groups, open, unpaired, cannotTell, outside: outsideView(outside), outsideOpen, leftOut, ready, waiting, rematch, account, accountListed: !account || listed.includes(account) };
+  });
+  const out = [];
+  for (const r of rows) {
+    if (!r.accountListed) out.push(`${r.label}: list its account ${r.account} in step 2.`);
+    if (!r.hasPairs) out.push(`${r.label}: match it.`);
+    else if (r.section && !r.section.report) out.push(`${r.label}: its pairs file has no report beside it. Match it again.`);
+    else if (r.stale) out.push(`${r.label}: its pairs file has fewer matches than when it was matched. Match it again.`);
+    for (const x of r.cannotTell || []) out.push(x.text);
+    if (r.waiting.length) {
+      out.push(`${r.label}: waiting on ${joinAnd(r.waiting)}. Its open matches are matched again once ${r.waiting.length === 1 ? "that state is" : "those states are"} back.`);
+      continue;
+    }
+    if (r.rematch) out.push(`${r.label}: the state of ${r.rematch} is back. Match it again.`);
+    if (r.counts && r.counts.ambiguous) out.push(`${r.label}: ${r.counts.ambiguous} resource${r.counts.ambiguous === 1 ? " matches" : "s match"} several live ones; pick one below.`);
+    if (r.counts && r.counts.unmatched && !r.leftOut) out.push(`${r.label}: ${r.counts.unmatched} resource${r.counts.unmatched === 1 ? " matches" : "s match"} nothing listed; add its match by hand or leave it out knowingly.`);
+  }
+  return { rows, readyRoots: rows.filter((r) => r.ready).length, open: out };
+}
+
+/**
+ * Per unit, the folders of this repository it reads whose state is not back
+ * yet (`waiting`), or the one whose state came back after the unit was last
+ * matched (`rematch`): its import ids may render from those values now.
+ */
+function upstreamWaits(state, facts) {
+  const reads = readsFacts(facts);
+  const holds = orderFacts(state, facts).holds;
+  const units = unitsOf(state, facts);
+  const runs = (facts.runs && facts.runs.runs) || {};
+  return (u) => {
+    const ups = (reads.waits[u.dir] || []).filter((d) => d !== u.dir && units.some((x) => x.dir === d));
+    if (!ups.length) return { waiting: [], rematch: "" };
+    const h = holds[u.key];
+    if (h && (h.kind === "upstream" || h.kind === "repoint")) return { waiting: h.on.length ? h.on : ups, rematch: "" };
+    const matched = Date.parse((runs[`pair@${u.key}`] || {}).endedAt || "") || 0;
+    const back = ups.find((d) => units.some((x) => x.dir === d && x.data && x.data.planAt && Date.parse(x.data.planAt) > matched));
+    return { waiting: [], rematch: back || "" };
+  };
+}
+
+/**
+ * The values that lived only in the state, as the engine reports them in its
+ * dry run (`generated_values`, else `generated`: [{address, type,
+ * consumers[]}]). Absent until the engine reports them; read defensively.
+ */
+export function engineGenerated(doc) {
+  if (!doc || typeof doc !== "object") return [];
+  // The engine's field is plan.generated; the others are read for older builds.
+  const list = (doc.plan && (doc.plan.generated || doc.plan.generated_values)) || doc.generated || doc.generated_values || [];
+  if (!Array.isArray(list)) return [];
+  const attrsOf = (c) => (Array.isArray(c.attributes) ? c.attributes : Array.isArray(c.attrs) ? c.attrs : []).map(String);
+  return list
+    .filter((g) => g && typeof g.address === "string")
+    .map((g) => ({
+      address: g.address,
+      type: typeof g.type === "string" ? g.type : "",
+      provider: typeof g.provider === "string" ? g.provider : "",
+      // `importable` is there only when the engine knows; then the import id is the value itself.
+      importId: g.importable === true ? "the value itself" : "",
+      fromEngine: true,
+      consumers: (Array.isArray(g.consumers) ? g.consumers : []).map((c) => (typeof c === "string" ? { address: c, action: "", attrs: [] } : { address: String((c && c.address) || ""), action: String((c && c.action) || ""), attrs: c ? attrsOf(c) : [] })),
+    }));
+}
+
+/** What the plan does to a resource, in plain words. */
+function actionWords(c) {
+  const attrs = c.attrs && c.attrs.length ? ` (${c.attrs.join(", ")})` : "";
+  if (c.action === "update") return `changes in place${attrs}`;
+  if (c.action === "replace") return `is replaced: destroyed and made again${attrs}`;
+  if (c.action === "create") return "is created";
+  if (c.action === "delete" || c.action === "destroy") return "is destroyed";
+  if (c.action === "import" || c.action === "no-op" || c.action === "none") return "stays as it is";
+  return "is read again by the plan";
+}
+
+/** The live object a replaced user stands for: its kind and own name when the plan read one. */
+function replacedWords(c) {
+  const kind = String(c.address.split(".").filter((x) => !x.startsWith("module") && !/^\w+\[/.test(x)).slice(-2, -1)[0] || "").replace(/^[a-z0-9]+_/, "").replace(/_/g, " ");
+  return c.id ? `the ${kind || "resource"} ${c.id}` : c.address;
+}
+
+/**
+ * An argument that holds a secret, by its name: the name ends in a secret
+ * word, and no switch word starts it (wait_for_service_account_token is a
+ * switch about a token, not a token).
+ */
+export const SECRET_ARG = { test: (a) => /(^|_)(password|secret|token|key)$/.test(a) && !/^(wait_for|enable|disable|use|create|manage|auto|is|has|allow|skip|ignore|rotate|require)_/.test(a) };
+
+/** What an apply does when terraform sets an argument it could not read back: by argument name, else the general line. */
+const UNREAD_EFFECT = [
+  [/^(filename|source_code_hash|s3_key|s3_object_version|image_uri|source|content_base64|source_hash|etag)$/, "the code or file is uploaded again"],
+  [SECRET_ARG, "the secret is set again from the code"],
+];
+/**
+ * The engine's updates that write nothing to the cloud (plan.quiet_updates),
+ * by address: null when the engine's plan says nothing of them, so an older
+ * engine keeps behold's own reading.
+ */
+/**
+ * The engine's classification of the plan this unit's apply line would
+ * apply: its classification of that saved plan (`planClass`, made for the
+ * same plan time), else the one its own dry run carried. Null when the engine
+ * gave none: behold's own reading (liveEqual) is used only then.
+ */
+export function planQuiet(d) {
+  const c = appliedClass(d);
+  if (c) return engineQuiet(c.doc);
+  return engineQuiet(d && d.importsRun);
+}
+
+/** A unit's classification: the one kept beside its plan (every surface reads it), else this session's own. */
+export function classOf(state, u) {
+  const d = u && u.data;
+  return (d && d.planClass) || (state && state.planClass && state.planClass[u.key]) || null;
+}
+
+/** The engine's sentence for a plan it could not run, when it gave one. */
+export function notRunOf(c) {
+  const p = c && c.doc && c.doc.plan;
+  return p && p.ran === false && typeof p.not_run === "string" && p.not_run ? p.not_run : "";
+}
+
+/** Units whose newest plan changes something and has no classification yet: the panel and the terminal ask for these. */
+export function toClassify(state, facts) {
+  return unitsOf(state, facts).filter((u) => {
+    const d = u.data;
+    if (!d || !d.planAt || !d.planFile || (d.planClass && d.planClass.at === d.planAt)) return false;
+    return ((d.plan && Number(d.plan.change)) || (d.planRead && (d.planRead.updates || []).length) || 0) > 0;
+  });
+}
+
+/** The engine's classification of this very plan, when it gave one: only it lets an apply take Enter. */
+export function appliedClass(d) {
+  const c = d && d.planClass;
+  return c && c.at && c.at === d.planAt && c.doc && c.doc.plan ? c : null;
+}
+
+export function engineQuiet(doc) {
+  const q = doc && typeof doc === "object" && doc.plan && Array.isArray(doc.plan.quiet_updates) ? doc.plan.quiet_updates : null;
+  if (!q) return null;
+  const strs = (x) => (Array.isArray(x) ? x.map(String) : []);
+  return new Map(q.filter((x) => x && typeof x.address === "string").map((x) => [x.address, { classes: strs(x.classes), unreadOnly: strs(x.unread_only), tags: strs(x.default_tags_overlap), merged: strs(x.merged_view_unchanged), attrClasses: x.attribute_classes && typeof x.attribute_classes === "object" ? { ...x.attribute_classes } : {} }]));
+}
+
+/** The engine's updates of a classified plan that write, or that only go unknown: address to the changed attribute names. */
+export function engineUpdates(doc, field) {
+  const q = doc && typeof doc === "object" && doc.plan && Array.isArray(doc.plan[field]) ? doc.plan[field] : [];
+  return new Map(q.filter((x) => x && typeof x.address === "string").map((x) => [x.address, Array.isArray(x.attributes) ? x.attributes.map(String) : []]));
+}
+
+/** The top-level attribute a classified path names: "tags.env:tags_all" is tags, "terraform_labels.demo" is terraform_labels. */
+const topOf = (path) => String(path).split(":")[0].split(".")[0];
+
+/** Why an update the plan shows live already writes nothing: "the live value of terraform_labels already equals the code's (effective_labels)". */
+export function liveEqualWhy(attrs, liveEq) {
+  const by = [...new Set(attrs.map((a) => liveEq[a]))];
+  return `the live value of ${attrs.join(", ")} already equals the code's (the plan's ${by.join(", ")})`;
+}
+
+/** Why a quiet update writes nothing, in a few words. */
+export function quietWhy(q) {
+  const out = [];
+  if (q.unreadOnly.length || q.classes.includes("unread_only")) out.push(`${q.unreadOnly.length ? q.unreadOnly.join(", ") : "its settings"} ${q.unreadOnly.length === 1 ? "is" : "are"} never read back from the cloud`);
+  if (q.tags.length || q.classes.includes("default_tags_overlap")) out.push(`${q.tags.length ? q.tags.join(", ") : "its tags"} repeat${q.tags.length === 1 ? "s" : ""} the provider's default tags`);
+  const merged = q.merged || [];
+  if (merged.length || q.classes.includes("merged_view_unchanged")) {
+    const views = [...new Set(merged.map((m) => String(m).split(":")[1]).filter(Boolean))];
+    const maps = [...new Set(merged.map(topOf))];
+    out.push(`${maps.length ? maps.join(", ") : "its labels"} ${maps.length === 1 ? "is" : "are"} already in ${views.length ? views.join(", ") : "the live view"}, which the plan leaves as it is`);
+  }
+  return out.join("; ") || "the provider reports no write";
+}
+
+/** The line for a plan's quiet updates: "N updates write nothing to your account: <why>." */
+export function quietLine(quiet) {
+  if (!quiet || !quiet.length) return "";
+  const kinds = new Set(quiet.flatMap((c) => c.quietClasses || []));
+  const why = [kinds.has("unread_only") ? "settings the provider never reads back" : "", kinds.has("default_tags_overlap") ? "tags that repeat the provider's default tags" : "", kinds.has("merged_view_unchanged") ? "tags or labels the live view already holds" : "", kinds.has("live_equal") ? "values the plan shows live already" : ""].filter(Boolean).join(" and ") || "the provider reports no write";
+  return `${quiet.length} update${quiet.length === 1 ? "" : "s"} write${quiet.length === 1 ? "s" : ""} nothing to your ${NOUNS.scope}: ${why}.`;
+}
+
+export function unreadEffect(attrs) {
+  const hits = new Set();
+  for (const a of attrs) {
+    const hit = UNREAD_EFFECT.find(([re]) => re.test(a));
+    hits.add(hit ? hit[1] : `${a} is set to the code's value`);
+  }
+  return [...hits].join("; ");
+}
+
+/** One value that lived only in the state, with its users, the import block when its type takes one, and the person's choice. */
+export function generatedView(g, choice = "", stateless = false) {
+  const replaced = g.consumers.filter((c) => c.action === "replace");
+  // The engine leaves out a user reached only through a child module's output: its list is a floor.
+  const users = g.consumers.map((c) => c.address).join(", ");
+  return {
+    address: g.address,
+    type: g.type,
+    choice,
+    consumers: g.consumers.map((c) => ({ ...c, text: `${c.address} ${actionWords(c)}` })),
+    text: `${g.address} held a value that existed only in the lost state. The plan makes a new value.${g.consumers.length ? ` It is used by at least ${users}.` : ""}${replaced.length ? ` That replaces ${replaced.map(replacedWords).join(", ")}.` : ""}`,
+    keptText: stateless
+      ? "behold cold-start asks for the old value and matches it with that value as its id. Approving keeps that value in the records bucket. A strict secrets setting keeps a password out of the bucket."
+      : "The old value goes in an import block. terraform then keeps it in the new state.",
+    importBlock: g.importId ? `import {\n  to = ${g.address}\n  id = "<${g.importId}>"\n}` : "",
+    importText: g.importId ? `Its type takes the value back as an import id: ${g.importId}. Add this block to the imports file with the value in the angle brackets. Then plan again.` : `Its type (${g.type || "this kind"}) takes no import. Choose one of the other two.`,
+    readBack: g.importId ? `${g.consumers.length ? `Where the value can be read back: from ${g.consumers.map((c) => c.address).join(" or ")} which the code builds from it. A password or key comes from where it was kept.` : "Find the value where it was kept."}${g.importHint ? ` ${g.importHint}` : ""}` : "",
+    acceptText: g.consumers.length ? `A new value: ${g.consumers.map((c) => `${c.address} ${actionWords(c)}`).join("; ")}.` : "A new value is made. It has no users in this folder.",
+    // Taking a new value that replaces something live is a destroy: it needs its own tick.
+    replaces: replaced.map(replacedWords),
+    acceptLabel: replaced.length ? `Take a new value. This replaces ${replaced.map(replacedWords).join(" and ")}` : "Take a new value",
+    replaceTick: replaced.length ? `I accept that the apply destroys ${replaced.map(replacedWords).join(" and ")} and makes ${replaced.length === 1 ? "it" : "them"} again.` : "",
+    leaveText: "Leave it out for now: behold comments its block out, the edit shown first. Give its users the value as a variable.",
+  };
+}
+
+/**
+ * terraform's plan of one unit, read: the summary line, every in-place change
+ * listed per resource with the attributes it touches, and the values that
+ * lived only in the state. Statuses, each with one next action:
+ *   applied        no changes: the state is back
+ *   blocked        something to add (not a lost value), destroy or replace
+ *   hold           a lost value with no choice made yet
+ *   replan         a choice was made that needs a new plan
+ *   secret         the apply overwrites a live secret value the person has not chosen to overwrite
+ *   read-changes   in-place changes the person has not ticked as read
+ *   accepted       every add is a lost value the person chose to make anew
+ *   ready          N to import, 0 to add, 0 to destroy, changes read
+ * `opts`: read (the saved plan read), updates (from the text when no read),
+ * readChanges (the person ticked this plan's changes), choices (per address),
+ * engine (the engine's own list of lost values).
+ */
+/** An error that comes from reading another folder's state, or the hosted platform that held it. */
+const READ_STOP = /remote_state|discovery document|terraform_remote_state|state snapshot|No stored state/i;
+
+/** The sentence for a secret the apply overwrites in place. */
+export const overwriteText = (address) => `The apply overwrites the secret value of ${address}. The live one is lost.`;
+/** An overwrite with the code's own value (no new generated value): the live one is lost only if it differs. */
+export const writeText = (address, attrs) => `The apply writes the code's value to ${attrs.join(", ")} of ${address}. A live value that differs is replaced.`;
+
+/** The two courses for a live secret the apply would overwrite, and the third when an import gave it its value. */
+export const OVERWRITE_COURSES = {
+  keep: { label: "Keep the live value", cost: "The code ignores the attribute, so terraform leaves the live secret as it is. terraform stops updating it from your code until the ignore comes out." },
+  overwrite: { label: "Overwrite it", cost: "The apply writes the code's value. The live secret is gone. Whatever reads it must take the new one." },
+  out: { label: "Leave it out of state", cost: "The generated value is not imported. The resource that holds the secret ignores it and keeps the live one." },
+};
+
+/** The secrets the person chose to overwrite in this unit: an answer holds across a re-plan. */
+export function overwritesChosen(state, key, planAt) {
+  const o = state && state.overwrites && state.overwrites[key];
+  return new Set(planAt && o ? o.keys : []);
+}
+
+/** Variables read back from a live resource in this run, by name: the resource each came from. */
+export function readBackOf(importsRun, courses = {}) {
+  const out = {};
+  for (const v of recoveredValues(importsRun)) if (v.secret && v.variable && v.foundIn && !v.error && courses[v.address] === "import") out[v.variable] = v.foundIn;
+  for (const v of liveValues(importsRun)) if (v.read === "returned") out[v.variable] = v.address;
+  return out;
+}
+
+const confAddr = (a) => a.replace(/\[[^\]]*\]/g, "");
+
+/**
+ * The in-place updates that set a sensitive attribute, read: each one either
+ * overwrites the live secret (its own class, held until the person chooses),
+ * or sets it again with the same value, when every reference its code makes
+ * is a variable read back from this same resource in this run.
+ */
+export function secretUpdates(updates, { readBack = {}, importedValues = [], chosen = new Set() } = {}) {
+  const overwrites = [];
+  const same = [];
+  for (const u of updates || []) {
+    const sens = u.sensitive || [];
+    if (!sens.length) continue;
+    const refs = u.sensitiveRefs || {};
+    const fromHere = (k) => (refs[k] || []).length > 0 && refs[k].every((r) => r.startsWith("var.") && readBack[r.slice(4).split(".")[0]] === u.address);
+    if (sens.every(fromHere)) {
+      same.push({ address: u.address, attrs: sens, text: `${u.address}: ${sens.join(", ")} is set again with the same value. It was read back from this resource in this run.` });
+      continue;
+    }
+    const from = importedValues.filter((g) => sens.some((k) => (refs[k] || []).some((r) => r === confAddr(g) || r.startsWith(`${confAddr(g)}.`))));
+    const others = (u.attrs || []).filter((a) => !sens.includes(a));
+    // What else the update writes: a computed attribute that only goes unknown follows the secret, and ignoring the secret takes it too.
+    const drives = others.filter((a) => !(u.unknownOnly || []).includes(a));
+    overwrites.push({
+      address: u.address,
+      attrs: sens,
+      from,
+      chosen: chosen.has(u.address),
+      // The live secret is lost for certain only when a new generated value replaces it (a rotation).
+      text: from.length ? overwriteText(u.address) : writeText(u.address, sens),
+      others,
+      // Keep (ignoring the secret attributes) removes the whole update only when nothing else of it is written.
+      keepRemoves: drives.length === 0,
+      detail: [
+        `The secret attribute${sens.length === 1 ? "" : "s"}: ${sens.join(", ")}.`,
+        ...from.map((g) => `Its value comes from ${g}, which this plan imports. The import does not carry the live value. Leave ${g} out of state to keep it.`),
+        ...(others.length ? [`It also changes ${others.join(", ")}.`] : []),
+      ],
+    });
+  }
+  return { overwrites, same };
+}
+
+export function planView(plan, opts = {}) {
+  const read = opts.read || null;
+  if (!plan && !read) return null;
+  if (plan && plan.failed) return { status: "blocked", ready: false, applied: false, headline: `terraform plan stopped: ${plan.error}`, line: "", todo: [READ_STOP.test(plan.error) ? "A read of another folder's state failed. That folder's state comes back first. Then plan this one again." : "Fix what the error says. Then plan again."], updates: [], unread: [], real: [], overwrites: [], importReplaces: [], generated: [], ticked: {} };
+  if (plan && plan.noChanges) return { status: "applied", ready: true, applied: true, line: "The state matches what is live.", todo: [], updates: [], unread: [], real: [], overwrites: [], importReplaces: [], generated: [], ticked: {} };
+  const creates = read ? read.creates : (plan && plan.creates) || [];
+  const counts = read
+    ? // A replace is one add and one destroy, an import's replace included: the counts match terraform's own line.
+      { import: read.imports, add: read.creates.length + read.replaces.length + (read.importReplaces || []).length, change: read.updates.length, destroy: read.deletes.length + read.replaces.length + (read.importReplaces || []).length }
+    : { import: plan.import, add: plan.add, change: plan.change, destroy: plan.destroy };
+  const replaces = read ? read.replaces : plan.replaces || [];
+  const destroys = read ? read.deletes : plan.destroys || [];
+  const updates = read ? read.updates : opts.updates || [];
+  const lost = new Map();
+  for (const g of [...((read && read.generated) || []), ...(opts.engine || [])]) if (!lost.has(g.address)) lost.set(g.address, g);
+  // A secret left out of state is a new value the person accepted.
+  const choices = Object.fromEntries(Object.entries(opts.choices || {}).map(([k, v]) => [k, v === "out" ? "accept" : v]));
+  const generated = [...lost.values()].filter((g) => creates.includes(g.address)).map((g) => generatedView(g, choices[g.address] || ""));
+  // A value its type takes back as an import comes first: that is the choice to try first.
+  generated.sort((a, b) => Number(!a.importBlock) - Number(!b.importBlock));
+  const lostAddr = new Set(generated.map((g) => g.address));
+  const otherAdds = creates.filter((a) => !lostAddr.has(a));
+  const todo = [];
+  if (otherAdds.length || (!read && counts.add > creates.length)) todo.push(`${read ? otherAdds.length : counts.add - generated.length} to add${otherAdds.length ? ` (${otherAdds.join(", ")})` : ""}: each needs a match or a corrected id. Match it in step 4. Then write the imports file and plan again. Apply only at 0 to add.`);
+  if (destroys.length || (!read && counts.destroy && !replaces.length)) todo.push(`${destroys.length || counts.destroy} to destroy${destroys.length ? ` (${destroys.join(", ")})` : ""}: apply only at 0 to destroy. Find out why first.`);
+  if (replaces.length) todo.push(`${replaces.join(", ")} would be replaced. Change the code to match the live resource. Then plan again.`);
+  // An import whose arguments differ from the code: the import read the provider's value, the code asks another.
+  const importReplaces = (read && read.importReplaces) || [];
+  for (const r of importReplaces)
+    if (r.generated) todo.push(`${r.address} would be made again: its import cannot carry ${r.attrs.length ? r.attrs.join(", ") : "an argument"} the code sets. Ignore ${r.attrs.length === 1 ? "it" : "them"} in the code to keep the imported value. Then plan again.`);
+    else todo.push(`${r.address} would be made again because ${r.attrs.length ? r.attrs.join(", ") : "an argument"} in the code differs from what the import read. Set ${r.attrs.length === 1 ? "it" : "them"} in the code to the live value, or ignore ${r.attrs.length === 1 ? "it" : "them"}. Then plan again.`);
+  const line = `${counts.import} to import, ${counts.add} to add, ${counts.change} to change, ${counts.destroy} to destroy`;
+  const secrets = secretUpdates(updates, { readBack: opts.readBack || {}, importedValues: (read && read.importedValues) || [], chosen: opts.overwrite instanceof Set ? opts.overwrite : new Set() });
+  const overwritten = new Set(secrets.overwrites.map((o) => o.address));
+  const sameValue = new Map(secrets.same.map((o) => [o.address, o]));
+  // The engine's classification, when its plan carries one, over behold's own reading of what came back empty.
+  const quietOf = opts.quiet instanceof Map ? opts.quiet : null;
+  // The engine's classification of this very plan: what it writes, and what only goes unknown.
+  const applied = opts.applied && opts.applied.doc ? opts.applied.doc : null;
+  const writingOf = applied ? engineUpdates(applied, "writing_updates") : new Map();
+  const unknownOf = applied ? engineUpdates(applied, "computed_unknown_updates") : new Map();
+  const changeList = updates.filter((u) => !overwritten.has(u.address)).map((u) => {
+    const attrs = u.attrs || [];
+    const q = quietOf && quietOf.get(u.address);
+    // behold's own reading, by attribute name: a changed attribute equal to an unchanged effective_* one.
+    // A fallback only: used when the engine classified nothing in this plan, so it never covers an attribute
+    // the engine saw and left out of its quiet list (that is a real change by the engine's word).
+    const liveEq = quietOf ? {} : u.liveEqual || {};
+    if (attrs.length > 0 && attrs.every((a) => liveEq[a])) {
+      const why = liveEqualWhy(attrs, liveEq);
+      return { address: u.address, attrs, onlyUnread: false, quiet: true, quietClasses: ["live_equal"], effect: why, text: `${u.address}: ${why}.` };
+    }
+    // The engine says this update only marks computed values unknown: the code asks no change. Never quiet, never Enter.
+    if (unknownOf.has(u.address)) return { address: u.address, attrs, onlyUnread: false, computed: true, effect: COMPUTED_WORDS, text: `${u.address}: ${COMPUTED_WORDS}.` };
+    // What the engine says this update writes, by attribute name: the question says those.
+    const writes = writingOf.get(u.address);
+    // Quiet only when the engine names every changed attribute of the resource: one it leaves out may write.
+    const covered = q && !writes ? new Set([...q.unreadOnly, ...q.tags, ...(q.merged || []), ...Object.keys(q.attrClasses || {})].map(topOf)) : new Set();
+    if (q && attrs.length > 0 && attrs.every((a) => covered.has(a))) {
+      const classes = q.classes.length ? q.classes : [...(q.unreadOnly.length ? ["unread_only"] : []), ...(q.tags.length ? ["default_tags_overlap"] : [])];
+      return { address: u.address, attrs, onlyUnread: false, quiet: true, quietClasses: classes, effect: quietWhy(q), text: `${u.address}: ${quietWhy(q)}.` };
+    }
+    if (quietOf) {
+      const shown = writes && writes.length ? writes : attrs;
+      const named = shown.length ? shown.join(", ") : "attributes left unnamed in the plan text";
+      const same = sameValue.get(u.address);
+      if (same) return { address: u.address, attrs, onlyUnread: false, effect: "", sameValue: true, text: same.text };
+      return { address: u.address, attrs: shown, onlyUnread: false, effect: "", text: `${u.address}: ${named}`, ...(u.values ? { values: u.values } : {}) };
+    }
+    const unread = (u.unread || []).filter((a) => attrs.includes(a));
+    const named = attrs.length ? attrs.join(", ") : "attributes left unnamed in the plan text";
+    // Every changed attribute came back empty from the import: the cloud holds no value for them.
+    const onlyUnread = attrs.length > 0 && unread.length === attrs.length;
+    const same = sameValue.get(u.address);
+    if (same) return { address: u.address, attrs, onlyUnread: false, effect: "", sameValue: true, text: same.text };
+    return { address: u.address, attrs, onlyUnread, effect: onlyUnread ? unreadEffect(attrs) : "", text: onlyUnread ? `${u.address}: ${unreadEffect(attrs)}.` : `${u.address}: ${named}`, ...(u.values ? { values: u.values } : {}) };
+  });
+  // terraform sets what it could not read back: one tick for the group. Each real difference: a tick each.
+  const unread = changeList.filter((c) => c.onlyUnread);
+  // An update the engine says writes nothing needs no tick: it is said, and the report keeps it.
+  const quiet = changeList.filter((c) => c.quiet);
+  // Updates the provider plans on every run with no change asked: said, never ticked, never quiet.
+  const computed = changeList.filter((c) => c.computed);
+  const real = changeList.filter((c) => !c.onlyUnread && !c.quiet && !c.computed);
+  // Import-only for the apply's Enter: only the engine's classification of this very plan, and every update quiet in it.
+  const allQuiet = !!applied && counts.change > 0 && quiet.length === counts.change && quiet.length === updates.length && quiet.every((c) => !c.quietClasses.includes("live_equal"));
+  // Nothing left but what the provider plans every run: the state matches what is live.
+  if (applied && read && !counts.import && !counts.add && !counts.destroy && updates.length && computed.length === updates.length) {
+    return { status: "applied", ready: true, applied: true, line: `The state matches what is live. ${computedLine(computed)}`, todo: [], updates: changeList, unread: [], real: [], quiet: [], computed, overwrites: [], importReplaces: [], generated: [], ticked: {} };
+  }
+  const ticked = opts.readChanges === true ? null : opts.ticked instanceof Set ? opts.ticked : new Set();
+  const has = (k) => ticked === null || ticked.has(k);
+  const needs = [...(unread.length ? ["unread"] : []), ...real.map((c) => c.address), ...generated.filter((g) => g.choice === "accept" && g.replaceTick).map((g) => `new:${g.address}`)];
+  const open = needs.filter((k) => !has(k));
+  const overwrites = secrets.overwrites;
+  // The engine could not run its own plan of this one: its sentence stands where the classification would.
+  const notRun = typeof opts.notRun === "string" ? opts.notRun : "";
+  const base = { applied: false, line, todo, adds: otherAdds, updates: changeList, unread, quiet, quietLine: notRun ? `The engine did not classify this plan: ${notRun}` : quietLine(quiet), notRun, computed, computedLine: computedLine(computed), classified: !!applied, allQuiet, real, overwrites, importReplaces, generated, counts, ticked: Object.fromEntries(needs.map((k) => [k, has(k)])) };
+  // Nothing that destroys is ever ready, whatever else the plan says.
+  if (!todo.length && (counts.destroy > 0 || replaces.length || importReplaces.length)) todo.push(`${counts.destroy} to destroy: apply only at 0 to destroy. Find out why first.`);
+  const rest = withNotRun(base, finish(base, { todo, generated, overwrites, open, counts, quiet, computed, line }));
+  return rest;
+}
+
+/** The plan's headline with the engine's not-run sentence after it, when there is one. */
+function withNotRun(base, v) {
+  return base.notRun ? { ...v, headline: `${v.headline} ${base.quietLine}` } : v;
+}
+
+function finish(base, { todo, generated, overwrites, open, counts, quiet, computed, line }) {
+  if (todo.length) return { ...base, status: "blocked", ready: false, headline: `Not ready: ${line}.` };
+  if (generated.some((g) => !g.choice)) return { ...base, status: "hold", ready: false, headline: `Held: ${generated.length} value${generated.length === 1 ? "" : "s"} lived only in the lost state. Choose what to do with each below.` };
+  const replan = generated.filter((g) => g.choice === "import" || g.choice === "leave").map((g) => g.address);
+  if (replan.length) return { ...base, status: "replan", ready: false, headline: `Plan again to take in your choice for ${replan.join(", ")}.` };
+  // A secret overwritten in place is never ready by default: only its own choice lets it through.
+  const toChoose = overwrites.filter((o) => !o.chosen);
+  if (toChoose.length) return { ...base, status: "secret", ready: false, headline: `Held: the apply overwrites ${toChoose.length === 1 ? "a live secret value" : `${toChoose.length} live secret values`}. Choose for each below.` };
+  if (open.length) return { ...base, status: "read-changes", ready: false, headline: `${open.length} ${open.length === 1 ? "item needs" : "items need"} your tick below.` };
+  if (generated.length) return { ...base, status: "accepted", ready: false, headline: `Ready with new values: the apply also makes the ${generated.length === 1 ? "value" : "values"} you accepted (${generated.map((g) => g.address).join(", ")}).` };
+  return { ...base, status: "ready", ready: true, headline: `Ready: ${counts.import} to import, 0 to add, ${counts.change} to change, 0 to destroy.${quiet.length ? ` ${quietLine(quiet)}` : ""}${computed.length ? ` ${computedLine(computed)}` : ""}` };
+}
+
+/** What the engine says of an update that only marks computed values unknown. */
+export const COMPUTED_WORDS = "the provider plans this on every run; your code asks for no change";
+
+/** The line for those updates: "2 updates: the provider plans these on every run; your code asks for no change." */
+export function computedLine(computed) {
+  if (!computed || !computed.length) return "";
+  return `${computed.length} update${computed.length === 1 ? "" : "s"} (${computed.map((c) => c.address).join(", ")}): the provider plans ${computed.length === 1 ? "this" : "these"} on every run; your code asks for no change.`;
+}
+
+/** A value terraform generated: no cloud object holds it, so it counts apart from the cloud resources. */
+export const GENERATED_TYPE = /^(random_[a-z_]+|tls_private_key|time_[a-z_]+)\./;
+
+/**
+ * A unit's resources as its match report holds them, one address per
+ * instance (what its plan imports): {resources, generated}, each a list of
+ * addresses, or null without a report.
+ */
+export function reportResources(report) {
+  if (!report || typeof report !== "object") return null;
+  const out = new Set();
+  // The engine's report as written (snake case) or as the graph carries it (camel case).
+  for (const k of ["paired", "kept", "owned", "ambiguous", "unmatched", "undetermined", "not_listed", "notListed", "outside_listing", "outsideListing", "uncovered_providers", "uncoveredProviders"])
+    for (const x of report[k] || []) {
+      if (typeof x === "string") out.add(x);
+      else if (x && typeof x.address === "string") out.add(x.address);
+      else if (x && Array.isArray(x.addresses)) for (const a of x.addresses) if (typeof a === "string") out.add(a);
+    }
+  const all = [...out].filter(Boolean);
+  return { resources: all.filter((a) => !GENERATED_TYPE.test(a)), generated: all.filter((a) => GENERATED_TYPE.test(a)) };
+}
+
+/**
+ * The estate's one count, at every moment: resource instances as the match
+ * reports hold them, generated values apart. `exact` once every unit has a
+ * report; before that, `blocks` is the code's resource blocks. `units`: per
+ * unit key, {resources, generated} (lists of addresses), for every unit with a
+ * report. The terminal, the view and the report say these numbers.
+ */
+export function resourceCount(state, facts) {
+  const rows = pairFacts(state, facts).rows;
+  const units = {};
+  let resources = 0;
+  let generated = 0;
+  for (const r of rows) {
+    const got = reportResources(r.section && r.section.report);
+    if (!got) continue;
+    units[r.key] = got;
+    resources += got.resources.length;
+    generated += got.generated.length;
+  }
+  const declared = facts && facts.files && facts.files.declared;
+  const blocks = declared && typeof declared.blocks === "number" ? declared.blocks : 0;
+  return { exact: rows.length > 0 && Object.keys(units).length === rows.length, resources, generated, blocks, units };
+}
+
+/** The count in words: "96 resources and 2 generated values", or the code's blocks before every unit is matched. */
+export function resourceWords(count) {
+  const n = (k, one, many = `${one}s`) => `${k} ${k === 1 ? one : many}`;
+  if (!count.exact) return n(count.blocks, "resource block");
+  return `${n(count.resources, "resource")}${count.generated ? ` and ${n(count.generated, "generated value")}` : ""}`;
+}
+
+/**
+ * The recovery's result in one line, as the terminal prints it at Done: how
+ * many resources the states hold of how many the code declares, the
+ * generated values apart, and each one set aside. "" until every unit's state was read. `run`: GET /api/cold-start/facts.
+ */
+/**
+ * One unit's resources, address by address: what the code declares (matched,
+ * left out, or in the state), what the state holds, what is set aside and
+ * what is still left out. Every count and list at Done and in the report is
+ * read from this table, so no two of them can disagree. null when the state's
+ * addresses were not read (a state in a bucket).
+ */
+export function addressTable(u) {
+  const st = u && u.state;
+  if (!st || !Array.isArray(st.addresses)) return null;
+  const inState = new Set(st.addresses);
+  const block = (a) => String(a).replace(/\[[^\]]*\]$/, "");
+  const code = new Set([...inState, ...(u.resources || []).map((r) => r.address), ...(u.left || []).map((l) => l.address)].filter(Boolean));
+  const asideBlocks = (u.outside || []).filter((o) => o.course === "set-aside").map((o) => o.address);
+  const isAside = (a) => asideBlocks.some((b) => a === b || block(a) === b);
+  // A set-aside block that is back in the state is no longer set aside.
+  const aside = asideBlocks.filter((b) => ![...inState].some((a) => a === b || block(a) === b));
+  const gen = (a) => GENERATED_TYPE.test(String(a).replace(/^(module\.[^.]+\.)*/, ""));
+  const left = [...code].filter((a) => !inState.has(a) && !isAside(a));
+  const leftAside = [...code].filter((a) => !inState.has(a) && isAside(a));
+  return {
+    inState: [...inState].filter((a) => !gen(a)),
+    generatedInState: [...inState].filter(gen),
+    left: left.filter((a) => !gen(a)),
+    aside,
+    leftAside: leftAside.filter((a) => !gen(a)),
+  };
+}
+
+/** The counts Done says: resources in state, of all the code declares, generated values in state, and the set-aside sentence. null until every unit's state was read. */
+export function stateCounts(run) {
+  const units = (run && run.units) || [];
+  const tables = units.map(addressTable);
+  if (units.length && tables.every(Boolean)) {
+    const n = (k) => tables.reduce((a, t) => a + t[k].length, 0);
+    const asideOf = units.flatMap((u, i) => tables[i].aside.map((a) => (u.outside || []).find((o) => o.address === a && o.course === "set-aside") || { address: a }));
+    return { res: n("inState"), all: n("inState") + n("left"), genIn: n("generatedInState"), aside: asideOf };
+  }
+  // A resource set aside on purpose counts in no total: it is named apart, with its file.
+  const aside = units.flatMap((u) => (u.outside || []).filter((o) => o.course === "set-aside"));
+  const declared = units.reduce((n, u) => n + (Number(u.declared) || 0), 0) - aside.filter((o) => units.some((u) => (u.left || []).some((l) => l.address === o.address))).length;
+  const held = units.reduce((n, u) => n + (Number(u.state && u.state.resources) || 0), 0);
+  if (!declared || !units.every((u) => u.state && typeof u.state.resources === "number")) return null;
+  // Regenerated values count apart, as Open, Match and the report count them: those read back or made new are in the state.
+  const gen = units.flatMap((u) => (u.generated || []).filter((g) => g && ["import", "new", "left-out", "out"].includes(g.course)));
+  const genIn = gen.filter((g) => g.course === "import" || g.course === "new").length;
+  return { res: Math.max(0, held - genIn), all: declared - gen.length, genIn, aside };
+}
+
+export function stateCountLine(run) {
+  const c = stateCounts(run);
+  if (!c) return "";
+  const { res, all, genIn, aside } = c;
+  const named = aside.length ? ` ${aside.length} set aside: ${aside.map((o) => `${o.address}${o.file ? ` (${o.file})` : ""}`).join(", ")}.` : "";
+  return `${res} of ${all} resource${all === 1 ? "" : "s"} in state${genIn ? `, and ${genIn} generated value${genIn === 1 ? "" : "s"}` : ""}.${named}`;
+}
+
+/**
+ * What the person's apply does, in one sentence, from the plan view's counts:
+ * it writes the state, and in the account changes nothing, or the resources
+ * named. The terminal prints it beside the apply line; the page shows the same.
+ */
+/**
+ * The nouns sentences use for the estate's cloud, from its provider family
+ * (data in src/cold-start-providers.ts): account and region for AWS,
+ * subscription and location, project and location, cluster and namespace.
+ */
+let NOUNS = { scope: "account", place: "region", family: "aws" };
+export function setNouns(n) {
+  if (n && typeof n.scope === "string" && typeof n.place === "string") NOUNS = { scope: n.scope, place: n.place, family: String(n.family || "") };
+}
+export const nouns = () => NOUNS;
+
+/**
+ * Every resource an apply of this plan changes, each once: the in-place
+ * updates, the secrets it overwrites, and the new values accepted. The one
+ * list the terminal, the wizard and the panel name.
+ */
+export function applyNames(p) {
+  // An update said to write nothing (quiet, or one the provider plans every run) is not a resource the apply changes.
+  const still = new Set([...((p && p.quiet) || []), ...((p && p.computed) || [])].map((x) => x.address));
+  return [...new Set([...((p && p.updates) || []).filter((u) => !still.has(u.address)), ...((p && p.overwrites) || [])].map((u) => u.address).concat(((p && p.generated) || []).filter((g) => g.choice === "accept").map((g) => g.address)).filter(Boolean))];
+}
+
+export function applyEffect(p) {
+  const c = (p && p.counts) || { add: 0, change: 0, destroy: 0 };
+  const n = (c.add || 0) + (c.change || 0) + (c.destroy || 0);
+  if (!n) return `This line writes the state. The plan changes nothing in your ${NOUNS.scope}.`;
+  if (p && p.allQuiet && !c.add && !c.destroy) return `This line writes the state. ${p.quietLine}`;
+  if (p && p.classified) {
+    // The engine classified this plan: what it writes, by attribute, then what writes nothing.
+    const quietAt = new Set([...(p.quiet || []), ...(p.computed || [])].map((x) => x.address));
+    const writes = [...(p.updates || []).filter((x) => !quietAt.has(x.address)).map((x) => (x.attrs && x.attrs.length ? `${x.address} (${x.attrs.join(", ")})` : x.address)), ...(p.overwrites || []).map((x) => `${x.address} (${x.attrs.join(", ")})`), ...((p.generated || []).filter((g) => g.choice === "accept").map((g) => g.address))];
+    const uniq = [...new Set(writes)];
+    const rest = [p.quietLine, p.computedLine].filter(Boolean).join(" ");
+    const head = uniq.length || c.add || c.destroy ? `It also writes to ${uniq.length + (c.add || 0) + (c.destroy || 0)} resource${uniq.length + (c.add || 0) + (c.destroy || 0) === 1 ? "" : "s"} in your ${NOUNS.scope}${uniq.length ? `: ${uniq.join(", ")}` : ""}.` : "";
+    return ["This line writes the state.", head, rest].filter(Boolean).join(" ");
+  }
+  const names = applyNames(p);
+  const m = names.length ? names.length + (c.add || 0) + (c.destroy || 0) : n;
+  return `This line writes the state. It also changes ${m} resource${m === 1 ? "" : "s"} in your ${NOUNS.scope}${names.length ? `: ${names.join(", ")}` : ""}.${p && p.quietLine ? ` ${p.quietLine}` : ""}`;
+}
+
+// ---------------------------------------------------------------------------
+// Resources with no code: terraform's generator writes it. Offered for a
+// folder whose state is back, and at Done.
+// ---------------------------------------------------------------------------
+
+/** The one line said where generated code is offered. */
+export const GENERATED_SAY = "terraform wrote this code. Read it before you keep it.";
+
+/** The list of live objects no code claims, read: its rows and its count line. */
+export function unclaimedView(answer) {
+  if (!answer || !Array.isArray(answer.shown)) return null;
+  const q = String(answer.q || "");
+  const rest = Math.max(0, (answer.total || 0) - (answer.related || 0));
+  const count = q ? `${answer.found} match "${q}".${answer.found > answer.shown.length ? ` The first ${answer.shown.length} show.` : ""}` : `${answer.related} look like this folder's resources. ${rest} more have no code: search to see them.`;
+  const basis = [answer.stem ? `names that start with ${answer.stem}` : "", ...(answer.tags || []).slice(0, 3).map((t) => `the tag ${t}`)].filter(Boolean);
+  return { rows: answer.shown.map((o) => ({ ...o, text: `${o.type} ${o.name}${o.name !== o.id ? ` (${o.id})` : ""}` })), count, basis: basis.length ? `Like this folder's: ${basis.join(", ")}.` : "", several: !!answer.several };
+}
+
+/** Where a folder's generation stands, from its import blocks and its last generator run. */
+/** Code terraform wrote and its own plan rejects. */
+export const GENERATED_FIX = "terraform's own plan rejects this code. Keep it and fix the lines its errors name, or drop those resources.";
+
+export function generationView(batch, record, code) {
+  const open = Array.isArray(batch) ? batch : [];
+  if (!open.length) return { status: "none", line: "", errors: [], drop: [] };
+  const g = record && record.generation;
+  if (record && record.state === "running") return { status: "running", line: "terraform's generator is running.", errors: [], drop: [] };
+  const same = g && g.batch.length === open.length && open.every((b) => g.batch.some((x) => x.address === b.address && x.id === b.id));
+  if (!g || !same) return { status: "run", line: `${open.length} import block${open.length === 1 ? "" : "s"} wait for code. Run the generator.`, errors: [], drop: [] };
+  const drop = [...new Set([...g.failed, ...g.missing])];
+  if (code && code.edit && code.failed) return { status: "fix", line: GENERATED_FIX, errors: g.errors, drop: open.filter((b) => drop.includes(b.address)) };
+  if (drop.length || g.errors.length) return { status: "errors", line: `terraform stopped on ${drop.length ? drop.join(", ") : "an error"}. Drop ${drop.length === 1 ? "it" : drop.length ? "them" : "what it names"} and run the generator again.`, errors: g.errors, drop: open.filter((b) => drop.includes(b.address)) };
+  if (code && code.edit) return { status: "ready", line: GENERATED_SAY, errors: [], drop: [] };
+  return { status: "stale", line: (code && (code.none || code.error)) || "Run the generator again.", errors: [], drop: [] };
+}
+
+/** Whether every unit of a folder has its state back. */
+function folderDone(rows, dir) {
+  const mine = rows.filter((r) => r.dir === dir);
+  return mine.length > 0 && mine.every((r) => r.done);
+}
+
+/** The state key a read should name once its upstream's state is back where the person chose. */
+function expectedKey(inputs, upstream) {
+  const prefix = String(inputs.statePrefix || "").replace(/^\/+|\/+$/g, "");
+  return [prefix, upstream === "." ? "" : upstream, "terraform.tfstate"].filter(Boolean).join("/");
+}
+
+/** Once the state is back, the file at the target is that state: say where it is, and nothing to settle. */
+export function doneTarget(t) {
+  return t && t.where ? { status: "ok", refused: false, occupied: false, where: t.where, lockfile: t.lockfile, text: `The state is at ${t.where}.`, fix: "", checks: [] } : null;
+}
+
+/** Rows in the order their folders go (each after the folders it reads); deployments of one folder keep theirs. */
+export function inOrder(rows, order) {
+  const at = (dir) => {
+    const i = (order || []).indexOf(dir);
+    return i < 0 ? Number.MAX_SAFE_INTEGER : i;
+  };
+  return rows.map((r, i) => [r, i]).sort((a, b) => at(a[0].dir) - at(b[0].dir) || a[1] - b[1]).map(([r]) => r);
+}
+
+const joinAnd = (xs) => (xs.length <= 1 ? xs.join("") : `${xs.slice(0, -1).join(", ")} and ${xs[xs.length - 1]}`);
+
+/** The runs a hold stops, by kind: a read of a folder not back yet stops the plan; a deployment waiting on another of its folder stops everything after the match. */
+const HOLD_RUNS = { upstream: ["tfplan"], repoint: ["tfplan"], sibling: ["imports", "pairimports", "tfinit", "tfplan"] };
+
+/**
+ * The order to work in, from step 3 on: folders that other folders read come
+ * first. Per folder its number, the folders it comes after, and per unit its
+ * state (done, ready, or waiting on the folders it reads) and its hold: the
+ * runs held and the one line that says why and what to finish first.
+ * A folder waits on another until that folder's plan after its apply says no
+ * changes. Then its read is pointed at the new state and the hold lifts.
+ * In the state ending a folder deployed more than once goes one deployment
+ * at a time: the folder holds one imports file at a time.
+ */
+export function orderFacts(state, facts) {
+  const reads = readsFacts(facts);
+  const units = unitsOf(state, facts);
+  const choice = state.choice || "";
+  const sf = choice === "state" ? stateFacts(state, facts) : null;
+  const rows = sf ? sf.rows : choice === "stateless" ? statelessFacts(state, facts).rows : [];
+  const unitDone = (key) => rows.some((r) => r.key === key && r.done);
+  const dirDone = (dir) => {
+    const mine = units.filter((u) => u.dir === dir);
+    return mine.length > 0 && mine.every((u) => unitDone(u.key));
+  };
+  // A read of a folder deployed more than once cannot be pointed at one state: its values come as variables, and nothing waits on it.
+  const several = (dir) => units.some((u) => u.dir === dir && u.deployment);
+  const holds = {};
+  const folders = reads.order
+    .filter((dir) => units.some((u) => u.dir === dir))
+    .map((dir, i) => {
+      const after = (reads.waits[dir] || []).filter((x) => x !== dir && units.some((u) => u.dir === x));
+      const waitingOn = choice === "stateless" ? [] : after.filter((x) => !several(x) && !dirDone(x));
+      const mine = units.filter((u) => u.dir === dir);
+      const list = mine.map((u, j) => {
+        const done = unitDone(u.key);
+        const prev = choice === "state" && j > 0 ? mine[j - 1] : null;
+        const sibling = prev && !unitDone(prev.key) ? prev : null;
+        const row = sf ? sf.rows.find((r) => r.key === u.key) : null;
+        const repoint = row ? (row.reads || []).filter((x) => x.status === "repoint") : [];
+        let hold = null;
+        const outRow = choice === "stateless" ? rows.find((r) => r.key === u.key) : null;
+        if (!done && outRow) {
+          hold = outputsHold(u.label, outRow.outputReads);
+        } else if (!done && waitingOn.length) {
+          hold = { kind: "upstream", on: waitingOn, line: `${u.label} reads the state of ${joinAnd(waitingOn)}. Get ${waitingOn.length === 1 ? "that state" : "those states"} back first.` };
+        } else if (!done && sibling) {
+          hold = { kind: "sibling", on: [sibling.label], line: `${dir} holds one imports file at a time. Get ${sibling.deployment}'s state back first.` };
+        } else if (!done && repoint.length) {
+          const ups = [...new Set(repoint.map((x) => x.upstream))];
+          hold = { kind: "repoint", on: [], reads: repoint.map((x) => x.address), line: `The state of ${joinAnd(ups)} is back. Point ${repoint.length === 1 ? "the read" : "each read"} at it. behold shows the edit when it reaches ${u.label}.` };
+        }
+        if (hold) {
+          hold.runs = hold.runs || HOLD_RUNS[hold.kind];
+          holds[u.key] = hold;
+        }
+        const status = done ? "done" : hold && hold.on.length ? `waiting on ${joinAnd(hold.on)}` : "ready";
+        return { key: u.key, label: u.label, deployment: u.deployment, done, status, hold };
+      });
+      const status = list.length === 1 ? list[0].status : list.every((x) => x.done) ? "done" : list.map((x) => `${x.deployment} ${x.status}`).join(", ");
+      return { n: i + 1, dir, after, status, units: list, text: `${dir}${after.length ? ` (after ${joinAnd(after)})` : ""}: ${status}` };
+    });
+  return { folders, holds, waits: folders.some((f) => f.after.length) };
+}
+
+/** The line that holds `run` for a unit, or "". */
+export function holdFor(run, state, facts, unit) {
+  if (!unit) return "";
+  // A generated secret found in a matched resource waits for the person's course before any plan.
+  if (run === "tfplan") {
+    const open = recoveredView(recoveredValues(unit.data && unit.data.importsRun), {}, (state.generated && state.generated[unit.key]) || {}).toChoose;
+    if (open.length) return `Choose for ${open.map((r) => r.address).join(", ")} first: import its value, or leave it out of state.`;
+  }
+  const h = orderFacts(state, facts).holds[unit.key];
+  return h && h.runs.includes(run) ? h.line : "";
+}
+
+/** Get the state back: per unit, the import blocks, the edits, terraform's plan read, and the apply the person runs. */
+export function stateFacts(state, facts) {
+  const inputs = runInputs(state, facts.files, facts.graph);
+  const reads = readsFacts(facts);
+  const units = unitsOf(state, facts);
+  const layout = inputs.stateLayout;
+  const rows = units.map((u) => {
+    const d = u.data;
+    const plan = planView(d.plan, { read: d.planRead, updates: d.planUpdates, readChanges: !!(d.planAt && state.readChanges && state.readChanges[u.key] === d.planAt), ticked: new Set(d.planAt && state.ticks && state.ticks[u.key] && state.ticks[u.key].at === d.planAt ? state.ticks[u.key].keys : []), choices: (state.generated && state.generated[u.key]) || {}, engine: engineGenerated(d.importsRun), quiet: planQuiet({ ...d, planClass: classOf(state, u) }), applied: appliedClass({ ...d, planClass: classOf(state, u) }), notRun: notRunOf(appliedClass({ ...d, planClass: classOf(state, u) })), overwrite: overwritesChosen(state, u.key, d.planAt), readBack: readBackOf(d.importsRun, (state.generated && state.generated[u.key]) || {}) });
+    const edit = (facts.edits || {})[u.dir] || null;
+    const done = !!(plan && plan.applied);
+    return {
+      key: u.key,
+      dir: u.dir,
+      deployment: u.deployment,
+      label: u.label,
+      unit: { ...u, layout },
+      imports: d.imports,
+      importsFile: !!d.importsFile,
+      cloudBlock: (u.root && u.root.cloudBlock) || null,
+      hostedJson: (u.root && u.root.hostedJson) || null,
+      backendBlock: (u.root && u.root.backendBlock) || null,
+      edit,
+      target: done ? doneTarget(targetView((facts.targets || {})[u.key])) : targetView((facts.targets || {})[u.key]),
+      plan,
+      planAt: d.planAt || null,
+      ready: !!(plan && (plan.status === "ready" || plan.status === "accepted")),
+      done,
+      blocked: blockedReads(d.importsRun).map((b) => blockedText(b, (reads.per[u.dir] || { reads: [] }).reads)),
+      applyLine: applyLine(u.dir, { ...u, layout }, d.planFile || ""),
+      cleanup: cleanupLine(u.dir, u.deployment ? [d.importsFile && d.imports, d.pairsFile && d.pairs, d.pairsFile && `${d.pairs}.report.json`].filter(Boolean) : ((u.root && u.root.written) || []).filter((f) => f === "imports.tf" || f === "pairs.jsonl" || f === "pairs.jsonl.report.json")),
+    };
+  });
+  // Each read, once its upstream's state is back: the edit that points it there, or why not yet.
+  for (const r of rows) {
+    r.reads = ((reads.per[r.dir] || { reads: [] }).reads || []).map((x) => {
+      const upDone = !!x.upstream && folderDone(rows, x.upstream);
+      const upSeveral = !!x.upstream && rows.some((o) => o.dir === x.upstream && o.deployment);
+      const pointed = !!x.upstream && ((inputs.stateWhere === "s3" && x.backend === "s3" && x.key === expectedKey(inputs, x.upstream)) || (inputs.stateWhere === "local" && x.backend === "local"));
+      const edit = (facts.remoteEdits || {})[`${r.dir}|${x.address}`] || null;
+      let status;
+      let text;
+      if (x.kind !== "terraform_remote_state" || !x.upstream) {
+        status = "variables";
+        text = x.text;
+      } else if (pointed) {
+        status = "pointed";
+        text = `${x.address} now reads ${x.upstream}'s new state${inputs.stateWhere === "s3" ? ` at s3://${inputs.stateBucket}/${x.key}` : ""}. The rest of the block is as it was.`;
+      } else if (upSeveral) {
+        status = "variables";
+        text = `${x.upstream} has several deployments. ${readVariables(x)}`;
+      } else if (upDone) {
+        status = "repoint";
+        text = `${x.upstream}'s state is back. Point ${x.address} at it with the edit below.`;
+      } else {
+        status = "wait";
+        text = `Finish ${x.upstream} first. Then point this read at its new state here.`;
+      }
+      return { ...x, status, text, edit, alternative: x.upstream && status !== "pointed" ? readVariables(x) : "" };
+    });
+  }
+  return { rows, doneRoots: rows.filter((r) => r.done).length, order: reads.order, orderLine: reads.line, layout, several: rows.some((r) => r.deployment) };
+}
+
+/** A dry run's document, read: ready when its bar holds and its plan has no create, destroy or replace. A plan waiting on another folder's state is a wait, not a failure. */
+export function dryRunView(doc, reads = [], stateless = true) {
+  if (!doc || typeof doc !== "object") return null;
+  const plan = doc.plan || {};
+  const creates = plan.creates || [];
+  const deletes = plan.deletes || [];
+  const replaces = plan.replaces || [];
+  const blocked = blockedReads(doc);
+  const ready = doc.bar_holds === true && !creates.length && !deletes.length && !replaces.length && !plan.error && !blocked.length;
+  const todo = [];
+  for (const e of doc.entries || []) {
+    if (e.status === "MISSING") todo.push(`${e.address}: the id ${e.id} matches no live resource. Find the right one and match it again.`);
+    else if (e.status === "REFUSED") todo.push(`${e.address}: refused. ${e.reason || ""}`.trim());
+  }
+  for (const a of creates) todo.push(`${a}: the plan would create it. behold cold-start offers to set its block aside when it is new.`);
+  for (const a of replaces) todo.push(`${a}: the plan would replace it. Change the code to match the live resource.`);
+  for (const a of deletes) todo.push(`${a}: the plan would destroy it. Find out why before going on.`);
+  const waits = blocked.map((b) => blockedText(b, reads, stateless));
+  if (plan.error && !blocked.length) todo.push(`The folder could not be planned: ${plan.error}`);
+  // A lost value the person matched by hand carries its old value: approving records it.
+  const matched = new Set((doc.entries || []).map((e) => e.address));
+  const lost = engineGenerated(doc).filter((g) => !matched.has(g.address)).map((g) => generatedView(g, "", true));
+  for (const g of lost) todo.push(`${g.text} ${g.keptText}`);
+  const would = (doc.counts && doc.counts.would_write) || 0;
+  const carriers = carriersOf(doc);
+  return { creates, ready: ready && !lost.length, waiting: blocked.length > 0, reason: doc.bar_reason || "", wouldWrite: would, carriers, counts: dryRunCounts(doc), todo, waits, generated: lost, line: ready && !lost.length ? `ready with 0 to add and 0 to destroy: ${dryRunCounts(doc)}` : blocked.length ? "waiting for another folder" : "not ready yet" };
+}
+
+/** What carries each resource's ownership in a dry run, in the engine's carriers: tags, the configuration, or a record. */
+export function carriersOf(doc) {
+  const out = { tags: 0, configuration: 0, records: 0 };
+  for (const e of (doc && doc.entries) || []) {
+    if (e.status === "MISSING" || e.status === "REFUSED") continue;
+    if (e.carrier === "tags") out.tags++;
+    else if (e.carrier === "configuration") out.configuration++;
+    else if (e.carrier === "record") out.records++;
+  }
+  return out;
+}
+
+/** A dry run's counts as the engine words them in its own summary: "7 to tag, 6 found by configuration". */
+export function dryRunCounts(doc) {
+  const c = doc && doc.counts;
+  if (!c) {
+    const k = carriersOf(doc);
+    return [`${k.tags} to tag`, ...(k.configuration ? [`${k.configuration} found by configuration`] : []), ...(k.records ? [`${k.records} record-carried`] : [])].join(", ");
+  }
+  const parts = [`${c.would_write || 0} to tag`];
+  if (c.found_by_configuration) parts.push(`${c.found_by_configuration} found by configuration`);
+  if (c.record_carried) parts.push(`${c.record_carried} record-carried (${c.would_record || 0} with a record to write)`);
+  if (c.not_written) parts.push(`${c.not_written} not written`);
+  return parts.join(", ");
+}
+
+/**
+ * The resources and records that carry a unit's markers now, from the
+ * engine's release dry run (read-only): null when it has not run since the
+ * unit's dry run, so it cannot have seen a write made after it.
+ */
+export function markersFound(runs, unit, doc) {
+  const r = rec(runs, "releasedry", unit.key);
+  const dry = rec(runs, "dryrun", unit.key);
+  if (!doc || !r || r.state !== "succeeded" || !dry || Date.parse(r.startedAt) < Date.parse(dry.endedAt || dry.startedAt)) return null;
+  const v = releaseView(doc);
+  return v ? { resources: v.resources, records: v.records } : null;
+}
+
+/** Said before the approve line: a run that does not know the tags takes them off. */
+export const STOCK_TERRAFORM_WARNING = "A run of stock terraform or of the old service in these folders takes these tags off. Run plans and applies with the tool from now on.";
+
+/** The records bucket gets the same care as a state bucket. */
+export const RECORDS_BUCKET_SAFETY = "The records bucket holds what the tags cannot. Give it the care of a state bucket: versioning on, encryption on, and write access for the people who apply only.";
+
+/**
+ * The old backend after the recovery. No checklist is asked: the person lost
+ * access to that platform, so cannot attest to it; an import-only apply
+ * changes nothing in the account; the risk (two states managing the same
+ * resources) begins only when someone applies changes from both. So the
+ * first apply says it in one line, the steps wait behind it, and the report
+ * lists them as follow-ups. `host` is what the code's backend block names.
+ */
+export function oldBackendLine(host) {
+  return `${host || "The old backend"} may still hold a state for these folders. Switch it off there before you change anything with this state.`;
+}
+
+/** The four follow-ups that switch the old backend off, each naming what to do. */
+export function oldBackendSteps(host) {
+  const h = host || "the old backend";
+  return [`Lock or delete these folders' workspaces on ${h}.`, "Remove its webhook from this repository.", "Remove the cloud role or keys it used.", "Stop CI from planning or applying through it."];
+}
+
+/** The old service's cut-off, ticked before the first apply (kept: an older guide record holds these). */
+export const OLD_SERVICE_CHECKS = [
+  "The old service can no longer plan or apply these folders: its workspaces are locked or removed.",
+  "Its webhook into this repository is removed.",
+  "Its cloud role or credentials are removed.",
+  "CI no longer runs plans or applies through it.",
+];
+
+/** The old service's checklist as kept, in the order above, and whether it is all ticked. */
+export function oldServiceView(kept, hits = null) {
+  const checks = OLD_SERVICE_CHECKS.map((text) => ({ text, done: !!(kept && Array.isArray(kept.checks) && kept.checks.some((c) => c.text === text && c.done)) }));
+  const cutOff = checks.every((c) => c.done);
+  const found = (hits && hits.hits) || [];
+  return {
+    checks,
+    cutOff,
+    at: cutOff && kept && kept.at ? kept.at : "",
+    line: cutOff ? `Cut off${kept && kept.at ? ` on ${kept.at.slice(0, 10)}` : ""}.` : "Tick each one before the first apply. While the old service runs, two states claim the same resources.",
+    hits: found.map((h) => `${h.file}:${h.line}: ${h.text}`),
+    readers: ((hits && hits.folders) || []).filter((f) => f.workspace || f.outputs.length).map((f) => `${f.dir}: ${[f.workspace ? `workspace ${f.workspace}` : "", f.outputs.length ? `outputs ${f.outputs.join(", ")}` : ""].filter(Boolean).join("; ")}`),
+  };
+}
+
+/** Where the guide shows its own advice (the same map as ADVICE_STEP in src/cold-start-run.ts). Any other code is an audit rule id: those show at Check. */
+export const ADVICE_STEP = {
+  "state-not-encrypted": "apply",
+  "state-not-versioned": "apply",
+  "state-not-locked": "apply",
+  "old-service-named": "apply",
+  "secret-recovered": "done",
+  "secret-file-not-ignored": "done",
+  "secret-file-kept": "done",
+  "lock-file-not-committed": "done",
+  "unmanaged-objects": "done",
+};
+
+/** The advice the run facts hold for one place in the guide: check, apply (before the first apply) or done. */
+export function adviceFor(run, where) {
+  return ((run && run.advice) || []).filter((a) => a && a.found && a.do && (ADVICE_STEP[a.code] || "check") === where);
+}
+
+/** The audit's counts in one line, and how many more its report has. */
+export function auditLine(audit) {
+  if (!audit) return "";
+  const sev = Object.entries(audit.bySeverity || {}).map(([k, n]) => `${n} ${k}${n === 1 ? "" : k === "info" ? "" : "s"}`).join(", ");
+  const head = audit.mergeWorthy ? `The audit found ${audit.mergeWorthy} finding${audit.mergeWorthy === 1 ? "" : "s"} worth fixing: ${sev}.` : "The audit found nothing worth fixing.";
+  const more = audit.findings - audit.shown;
+  return `${head}${audit.mergeWorthy ? ` Here are the first ${audit.shown}.` : ""}${more > 0 ? ` The full report has ${more} more.` : ""}`;
+}
+
+/** What terraform stops doing once an argument is ignored: said beside every button that writes an ignore. */
+export const IGNORE_COST = "terraform stops updating these from your code until the ignore comes out.";
+
+/** The ignores the guide wrote that are still in place, from the run facts' code edits: each with its folder. */
+export function ignoresLeft(codeEdits, roots = [], generated = []) {
+  const left = new Map();
+  for (const e of codeEdits || []) {
+    if (e.kind !== "ignore_changes" || !e.address) continue;
+    const k = `${e.file}|${e.address}`;
+    const have = new Set(left.has(k) ? left.get(k).attributes : []);
+    for (const a of e.attributes || []) e.removed ? have.delete(a) : have.add(a);
+    left.set(k, { file: e.file, address: e.address, attributes: [...have] });
+  }
+  const rootOfFile = (file) => [...roots].sort((a, b) => b.length - a.length).find((r) => r !== "." && file.startsWith(`${r}/`)) || ".";
+  const gen = new Set(generated);
+  return [...left.values()].filter((x) => x.attributes.length).map((x) => ({ ...x, root: rootOfFile(x.file), text: `${x.address} (${x.file}) ignores ${x.attributes.join(", ")}.${gen.has(x.address) ? " Removing it makes terraform replace the value." : ""}` }));
+}
+
+/** When to take an ignore out, said once beside the list. */
+export const IGNORE_WHEN = "Take each one out when you are ready to send the code's value. The next plan then shows that change for review.";
+
+/** The record the guide keeps, and the line that commits it with the lock files git does not hold yet. */
+export function recordFacts(run) {
+  const units = (run && run.units) || [];
+  const locks = [...new Set(units.filter((u) => u.versions && u.versions.lockFileCommitted === false).map((u) => `${u.root === "." ? "" : `${u.root}/`}.terraform.lock.hcl`))];
+  return {
+    line: "A copy of each imports file is kept in cold-start-record/ once its plan says no changes.",
+    commit: `git add cold-start-record${locks.length ? ` ${locks.join(" ")}` : ""} && git commit -m "Cold start: the import blocks${locks.length ? " and provider lock files" : ""}"`,
+    locks,
+  };
+}
+
+/** The release dry run's document (live_release v1), read. */
+export function releaseView(doc) {
+  if (!doc || typeof doc !== "object") return null;
+  const resources = Array.isArray(doc.resources) ? doc.resources : [];
+  const records = (doc.records && Array.isArray(doc.records.objects) && doc.records.objects) || [];
+  const unread = Array.isArray(doc.unread) ? doc.unread : [];
+  return {
+    resources: resources.length,
+    records: records.length,
+    unread: unread.map((x) => `${x.address}: ${x.reason || "not read"}`),
+    line: `It would remove the tags from ${resources.length} resource${resources.length === 1 ? "" : "s"} and ${records.length} record${records.length === 1 ? "" : "s"}. Every other tag stays.`,
+  };
+}
+
+/** What a person must know before choosing to move to a new backend. */
+export const STATELESS_TERMS = [
+  "It needs permission to tag every kind of resource in each folder.",
+  "It writes resource by resource. A denied resource is reported and the rest carry on. The line then exits with status 2. Running it again is safe: it writes only what is missing.",
+  "The way back is the release line shown with each folder. Its dry run lists every tag and record it would remove. With -approve it removes them. A plan after the release shows creates for everything. Do not apply it.",
+];
+
+/** The marker tags: `tofu-estate`, `tofu-address`, `-2` to `-4`, and `tofu-slot`. */
+export const MARKER_TAGS = /^(tofu-estate|tofu-address(-[234])?|tofu-slot)$/;
+
+/** Per name, the resources that gained a `tofu-estate` tag naming it, in the diff between the two listings. */
+export function approvedRoots(facts) {
+  const out = {};
+  for (const c of (facts.diff && facts.diff.tagChanges) || []) {
+    for (const t of [...(c.added || []), ...(c.changed || [])]) if (t.tag === "tofu-estate" && t.after) (out[t.after] = out[t.after] || []).push(c.key);
+  }
+  return out;
+}
+
+/** Where the tool that marks resources is, in one plain sentence; "" when it is not in place. */
+export function engineSentence(runs) {
+  const e = runs && runs.engine;
+  if (!e) return "";
+  if (e.from === "installed") return `behold put the tool that marks your resources at ${e.path}.`;
+  if (e.from === "CHOUDOUFU_BIN") return `The tool that marks your resources is the one CHOUDOUFU_BIN names: ${e.path}.`;
+  return `The tool that marks your resources is at ${e.path}.`;
+}
+
+/** The estate file behold would write, shown before it does. */
+export function estatePreview(name, bucket, region) {
+  return [...(name === "" ? ["# deployed more than once: each deployment's line names its own"] : [`estate = "${name || "<name>"}"`]), "", 'record_store "s3" {', `  bucket = "${bucket || "<bucket>"}"`, `  region = "${region || "<region>"}"`, "}"].join("\n");
+}
+
+/** Move to a new backend: the tool, the bucket, and per unit its file, preparation, dry run, the line that writes tags and the way back. */
+export function statelessFacts(state, facts) {
+  const runs = facts.runs;
+  const inputs = runInputs(state, facts.files, facts.graph);
+  const units = unitsOf(state, facts);
+  const reads = readsFacts(facts);
+  const marked = approvedRoots(facts);
+  const names = new Map();
+  for (const u of units) {
+    const n = estateForUnit(state, u);
+    if (n) names.set(n, [...(names.get(n) || []), u.label]);
+  }
+  const firstOfFolder = new Set();
+  const rows = units.map((u) => {
+    const r = u.root;
+    const d = u.data;
+    const name = estateForUnit(state, u);
+    const shared = name && (names.get(name) || []).length > 1;
+    const myReads = (reads.per[u.dir] || { reads: [] }).reads;
+    const dry = dryRunView(d.dryRun, myReads, true);
+    // Tagged: the second listing shows its tofu-estate tag, or the engine's release dry run finds its markers (a listing does not read every type's tags).
+    const found = markersFound(runs, u, d.release);
+    const listed = name && marked[name] ? marked[name].length : 0;
+    const done = !!(listed || (found && found.resources + found.records > 0));
+    const ownsFile = !firstOfFolder.has(u.dir);
+    firstOfFolder.add(u.dir);
+    return {
+      key: u.key,
+      dir: u.dir,
+      deployment: u.deployment,
+      label: u.label,
+      unit: u,
+      name,
+      // The folder's estate file is written once; with deployments it names no estate, and each deployment's lines give theirs.
+      ownsFile,
+      written: !!r.estateFile,
+      fileText: r.estateFile ? r.estateFile.text : u.deployment ? estatePreview("", inputs.bucket, inputs.bucketRegion) : estatePreview(name, inputs.bucket, inputs.bucketRegion),
+      nameProblem: shared ? `${(names.get(name) || []).filter((x) => x !== u.label).join(", ")} has the same name. Give each its own name: a shared name lets one plan destroy the other's resources.` : name && !ESTATE.test(name) ? "A name starts with a lowercase letter. It holds lowercase letters with digits and hyphens." : "",
+      initialized: u.deployment ? !!d.prepared : !!r.initialized,
+      reads: myReads,
+      readsLine: myReads.length ? `This folder reads values from another folder's state. Pass those values as variables: ${myReads.flatMap((x) => x.values).join(", ") || "each value it reads"}.` : "",
+      dry,
+      ready: !!(dry && dry.ready),
+      done,
+      marked: done ? Math.max(listed, found ? found.resources : 0) : 0,
+      found,
+      approveLine: approveLine(u.dir, runs, u, name),
+      release: releaseView(d.release),
+      releaseLines: releaseLines(u.dir, runs, u, name),
+    };
+  });
+  for (const r of rows) {
+    r.outputReads = outputReads(r, rows, runs, facts.outputsEdits || {}, state);
+    r.afterTag = r.done ? afterTag(r, rows, state, runs) : null;
+    if (r.reads.length && r.outputReads.every((x) => x.status !== "variables")) r.readsLine = "This folder reads values from another folder's state. Once that folder is tagged, behold moves each read onto the outputs it publishes.";
+  }
+  return {
+    engine: engineSentence(runs),
+    engineFound: !!(runs && runs.engine),
+    bucket: inputs.bucket,
+    bucketRegion: inputs.bucketRegion,
+    createBucket: createBucketLine(inputs.bucket, inputs.bucketRegion),
+    bucketLines: recordsBucketLines(inputs.bucket, inputs.bucketRegion),
+    bucketWindow: RECORDS_RECOVERY_LINE,
+    bucketProblems: bucketProblems(rec(runs, "bucket")),
+    bucketDone: !!(rec(runs, "bucket") && rec(runs, "bucket").state === "succeeded" && !bucketProblems(rec(runs, "bucket")).length),
+    cutOff: oldServiceView(facts.guide && facts.guide.oldService).cutOff,
+    rows,
+    doneRoots: rows.filter((r) => r.done).length,
+    order: reads.order,
+    orderLine: reads.line,
+    terms: STATELESS_TERMS,
+    statement: "The line below is the one cloud write. You run it yourself. It checks the matches again and writes the tags at 0 to add and 0 to destroy.",
+  };
+}
+
+/**
+ * The closing count, owned of declared. An instance is owned when the engine
+ * says it is bound, or the pairing's report lists it as owned. Each one left
+ * out is named with the pairing's reason, else the engine's verdict.
+ */
+export function closingCount(nodes, pairing) {
+  const reasonOf = new Map();
+  const ownedAlready = new Set();
+  for (const s of pairing || []) {
+    const r = s.report;
+    if (!r) continue;
+    for (const o of r.owned || []) ownedAlready.add(o.address);
+    for (const u of r.undetermined || []) reasonOf.set(u.address, `its count or for_each is not known from the configuration${u.reason ? `: ${u.reason}` : ""}`);
+    for (const o of [...(r.ambiguous || []), ...(r.unmatched || [])]) reasonOf.set(o.address, `${o.reason || "no counterpart in the listing"}${o.candidates && o.candidates.length ? ` (${o.candidates.length} candidate${o.candidates.length === 1 ? "" : "s"})` : ""}`);
+    for (const n of r.notListed || []) for (const a of n.addresses || []) reasonOf.set(a, `${n.type} was not listed${n.reason ? `: ${n.reason}` : ""}`);
+  }
+  const VERDICT = {
+    unowned: "no tag carries its address yet",
+    pending: "its tag is not written yet",
+    foreign: "its tags name another folder or repository",
+  };
+  const leftOut = [];
+  let owned = 0;
+  for (const n of nodes || []) {
+    if (n.ownership === "bound" || ownedAlready.has(n.address)) owned++;
+    else leftOut.push({ address: n.address, root: n.root || ".", reason: reasonOf.get(n.address) || VERDICT[n.ownership] || "its folder has not been read with its tags yet" });
+  }
+  const declared = (nodes || []).length;
+  return { declared, owned, leftOut, line: `${owned} of ${declared} declared resource${declared === 1 ? "" : "s"} tagged${leftOut.length ? `, ${leftOut.length} left out` : ""}` };
+}
+
+/** What the diff between the two listings shows of the marker tags, and whether anything changed at all. */
+export function markerChanges(diff) {
+  const changes = (diff && diff.tagChanges) || [];
+  const marked = changes.filter((c) => (c.added || []).some((t) => MARKER_TAGS.test(t.tag)) || (c.changed || []).some((t) => MARKER_TAGS.test(t.tag)));
+  const removed = changes.filter((c) => (c.removed || []).some((t) => MARKER_TAGS.test(t.tag)));
+  const nodes = (diff && diff.diff && diff.diff.nodes) || {};
+  const n = (k) => (Array.isArray(nodes[k]) ? nodes[k].length : 0);
+  const unchanged = !!(diff && diff.diff && (diff.diff.unchanged || (n("added") + n("removed") + n("changed") === 0 && changes.length === 0)));
+  return {
+    gained: marked.length,
+    gainedKeys: marked.map((c) => ({ key: c.key, tags: [...(c.added || []), ...(c.changed || [])].filter((t) => MARKER_TAGS.test(t.tag)).map((t) => `${t.tag}=${t.after}`) })),
+    lost: removed.length,
+    added: n("added"),
+    removed: n("removed"),
+    changed: n("changed"),
+    unchanged,
+    line: diff && diff.diff ? `${marked.length} resource${marked.length === 1 ? "" : "s"} gained tags between the first listing and the last` : "needs two listings of the same account",
+  };
+}
+
+/** The two listings step 6 compares: the one step 2 wrote and the newest, as GET /api/graphdb/index-diff takes them. */
+export function diffRequest(runs, graph) {
+  const first = listingRec(runs, "list");
+  const again = listingRec(runs, "relist");
+  const scope = (first && first.result && first.result.scopeKey) || (indexSources(graph)[0] && indexSources(graph)[0].scopeKey) || "";
+  if (!scope) return null;
+  return { scope, from: (first && first.result && first.result.version) || "", to: (again && again.result && again.result.version) || "" };
+}
+
+/**
+ * Every listing's pair of versions: AWS's (list, relist) and each other
+ * family's (list:<family>, relist:<family>), each with its own scope. The
+ * report and Done compare each family's listings, not only the first.
+ */
+export function diffRequests(runs, graph) {
+  const all = (runs && runs.runs) || {};
+  const out = [];
+  const one = rec(runs, "list");
+  if (one && one.result && one.result.scopeKey) out.push({ scope: one.result.scopeKey, from: one.result.version || "", to: (rec(runs, "relist") && rec(runs, "relist").result && rec(runs, "relist").result.version) || "" });
+  for (const [k, first] of Object.entries(all)) {
+    const fam = /^list:([a-z]+)$/.exec(k);
+    if (!fam || !first) continue;
+    const again = all[`relist:${fam[1]}`];
+    const scope = (first.result && first.result.scopeKey) || (indexSources(graph).find((x) => String(x.scopeKey || "").startsWith(`cloud/${fam[1]}/`)) || {}).scopeKey || "";
+    if (scope && !out.some((x) => x.scope === scope)) out.push({ scope, from: (first.result && first.result.version) || "", to: (again && again.result && again.result.version) || "" });
+  }
+  if (!out.length) {
+    const d = diffRequest(runs, graph);
+    if (d) out.push(d);
+  }
+  return out;
+}
+
+/** Several listings' comparisons as one: every node change and tag change, each key naming its own scope. */
+export function mergeDiffs(diffs) {
+  const ds = (diffs || []).filter((d) => d && d.diff);
+  if (!ds.length) return null;
+  if (ds.length === 1) return ds[0];
+  const nodes = (k) => ds.flatMap((d) => (d.diff.nodes && d.diff.nodes[k]) || []);
+  return { ...ds[0], diff: { ...ds[0].diff, unchanged: ds.every((d) => d.diff.unchanged), nodes: { added: nodes("added"), removed: nodes("removed"), changed: nodes("changed") } }, tagChanges: ds.flatMap((d) => d.tagChanges || []), scopes: ds.length };
+}
+
+/** Step 6. */
+/**
+ * Whether the Done step shows what comes next: only when the recovery is
+ * complete, nothing is left, and the account shows no change the recovery did
+ * not make. `report` is the report's first page as the Done step reads it.
+ */
+export function nextToolShown(state, facts, report = facts.report) {
+  if (!report || !report.status || !report.line) return false;
+  if (report.status.tone !== "ok" || report.line.tone !== "ok") return false;
+  if (!completed({ ...facts, cut: state.cut }, "done", state)) return false;
+  return doneFacts(state, facts).open.length === 0;
+}
+
+/**
+ * What the person's applies changed in the account, from what was accepted
+ * for each applied plan and the values made anew: a live secret overwritten
+ * first. `line` says it in one sentence; "" when the applies changed nothing.
+ */
+export function appliedChanges(state, facts, rows) {
+  const accepted = (facts.guide && facts.guide.accepted) || {};
+  const over = [];
+  const other = [];
+  const quiet = [];
+  for (const r of rows || []) {
+    if (!r.done) continue;
+    // An update the engine says writes nothing is no change to the account: it is said apart.
+    for (const c of (accepted[r.key] && accepted[r.key].changes) || []) (c.kind === "quiet" ? quiet : c.kind === "overwrite" ? over : other).push(`${c.address} (${(c.attributes || []).join(", ")})`);
+    for (const [address, choice] of Object.entries((state.generated && state.generated[r.key]) || {})) if (choice === "accept") other.push(`${address} (a new value)`);
+  }
+  const lines = [...over.map((x) => `Secret value overwritten: ${x}.`), ...(other.length ? [`Changed in place: ${other.join(", ")}.`] : [])];
+  const n = over.length + other.length;
+  const still = quiet.length ? `${quiet.length} update${quiet.length === 1 ? "" : "s"} wrote nothing to your ${NOUNS.scope}.` : "";
+  return { over, other, quiet, lines, still, changed: n ? `The applies changed ${n} resource${n === 1 ? "" : "s"}. ${lines.join(" ")}` : "", line: [n ? `The applies changed ${n} resource${n === 1 ? "" : "s"}. ${lines.join(" ")}` : "", still].filter(Boolean).join(" ") };
+}
+
+/** A listed resource's name for a sentence: its name attribute, else the last part of its id. */
+function listedName(n) {
+  const a = (n && (n.attrs || (n.node && n.node.attrs))) || {};
+  for (const k of ["name", "Name", "BucketName", "QueueName", "TopicName", "RoleName", "FunctionName", "LogGroupName"]) if (typeof a[k] === "string" && a[k]) return a[k];
+  const key = String((n && (n.nativeId || n.physicalId || n.key || n.id)) || "");
+  // A node key is provider/account/region/type/native id; a path id (an SSM parameter, a log group) is its own name.
+  const id = /^(aws|gcp|azure)\//.test(key) ? key.split("/").slice(4).join("/") : key;
+  if (id.startsWith("/")) return id;
+  return id.split(/[:/]/).filter(Boolean).pop() || id;
+}
+
+/** The most names a terminal sentence lists before it counts the rest. */
+export const DIFF_NAMES_SHOWN = 10;
+
+/**
+ * What differs between the two listings, by name, for a terminal: the
+ * resources added and removed (the applies create and delete nothing), and
+ * the ones changed. [] when the listings match.
+ */
+/**
+ * Changes the platform makes on its own, and records an apply makes of
+ * itself: data. A reading kind's object is a measurement taken again at each
+ * read. A status path is the platform's controllers reporting. A record is an
+ * object an applied resource writes about itself, found by its name.
+ */
+export const OWN_CHANGES = {
+  readingKinds: [/metrics\.k8s\.io/],
+  statusPaths: /^(attrs\.)?(status(\.|$)|metadata\.(creationTimestamp|resourceVersion|generation|managedFields)(\.|$)|facts\.)/,
+  records: [{ name: /^sh\.helm\.release\.v1\.(.+)\.v\d+$/, what: "release revision records" }],
+};
+
+/** The names an applied resource goes by: its address's name and its matched object's id, each with - and _ alike. */
+export function appliedNames(addresses, pairing) {
+  const norm = (x) => String(x).toLowerCase().replace(/_/g, "-");
+  const out = new Set();
+  const want = new Set(addresses);
+  for (const a of addresses) out.add(norm(String(a).replace(/\[.*$/, "").split(".").pop()));
+  for (const sec of pairing || []) for (const p of (sec && sec.report && sec.report.paired) || []) if (p && want.has(p.address)) for (const id of [p.nativeId, p.native_id, p.id]) if (id) out.add(norm(String(id).split("/").pop()));
+  return out;
+}
+
+/** "reading", "status", "record" (the applies' own), or "" for a change nobody here explains. */
+export function ownChange(node, names) {
+  const key = String((node && node.key) || "");
+  if (OWN_CHANGES.readingKinds.some((re) => re.test(key))) return "reading";
+  const props = (node && Array.isArray(node.properties) && node.properties) || [];
+  if (props.length && props.every((p) => OWN_CHANGES.statusPaths.test(String(p.path || "")))) return "status";
+  const last = decodeURIComponent(key.split("/").pop() || "");
+  for (const r of OWN_CHANGES.records) {
+    const m = r.name.exec(last);
+    if (m && names && names.has(m[1].toLowerCase().replace(/_/g, "-"))) return "record";
+  }
+  return "";
+}
+
+export function listingDifferences(diff, applied, appliedSet = new Set()) {
+  const all = (diff && diff.diff && diff.diff.nodes) || {};
+  // What the platform and the applies made of themselves is said apart, never as someone else's.
+  const own = { reading: 0, status: 0, record: 0 };
+  const keep = (xs) => (Array.isArray(xs) ? xs : []).filter((n) => {
+    const k = ownChange(n, appliedSet);
+    if (k) own[k]++;
+    return !k;
+  });
+  const nodes = { added: keep(all.added), removed: keep(all.removed), changed: keep(all.changed) };
+  const of = (k) => nodes[k];
+  const names = (xs) => {
+    const ns = xs.map(listedName);
+    return `${ns.slice(0, DIFF_NAMES_SHOWN).join(", ")}${ns.length > DIFF_NAMES_SHOWN ? ` and ${ns.length - DIFF_NAMES_SHOWN} more` : ""}`;
+  };
+  const added = of("added");
+  const removed = of("removed");
+  const changed = of("changed");
+  const res = (n) => `${n} resource${n === 1 ? "" : "s"}`;
+  const ownSay = [own.record ? `The applies wrote ${own.record} of their own ${OWN_CHANGES.records[0].what}.` : "", own.reading + own.status ? `${res(own.reading + own.status)} changed only in what the platform reports: readings and status.` : ""].filter(Boolean);
+  if (!added.length && !removed.length && !changed.length) return ownSay;
+  const out = [];
+  const made = [added.length ? `created ${res(added.length)}: ${names(added)}` : "", removed.length ? `deleted ${res(removed.length)}: ${names(removed)}` : ""].filter(Boolean);
+  if (made.length) out.push(`Between the two listings someone else ${made.join("; and ")}. The applies did not make ${added.length + removed.length === 1 ? "it" : "them"}.`);
+  if (!added.length) out.push("None were created.");
+  if (!removed.length) out.push("None were deleted.");
+  if (changed.length) out.push(`${res(changed.length)} changed: ${names(changed)}.${applied && applied.lines.length ? " The applies' own changes follow. Any other change is someone else's." : " The applies changed nothing, so these are someone else's."}`);
+  else out.push("None changed.");
+  return [...out, ...ownSay];
+}
+
+/** The engine's ownership rungs, in the order the line says them. */
+export const OWNERSHIP_RUNGS = ["tag", "label", "record", "configuration", "none"];
+
+/** Each resource's ownership rung, as the engine's entries give it: [{ address, rung, reason }]. Nothing when the engine gave none. */
+export function ownershipOf(doc) {
+  const d = doc && typeof doc === "object" ? doc.imports_out || doc : null;
+  const entries = d && Array.isArray(d.entries) ? d.entries : [];
+  const seen = new Map();
+  for (const e of entries) if (e && typeof e.address === "string" && OWNERSHIP_RUNGS.includes(e.ownership)) seen.set(e.address, { address: e.address, rung: e.ownership, reason: typeof e.ownership_reason === "string" ? e.ownership_reason : "" });
+  return [...seen.values()];
+}
+
+/**
+ * One line for the rungs, counted on the Done table: "Ownership of the 5 resources: 3 by tag, 1 by record, 1 with no marker: <reason>."
+ * Generated values are said apart: they hold no cloud marker. `counts` is stateCounts(run): with it the line adds up to Done's count. Empty when the engine gave none.
+ */
+export function ownershipLine(rows, counts) {
+  if (!rows || !rows.length) return "";
+  const gen = (a) => GENERATED_TYPE.test(String(a).replace(/^(module\.[^.]+\.)*/, ""));
+  const res = rows.filter((x) => !gen(x.address));
+  const genN = counts ? counts.genIn : rows.length - res.length;
+  const total = counts && counts.res >= res.length ? counts.res : res.length;
+  const n = (r) => res.filter((x) => x.rung === r).length;
+  const parts = [];
+  for (const r of ["tag", "label", "record", "configuration"]) if (n(r)) parts.push(`${n(r)} by ${r}`);
+  if (n("none")) {
+    const why = [...new Set(res.filter((x) => x.rung === "none").map((x) => x.reason).filter(Boolean))];
+    parts.push(`${n("none")} with no marker${why.length ? `: ${why.join("; ")}` : ""}`);
+  }
+  if (total > res.length) parts.push(`${total - res.length} no import run named`);
+  const plural = (k, one) => `${k} ${one}${k === 1 ? "" : "s"}`;
+  const genLine = genN ? ` ${genN === 1 ? "The generated value holds" : `The ${genN} generated values hold`} no cloud marker.` : "";
+  return `${parts.length ? `Ownership of the ${plural(total, "resource")}: ${parts.join(", ")}.` : ""}${genLine}`.trim();
+}
+
+/** The ownership rows of every unit, from its newest imports run, else its dry run. */
+export function unitsOwnership(state, facts) {
+  return unitsOf(state, facts).flatMap((u) => {
+    const d = u.data || {};
+    const a = ownershipOf(d.importsRun);
+    return a.length ? a : ownershipOf(d.dryRun);
+  });
+}
+
+export function doneFacts(state, facts) {
+  const markers = markerChanges(facts.diff);
+  const listed = !!(listingRec(facts.runs, "relist") && listingRec(facts.runs, "relist").state === "succeeded") || !!(facts.diff && facts.diff.diff);
+  if (state.choice === "stateless") {
+    const count = closingCount((facts.files && facts.files.nodes) || [], (facts.graph && facts.graph.pairing) || []);
+    // The tool's reads of each folder are the count: the listing reads no tags for some types.
+    const tagged = statelessDone(statelessFacts(state, facts).rows, facts.diff && facts.diff.diff ? markers : null);
+    return {
+      choice: "stateless",
+      listed,
+      markers,
+      count,
+      tagged,
+      line: tagged.line,
+      plans: unitsOf(state, facts).map((u) => ({ dir: u.dir, key: u.key, line: planLine(u.dir, facts.runs, u, estateForUnit(state, u)), ...(u.deployment ? { apply: engineApplyLine(u.dir, facts.runs, u, estateForUnit(state, u)) } : {}) })),
+      from: (facts.runs && facts.runs.engine && facts.runs.engine.path) || "",
+      draw: facts.diff && facts.diff.draw,
+      open: tagged.open,
+      notes: [...(tagged.listing ? [tagged.listing] : []), ...tagged.notes, ...[ownershipLine(unitsOwnership(state, facts), stateCounts(facts.run))].filter(Boolean)],
+    };
+  }
+  const s = stateFacts(state, facts);
+  const applied = appliedChanges(state, facts, s.rows);
+  const names = appliedNames(Object.values((facts.guide && facts.guide.accepted) || {}).flatMap((a) => ((a && a.changes) || []).map((c) => c.address)), facts.graph && facts.graph.pairing);
+  const differs = facts.diff && facts.diff.diff && !markers.unchanged ? listingDifferences(facts.diff, applied, names) : [];
+  return {
+    choice: "state",
+    listed,
+    markers,
+    applied,
+    // The terminal has no drawing: it names what differs instead.
+    // What wrote nothing is its own line: a list sentence before it ends where the list ends.
+    terminalLine: differs.length ? [[...differs, ...(applied.changed ? [applied.changed] : [])].join(" "), applied.still].filter(Boolean).join("\n") : "",
+    line: !(facts.diff && facts.diff.diff)
+      ? `List the ${NOUNS.scope} again to compare.`
+      : applied.lines.length
+        ? `${markers.unchanged ? "The second listing shows no change beyond the applies. " : "The two listings differ. Look at the drawing below before going on. "}${applied.line}`
+        : markers.unchanged
+          ? `Nothing in your ${NOUNS.scope} changed.`
+          : `The two listings differ. Look at the drawing below before going on.`,
+    rows: s.rows,
+    draw: facts.diff && facts.diff.draw,
+    open: s.rows.filter((r) => !r.done).map((r) => `${r.label}: run terraform plan again after the apply; it should say no changes.`),
+    notes: [ownershipLine(unitsOwnership(state, facts), stateCounts(facts.run))].filter(Boolean),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Where the guide stands.
+// ---------------------------------------------------------------------------
+
+/** Has this step's work happened, as far as what behold reads can tell? */
+export function completed(facts, id, state = { cut: facts.cut }) {
+  switch (id) {
+    case "open":
+      // The old service's cut-off is one checklist, asked before the first apply.
+      return openFacts(facts.files).roots > 0;
+    case "list":
+      return indexSources(facts.graph).length > 0;
+    case "check": {
+      const c = checkFacts(state, facts);
+      return c.rows.length > 0 && c.rows.every((r) => r.ready);
+    }
+    case "pair": {
+      const p = pairFacts(state || {}, facts);
+      return p.rows.length > 0 && p.rows.every((r) => r.ready);
+    }
+    case "choose": {
+      if (state.choice === "state") {
+        const s = stateFacts(state, facts);
+        return s.rows.length > 0 && s.rows.every((r) => r.done);
+      }
+      if (state.choice === "stateless") {
+        const s = statelessFacts(state, facts);
+        // A tagged folder whose plan still changes resources has its apply to come.
+        return s.rows.length > 0 && s.rows.every((r) => r.done && !planPending(r));
+      }
+      return false;
+    }
+    case "done": {
+      const d = doneFacts(state, facts);
+      if (d.choice === "state") return completed(facts, "choose", state) && !!(facts.diff && facts.diff.diff);
+      return d.tagged.ready && d.listed;
+    }
+    default:
+      return false;
+  }
+}
+
+/** "done", "current" or "todo" for step `index`. A step reads done only when every step before it is done too, as the terminal counts them. */
+export function stepStatus(state, facts, index) {
+  const done = doneIds(state, facts);
+  if (COLD_START_STEPS.slice(0, index + 1).every((s) => done.includes(s.id))) return "done";
+  return index === state.step ? "current" : "todo";
+}
+
+/**
+ * What a unit's plan accepted, for the guide record and its report: the ticked
+ * changes with each attribute's old and new value as the plan view carries them
+ * (a secret's as "(secret)"), and the live secrets the person chose to overwrite.
+ * The terminal's keepAccepted sends the same.
+ */
+export function acceptedChanges(view, ticks, chosen) {
+  const one = (x, kind) => ({ address: x.address, attributes: x.attrs, kind, ...(x.values ? { values: x.values } : {}) });
+  return [...(ticks.has("unread") ? (view.unread || []).map((u) => one(u, "unread")) : []), ...(view.real || []).filter((u) => ticks.has(u.address)).map((u) => one(u, "real")), ...(view.overwrites || []).filter((o) => chosen.has(o.address)).map((o) => ({ address: o.address, attributes: o.attrs, kind: "overwrite" }))];
+}
+
+/** A step chip's hover: its blurb, and why its work done reads as not done yet. */
+export function stepTitle(state, facts, index) {
+  const s = COLD_START_STEPS[index];
+  const done = doneIds(state, facts);
+  const open = COLD_START_STEPS.slice(0, index).find((x) => !done.includes(x.id));
+  return done.includes(s.id) && open ? `${s.blurb} Its work is here. ${open.label} comes first and is not done.` : s.blurb;
+}
+
+/** The step to show when the page opens on a kept step: Done once every folder is done, else the kept step. */
+export function landingStep(state, facts) {
+  const last = COLD_START_STEPS.length - 1;
+  return state.step < last && completed({ ...facts, cut: state.cut }, "choose", state) ? last : state.step;
+}
+
+/** The ids of the steps whose check passes now. */
+export function doneIds(state, facts) {
+  return COLD_START_STEPS.filter((s) => completed({ ...facts, cut: state.cut }, s.id, state)).map((s) => s.id);
+}
+
+/** The step to reopen at: the first one not done. */
+export function resumeStep(state, facts) {
+  const done = doneIds(state, facts);
+  const i = COLD_START_STEPS.findIndex((s) => !done.includes(s.id));
+  return i < 0 ? COLD_START_STEPS.length - 1 : i;
+}
+
+/** What changed when step `id` became done, in plain words. */
+export function movedMessage(id, facts, state = {}) {
+  switch (id) {
+    case "open":
+      return "Step 1 is done: the hosted platform is cut off and the folders are found. On to listing what is live.";
+    case "list": {
+      const src = indexSources(facts.graph)[0];
+      return `Step 2 is done: behold has a listing of ${src ? src.nodes : "your"} resources. On to checking each folder.`;
+    }
+    case "check":
+      return "Step 3 is done: every folder stands on its own. On to matching.";
+    case "pair":
+      return "Step 4 is done: every folder is matched. Now choose how terraform keeps track of your resources.";
+    case "choose":
+      return state.choice === "stateless" ? "Step 5 is done: the second listing shows every folder's tags." : "Step 5 is done: every folder has its state back.";
+    default:
+      return "";
+  }
+}
+
+/** Move on by itself when the step being viewed has just become done. `{ step, message }` or null. */
+export function advance(prevDone, state, facts) {
+  if (!Array.isArray(prevDone)) return null;
+  const at = Math.min(Math.max(state.step, 0), COLD_START_STEPS.length - 1);
+  const id = COLD_START_STEPS[at].id;
+  if (prevDone.includes(id) || !doneIds(state, facts).includes(id) || at >= COLD_START_STEPS.length - 1) return null;
+  return { step: at + 1, message: movedMessage(id, facts, state) };
+}
+
+/** The offer to turn the guide on: a repository whose state is on the hosted platform and not here. */
+export function coldPrompt(files, { on = false, dismissed = false } = {}) {
+  const show = !on && !dismissed && !!files && files.cloud === true && files.state === false && (files.roots || []).length > 0;
+  return {
+    show,
+    text: "Cold Start is for people who have lost access to their state file. It's a recovery process for Terraform. There is no support yet for Pulumi.",
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Keeping the state per project.
+// ---------------------------------------------------------------------------
+
+export const coldStartKey = (dir) => `behold.coldStart:${dir || ""}`;
+
+export function serializeColdStart(on, state, dismissed = false) {
+  return JSON.stringify({ on: !!on, step: state.step, choice: state.choice || "", inputs: state.inputs, estates: state.estates || {}, leftOut: state.leftOut || {}, cut: state.cut, dismissed: !!dismissed, gitAck: !!state.gitAck, deployments: state.deployments || {}, readChanges: state.readChanges || {}, ticks: state.ticks || {}, overwrites: state.overwrites || {}, ...(state.planClass && Object.keys(state.planClass).length ? { planClass: state.planClass } : {}), varFiles: state.varFiles || {}, generated: state.generated || {}, genPicks: state.genPicks || {} });
+}
+
+/** The stored form back, tolerating anything: a missing or malformed value is "off, at step one, nothing typed". */
+export function restoreColdStart(text) {
+  const out = { on: false, dismissed: false, state: initialColdStartState() };
+  let v;
+  try {
+    v = JSON.parse(text);
+  } catch {
+    return out;
+  }
+  if (!v || typeof v !== "object") return out;
+  out.on = v.on === true;
+  out.dismissed = v.dismissed === true;
+  if (Number.isInteger(v.step) && v.step >= 0 && v.step < COLD_START_STEPS.length) out.state.step = v.step;
+  if (v.choice === "state" || v.choice === "stateless") out.state.choice = v.choice;
+  if (v.inputs && typeof v.inputs === "object") for (const k of Object.keys(out.state.inputs)) if (typeof v.inputs[k] === "string") out.state.inputs[k] = v.inputs[k];
+  for (const k of ["estates", "leftOut"]) {
+    if (v[k] && typeof v[k] === "object" && !Array.isArray(v[k])) for (const [r, n] of Object.entries(v[k])) if (typeof n === (k === "estates" ? "string" : "boolean")) out.state[k][r] = n;
+  }
+  if (v.cut && typeof v.cut === "object") for (const c of CUT_OFF) out.state.cut[c.key] = v.cut[c.key] === true;
+  out.state.gitAck = v.gitAck === true;
+  const obj = (x) => x && typeof x === "object" && !Array.isArray(x);
+  if (obj(v.deployments)) {
+    for (const [r, d] of Object.entries(v.deployments)) {
+      if (!obj(d)) continue;
+      const list = Array.isArray(d.list) ? d.list.filter((x) => obj(x) && typeof x.name === "string").map((x) => ({ name: x.name, varFile: typeof x.varFile === "string" ? x.varFile : "", vars: typeof x.vars === "string" ? x.vars : "", account: typeof x.account === "string" ? x.account : "", estate: typeof x.estate === "string" ? x.estate : "" })) : [];
+      out.state.deployments[r] = { asked: d.asked === true, several: d.several === true, list };
+    }
+  }
+  if (obj(v.readChanges)) for (const [k, t] of Object.entries(v.readChanges)) if (typeof t === "string") out.state.readChanges[k] = t;
+  out.state.varFiles = {};
+  if (obj(v.varFiles)) for (const [k, f] of Object.entries(v.varFiles)) if (typeof f === "string" && /^[A-Za-z0-9._/-]{1,200}\.tfvars(\.json)?$/.test(f) && !f.includes("..")) out.state.varFiles[k] = f;
+  out.state.ticks = {};
+  if (obj(v.ticks)) for (const [k, t] of Object.entries(v.ticks)) if (obj(t) && typeof t.at === "string" && Array.isArray(t.keys)) out.state.ticks[k] = { at: t.at, keys: t.keys.filter((x) => typeof x === "string") };
+  out.state.overwrites = {};
+  if (obj(v.overwrites)) for (const [k, t] of Object.entries(v.overwrites)) if (obj(t) && typeof t.at === "string" && Array.isArray(t.keys)) out.state.overwrites[k] = { at: t.at, keys: t.keys.filter((x) => typeof x === "string") };
+  // The engine's classification of each unit's plan, by the plan it read: addresses and attribute names only.
+  if (obj(v.planClass)) for (const [k, c] of Object.entries(v.planClass)) if (obj(c) && typeof c.at === "string") (out.state.planClass ||= {})[k] = { at: c.at, doc: obj(c.doc) ? c.doc : null, ...(typeof c.error === "string" ? { error: c.error } : {}) };
+  if (obj(v.generated)) for (const [k, m] of Object.entries(v.generated)) if (obj(m)) out.state.generated[k] = Object.fromEntries(Object.entries(m).filter(([, c]) => c === "import" || c === "accept" || c === "leave" || c === "out"));
+  // The resources picked per folder for terraform's generator, before their import blocks are written.
+  if (obj(v.genPicks)) for (const [k, l] of Object.entries(v.genPicks)) if (Array.isArray(l)) (out.state.genPicks ||= {})[k] = l.filter((x) => typeof x === "string");
+  return out;
+}
+
+/** The one-press button's words: what it runs, up to the first step a hold stops. */
+export function chainLabel(hold) {
+  if (hold && hold.kind === "sibling") return "Match";
+  if (hold && hold.kind === "upstream") return "Match, write the imports file and run terraform init";
+  if (hold && hold.kind === "repoint") return "Point the read, match, write the imports file and plan";
+  return "Match, write the imports file and plan";
+}
+
+/** Step 3: a folder's checkFacts rows. */
+/** One folder's place in Check, in a few plain words: shared by the terminal's table, the panel and the canvas. */
+export const checkWord = (rows, open = false) => (rows.every((r) => r.ready) && !open ? "checked" : rows.some((r) => r.checked) ? "needs an answer" : "not checked");
+/** Step 4: a pairFacts row. */
+/** One folder's place in Match, in a few plain words. */
+export const pairWord = (r) => (r.ready ? (r.open ? `matched, ${r.open} left out` : "matched") : r.hasPairs && r.open ? `${r.open} to answer` : "not matched");
+/** Get my state back: a stateFacts row. */
+export const stateWord = (r) =>
+  r.done ? "in state" : r.plan ? (r.plan.status === "ready" ? "ready to apply" : r.plan.status === "accepted" ? "ready with new values you accepted" : r.plan.status === "read-changes" ? "read the changes" : r.plan.status === "secret" ? "a live secret would be overwritten" : r.plan.status === "hold" ? "values to decide" : "plan needs attention") : "not planned yet";
+/** A tagged row whose own plan still changes resources: its stop, its changes to accept, or its apply. */
+const planPending = (r) => !!(r.afterTag && ["changes", "accept", "apply"].includes(r.afterTag.status));
+const PENDING_WORD = { changes: "tagged, its plan would add or destroy", accept: "tagged, read its plan's changes", apply: "tagged, apply its plan" };
+/** Move to a new backend: a statelessFacts row. */
+export const statelessWord = (r) =>
+  planPending(r) ? PENDING_WORD[r.afterTag.status] : r.done ? (r.dry && r.dry.carriers ? `done, ${r.dry.counts}` : `done, ${r.marked} resource${r.marked === 1 ? "" : "s"} marked`) : r.ready ? "ready" : !r.written ? "no estate.chdf.hcl yet" : r.dry && r.dry.waiting ? "waiting for another folder" : "not ready yet";
+
+/** What a usage stop waits on, in a few words: the wizard asks it, the view says it. */
+export const NEED_WORDS = {
+  state: "where the new state goes",
+  regions: "the regions the resources are in",
+  bucket: "the records bucket",
+  credentials: "credentials for AWS",
+  account: "credentials for the account the code names",
+};
+
+/** Whether lines are a diff: most open with + or -. */
+const diffShaped = (d) => (d || []).length > 0 && d.filter((l) => /^[+-]/.test(l)).length >= Math.max(1, Math.ceil(d.length / 2));
+
+/**
+ * The one thing the wizard's screen for a stop waits on, from the shape the
+ * wizard draws it in: {key: "Enter" | "yes" | "type" | "pick", label}. An
+ * import-only apply runs on Enter, one that changes the account on the typed
+ * word yes; an edit is written on Enter; one choice is confirmed on Enter,
+ * several are picked from; a free value is typed. `out`: the stop as the
+ * terminal holds it (its holds, its offer, its need). Null when it waits on
+ * nothing.
+ */
+export function wizardAction(out) {
+  if (!out) return null;
+  if (out.kind === "apply") {
+    if (out.offer) return { key: out.offer.kind === "imports" ? "Enter" : "yes", label: "run the apply" };
+    return { key: "Enter", label: "go on once the apply has run in another terminal" };
+  }
+  if (out.kind === "hold") {
+    const h = (out.holds || [])[0];
+    if (!h) return null;
+    const choices = h.choices || [];
+    if (h.free && !choices.length) {
+      const name = /--var '?([A-Za-z_][A-Za-z0-9_]*)=/.exec(h.flag || "");
+      return { key: "type", label: name ? `the value of ${name[1]}` : String((h.screen && h.screen.typeLabel) || "the value").toLowerCase() };
+    }
+    if (choices.length === 1 && diffShaped(h.screen ? h.screen.body : h.detail)) return { key: "Enter", label: "write this edit" };
+    if (choices.length === 1 && !h.free) return { key: "Enter", label: String(choices[0].label || choices[0].text || "yes").replace(/ \(recommended\)$/, "") };
+    return { key: "pick", label: "an answer" };
+  }
+  if (out.kind === "usage" && out.need) {
+    const w = out.need.what;
+    if (w === "state") return { key: "pick", label: NEED_WORDS.state };
+    if (w === "regions" || w === "bucket") return { key: "type", label: NEED_WORDS[w] };
+    if (w === "var") return { key: "type", label: `the value of ${out.need.name}` };
+    return { key: "Enter", label: "check once you are signed in" };
+  }
+  if (out.kind === "fix" || out.kind === "failed" || out.kind === "usage") return { key: "Enter", label: "check once it is fixed" };
+  if (out.kind === "recovered") return { key: "Enter", label: "finish" };
+  return null;
+}
+
+/** The action in the words a person reads: "press Enter to run the apply", "type yes to run the apply", "pick where the new state goes". */
+export function waitWords(a) {
+  if (!a || !a.label) return "";
+  if (a.key === "Enter") return `press Enter to ${a.label}`;
+  if (a.key === "yes") return `type yes to ${a.label}`;
+  return `${a.key} ${a.label}`;
+}

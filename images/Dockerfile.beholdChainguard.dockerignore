@@ -1,0 +1,7 @@
+# The build context is the repository root for a release, or a directory
+# assembled for a local build. The image takes only these from it.
+*
+!images/entrypoint.sh
+!images/terraform.mjs
+!intentius-*.tgz
+!engine/

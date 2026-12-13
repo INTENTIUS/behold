@@ -271,7 +271,7 @@ export function openGraphDb(url: string | URL, opts: OpenOptions = {}): BrowserG
     guard(async () => {
       const f = await file;
       const r = await rows;
-      return { status: 200, body: { peer: await peerNow(), ...f.status, counts: countsOf(r), sources: stamps(r), notes: r.notes } };
+      return { status: 200, body: { peer: await peerNow(), ...f.status, counts: countsOf(r), sources: stamps(r), pairing: r.pairing ?? [], notes: r.notes } };
     });
   // The header shows the engine's state as it is now: loading, ready, or why it failed.
   const peerNow = async (): Promise<PeerState> => (settled ? peer() : { available: false, refusal: LOADING });

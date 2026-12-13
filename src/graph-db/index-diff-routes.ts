@@ -45,6 +45,11 @@
  * agent): two `behold index aws` reads of one scope on the pinned floci with
  * a change between them (see the issue comment for the commands), then
  * `GET /api/graphdb/index-diff` shows one changed property.
+ *
+ * behold#1271: the answer also carries `tagChanges`, each changed node's tags
+ * added, removed and changed by name (`tofu-estate`, `tofu-address` and the
+ * rest of an adoption's markers), and the overlay draws a node whose only
+ * change is its tags as `tags-changed`.
  */
 import { execFileSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
@@ -238,7 +243,45 @@ function diffRefusal(e: unknown): IndexDiffRefused | undefined {
   return undefined;
 }
 
-export type OverlayChange = "added" | "removed" | "changed" | "not-observed" | "same";
+/**
+ * A node's tags between two reads, as their own kind of change (behold#1271).
+ * chant's diff compares `tags` only for a node whose `attrs` show no change
+ * (a lister's tags are a projection of the listed properties), so a tag the
+ * adoption wrote shows there as one changed `attrs` path, or not by name.
+ * This reads the two nodes' `tags` itself, for every node chant reports as
+ * changed, and names each tag.
+ */
+export interface TagChange {
+  key: string;
+  kind: string;
+  listedType: string;
+  location: string;
+  added: Array<{ tag: string; after: string }>;
+  removed: Array<{ tag: string; before: string }>;
+  changed: Array<{ tag: string; before: string; after: string }>;
+}
+
+export type OverlayChange = "added" | "removed" | "changed" | "tags-changed" | "not-observed" | "same";
+
+/** The tag changes of each node chant reports as changed between `fromDoc` and `toDoc`, sorted by node key. */
+export function tagChangesOf(diff: IndexDiff, fromDoc: DiffDocument, toDoc: DiffDocument): TagChange[] {
+  const before = new Map(fromDoc.graph.nodes.map((n) => [n.id, n.tags ?? {}] as const));
+  const after = new Map(toDoc.graph.nodes.map((n) => [n.id, n.tags ?? {}] as const));
+  const out: TagChange[] = [];
+  for (const n of diff.nodes.changed) {
+    const b = before.get(n.key);
+    const a = after.get(n.key);
+    if (!b || !a) continue;
+    const added = Object.keys(a).filter((t) => !(t in b)).sort().map((tag) => ({ tag, after: a[tag]! }));
+    const removed = Object.keys(b).filter((t) => !(t in a)).sort().map((tag) => ({ tag, before: b[tag]! }));
+    const changed = Object.keys(a).filter((t) => t in b && b[t] !== a[t]).sort().map((tag) => ({ tag, before: b[tag]!, after: a[tag]! }));
+    if (added.length || removed.length || changed.length) out.push({ key: n.key, kind: n.kind, listedType: n.listedType, location: n.location, added, removed, changed });
+  }
+  return out.sort((x, y) => (x.key < y.key ? -1 : 1));
+}
+
+/** A changed property path that is the tags themselves: `tags.<key>`, or an `attrs` path through a `Tags`/`tags` segment. */
+const TAG_PATH = /(^|\.)(tags|Tags)(\.|\[|$)/;
 
 export interface OverlayDraw {
   nodes: Array<{ key: string; kind: string; name: string; change: OverlayChange; detail?: string }>;
@@ -254,14 +297,21 @@ function nameOf(n: IndexDiffNode): string {
 }
 
 /** What the pane draws: every node and edge the diff names, the unchanged neighbours of changed ones, each with its change. */
-export function overlayFor(diff: IndexDiff, fromDoc: DiffDocument, toDoc: DiffDocument): OverlayDraw {
+export function overlayFor(diff: IndexDiff, fromDoc: DiffDocument, toDoc: DiffDocument, tagChanges: readonly TagChange[] = tagChangesOf(diff, fromDoc, toDoc)): OverlayDraw {
   const nodes = new Map<string, IndexDiffNode>();
   for (const n of fromDoc.graph.nodes) nodes.set(n.id, n);
   for (const n of toDoc.graph.nodes) nodes.set(n.id, n);
   const change = new Map<string, { change: OverlayChange; detail?: string }>();
   for (const n of diff.nodes.added) change.set(n.key, { change: "added" });
   for (const n of diff.nodes.removed) change.set(n.key, { change: "removed" });
-  for (const n of diff.nodes.changed) change.set(n.key, { change: "changed", detail: n.properties.map((p) => p.path).join(", ") });
+  const tagged = new Map(tagChanges.map((t) => [t.key, t] as const));
+  for (const n of diff.nodes.changed) {
+    const t = tagged.get(n.key);
+    // Only the tags moved: every changed path is the tags or their projection into attrs.
+    const onlyTags = !!t && n.properties.every((p) => TAG_PATH.test(p.path));
+    const tagText = t ? [...t.added.map((x) => `+${x.tag}`), ...t.removed.map((x) => `-${x.tag}`), ...t.changed.map((x) => `~${x.tag}`)].join(" ") : "";
+    change.set(n.key, onlyTags ? { change: "tags-changed", detail: `tags ${tagText}` } : { change: "changed", detail: [n.properties.map((p) => p.path).join(", "), ...(t ? [`tags ${tagText}`] : [])].join("; ") });
+  }
   for (const n of diff.nodes.notObserved)
     change.set(n.key, { change: "not-observed", detail: `${n.side === "to" ? "not observed in the later read" : "not observed in the earlier read"}: ${n.listedType} in ${n.location} (${n.verdict})` });
   const edges: OverlayDraw["edges"] = [
@@ -308,6 +358,8 @@ function refFor(arg: string, scope: string | undefined): { scopeKey: string | un
 export interface DiffAnswer {
   diff: IndexDiff;
   draw: OverlayDraw;
+  /** behold#1271: each changed node's tag changes, by tag. */
+  tagChanges: TagChange[];
   stores: { from: IndexStoreName; to: IndexStoreName };
   /** behold#1034: set when a version was read through chant's store: its kind (`s3`, `local`, `git-ref`, ...) and where it is. */
   chantStore?: { kind: string; where: string };
@@ -367,9 +419,11 @@ export async function diffFromStores(q: { scope?: string; from?: string; to?: st
     } catch (e) {
       throw diffRefusal(e) ?? new IndexDiffRefused(`an index version could not be read from chant's ${chant.store.kind} store: ${(e as Error).message}`, "index-read-failed", 404);
     }
+    const tagChanges = tagChangesOf(diff, fromDoc, toDoc);
     return {
       diff,
-      draw: overlayFor(diff, fromDoc, toDoc),
+      draw: overlayFor(diff, fromDoc, toDoc, tagChanges),
+      tagChanges,
       stores: { from: "chant-store", to: "chant-store" },
       chantStore: { kind: chant.store.kind, where: storeWhere(chant) },
     };
@@ -391,7 +445,8 @@ export async function diffFromStores(q: { scope?: string; from?: string; to?: st
   } catch (e) {
     throw diffRefusal(e) ?? e;
   }
-  return { diff, draw: overlayFor(diff, fromDoc, toDoc), stores: { from: fromRef.store, to: toRef.store }, ...mixed };
+  const tagChanges = tagChangesOf(diff, fromDoc, toDoc);
+  return { diff, draw: overlayFor(diff, fromDoc, toDoc, tagChanges), tagChanges, stores: { from: fromRef.store, to: toRef.store }, ...mixed };
 }
 
 export const INDEX_DIFF_ROUTES = [

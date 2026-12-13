@@ -24,7 +24,15 @@ behold writes nothing in a served project. Its own state (hand layout,
 per-user settings, CI run ids, the serve registry) goes in the user's cache,
 home or temp directory, keyed by project. The only exceptions are
 `behold doctor --fix` writing `chant.workspace.json`, the carve demo steps
-writing inside the demo copy behold made, and `behold export --publish`.
+writing inside the demo copy behold made, `behold export --publish`, and
+the cold-start guide (src/cold-start-run.ts). The guide runs only the fixed
+table `COLD_START_RUN_TABLE`, without a shell, with argv built on the server;
+its runs may write files in a folder (`pairs.jsonl` and its report,
+`imports.tf`, `.terraform/`), and on a confirmed request it writes
+`estate.chdf.hcl`, a hand pairs line, or the backend edit that replaces a
+`cloud` block (src/cold-start-backend.ts, the one place behold edits HCL,
+textually and only that block). Nothing in the table approves, applies or
+writes to the cloud; src/cold-start-run.test.ts pins the table.
 There is deliberately no `/api/carve/apply` and no `/api/choudoufu/mv`;
 route tests assert they stay absent.
 
@@ -61,6 +69,7 @@ gets a row in src/scratch.test.ts.
 ### Tests and checks
 
 - The local gate is `just check` (tsc, tests, build). The docs site has its own: `npm run build` in docs/ lints the agent prompts and checks every link.
+- Install git-lfs and run `git lfs install` once before you clone. Pictures and PDFs are LFS files (.gitattributes), so the history keeps one small pointer per version. Without git-lfs the checkout holds pointers, and the tests, the docs and the pack fail.
 - src/test-env.ts strips CHOUDOUFU_BIN, PLUNGE_BIN and similar from the test environment. A test that needs one sets it and restores it.
 - Tests against a real chant run only when `BEHOLD_TEST_CHANT_BIN` is set; k3d tests only with `BEHOLD_K3D_TESTS=1`.
 - src/render.ts and its imports must bundle for the browser, so no `node:` imports (`npm run check:browser-bundle` names the chain). After `web/icons` changes, run `npm run generate:icons`.

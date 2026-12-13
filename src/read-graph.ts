@@ -76,7 +76,7 @@ import { addClusterAnchorEdges } from "./cluster-anchor.ts";
 import { composeEstate, estateMembers } from "./estate.ts";
 import { addEstateMemberEdges } from "./estate-edges.ts";
 import { addK8sDeclaredEdges } from "./k8s-edges.ts";
-import { applyMemberPasses, memberPassNote, type MemberKind, type MemberPassRun } from "./member-kind.ts";
+import { applyMemberPasses, expandEstateRoots, memberPassNote, type MemberKind, type MemberPassRun } from "./member-kind.ts";
 import { markOperatorHome } from "./operator.ts";
 import { discoveredNote, discoverApplies, discoverWorkspace, readDiscovered, DiscoverError } from "./discover-read.ts";
 import { REFERENCE_CATALOG_CHANT_FLOOR } from "./chant-floors.ts";
@@ -137,7 +137,7 @@ async function resolveDirs(dir: string | readonly string[], workspace: Workspace
   }
   if (typeof dir !== "string") return { dirs: dir, workspace };
   if (workspace) return { dirs: workspace.members.length ? drawnMembers(workspace).map((m) => m.abs) : [dir], workspace };
-  if (!hasDeclaration(dir)) return { dirs: [dir], workspace: undefined };
+  if (!hasDeclaration(dir)) return { dirs: expandEstateRoots([dir]), workspace: undefined };
   const read = await readWorkspace(dir);
   if (!read.ok) throw new ReadGraphError(read.refusal);
   // A declaration of no members (terragucci writes one for its gates) declares nothing to draw (#489).

@@ -362,3 +362,44 @@ starlight-tabs [role='tab'][aria-selected='true'] {
 		min-width: 7.5rem;
 	}
 }
+
+/* A tutorial step as a large card: a <section class="cs-step"> around the
+ * step's markdown heading, its two lines and its screen. The heading stays a
+ * markdown h2, so it keeps its anchor and its place in "On this page". Panel,
+ * rule and gold are the site's own tokens, so both themes follow. */
+.sl-markdown-content .cs-step {
+	margin-top: 1.5rem;
+	padding: 1.5rem 1.75rem 1.75rem;
+	border: 1px solid var(--bh-rule);
+	border-radius: 0.6rem;
+	background: var(--bh-panel);
+}
+.sl-markdown-content .cs-step > :first-child,
+.sl-markdown-content .cs-step > .sl-heading-wrapper:first-child h2 {
+	margin-top: 0;
+}
+.sl-markdown-content .cs-step h2 {
+	font-size: 1.6rem;
+}
+.sl-markdown-content .cs-step img {
+	display: block;
+	width: 100%;
+	height: auto;
+	margin-top: 1.25rem;
+	border: 1px solid var(--bh-rule);
+	border-radius: 0.4rem;
+}
+@media (max-width: 40rem) {
+	.sl-markdown-content .cs-step {
+		padding: 1.1rem 1rem 1.25rem;
+	}
+}
+.sl-markdown-content .cs-step > p {
+	font-size: 1rem;
+}
+/* On this page only, Starlight's cards take the house gold for their icon
+   frame instead of its rotating orange, purple, green and red. */
+:root:has(.cs-step) .sl-markdown-content .card {
+	--sl-card-border: var(--bh-gold);
+	--sl-card-bg: transparent;
+}

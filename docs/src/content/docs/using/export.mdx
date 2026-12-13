@@ -6,7 +6,7 @@ description: Freeze the estate into a self-contained static site anyone can open
 `behold export` captures whatever you are looking at into a **static folder** that any host can serve. Read-only, and fully interactive.
 
 ```sh
-npx behold export --out ./behold-export
+npx @intentius/behold export --out ./behold-export
 npx serve ./behold-export
 ```
 
@@ -21,7 +21,7 @@ Every read endpoint for the whole lens matrix (each env/tier × zoom × radial),
 Every export also writes `graph.json` at the bundle root: the opening view at detail 2 as a [`behold-graph/1` document](/behold/using/graph-document/), so a dashboard, a portal or a script can read one URL instead of the snapshots, whose names change with their bytes. It follows `--open-env` (the opening environment's overlay) and `--no-source`, which leaves each card's source text out of it as it does the snapshots (what it removes is listed under [What it leaves out](#what-it-leaves-out)). In an estate of several projects every card is in it, not the stacked ones. `manifest.json` names it as `graph` and lists it in `files`, and `--publish` uploads it with the rest of each commit's folder, so it sits at `<prefix>/views/<name>/<commit>/graph.json`.
 
 ```sh
-npx behold export . --out ./behold-export
+npx @intentius/behold export . --out ./behold-export
 jq '.nodes | length' ./behold-export/graph.json
 ```
 
@@ -29,20 +29,28 @@ Once the single-file viewer is built (behold#1070), the export also writes `beho
 
 ## Cypher in the bundle
 
-`--graphdb` makes the bundle's `/graph` page answer Cypher, resolve and templates with no server. The export writes the graph pane's rows to `graphdb.json` (attribute values masked, as `serve` masks them), with the table layout and the template catalog, chant's and the project's `.chant/templates.json`. Beside it go LadybugDB's WebAssembly build (`lbug-wasm.js` and its worker, `lbug_wasm_worker.js`) and `graph-db-wasm.js`, which builds the database in the page. The page draws first and fetches the engine afterwards; the Cypher box says it is loading until the database is ready.
+`--graphdb` makes the bundle's `/graph` page answer Cypher, resolve and templates with no server. The export writes the graph pane's rows to `graphdb.json` (attribute values masked, as `serve` masks them), with the table layout and the template catalog, chant's and the project's `.chant/templates.json`. Beside it go LadybugDB's WebAssembly build (`lbug-wasm.js` and its worker, `lbug_wasm_worker.js`) and `graph-db-wasm.js`, which builds the database in the page. The pairing between declared blocks and the listing, the edges and the section, are in the rows too ([Cold Start](/behold/using/cold-start/)). The page draws first and fetches the engine afterwards; the Cypher box says it is loading until the database is ready.
 
 ```sh
-npx behold export . --out ./behold-export --graphdb
+npx @intentius/behold export . --out ./behold-export --graphdb
 ```
 
 A query in the page goes through the same read-only check as on `serve`, and is refused in the same words; answers stop at 2,000 rows and a query at 8,000 characters. The worker is about 23.4 MiB at 0.22.3. Cloudflare serves static files up to 25 MiB, so the export stops, naming the file's size and the engine's version, when the worker or `graphdb.json` is larger. The default build needs no cross-origin isolation headers. An export without `--graphdb` carries none of these files. [The graph database](/behold/using/graph-database/) describes the tables and what a query may do.
 
 The page offers only what runs without a server. Cypher templates run in the page. A search template, such as "What depends on it", runs on `behold serve`, so the bundle shows its button disabled, with a line under the template list saying so. When the export captured that template's exact query with `--q`, the button stays enabled and opens the search in the bundle's estate view. The header link and an answer's "open in the estate view" link go to that estate view as `./`, so they work wherever the folder is served. The bundle carries no index versions, so the page leaves out the "What changed between two reads" section.
 
+## The cold-start closing step as a page
+
+`--cold-start` writes `cold-start.html` into the bundle: the closing step of the [cold-start guide](/behold/using/cold-start/) as one page with no script. It shows the count of resources owned of those declared, each resource left out with its reason, the declared types no listed type covers, and the marker tags each resource gained between the latest two listings of the account. It reads what the guide reads and is written only when you ask for it; without the flag the bundle carries no such page, and the project is never written to. `manifest.json` names it as `coldStart`. A public view refuses the flag, as it does `--graphdb`.
+
+```sh
+npx @intentius/behold export . --out ./behold-export --cold-start
+```
+
 ## With a live overlay
 
 ```sh
-npx behold export ../my-project --env prod --out ./behold-export
+npx @intentius/behold export ../my-project --env prod --out ./behold-export
 ```
 
 Freezes the drift colours as they were when you exported. Useful for an incident write-up, or for showing someone an estate they have no credentials for.
@@ -54,7 +62,7 @@ Each captured environment also carries its [health and rotation](/behold/using/r
 A bundle opens on the source graph (`env: (source)`) at the zoom behold would pick for the estate. `--open-env` and `--open-zoom` choose something else:
 
 ```sh
-npx behold export ../my-workspace --open-env frozen --open-zoom composites --out ./behold-export
+npx @intentius/behold export ../my-workspace --open-env frozen --open-zoom composites --out ./behold-export
 ```
 
 `--open-env` takes one of the environments the export captures, which are the ones the estate declares. `--open-zoom` takes `components`, `logical`, `composites`, `resources` or `attributes`, and `ops` when the estate has emitted Ops. The export refuses any other value before it captures anything, and says which values it would take. The choice is written to the bundle's `manifest.json` as `opening`. A link with its own `?env=` or `?zoom=` still opens where the link points.
@@ -64,7 +72,7 @@ npx behold export ../my-workspace --open-env frozen --open-zoom composites --out
 `--note` puts one line of text under the graph, such as how to run the estate yourself. A span in backticks is drawn as code, and nothing else is markup:
 
 ```sh
-npx behold export . --note 'Run this yourself: `npx @intentius/behold demo three-cloud`' --out ./behold-export
+npx @intentius/behold export . --note 'Run this yourself: `npx @intentius/behold demo three-cloud`' --out ./behold-export
 ```
 
 The note is at most 200 characters on one line, and the export refuses anything else before it captures. It is written to `manifest.json` as `note`. [The three-cloud demo](/behold/using/three-cloud/) ends its page this way.
@@ -80,7 +88,7 @@ A bundle carries the picture and nothing about the machine that made it: no list
 A Terraform card carries its root's whole source file, and its attribute values as written. `--no-source` leaves the source text out of every snapshot and out of `graph.json` and `behold.html`:
 
 ```sh
-npx behold export . --no-source --out ./behold-export
+npx @intentius/behold export . --no-source --out ./behold-export
 ```
 
 It removes:

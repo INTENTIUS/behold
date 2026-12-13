@@ -17,6 +17,14 @@ import {
   rowsFromIndex,
   rowsFromListing,
 } from "./rows.ts";
+import { applyPairs, sameVersion } from "./pairing-rows.ts";
+import { parsePairs, parseReport, pairsLine } from "./pairing.ts";
+import { PAIRS_FILE, pairsRule, type PairsSource } from "./pairing-files.ts";
+import { GraphDb } from "./db.ts";
+import { realLadybug } from "./fake-lbug.ts";
+import type { LbugModule } from "./peer.ts";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { isEngineGraphDocument, isIndexDocument, isListingResult, type EngineGraphDocument, type IndexDocument } from "./types.ts";
 
 const fixture = (name: string): unknown => JSON.parse(readFileSync(join(import.meta.dirname, "__fixtures__", name), "utf8"));
@@ -164,6 +172,15 @@ describe("index versions (chant#4519, behold#1025)", () => {
     const rows = rowsFromIndex(index, { version: "v", readAt, from: "x" });
     expect(rows.notes.some((n) => n.includes("AWS::SQS::Queue") && n.includes("read-failed"))).toBe(true);
   });
+
+  it("a declared type the listing does not cover is declared and not covered, not a not-observed pair (behold#1270)", () => {
+    const doc = { ...index, coverage: [...index.coverage, { listedType: "aws_made_up_thing", location: "*", verdict: "unsupported-kind", detail: "no listed type covers it", declaredType: "aws_made_up_thing" }] };
+    const rows = rowsFromIndex(doc as never, { version: "v", readAt, from: "x" });
+    expect(rows.sources[0]!.coverage!.declaredUnlisted).toEqual(["aws_made_up_thing"]);
+    expect(rows.sources[0]!.coverage!.notObserved).toBe(index.coverage.filter((c) => c.verdict !== "listed").length);
+    expect(rows.notes).toContain(`${index.stamp.scopeKey}: aws_made_up_thing is declared and not covered by the listing (no listed type covers it)`);
+    expect(rows.notes.some((n) => n.includes("aws_made_up_thing in *"))).toBe(false);
+  });
 });
 
 describe("cloud listings (behold#1029)", () => {
@@ -221,5 +238,209 @@ describe("mixed substrate", () => {
     rowsFromChantIr({ version: 1, nodes: [{ id: "b", kind: "k", lexicon: "x", attrs: {}, physicalId: "short" }], edges: [], groups: {} }, { member: "m2", readAt, from: "x" }, rows);
     expect("short".length).toBeLessThan(IDENTITY_MIN_LENGTH);
     expect(finishRows(rows).refs).toEqual([]);
+  });
+});
+
+// behold#1269: the pairing as the fifth source.
+describe("the pairs file and the pairing's report", () => {
+  const listingNode = "aws/000000000000/us-east-1/AWS::S3::Bucket/assets-4f1c2e9";
+  const indexNode = "aws/000000000000/us-east-1/AWS::S3::Bucket/web-logs";
+  const declared: GraphIR = {
+    version: 1,
+    nodes: [
+      { id: "aws_s3_bucket.assets", kind: "aws_s3_bucket", lexicon: "terraform", attrs: { address: "aws_s3_bucket.assets" } },
+      { id: "aws_s3_bucket.logs", kind: "aws_s3_bucket", lexicon: "terraform", attrs: { address: "aws_s3_bucket.logs" } },
+      { id: "aws_instance.web", kind: "aws_instance", lexicon: "terraform", attrs: { address: "aws_instance.web" } },
+      { id: "aws_vpc.main", kind: "aws_vpc", lexicon: "terraform", attrs: { address: "aws_vpc.main" } },
+    ],
+    edges: [],
+    groups: {},
+  };
+  const pairsText = [
+    '{"pairs":"v1"}',
+    // joined by the pair's own source
+    JSON.stringify({ address: "aws_s3_bucket.assets", id: "assets-4f1c2e9", from: `index:${listingNode}` }),
+    // joined by the report: the id is a translation no listed node holds
+    JSON.stringify({ address: "aws_s3_bucket.logs", id: "translated-logs-id" }),
+    // joined by id equality: web-logs is the index node's physical id
+    JSON.stringify({ address: "aws_instance.web", id: "web-logs", from: "hand" }),
+    // a translated id, no source, no report entry
+    JSON.stringify({ address: "aws_vpc.main", id: "vpc-translated-0abc" }),
+    // an address no declared node has
+    JSON.stringify({ address: "aws_ghost.nobody", id: "ghost-12345678", from: `index:${listingNode}` }),
+  ].join("\n");
+  const report = (version: string) => ({
+    pairing: "v1",
+    pairs_file: PAIRS_FILE,
+    index: { scope: index.stamp.scopeKey, version },
+    paired: [{ address: "aws_s3_bucket.logs", type: "aws_s3_bucket", id: "translated-logs-id", node: indexNode, listed_type: "AWS::S3::Bucket", native_id: "web-logs" }],
+  });
+  const source = (version: string): PairsSource => ({
+    path: `/proj/${PAIRS_FILE}`,
+    from: PAIRS_FILE,
+    rootDir: "/proj",
+    pairs: parsePairs(pairsText, PAIRS_FILE).pairs,
+    reportFile: `${PAIRS_FILE}.report.json`,
+    report: parseReport(report(version))!,
+  });
+  const load = (version: string) => {
+    const rows = emptyRows();
+    rowsFromChantIr(declared, { readAt, from: "x" }, rows);
+    rowsFromIndex(index, { version: "20261026T120000Z-e2f92b265a4d.json", readAt, from: "x" }, rows);
+    rowsFromListing(listing, { readAt, from: "x" }, rows);
+    finishRows(rows);
+    applyPairs(rows, [source(version)], { projectDir: "/proj", members: [{ name: "web", dir: "/proj" }], readAt });
+    return rows;
+  };
+  const same = "20261026T120000Z-e2f92b265a4d.json";
+
+  it("one derived edge per joined pair, with the rule pairs:<file name>", () => {
+    const rows = load(same);
+    const edges = rows.refs.filter((e) => e.rule === pairsRule(PAIRS_FILE));
+    expect(pairsRule("/a/b/pairs.jsonl")).toBe("pairs:pairs.jsonl");
+    expect(edges.map((e) => [e.from, e.to])).toEqual([
+      ["aws_s3_bucket.assets", `${cloudScopeKey(listing.scope)}/${listingNode}`],
+      ["aws_s3_bucket.logs", `${index.stamp.scopeKey}/${indexNode}`],
+      ["aws_instance.web", `${index.stamp.scopeKey}/${indexNode}`],
+    ]);
+    expect(edges.every((e) => e.origin === "derived" && e.relation === "reference")).toBe(true);
+    expect(rows.sources.find((s) => s.source === "pairs")).toMatchObject({ scopeKey: `pairs/${PAIRS_FILE}`, edges: 3, nodes: 5 });
+  });
+
+  it("a pair joined by its source, one by the report and one by id equality each give an edge; a translated id with neither is not in the listing", () => {
+    const sec = load(same).pairing![0]!;
+    expect(sec.pairs.edges).toBe(3);
+    expect(sec.pairs.notInListing.map((p) => p.address)).toEqual(["aws_vpc.main"]);
+    expect(sec.pairs.notInListing[0]!.id).toBe("vpc-translated-0abc");
+  });
+
+  it("an address with no declared node adds one note and no edge", () => {
+    const rows = load(same);
+    expect(rows.notes.filter((n) => n.includes("no declared node"))).toEqual([expect.stringContaining("aws_ghost.nobody")]);
+    expect(rows.refs.some((e) => e.rule.startsWith("pairs:") && e.from.includes("ghost"))).toBe(false);
+  });
+
+  it("a version is the loaded one only by its exact file name, the way the store and the engine's reader name it (behold#1269)", () => {
+    expect(sameVersion("20261026T120000Z-e2f92b265a4d.json", "20261026T120000Z-e2f92b265a4d.json")).toBe(true);
+    expect(sameVersion("20261026T120000Z-e2f92b265a4d.json", "20261026T120000Z-e2f92b265a4d")).toBe(false);
+    expect(sameVersion("20261026T120000Z-e2f92b265a4d.json", "20261026T120000Z-e2f9")).toBe(false);
+  });
+
+  it("a report made against another index version adds one note, and none when the version is the loaded one", () => {
+    const other = load("20261101T000000Z-aaaaaaaaaaaa.json");
+    expect(other.notes.filter((n) => n.includes("index version"))).toEqual([expect.stringContaining("20261101T000000Z-aaaaaaaaaaaa.json")]);
+    expect(load(same).notes.filter((n) => n.includes("index version"))).toEqual([]);
+  });
+
+  it("an address with an instance key takes the block's node when no node holds the instance", () => {
+    const rows = emptyRows();
+    rowsFromChantIr(declared, { readAt, from: "x" }, rows);
+    rowsFromListing(listing, { readAt, from: "x" }, rows);
+    finishRows(rows);
+    const src: PairsSource = { ...source(same), pairs: [{ address: 'aws_s3_bucket.assets["a"]', id: "assets-4f1c2e9" }], report: undefined as never };
+    applyPairs(rows, [src], { projectDir: "/proj", members: [{ name: "web", dir: "/proj" }] });
+    expect(rows.refs.filter((e) => e.rule.startsWith("pairs:")).map((e) => e.from)).toEqual(["aws_s3_bucket.assets"]);
+  });
+
+  it("a root with its own member name keeps another root's nodes out of its pairs", () => {
+    const composed: GraphIR = { version: 1, nodes: [{ id: "a/aws_vpc.main", kind: "aws_vpc", lexicon: "terraform", attrs: { address: "aws_vpc.main" } }, { id: "b/aws_vpc.main", kind: "aws_vpc", lexicon: "terraform", attrs: { address: "aws_vpc.main" } }], edges: [], groups: {} };
+    const rows = emptyRows();
+    rowsFromChantIr(composed, { members: ["a", "b"], readAt, from: "x" }, rows);
+    rowsFromListing(listing, { readAt, from: "x" }, rows);
+    finishRows(rows);
+    const src: PairsSource = { path: "/proj/b/pairs.jsonl", from: "b/pairs.jsonl", rootDir: "/proj/b", pairs: [{ address: "aws_vpc.main", id: "assets-4f1c2e9" }], reportFile: "" };
+    applyPairs(rows, [src], { projectDir: "/proj", members: [{ name: "a", dir: "/proj/a" }, { name: "b", dir: "/proj/b" }] });
+    expect(rows.refs.filter((e) => e.rule.startsWith("pairs:")).map((e) => e.from)).toEqual(["b/aws_vpc.main"]);
+  });
+
+  it("two roots' pairs files with the same address each take their own root's node, and a node rooted elsewhere is never the project's (behold#1269)", () => {
+    const ir: GraphIR = { version: 1, nodes: [{ id: "net/aws_vpc.main", kind: "aws_vpc", lexicon: "terraform", attrs: { address: "aws_vpc.main", root: "net" } }, { id: "app/aws_vpc.main", kind: "aws_vpc", lexicon: "terraform", attrs: { address: "aws_vpc.main", root: "app" } }], edges: [], groups: {} };
+    const rows = emptyRows();
+    rowsFromChantIr(ir, { readAt, from: "x" }, rows);
+    rowsFromListing(listing, { readAt, from: "x" }, rows);
+    finishRows(rows);
+    const pair = (root: string, id: string): PairsSource => ({ path: `/proj/${root}/pairs.jsonl`, from: `${root}/pairs.jsonl`, rootDir: `/proj/${root}`, pairs: [{ address: "aws_vpc.main", id }], reportFile: "" });
+    const top: PairsSource = { path: "/proj/pairs.jsonl", from: "pairs.jsonl", rootDir: "/proj", pairs: [{ address: "aws_vpc.main", id: "assets-4f1c2e9" }], reportFile: "" };
+    applyPairs(rows, [pair("net", "assets-4f1c2e9"), pair("app", "assets-4f1c2e9"), top], { projectDir: "/proj", members: [] });
+    const edges = rows.refs.filter((e) => e.rule.startsWith("pairs:"));
+    expect(edges.map((e) => e.from).sort()).toEqual(["app/aws_vpc.main", "net/aws_vpc.main"]);
+    expect(rows.pairing!.map((p) => [p.root, p.pairs.edges, p.pairs.noDeclared.length])).toEqual([["net", 1, 0], ["app", 1, 0], [".", 0, 1]]);
+  });
+
+  it("parses the contract's example file and report, reading what is missing as empty and dropping what it does not know", () => {
+    const fixtures = join(import.meta.dirname, "__fixtures__", "pairing");
+    const parsed = parsePairs(readFileSync(join(fixtures, "pairs.jsonl"), "utf8"), "pairs.jsonl");
+    expect(parsed.notes).toEqual([]);
+    expect(parsed.pairs).toEqual([
+      { address: "aws_s3_bucket.assets", id: "acme-assets-prod", from: "index:aws/123456789012/us-east-1/AWS::S3::Bucket/acme-assets-prod" },
+      { address: "module.net.aws_vpc.main", id: "vpc-0abc", from: "hand" },
+    ]);
+    const r = parseReport(JSON.parse(readFileSync(join(fixtures, "pairs.jsonl.report.json"), "utf8")))!;
+    expect(r).toMatchObject({ pairing: "v1", estate: "acme-network", index: { version: "20261212T100000Z-ab12cd34ef56.json", regions: ["us-east-1"] }, counts: { declared: 10, paired: 6, notListed: 1, unclaimed: 3 } });
+    expect(r.ambiguous[0]!.candidates[0]).toMatchObject({ id: "vpc-0abc", line: pairsLine("aws_vpc.main", "vpc-0abc") });
+    expect(r.unmatched[0]).toMatchObject({ address: "aws_kms_key.data", candidates: [] });
+    expect(r.notListed[0]).toMatchObject({ type: "aws_cloudwatch_log_group", addresses: ["aws_cloudwatch_log_group.app"] });
+    expect(r.uncoveredProviders[0]).toMatchObject({ provider: "aws.replica", line: 12 });
+    // Missing optional fields, a field the reader does not know, and a group that is not a list.
+    const lean = parseReport({ pairing: "v1", paired: "no", ambiguous: [{ address: "a.b", candidates: [{ node: "n", id: "i-1", extra: 1 }] }], future: { x: 1 } })!;
+    expect(lean.paired).toEqual([]);
+    expect(lean.ambiguous[0]!.candidates[0]!.line).toBe(pairsLine("a.b", "i-1"));
+    expect(parseReport({ nothing: true })).toBeUndefined();
+    expect(parseReport("x")).toBeUndefined();
+  });
+
+  it("reads the engine's own report: owned, undetermined, notes, the store, an empty id with its reason", () => {
+    const r = parseReport(JSON.parse(readFileSync(join(import.meta.dirname, "__fixtures__", "pairing", "engine-report.json"), "utf8")))!;
+    expect(r.index).toMatchObject({ version: "20261212T100000Z-5d1e0c93a7f2.json", store: "/home/dev/.local/share/behold" });
+    expect(r.index.chosen).toMatch(/^Read 20261212T100000Z/);
+    expect(r.counts).toMatchObject({ declared: 17, owned: 1, undetermined: 1 });
+    expect(r.owned.map((o) => o.address)).toEqual(["aws_s3_bucket.mine"]);
+    expect(r.undetermined).toEqual([{ address: "aws_s3_bucket.derived", reason: expect.stringContaining("count reads") }]);
+    expect(r.notes).toHaveLength(1);
+    expect(r.next).toMatch(/live-import -ids=pairs\.jsonl/);
+    expect(r.kept[0]).toMatchObject({ address: "aws_vpc.main", line: 2 });
+    const noId = r.unmatched[0]!.candidates[0]!;
+    expect(noId).toMatchObject({ id: "", line: "", type: "aws_iam_role_policy" });
+    expect(noId.idReason).toMatch(/no translation/i);
+    expect(r.unclaimed[0]!.idReason).toMatch(/no translation/i);
+    expect(r.ambiguous[0]!.candidates[0]).toMatchObject({ id: "sg-0aaa", type: "aws_security_group" });
+  });
+
+  it("refuses an address or id twice, and skips a line that is not a pair, each as a note", () => {
+    const p = parsePairs('{"pairs":"v1"}\n{"address":"a.b","id":"x"}\n{"address":"a.b","id":"y"}\n{"address":"c.d","id":"x"}\nnot json\n{"address":"e.f"}\n', "p.jsonl");
+    expect(p.pairs).toEqual([{ address: "a.b", id: "x" }]);
+    expect(p.notes).toHaveLength(4);
+  });
+
+  it("a declared bucket with a literal name of eight characters or more derives a REF when chant writes its arguments under attrs.body, and not from the source text", () => {
+    const bucket = (attrs: Record<string, unknown>): GraphIR => ({ version: 1, nodes: [{ id: "aws_s3_bucket.assets", kind: "aws_s3_bucket", lexicon: "terraform", attrs }], edges: [], groups: {} });
+    const withIndex = (ir: GraphIR) => {
+      const rows = emptyRows();
+      rowsFromChantIr(ir, { readAt, from: "x" }, rows);
+      rowsFromListing({ ...listing, resources: [{ ...listing.resources[0]!, cloudIds: [{ kind: "import-id", value: "acme-assets-prod" }], nativeId: "acme-assets-prod", id: "aws/000000000000/us-east-1/AWS::S3::Bucket/acme-assets-prod", facts: { cloudIds: [{ kind: "import-id", value: "acme-assets-prod" }], observedAt: "2026-10-26T11:00:01Z" } }] }, { readAt, from: "x" }, rows);
+      return finishRows(rows).refs.filter((e) => e.origin === "derived");
+    };
+    expect(withIndex(bucket({ body: { bucket: "acme-assets-prod" } }))).toEqual([expect.objectContaining({ from: "aws_s3_bucket.assets", rule: "identity:import-id", viaAttr: "body.bucket" })]);
+    // The fixture shape (terraform-ir-tf-root.json) keeps the block's text under attrs.source: no value equals a cloud id, so nothing derives.
+    expect(withIndex(bucket({ source: 'resource "aws_s3_bucket" "assets" {\n  bucket = "acme-assets-prod"\n}\n' }))).toEqual([]);
+  });
+});
+
+const realPeer = await realLadybug();
+
+describe.runIf(realPeer.ok)("the pairing's edges, queried in Cypher on the real engine", () => {
+  it("a query on the pairs: rule returns one edge per pair", async () => {
+    const rows = emptyRows();
+    rowsFromChantIr({ version: 1, nodes: [{ id: "aws_s3_bucket.assets", kind: "aws_s3_bucket", lexicon: "terraform", attrs: { address: "aws_s3_bucket.assets" } }], edges: [], groups: {} }, { readAt, from: "x" }, rows);
+    rowsFromListing(listing, { readAt, from: "x" }, rows);
+    finishRows(rows);
+    applyPairs(rows, [{ path: "/proj/pairs.jsonl", from: "pairs.jsonl", rootDir: "/proj", pairs: [{ address: "aws_s3_bucket.assets", id: "assets-4f1c2e9" }], reportFile: "" }], { projectDir: "/proj", members: [] });
+    const db = await GraphDb.build((realPeer as { lbug: LbugModule }).lbug, rows, mkdtempSync(join(tmpdir(), "behold-graph-")));
+    try {
+      const a = await db.query("MATCH (a:Resource)-[e:REF]->(b:Resource) WHERE e.rule = 'pairs:pairs.jsonl' RETURN a.key AS a, b.key AS b, e.origin AS origin");
+      expect(a.rows).toEqual([{ a: "aws_s3_bucket.assets", b: `${cloudScopeKey(listing.scope)}/aws/000000000000/us-east-1/AWS::S3::Bucket/assets-4f1c2e9`, origin: "derived" }]);
+    } finally {
+      await db.close();
+    }
   });
 });

@@ -1,0 +1,21 @@
+{
+  "name": "behold-images",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "behold's container images, declared with chant's docker lexicon and rendered to Dockerfile.behold and Dockerfile.beholdChainguard.",
+  "scripts": {
+    "build": "chant build src --lexicon docker -o build/compose.yaml && node scripts/place.mjs",
+    "check": "chant build src --lexicon docker -o build/compose.yaml && node scripts/place.mjs --check",
+    "tsc": "tsc -p tsconfig.json"
+  },
+  "dependencies": {
+    "@intentius/chant": "0.124.123",
+    "@intentius/chant-lexicon-docker": "0.124.102"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.8",
+    "tsx": "^4.23.16",
+    "typescript": "^5.9.3"
+  }
+}

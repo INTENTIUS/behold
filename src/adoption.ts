@@ -99,6 +99,10 @@ export const TERRAFORM_ADOPTER: Adopter = {
     "live-import reads a local v4 tfstate. A root on a remote backend pulls one first, into the member's directory under a name git ignores (terraform state pull > terraform.tfstate, with *.tfstate in .gitignore): promote refuses a member with uncommitted changes.",
 };
 
+/** behold#1273: what a Terraform member with no state file is pointed to, in place of the state requirement. */
+export const COLD_START_POINTER =
+  "Cold Start is for people who have lost access to their state file. Turn it on in the View tab of the control panel.";
+
 /** Member kinds that can be adopted, by kind. */
 export const ADOPTERS: Readonly<Record<string, Adopter>> = { terraform: TERRAFORM_ADOPTER, pulumi: PULUMI_ADOPTER };
 
@@ -366,7 +370,7 @@ export function adoptionRoutes(app: Hono, opts: AdoptionOptions): void {
         : opts.preview?.()
           ? { offered: false, why: "adoption is not started in preview mode" }
           : state.ok && !state.present
-            ? { offered: false, why: `no ${DEFAULT_STATE_FILE} in ${m.dir}. ${adopter.state}` }
+            ? { offered: false, why: `no ${DEFAULT_STATE_FILE} in ${m.dir}. ${COLD_START_POINTER}`, coldStart: true }
             : { offered: true };
       return [
         {
@@ -377,7 +381,7 @@ export function adoptionRoutes(app: Hono, opts: AdoptionOptions): void {
           engine: adopter.engine,
           gains: adopter.gains,
           limits: adopter.limits,
-          stateHint: adopter.state,
+          stateHint: state.ok && !state.present && !recorded ? COLD_START_POINTER : adopter.state,
           state: { file: DEFAULT_STATE_FILE, present: state.ok ? state.present : false },
           command: promoteCommandLine(m.name, statePath),
           approve: promoteApproveLine(m.name),

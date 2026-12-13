@@ -42,6 +42,8 @@ export interface GraphDbStatus {
   counts: Record<string, number>;
   tables: string[];
   layout: Record<string, unknown>;
+  /** behold#1269: the pairing sections (./pairing.ts), one per pairs file. */
+  pairing?: unknown[];
 }
 
 export interface GraphDbFile {

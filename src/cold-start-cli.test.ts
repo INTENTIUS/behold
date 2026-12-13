@@ -1,0 +1,3293 @@
+import { execFileSync } from "node:child_process";
+// behold cold-start: the guide in a terminal. The run table is stubbed the way
+// src/cold-start-run.test.ts stubs it (a fake spawn, a fake identity, the
+// tools resolved to fixed paths); the graph pane and the repository read are
+// answered in front of the app. Nothing here runs a tool or reads a cloud.
+import { EventEmitter } from "node:events";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { PassThrough } from "node:stream";
+import { describe, expect, it } from "vitest";
+import { createApp } from "./server.ts";
+import { beholdCacheDir, layoutKey, userCacheDir } from "./layout.ts";
+// @ts-expect-error plain browser ESM, shared with the page
+import { initialColdStartState } from "../web/cold-start-steps.js";
+// @ts-expect-error plain browser ESM, shared with the page
+import { sharedForm, takeShared } from "../web/cold-start-handoff.js";
+// @ts-expect-error plain browser ESM, shared with the page
+import { copyLine, readStop } from "../web/cold-start-layers.js";
+import { Live, asIs, doing, keyRow, menu, realTerm, scriptedTerm, typed, wrapLine } from "./cold-start-wizard.ts";
+import { claim } from "./cold-start-lock.ts";
+import { hostname } from "node:os";
+import { tfvarsValues, wizWords, valueDetail, keepValueHold, staleMatches, kindsCount, matchedListedTypes, importsStale, secretImportHold, stopLine, needsWhat, oldStateIds, defaultScopeValue, codeHolder, withRecommend, EXIT, JSON_VERSION, confirmHold, engineVersionWords, keepFirstCopies, logIds, logIdsAt, leftFilesLine, cannotTellWords, stateSummary, tagOnlyMatches, changeAsk, doneLines, planOffer, USAGE, answerFlag, engineWords, invokedAs, ownerWords, parseOptions, projectPrint, runColdStartCli, stepWords, varFlag, type ColdStartCliIO } from "./cold-start-cli.ts";
+import { coldStartReportFor, COLD_START_RUN_TABLE, defaultGit, IMPORTS_HEADER, IMPORTS_NOTE, RUN_IDS, headerFirst, TERMINAL_DRIVES, type ReadIdentity, type ResolveTool, type SpawnRun } from "./cold-start-run.ts";
+
+const ACCT = "123456789012";
+const resolveOk: ResolveTool = (tool) => (tool === "behold" ? { cmd: "/usr/bin/node", pre: ["/behold/cli.js"], from: "this behold" } : tool === "terraform" ? { cmd: "/usr/local/bin/terraform", pre: [], from: "/usr/local/bin/terraform" } : { cmd: "/usr/local/bin/choudoufu", pre: [], from: "/usr/local/bin/choudoufu" });
+const idOf =
+  (account?: string): ReadIdentity =>
+  async () =>
+    account ? { account, how: "test" } : { why: "no answer" };
+
+function fakeChild() {
+  const ee = new EventEmitter() as EventEmitter & { pid: number; stdout: PassThrough; stderr: PassThrough; stdin: PassThrough; input: Promise<string>; kill: (s?: string) => boolean };
+  ee.pid = 0;
+  ee.stdout = new PassThrough();
+  ee.stderr = new PassThrough();
+  // What behold writes to the child's stdin, once it ends.
+  ee.stdin = new PassThrough();
+  let text = "";
+  ee.stdin.on("data", (d) => (text += String(d)));
+  ee.input = new Promise((done) => ee.stdin.on("end", () => done(text)));
+  ee.kill = (s?: string) => {
+    setImmediate(() => ee.emit("close", null, s ?? "SIGTERM"));
+    return true;
+  };
+  return ee;
+}
+
+interface Opts {
+  identity?: string;
+  /** Variables each folder's check asks for until the run carries TF_VAR_<name>. */
+  needs?: Record<string, { name: string; secret?: boolean }[]>;
+  /** Addresses a match finds several candidates for, by folder, until a hand line settles them. */
+  ambiguous?: Record<string, string>;
+  /** app holds a generated secret the engine finds in a matched resource; stock terraform's import of it is replaced until its arguments are ignored. */
+  secret?: string;
+  /** app's plan overwrites the live secret of aws_ssm_parameter.k in place, until its code ignores the value. */
+  overwrite?: boolean;
+  /** app reads net's vpc_id through data.terraform_remote_state.net; "main" puts the read in app/main.tf, beside its cloud block. */
+  reads?: boolean | "main";
+  /** Addresses each folder's plan adds while their block is in its code (not commented out). */
+  planAdds?: Record<string, string[]>;
+  /** One folder only, at the repository's root (its directory is named "small"). */
+  rootOnly?: boolean;
+  /** A folder's match report, worked out from the hand lines its pairs file has: the open matches go once a hand line names them. */
+  /** app calls module queue from a registry, and a copy of it is in modules/queue; "two" calls it twice in one file. */
+  module?: boolean | "two";
+  report?: Record<string, (hand: { address: string; id: string }[]) => { ambiguous?: unknown[]; unmatched?: unknown[]; unclaimed?: unknown[]; estate?: string; cannot_tell?: unknown[]; unobserved_kinds?: unknown[] }>;
+  /** More folders beside net and app, each one resource. */
+  more?: string[];
+  /** Entries the imports run refuses, by folder, given the run's environment. */
+  refused?: (root: string, env: NodeJS.ProcessEnv) => { address: string; reason: string }[];
+  /** An address whose import the plan finds nothing for, by folder, while imports.tf names it. */
+  planGone?: Record<string, string>;
+  /** app's plan updates aws_vpc.main's tags, and the engine's -classify-plan says so: quiet, writing, or no document. */
+  classify?: "quiet" | "writing" | "none";
+  /** app is deployed twice, prod and stage, each with its variables file, pairs file, imports file and local state. */
+  deploy?: boolean;
+  /** With secret: the engine reads the secret back from nothing. The plan read holds aws_ssm_parameter.p's live value, so behold reads it back itself. */
+  lostSecret?: boolean;
+  /** Folders whose plan succeeds with text behold cannot read as a plan. */
+  planUnread?: string[];
+}
+
+/** A project of two folders, net and app, each one resource behind a cloud block, and the stand-ins around the app. */
+function harness(o: Opts = {}) {
+  const base = mkdtempSync(join(tmpdir(), "behold-cs-cli-"));
+  const dir = join(base, o.rootOnly ? "small" : "repo");
+  const cache = join(base, "cache");
+  const data = join(base, "data");
+  const ROOTS = o.rootOnly ? ["."] : ["net", "app", ...(o.more ?? [])];
+  for (const r of ROOTS) {
+    mkdirSync(join(dir, r), { recursive: true });
+    writeFileSync(join(dir, r, "main.tf"), `terraform {\n  cloud {\n    organization = "acme"\n    workspaces {\n      name = "${r}"\n    }\n  }\n}\nprovider "aws" {\n  region = "us-east-1"\n}\nresource "aws_vpc" "main" {}\n`);
+  }
+  if (o.deploy) {
+    for (const d of ["prod", "stage"]) writeFileSync(join(dir, "app", `${d}.tfvars`), `env = "${d}"\n`);
+    writeFileSync(join(dir, "app", "main.tf"), readFileSync(join(dir, "app", "main.tf"), "utf8").replace('name = "app"', 'tags = ["app"]') + 'variable "env" {\n  type = string\n}\n');
+  }
+  if (o.module) {
+    const call = (n: string) => `module "${n}" {\n  source  = "app.terraform.io/acme/queue/aws"\n  version = "1.0.0"\n}\n`;
+    writeFileSync(join(dir, "app", "mod.tf"), o.module === "two" ? `${call("orders_queue")}\n${call("shipments_queue")}` : call("queue"));
+    mkdirSync(join(dir, "modules", "queue"), { recursive: true });
+    writeFileSync(join(dir, "modules", "queue", "main.tf"), 'resource "aws_sqs_queue" "q" {}\n');
+  }
+  if (o.overwrite) writeFileSync(join(dir, "app", "key.tf"), `resource "aws_ssm_parameter" "k" {\n  name  = "/k"\n  type  = "SecureString"\n  value = var.k\n}\n\nvariable "k" {\n  type    = string\n  default = "new"\n}\n`);
+  const keyKept = () => existsSync(join(dir, "app", "key.tf")) && readFileSync(join(dir, "app", "key.tf"), "utf8").includes("ignore_changes");
+  if (o.reads) {
+    writeFileSync(join(dir, "app", o.reads === "main" ? "main.tf" : "remote.tf"), `${o.reads === "main" ? readFileSync(join(dir, "app", "main.tf"), "utf8") : ""}` + 'data "terraform_remote_state" "net" {\n  backend = "remote"\n\n  config = {\n    organization = "acme"\n    workspaces = {\n      name = "net"\n    }\n  }\n}\n');
+    writeFileSync(join(dir, "app", "locals.tf"), "locals {\n  vpc = data.terraform_remote_state.net.outputs.vpc_id\n}\n");
+  }
+  if (o.secret) writeFileSync(join(dir, "app", "secret.tf"), `resource "random_password" "w" {\n  length  = 8\n  special = false\n}\n\nresource "aws_ssm_parameter" "p" {\n  value = random_password.w.result\n}\n`);
+  const VAR = "import_random_password_w";
+  const ignored = () => existsSync(join(dir, "app", "secret.tf")) && readFileSync(join(dir, "app", "secret.tf"), "utf8").includes("ignore_changes");
+  const gen = (root: string) => !!o.secret && root === "app";
+  let listed = false;
+  /** The engine's side of moving to a new backend: the bucket's settings, the folders the person's line stamped, and what each dry run was given. */
+  const engine = { bucketOk: false, initFails: false, dryFails: false, stamped: new Set<string>(), dryEnv: [] as { root: string; home: string; vars: string[] }[], published: new Set<string>(), plan: "" as "" | "add" | "inplace" | "secret", planIn: "net" };
+  const calls: { cmd: string; args: string[]; cwd: string }[] = [];
+  /** What each -classify-plan call read from the file behold gave it. */
+  const classified: string[] = [];
+  const posts: { path: string; body: Record<string, unknown> }[] = [];
+  const out = (c: ReturnType<typeof fakeChild>, text: string, code = 0) => {
+    c.stdout.write(text);
+    setTimeout(() => c.emit("close", code, null), 5);
+  };
+  const spawn: SpawnRun = (cmd, args, opts) => {
+    calls.push({ cmd, args, cwd: opts.cwd });
+    const c = fakeChild();
+    const a = args.join(" ");
+    const root = opts.cwd.split("/").pop()!;
+    setImmediate(() => {
+      if (args.includes("index")) {
+        mkdirSync(join(data, "behold", "index"), { recursive: true });
+        listed = true;
+        return out(c, `aws ${ACCT}: 5 nodes\nbehold index: wrote v1 under cloud/aws/${ACCT}/d in /s\n`);
+      }
+      if (a.includes("live-check")) {
+        const findings: unknown[] = (o.needs?.[root] ?? []).filter((n) => !opts.env[`TF_VAR_${n.name}`]).map((n) => ({ kind: n.secret ? "sensitive_variable" : "unset_variable", file: "main.tf", address: `var.${n.name}`, message: `Variable "${n.name}" has no value` }));
+        if (o.module && root === "app" && readFileSync(join(opts.cwd, "mod.tf"), "utf8").includes("app.terraform.io")) findings.push({ kind: "module_source", file: "mod.tf", address: "module.queue", message: "The module comes from the hosted registry" });
+        return out(c, JSON.stringify({ hosted_service: { findings } }));
+      }
+      if (a.includes("-backend=false")) return out(c, "");
+      if (a.includes("live-bucket")) {
+        const lifecycle = engine.bucketOk ? { setting: "lifecycle", verdict: "ok", found: 'rule "r" expires noncurrent versions after 30 day(s)' } : { setting: "lifecycle", verdict: "fail", found: "the bucket has no lifecycle configuration" };
+        return out(c, JSON.stringify({ bucket: "recs", correct: engine.bucketOk, settings: [{ setting: "versioning", verdict: "ok", found: "versioning is Enabled" }, lifecycle], waived: [] }), engine.bucketOk ? 0 : 1);
+      }
+      if (args[0]?.startsWith("-chdir=") && args[1] === "init") {
+        // A failed prepare can leave the data home half filled.
+        mkdirSync(join(String(opts.env.CHOUDOUFU_DATA_HOME), root), { recursive: true });
+        return engine.initFails ? out(c, "Error: Failed to query available provider packages\n", 1) : out(c, "initialized\n");
+      }
+      if (a.includes("live-import") && a.includes("-no-color -ids=") && !a.includes("-imports-out=") && !a.includes("-read-variable=")) {
+        if (engine.dryFails) return out(c, "Error: Cannot open the record store\n", 1);
+        engine.dryEnv.push({ root, home: String(opts.env.CHOUDOUFU_DATA_HOME), vars: Object.keys(opts.env).filter((k) => k.startsWith("TF_VAR_")) });
+        return out(c, JSON.stringify({ live_import_ids: "v1", estate: `acme-${root}`, approve: false, bar_holds: true, bar_reason: "", wrote: false, counts: { pairs: 2, refused: 0, missing: 0, would_write: 1, found_by_configuration: 1, record_carried: 0, would_record: 0, not_written: 0 }, entries: [{ address: "aws_vpc.main", status: "VERIFIED", carrier: "tags" }, { address: "aws_route.r", status: "UNTAGGABLE", carrier: "configuration" }], plan: { ran: true, error: "", creates: [], updates: [], deletes: [], replaces: [] }, imports: null }));
+      }
+      // The outputs a tagged folder has published, and its plan: outputs only unless told otherwise.
+      const sub = args[0]?.startsWith("-chdir=") ? args[1] : "";
+      if (sub === "output") return out(c, JSON.stringify(Object.fromEntries([...engine.published].map((n) => [n, { sensitive: false, type: "string", value: `${n}-${root}` }]))));
+      if (sub === "plan") {
+        const outputs = engine.published.has("vpc_id") ? "" : 'Changes to Outputs:\n  + vpc_id = "vpc-net"\n\nYou can apply this plan to save these new output values to the OpenTofu\nstate, without changing any real infrastructure.\n';
+        const mine = root === engine.planIn ? engine.plan : "";
+        const inPlace = (line: string) => `  # aws_vpc.main will be updated in-place\n  ~ resource "aws_vpc" "main" {\n${line}\n        id = "vpc-${root}"\n    }\n\n`;
+        const res = mine === "add" ? `  # aws_s3_bucket.extra will be created\n  + resource "aws_s3_bucket" "extra" {\n    }\n\nPlan: 1 to add, 0 to change, 0 to destroy.\n\n` : mine === "inplace" ? `${inPlace("      + endpoint_auto_confirms = false")}Plan: 0 to add, 1 to change, 0 to destroy.\n\n` : mine === "secret" ? `${inPlace("      ~ password = (sensitive value)")}Plan: 0 to add, 1 to change, 0 to destroy.\n\n` : "";
+        const outs = root === "net" ? outputs : "";
+        return out(c, res + outs || "No changes. Your infrastructure matches the configuration.\n");
+      }
+      // The engine stops on a folder with no markers yet: "Direct read could not settle a tag-index-lagged instance", and no document.
+      if (a.includes("live-release") && !engine.stamped.has(root)) return out(c, "", 1);
+      if (a.includes("live-release")) return out(c, JSON.stringify({ live_release: "v1", estate: `acme-${root}`, approve: false, complete: true, resources: engine.stamped.has(root) ? [{ address: "aws_vpc.main", type: "aws_vpc", id: `vpc-${root}`, keys: ["tofu-estate", "tofu-address"] }] : [], unread: [], records: { prefixes: [], objects: [] } }));
+      if (a.includes("-pair-out=")) {
+        const file = join(opts.cwd, args.find((x) => x.startsWith("-pair-out="))!.slice("-pair-out=".length));
+        const had = existsSync(file) ? readFileSync(file, "utf8") : "";
+        const hand = had.split("\n").filter((l) => l.includes('"from":"hand"'));
+        const custom = o.report?.[root];
+        if (custom) {
+          const handPairs = hand.map((l) => JSON.parse(l) as { address: string; id: string });
+          const rep = custom(handPairs);
+          const open = [...((rep.ambiguous as { address: string }[]) || []), ...((rep.unmatched as { address: string }[]) || [])].filter((x) => !handPairs.some((h) => h.address === x.address));
+          const amb = ((rep.ambiguous as { address: string }[]) || []).filter((x) => open.includes(x));
+          const unm = ((rep.unmatched as { address: string }[]) || []).filter((x) => open.includes(x));
+          writeFileSync(file, [JSON.stringify({ address: "aws_vpc.main", id: `vpc-${root}`, from: "index:v1" }), ...hand].map((l) => `${l}\n`).join(""));
+          const report = { estate: rep.estate ?? root, counts: { declared: 1 + handPairs.length + open.length, paired: 1, ambiguous: amb.length, unmatched: unm.length }, paired: [{ address: "aws_vpc.main", id: `vpc-${root}`, on: "tags Name", node: `aws/${ACCT}/us-east-1/AWS::EC2::VPC/vpc-${root}` }], ambiguous: amb, unmatched: unm, unclaimed: rep.unclaimed ?? [], ...(rep.cannot_tell ? { cannot_tell: rep.cannot_tell, unobserved_kinds: rep.unobserved_kinds ?? [] } : {}) };
+          writeFileSync(`${file}.report.json`, JSON.stringify(report));
+          return out(c, JSON.stringify(report));
+        }
+        const amb = o.ambiguous?.[root];
+        const settled = !amb || hand.some((l) => l.includes(`"${amb}"`));
+        const lines = settled ? (hand.length ? hand : [JSON.stringify({ address: "aws_vpc.main", id: `vpc-${root}`, from: "index:v1" }), ...(gen(root) ? [JSON.stringify({ address: "aws_ssm_parameter.p", id: "/p", from: "index:v1" })] : [])]) : [];
+        writeFileSync(file, lines.map((l) => `${l}\n`).join(""));
+        const report = {
+          counts: { declared: 1, paired: settled ? 1 : 0, ambiguous: settled ? 0 : 1, unmatched: 0 },
+          paired: settled ? [{ address: "aws_vpc.main", id: `vpc-${root}`, on: "tags Name", node: `aws/${ACCT}/us-east-1/AWS::EC2::VPC/vpc-${root}` }] : [],
+          ambiguous: settled ? [] : [{ address: amb, reason: "two match", candidates: [{ listedType: "AWS::EC2::VPC", nativeId: "vpc-a", node: "x", line: JSON.stringify({ address: amb, id: "vpc-a", from: "hand" }) }, { listedType: "AWS::EC2::VPC", nativeId: "vpc-b", node: "y", line: JSON.stringify({ address: amb, id: "vpc-b", from: "hand" }) }] }],
+          unmatched: [],
+          ...(gen(root) ? { not_listed: [{ addresses: ["random_password.w"] }] } : {}),
+          next: "Check the pairs, which writes nothing: choudoufu live-import -ids=pairs.jsonl",
+        };
+        writeFileSync(`${file}.report.json`, JSON.stringify(report));
+        return out(c, JSON.stringify(report));
+      }
+      // The engine knows its own imports file by its first bytes: any other file declaring the variable makes it one it cannot read.
+      const ownImports = (f: string) => !existsSync(f) || readFileSync(f, "utf8").startsWith(IMPORTS_HEADER);
+      if (a.includes("-read-variable=")) {
+        if (!ownImports(join(opts.cwd, "imports.tf"))) return out(c, JSON.stringify({ variable: VAR, error: `Variable "${VAR}" is not one this can read: it is not declared, it already has a value, or something other than a resource argument set to exactly var.${VAR} reads it.` }), 1);
+        return out(c, JSON.stringify({ variable: VAR, address: "aws_ssm_parameter.p", attribute: "value", value: o.secret }));
+      }
+      const importsOut = (args.find((x) => x.startsWith("-imports-out=")) ?? "-imports-out=imports.tf").slice("-imports-out=".length);
+      if (a.includes("-imports-out=") && !ownImports(join(opts.cwd, importsOut))) return out(c, "Error: The -imports-out file was not written by live-import\n", 1);
+      if (a.includes("-imports-out=")) {
+        const extra = gen(root) && !o.lostSecret ? `\nimport {\n  to = random_password.w\n  id = var.${VAR}\n}\n\nvariable "${VAR}" {\n  type = string\n}\n` : "";
+        writeFileSync(join(opts.cwd, importsOut), `${IMPORTS_HEADER}\nimport {\n  to = aws_vpc.main\n  id = "vpc-${root}"\n}\n${extra}`);
+        const recovered = gen(root) && !o.lostSecret ? [{ address: "random_password.w", found_in: { address: "aws_ssm_parameter.p", attribute: "value" }, secret: true, import_id_variable: VAR }] : [];
+        const refused = (o.refused?.(root, opts.env) ?? []).map((x) => ({ ...x, status: "REFUSED" }));
+        return out(c, JSON.stringify({ entries: [{ address: "aws_vpc.main", status: "IMPORT" }, ...refused], recovered }));
+      }
+      if (args[0] === "init") return out(c, "Terraform has been successfully initialized!\n");
+      if (args[0] === "plan" && a.includes("-generate-config-out=")) {
+        // terraform's generator: code for each import block with none, or an error naming one.
+        const to = args.find((x) => x.startsWith("-generate-config-out="))!.slice("-generate-config-out=".length);
+        const blocks = [...readFileSync(join(opts.cwd, "generated-imports.tf"), "utf8").matchAll(/to = (\S+)\.(\S+)/g)];
+        const bad = blocks.find((b) => b[2]!.includes("bad"));
+        writeFileSync(
+          to,
+          blocks
+            .filter((b) => b !== bad)
+            .map((b) => `resource "${b[1]}" "${b[2]}" {\n  name = "${b[2]}"\n}\n`)
+            .join("\n"),
+        );
+        return bad ? out(c, `Plan: ${blocks.length} to import, 0 to add, 0 to change, 0 to destroy.\n\nError: Conflicting configuration arguments\n\n  with ${bad[1]}.${bad[2]},\n`, 1) : out(c, `Plan: ${blocks.length} to import, 0 to add, 0 to change, 0 to destroy.\n`);
+      }
+      if (args[0] === "plan") {
+        const planOut = args.find((x) => x.startsWith("-out="))!.slice(5);
+        mkdirSync(join(planOut, ".."), { recursive: true });
+        writeFileSync(planOut, "plan");
+        if (o.planUnread?.includes(root)) return out(c, "aws_vpc.main: Refreshing state... [id=v]\n");
+        const gone = o.planGone?.[root];
+        if (gone && readFileSync(join(opts.cwd, "imports.tf"), "utf8").includes(gone)) {
+          c.stderr.write(`Error: Cannot import non-existent remote object\n\nWhile attempting to import an existing object to "${gone}", the provider detected that no object exists with the given id.\n`);
+          return out(c, "", 1);
+        }
+        if (gen(root) && !existsSync(join(opts.cwd, "terraform.tfstate"))) {
+          // Stock terraform prints the import id in clear.
+          const shown = opts.env[`TF_VAR_${VAR}`] ? `random_password.w: Preparing import... [id=${opts.env[`TF_VAR_${VAR}`]}]\n` : "";
+          const imported = readFileSync(join(opts.cwd, "imports.tf"), "utf8").includes("random_password.w") || (!!o.lostSecret && existsSync(join(opts.cwd, "imports-by-value.tf")) && opts.env[`TF_VAR_${VAR}`] === o.secret);
+          if (o.lostSecret && imported) return out(c, `${shown}Plan: 2 to import, 0 to add, 0 to change, 0 to destroy.\n`);
+          if (!imported) return out(c, `${shown}  # random_password.w will be created\nPlan: 1 to import, 1 to add, 0 to change, 0 to destroy.\n`);
+          return out(c, ignored() ? `${shown}Plan: 2 to import, 0 to add, 0 to change, 0 to destroy.\n` : `${shown}  # random_password.w must be replaced\nPlan: 2 to import, 1 to add, 0 to change, 1 to destroy.\n`);
+        }
+        if (existsSync(join(opts.cwd, "generated.tf")) && !existsSync(join(opts.cwd, ".applied-generated"))) return out(c, "Plan: 1 to import, 0 to add, 0 to change, 0 to destroy.\n");
+        // A deployment's plan: its own state file, named by its variables file.
+        const dep = /-var-file=(\w+)\.tfvars/.exec(a)?.[1];
+        if (dep) return out(c, existsSync(join(opts.cwd, `terraform.${dep}.tfstate`)) ? "No changes. Your infrastructure matches the configuration.\n" : "Plan: 1 to import, 0 to add, 0 to change, 0 to destroy.\n");
+        const code = readdirSync(opts.cwd).filter((f) => f.endsWith(".tf")).map((f) => readFileSync(join(opts.cwd, f), "utf8")).join("\n");
+        const adds = (o.planAdds?.[root] ?? []).filter((a) => new RegExp(`^resource "${a.split(".")[0]}" "${a.split(".")[1]}"`, "m").test(code));
+        const done = existsSync(join(opts.cwd, "terraform.tfstate"));
+        if (adds.length) return out(c, `${adds.map((a) => `  # ${a} will be created\n  + resource "${a.split(".")[0]}" "${a.split(".")[1]}" {\n    }\n\n`).join("")}Plan: ${done ? 0 : 1} to import, ${adds.length} to add, 0 to change, 0 to destroy.\n`);
+        return out(c, existsSync(join(opts.cwd, "terraform.tfstate")) ? "No changes. Your infrastructure matches the configuration.\n" : "Plan: 1 to import, 0 to add, 0 to change, 0 to destroy.\n");
+      }
+      if (args[0] === "show" && gen(root) && o.lostSecret && !existsSync(join(opts.cwd, "terraform.tfstate"))) {
+        const byValue = existsSync(join(opts.cwd, "imports-by-value.tf"));
+        return out(c, JSON.stringify({ resource_changes: [{ address: "aws_vpc.main", mode: "managed", type: "aws_vpc", provider_name: "registry.terraform.io/hashicorp/aws", change: { actions: ["no-op"], importing: { id: "v" }, before: {}, after: {} } }, { address: "aws_ssm_parameter.p", mode: "managed", type: "aws_ssm_parameter", provider_name: "registry.terraform.io/hashicorp/aws", change: { actions: ["no-op"], importing: { id: "/p" }, before: { name: "/p", value: o.secret }, after: { name: "/p", value: o.secret }, before_sensitive: { value: true }, after_sensitive: { value: true } } }, ...(byValue ? [] : [{ address: "random_password.w", mode: "managed", type: "random_password", provider_name: "registry.terraform.io/hashicorp/random", change: { actions: ["create"], before: null, after: { special: false }, after_unknown: { result: true } } }])] }));
+      }
+      if (args[0] === "show" && gen(root) && !ignored() && !existsSync(join(opts.cwd, "terraform.tfstate")))
+        return out(c, JSON.stringify({ resource_changes: [{ address: "aws_vpc.main", mode: "managed", type: "aws_vpc", provider_name: "registry.terraform.io/hashicorp/aws", change: { actions: ["no-op"], importing: { id: "v" }, before: {}, after: {} } }, { address: "random_password.w", mode: "managed", type: "random_password", provider_name: "registry.terraform.io/hashicorp/random", change: { actions: ["delete", "create"], importing: { id: "(sensitive)" }, before: { special: true }, after: { special: false }, after_unknown: {} } }] }));
+      if (args[0] === "show" && o.overwrite && root === "app" && !keyKept() && !existsSync(join(opts.cwd, "terraform.tfstate")))
+        return out(c, JSON.stringify({ resource_changes: [{ address: "aws_ssm_parameter.k", mode: "managed", type: "aws_ssm_parameter", provider_name: "registry.terraform.io/hashicorp/aws", change: { actions: ["update"], importing: { id: "/k" }, before: { name: "/k", value: "LIVE-SECRET-1", version: 3 }, after: { name: "/k", value: "NEW-SECRET-2" }, after_unknown: { version: true }, before_sensitive: { value: true }, after_sensitive: { value: true } } }], configuration: { root_module: { resources: [{ address: "aws_ssm_parameter.k", expressions: { value: { references: ["var.k"] } } }] } } }));
+      if (args[0] === "show" && o.classify && root === "app" && !existsSync(join(opts.cwd, "terraform.tfstate")))
+        return out(c, JSON.stringify({ resource_changes: [{ address: "aws_vpc.main", mode: "managed", type: "aws_vpc", provider_name: "registry.terraform.io/hashicorp/aws", change: { actions: ["update"], importing: { id: "vpc-app" }, before: { tags: {}, tags_all: { team: "a" } }, after: { tags: { team: "a" }, tags_all: { team: "a" } }, after_unknown: {} } }] }));
+      if (a.includes("-classify-plan=")) {
+        const from = a.split("-classify-plan=")[1]!.split(" ")[0]!;
+        if (from === "-") return void c.input.then((t) => answerClassify(c, t));
+        return answerClassify(c, readFileSync(from, "utf8"));
+      }
+      if (args[0] === "show") return out(c, "{}");
+      return out(c, "", 0);
+    });
+    return c as unknown as ReturnType<SpawnRun>;
+  };
+  /** The engine's -classify-plan: what it read of the plan, and its document. */
+  const answerClassify = (c: ReturnType<typeof fakeChild>, text: string) => {
+    classified.push(text);
+    if (o.classify === "none") return out(c, "flag provided but not defined: -classify-plan\n", 1);
+    const plan = o.classify === "quiet" ? { ran: true, update: 1, quiet_updates: [{ address: "aws_vpc.main", classes: ["merged_view_unchanged"], merged_view_unchanged: ["tags.team:tags_all"], attribute_classes: { "tags.team:tags_all": "merged_view_unchanged" } }], writing_updates: [] } : { ran: true, update: 1, quiet_updates: [], writing_updates: [{ address: "aws_vpc.main", attributes: ["tags"] }] };
+    return out(c, JSON.stringify({ format: "live-import-classify/v1", plan_file: "p", plan }));
+  };
+  const sections = () => {
+    const outS: unknown[] = [];
+    for (const [r, name] of ROOTS.flatMap((r) => ["pairs.jsonl", ...(o.deploy && r === "app" ? ["prod.pairs.jsonl", "stage.pairs.jsonl"] : [])].map((n) => [r, n] as const))) {
+      const f = join(dir, r, name);
+      if (!existsSync(f)) continue;
+      const kept = coldStartReportFor(dir, cache, f)!;
+      const report = existsSync(kept) ? JSON.parse(readFileSync(kept, "utf8")) : existsSync(`${f}.report.json`) ? JSON.parse(readFileSync(`${f}.report.json`, "utf8")) : undefined;
+      const lines = readFileSync(f, "utf8").split("\n").filter(Boolean).length;
+      const rel = r === "." ? "" : `${r}/`;
+      outS.push({ root: r, file: `${rel}${name}`, rule: `pairs:${name}`, reportFile: report ? `${rel}pairs.jsonl.report.json` : "", ...(report ? { report } : {}), pairs: { lines, edges: lines, notInListing: [], noDeclared: [] } });
+    }
+    return outS;
+  };
+  const intercept: ColdStartCliIO["intercept"] = (path, init) => {
+    if (init && init.method === "POST") posts.push({ path, body: JSON.parse(String(init.body)) });
+    const p = path.split("?")[0];
+    if (p === "/api/cold-start" && o.rootOnly) return Response.json({ dir, roots: [{ dir: ".", blocks: 1, aws: 1, cloud: true, state: false }], declared: { blocks: 1, aws: 1, types: ["aws_vpc"], unmapped: [], regions: ["us-east-2"] }, cloud: true, state: false, nodes: [] });
+    if (p === "/api/cold-start") return Response.json({ dir, roots: ["app", "net", ...(o.more ?? [])].map((r) => ({ dir: r, blocks: 1, aws: 1, cloud: true, state: false })), declared: { blocks: 2 + (o.more ?? []).length, aws: 2 + (o.more ?? []).length, types: ["aws_vpc"], unmapped: [], regions: ["us-east-1"] }, cloud: true, state: false, nodes: engine.stamped.size ? ["app", "net"].map((r) => ({ address: "aws_vpc.main", root: r, source: "engine", ownership: engine.stamped.has(r) ? "bound" : "unowned" })) : [] });
+    if (p === "/api/graphdb") return Response.json({ sources: listed ? [{ source: "index", scopeKey: `cloud/aws/${ACCT}/d`, indexVersion: "v1", nodes: 5 }] : [], pairing: sections() });
+    if (p === "/api/graphdb/index-diff") return Response.json({ diff: { unchanged: true, nodes: {} }, tagChanges: [] });
+    return undefined;
+  };
+  const stdout: string[] = [];
+  const stderr: string[] = [];
+  const reports: string[] = [];
+  const io = (over: Partial<ColdStartCliIO> = {}): ColdStartCliIO => ({
+    stdout: (t) => void stdout.push(t),
+    stderr: (t) => void stderr.push(t),
+    isTTY: false,
+    env: { PATH: "", XDG_DATA_HOME: data },
+    // Whether a browser opens is pinned: never this machine's platform or display.
+    platform: "darwin",
+    coldStartRun: { spawn, resolve: resolveOk, identity: idOf(o.identity ?? ACCT), cacheRoot: () => cache, git: () => ({ repo: true, branch: "cold-start", changes: [] }), tfVersion: () => "1.9.0" },
+    intercept,
+    report: async (_p, outDir) => {
+      reports.push(outDir);
+      return join(outDir, "cold-start.html");
+    },
+    pollMs: 5,
+    ...over,
+  });
+  const run = async (argv: string[], over: Partial<ColdStartCliIO> = {}) => {
+    stdout.length = 0;
+    stderr.length = 0;
+    const code = await runColdStartCli([dir, ...argv], io(over));
+    return { code, out: stdout.join(""), err: stderr.join("") };
+  };
+  const json = async (argv: string[], over: Partial<ColdStartCliIO> = {}) => {
+    const r = await run([...argv, "--json"], over);
+    return { ...r, doc: JSON.parse(r.out) };
+  };
+  /** The person's apply, stood in for: a local state file appears after the plan. */
+  const apply = (root: string, deployment = "") => {
+    const f = join(dir, root, deployment ? `terraform.${deployment}.tfstate` : "terraform.tfstate");
+    // The state an import-only apply leaves: one instance per matched resource of the folder.
+    const pairsFile = join(dir, root, deployment ? `${deployment}.pairs.jsonl` : "pairs.jsonl");
+    const addrs = existsSync(pairsFile) ? readFileSync(pairsFile, "utf8").split("\n").flatMap((l) => { try { const a = (JSON.parse(l) as { address?: string }).address; return a ? [a] : []; } catch { return []; } }) : [];
+    const resources = addrs.map((a) => {
+      const m = /^((?:module\.[^.]+\.)*)([^.]+)\.([^.[]+)(?:\[(.+)\])?$/.exec(a)!;
+      return { mode: "managed", ...(m[1] ? { module: m[1].slice(0, -1) } : {}), type: m[2], name: m[3], instances: [m[4] ? { index_key: JSON.parse(m[4]) } : {}] };
+    });
+    writeFileSync(f, JSON.stringify({ version: 4, serial: 1, lineage: "l", resources }));
+    const later = new Date(Date.now() + 2000);
+    utimesSync(f, later, later);
+  };
+  const cacheFiles = (): string[] => {
+    const outF: string[] = [];
+    const walk = (d: string) => {
+      for (const n of readdirSync(d)) {
+        const p = join(d, n);
+        if (statSync(p).isDirectory()) walk(p);
+        else outF.push(p);
+      }
+    };
+    if (existsSync(cache)) walk(cache);
+    return outF;
+  };
+  /** Live objects no code claims, as net's pairs report names them, and net set up for terraform. */
+  const unclaimed = (ids: string[]) => {
+    const f = coldStartReportFor(dir, cache, join(dir, "net", "pairs.jsonl"))!;
+    const report = JSON.parse(readFileSync(f, "utf8"));
+    report.unclaimed = ids.map((id) => ({ node: `aws/${ACCT}/us-east-1/AWS::SQS::Queue/${id}`, type: "aws_sqs_queue", id, name: id, tags: {} }));
+    report.paired = [{ address: "aws_vpc.main", id: "vpc-net", native_id: "qfl-prod-vpc" }];
+    writeFileSync(f, JSON.stringify(report));
+    mkdirSync(join(dir, "net", ".terraform"), { recursive: true });
+  };
+  return { dir, cache, base, calls, classified, posts, run, json, apply, cacheFiles, reports, unclaimed, engine, io };
+}
+
+/** Run one recovery to its end: both folders' state back. */
+async function recovered(h: ReturnType<typeof harness>) {
+  await h.run(FIRST);
+  await h.run(["--answer", "backend.app=write"]);
+  await h.run(OLD);
+  h.apply("app");
+  await h.run(["--answer", "backend.net=write"]);
+  h.apply("net");
+  const r = await h.run([]);
+  expect(r.code).toBe(EXIT.recovered);
+}
+
+const CUT: string[] = [];
+const FIRST = ["--account", ACCT, "--regions", "us-east-1", "--state", "local", ...CUT];
+const OLD = [1, 2, 3, 4].flatMap((n) => ["--answer", `old-service.${n}=done`]);
+
+describe("behold cold-start: flags", () => {
+  it("has no --yes, and says why", () => {
+    expect(parseOptions(["--yes"])).toEqual({ usage: expect.stringContaining("There is no --yes") });
+  });
+
+  it("takes local or an s3 place for the state, and refuses a folder elsewhere", () => {
+    expect(parseOptions(["--state", "local"])).toMatchObject({ options: { state: { where: "local" } } });
+    expect(parseOptions(["--state", "s3://acme-state/infra/tf"])).toMatchObject({ options: { state: { where: "s3", bucket: "acme-state", prefix: "infra/tf" } } });
+    expect(parseOptions(["--state", "/tmp/states"])).toMatchObject({ usage: expect.stringContaining("local") });
+  });
+
+  it("splits an answer at the first = outside brackets", () => {
+    expect(parseOptions(["--answer", 'match.app.aws_x.y["k=v"]=2'])).toMatchObject({ options: { answers: [['match.app.aws_x.y["k=v"]', "2"]] } });
+    expect(parseOptions(["--answer", "nothing"])).toMatchObject({ usage: expect.any(String) });
+  });
+
+  it("documents every exit status in --help", () => {
+    for (const code of Object.values(EXIT)) expect(USAGE).toMatch(new RegExp(`^  ${code}  `, "m"));
+  });
+
+  it("exits 2 on a bad flag", async () => {
+    const h = harness();
+    expect((await h.run(["--account", "12"])).code).toBe(EXIT.usage);
+    expect((await h.run(["--bogus"])).code).toBe(EXIT.usage);
+  });
+});
+
+describe("behold cold-start: the walk", () => {
+  it("asks nothing about the old backend: the first apply says it may still hold a state, once, with the steps as a note", async () => {
+    const h = harness();
+    let r = await h.run(["--account", ACCT, "--regions", "us-east-1", "--state", "local"]);
+    expect(r.out).toContain("--answer backend.app=write");
+    expect(r.out).not.toContain("old-service");
+    expect(pasted(r.out)).toEqual(["--answer", "backend.app=write"]);
+    // An older line's old-service answers are taken and ignored.
+    r = await h.run(["--answer", "backend.app=write", ...OLD]);
+    expect(r.code).toBe(EXIT.apply);
+    expect(r.out).not.toContain("matched no question");
+    expect(r.out).toContain("app.terraform.io (organisation acme) may still hold a state for these folders. Switch it off there before you change anything with this state.");
+    expect(r.out).toContain("To switch it off: Lock or delete these folders' workspaces on app.terraform.io (organisation acme); Remove its webhook from this repository; Remove the cloud role or keys it used; Stop CI from planning or applying through it.");
+    // The next apply says it no more.
+    h.apply("app");
+    r = await h.run(["--answer", "backend.net=write"]);
+    expect(r.code).toBe(EXIT.apply);
+    expect(r.out).not.toContain("may still hold a state");
+  });
+
+  it("asks no cut-off when the code never had a hosted backend", async () => {
+    const h = harness();
+    for (const d of ["app", "net"]) writeFileSync(join(h.dir, d, "main.tf"), 'provider "aws" {\n  region = "us-east-1"\n}\nresource "aws_vpc" "main" {}\n');
+    const r = await h.run(FIRST, { intercept: (p, i) => (p.split("?")[0] === "/api/cold-start" ? Response.json({ dir: h.dir, roots: [{ dir: "app", blocks: 1, aws: 1, cloud: false, state: false }, { dir: "net", blocks: 1, aws: 1, cloud: false, state: false }], declared: { blocks: 2, aws: 2, types: ["aws_vpc"], unmapped: [], regions: ["us-east-1"] }, cloud: false, state: false, nodes: [] }) : h.io().intercept!(p, i)) });
+    expect(r.code).toBe(EXIT.apply);
+    expect(r.out).not.toContain("old-service");
+  });
+
+  it("takes the account from the credentials and the region from the code, and stops before the listing only for --state", async () => {
+    const h = harness();
+    const r = await h.run(CUT);
+    expect(r.code).toBe(EXIT.usage);
+    expect(r.out).toContain(`Account ${ACCT} (your credentials), region us-east-1 (your code).`);
+    expect(r.out).toMatch(/behold cold-start \S+ --state local\n/);
+    expect(r.out).not.toContain("--account");
+    // The facts once in the run, and no head before the question: its next line asks it.
+    expect(`${r.out}${r.err}`.match(/\(your credentials\)/g)).toHaveLength(1);
+    expect(r.out).not.toContain("Needs a flag.");
+    expect(h.calls).toEqual([]);
+    // No credentials: the stop says so and how to sign in. It asks nothing.
+    const g = harness({ identity: "" });
+    const n = await g.run(CUT);
+    expect(n.code).toBe(EXIT.usage);
+    expect(n.out).toContain("behold could not read which account your credentials are for");
+    expect(n.out).toContain("Sign in to AWS in this shell (aws sso login, or set AWS_PROFILE), then run behold cold-start again.");
+  });
+
+  it("refuses to list when the credentials are for another account", async () => {
+    const h = harness({ identity: "999999999999" });
+    const r = await h.run(FIRST);
+    expect(r.code).toBe(EXIT.usage);
+    expect(r.out).toContain("These credentials are for account 999999999999");
+    expect(h.calls).toEqual([]);
+  });
+
+  it("lists, checks, matches, plans and stops at the person's apply; resumes after it; ends recovered with the report", async () => {
+    const h = harness();
+    // Stage 1: through the match to the backend edit of the first folder in order.
+    let r = await h.run(FIRST);
+    expect(r.code).toBe(EXIT.hold);
+    expect(r.out).toContain("--answer backend.app=write");
+    expect(r.err).toMatch(/List the account: done in/);
+    expect(r.err).toMatch(/\[net\] Match the folder: done in/);
+    // Stage 2: the edit written; init and plan; the apply line, the person's.
+    r = await h.run(["--answer", "backend.app=write"]);
+    expect(readFileSync(join(h.dir, "app", "main.tf"), "utf8")).toContain('backend "local" {}');
+    expect(r.code).toBe(EXIT.apply);
+    expect(r.out).toMatch(/cd app && terraform apply \S+plan\.tfplan/);
+    expect(r.out).toContain("1 to import, 0 to add, 0 to change, 0 to destroy");
+    // Running it again before the apply says the same, and plans nothing new.
+    const plans = h.calls.filter((c) => c.args[0] === "plan").length;
+    r = await h.run([]);
+    expect(r.code).toBe(EXIT.apply);
+    expect(h.calls.filter((c) => c.args[0] === "plan").length).toBe(plans);
+    // Stage 4: after the person's apply of app, it plans app again (no changes) and moves to net.
+    h.apply("app");
+    r = await h.run(["--answer", "backend.net=write"]);
+    expect(r.code).toBe(EXIT.apply);
+    expect(r.out).toMatch(/cd net && terraform apply/);
+    expect(r.out).toMatch(/app\s+in state/);
+    // Stage 5: after net's apply: the second listing, and the report.
+    h.apply("net");
+    r = await h.run([]);
+    expect(r.code).toBe(EXIT.recovered);
+    expect(r.err).toMatch(/List the account again: done in/);
+    expect(r.out).toContain("The report: ");
+    expect(h.reports).toHaveLength(1);
+    // Never an apply or an approve: every child is a run of the table, and none applies.
+    for (const c of h.calls) {
+      expect(c.args, c.args.join(" ")).not.toContain("apply");
+      expect(c.args.join(" ")).not.toMatch(/-approve|-auto-approve/);
+    }
+    const posted = h.posts.filter((p) => p.path === "/api/cold-start/run").map((p) => p.body.run);
+    for (const id of posted) expect(RUN_IDS).toContain(id);
+    expect(new Set(posted)).toEqual(new Set(["list", "check", "pair", "imports", "tfinit", "tfplan", "relist"]));
+    for (const id of posted) expect(COLD_START_RUN_TABLE[id as keyof typeof COLD_START_RUN_TABLE].argv.toString()).not.toContain("approve");
+    // Each answer is kept, with how it was given.
+    const log = readFileSync(h.cacheFiles().find((f) => f.endsWith("_cli-answers.jsonl"))!, "utf8");
+    for (const code of ["backend.app", "backend.net"]) expect(log).toContain(`"code":"${code}"`);
+  });
+
+  it("asks whether a folder's own backend holds the lost state before it goes on, and says what to write by hand in a .tf.json file", async () => {
+    const h = harness();
+    writeFileSync(join(h.dir, "app", "main.tf"), 'terraform {\n  backend "s3" {\n    bucket = "old-state"\n    key    = "app.tfstate"\n  }\n}\nprovider "aws" {\n  region = "us-east-1"\n}\nresource "aws_vpc" "main" {}\n');
+    let r = await h.run(FIRST);
+    expect(r.code).toBe(EXIT.hold);
+    expect(r.out).toContain('app/main.tf keeps its state with backend "s3" (bucket old-state, key app.tfstate). Is that the state you lost?');
+    expect(r.out).toContain("--answer 'backend-own.app=new|keep'");
+    r = await h.run(["--answer", "backend-own.app=keep"]);
+    expect(r.out).not.toContain("backend-own.app");
+    expect(readFileSync(join(h.dir, "app", "main.tf"), "utf8")).toContain('bucket = "old-state"');
+    // A cloud block in JSON: no edit, the block to write by hand.
+    const j = harness();
+    writeFileSync(join(j.dir, "app", "main.tf"), 'provider "aws" {\n  region = "us-east-1"\n}\nresource "aws_vpc" "main" {}\n');
+    writeFileSync(join(j.dir, "app", "cloud.tf.json"), JSON.stringify({ terraform: { cloud: { organization: "acme" } } }));
+    let seen = "";
+    for (let i = 0; i < 6 && !seen.includes("cloud.tf.json"); i++) seen = (await j.run(i ? ["--answer", "backend.net=write", ...OLD] : FIRST)).out;
+    expect(seen).toContain('app/cloud.tf.json sends the state to the hosted platform. behold does not edit .tf.json files. In its "terraform" object, replace "cloud" with this:');
+    expect(seen).toContain('"backend": {');
+  });
+
+  it("asks which folder a read names when several fit, and keeps the answer", async () => {
+    const h = harness({ more: ["x/network", "y/network"] });
+    writeFileSync(join(h.dir, "app", "remote.tf"), 'data "terraform_remote_state" "network" {\n  backend = "remote"\n  config = {}\n}\n');
+    let out = "";
+    for (let i = 0; i < 6 && !out.includes("read-upstream.app.network"); i++) out = (await h.run(i ? ["--answer", "backend.net=write", "--answer", "backend.app=write", ...OLD] : FIRST)).out;
+    expect(out).toContain("data.terraform_remote_state.network (remote.tf:1) fits 2 folders. Which one does it read?");
+    expect(out).toContain("1: x/network");
+    expect(out).toContain("outside: A state outside this repository");
+    out = (await h.run(["--answer", "read-upstream.app.network=2"])).out;
+    expect(out).not.toContain("read-upstream.app.network");
+    const kept = h.cacheFiles().map((f) => readFileSync(f, "utf8")).find((t) => t.includes("readUpstream"));
+    expect(JSON.parse(kept!).kept.readUpstream).toEqual({ "app|data.terraform_remote_state.network": "y/network" });
+  });
+
+  it("--status runs nothing and changes nothing, and agrees with the run that follows", async () => {
+    const h = harness();
+    await h.run(FIRST);
+    const before = h.calls.length;
+    const files = h.cacheFiles().map((f) => [f, statSync(f).mtimeMs]);
+    const s = await h.json(["--status", "--answer", "backend.app=write"]);
+    expect(h.calls.length).toBe(before);
+    expect(h.posts.filter((p) => p.path !== "/api/cold-start/run").length + h.posts.filter((p) => p.path === "/api/cold-start/run").length).toBe(h.posts.length);
+    expect(s.code).toBe(EXIT.hold);
+    expect(s.doc.holds.map((x: { code: string }) => x.code)).toEqual(["backend.app"]);
+    for (const [f, t] of files) expect(statSync(f as string).mtimeMs, String(f)).toBe(t);
+    expect(existsSync(join(h.dir, "app", "main.tf")) && readFileSync(join(h.dir, "app", "main.tf"), "utf8")).toContain("cloud {");
+    const r = await h.run([]);
+    expect(r.code).toBe(s.code);
+  });
+
+  it("says --status has runs to do with its own status", async () => {
+    const h = harness();
+    await h.run([...FIRST.filter((x) => !x.startsWith("--state") && x !== "local")]);
+    const s = await h.json(["--status", "--regions", "us-east-1"]);
+    expect([EXIT.pending, EXIT.hold, EXIT.usage]).toContain(s.code);
+  });
+});
+
+describe("behold cold-start: a generated secret", () => {
+  const SECRET = "Zq8vLmN3pRt5wXy2";
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  type Any = any;
+  it("imports a password the engine could not read through a sensitive variable, solved from its connection string, and never writes it", async () => {
+    const PW = "p@ss/w0rd";
+    const posts: { path: string; body: Any }[] = [];
+    let err = "";
+    const s = {
+      project: "/nonexistent",
+      memory: {} as Record<string, string>,
+      kept: { secretNames: [] as string[] },
+      give(n: string, v: string) {
+        this.memory[n] = v;
+      },
+      save() {},
+      io: { stderr: (t: string) => (err += t) },
+      get: async (path: string) => (path.startsWith("/api/cold-start/value-site?") ? { sites: [{ address: "aws_ssm_parameter.url", argument: "value", words: "x" }], solved: { address: "aws_ssm_parameter.url", argument: "value", value: PW } } : null),
+      post: async (path: string, body: Any) => (posts.push({ path, body }), { status: 200, body: { ok: true, file: "app/imports-by-value.tf", variable: "import_random_password_db" } }),
+    };
+    const h = (await secretImportHold(s as Any, { dir: "app", key: "app", unit: { deployment: "" } }, "random_password.db"))!;
+    expect(h.code).toBe("value.app.import_random_password_db");
+    expect(h.choices).toEqual([{ value: "read", text: "Read it back", source: "aws_ssm_parameter.url.value" }]);
+    expect(h.secret).toBe(true);
+    expect(JSON.stringify(h)).not.toContain(PW);
+    expect(await h.apply!("read")).toBeUndefined();
+    expect(s.memory.import_random_password_db).toBe(PW);
+    expect(s.kept.secretNames).toEqual(["import_random_password_db"]);
+    expect(posts).toEqual([{ path: "/api/cold-start/value-import", body: { root: "app", address: "random_password.db", deployment: "" } }]);
+    expect(err).not.toContain(PW);
+    // Not solved in this process yet: read-back is still offered, and the hint says where it is. A read that finds no live text says so.
+    const s2 = { ...s, memory: {}, kept: { secretNames: [] as string[] }, units: () => [], get: async () => ({ sites: [{ words: "It is inside aws_ssm_parameter.url's value, URL-encoded, in this text: \"pg://u:${urlencode(random_password.db.result)}@h\"" }] }) };
+    const h2 = (await secretImportHold(s2 as Any, { dir: "app", key: "app", unit: { deployment: "" } }, "random_password.db"))!;
+    expect(h2.choices).toEqual([{ value: "read", text: "Read it back" }]);
+    expect(h2.detail![0]).toContain("URL-encoded");
+    expect(await h2.apply!("read")).toContain("could not read it back");
+    expect(s2.memory).toEqual({});
+    // No site at all: nothing to read back, typed only.
+    const s3 = { ...s2, get: async () => ({ sites: [] }) };
+    expect((await secretImportHold(s3 as Any, { dir: "app", key: "app", unit: { deployment: "" } }, "random_password.db"))!.choices).toEqual([]);
+  });
+
+  it("asks its course, imports it on that answer, offers the ignore edit for the replace, and never writes the value", async () => {
+    const h = harness({ secret: SECRET });
+    let r = await h.run(FIRST);
+    r = await h.run(["--answer", "backend.app=write"]);
+    // Neither course is taken silently.
+    expect(r.code).toBe(EXIT.hold);
+    expect(r.out).toContain("--answer 'generated.app.random_password.w=import|out'");
+    expect(r.out).toContain("Import its value");
+    expect(r.out).toContain("terraform prints the value once in the plan and apply output.");
+    expect(r.out).toContain("Leave it out of state");
+    expect(h.calls.some((c) => c.args[0] === "plan" && c.cwd.endsWith("/app"))).toBe(false);
+    // Import: the value is read into memory and the plan shows a replace, counted as terraform counts it, with the edit as a hold.
+    r = await h.run(["--answer", "generated.app.random_password.w=import", "--answer", "value.app.import_random_password_w=read"]);
+    expect(r.code).toBe(EXIT.hold);
+    expect(r.out).toContain("--answer ignore.app.random_password.w=write");
+    expect(r.out).toContain("ignore_changes = [special]");
+    expect(r.out).not.toMatch(/terraform apply/);
+    const st = await h.json(["--status"]);
+    expect(st.doc.folders.find((f: { unit: string }) => f.unit === "app").plan).toBe("2 to import, 1 to add, 0 to change, 1 to destroy");
+    // The edit written: the plan has no replace and the apply line is the person's.
+    r = await h.run(["--answer", "ignore.app.random_password.w=write", "--answer", "value.app.import_random_password_w=read", ...OLD]);
+    expect(readFileSync(join(h.dir, "app", "secret.tf"), "utf8")).toContain("ignore_changes = [special]");
+    expect(r.out).toContain("2 to import, 0 to add, 0 to change, 0 to destroy");
+    // The value printed by terraform is in no file behold wrote, and not on stdout or stderr.
+    expect(r.out + r.err).not.toContain(SECRET);
+    for (const f of h.cacheFiles()) expect(readFileSync(f).includes(SECRET), f).toBe(false);
+    expect(h.cacheFiles().some((f) => readFileSync(f, "utf8").includes("Preparing import... [id=(sensitive value)]"))).toBe(true);
+  });
+
+  it("a secret read back with its by-value import written is planned at once, applied and Done, with no screen that asks for a plan", async () => {
+    const h = harness({ secret: SECRET, lostSecret: true });
+    await h.run(FIRST);
+    await h.run(["--answer", "backend.app=write"]);
+    const plans = () => h.calls.filter((c) => c.args[0] === "plan" && c.cwd.endsWith("/app")).length;
+    let r = await h.run(["--answer", "generated.app.random_password.w=import"]);
+    expect(r.out).toContain("--answer value.app.import_random_password_w=read");
+    const p0 = plans();
+    r = await h.run(["--answer", "value.app.import_random_password_w=read"]);
+    // The by-value file is an input of the plan: written, the plan is of other inputs, and behold plans again itself.
+    expect(existsSync(join(h.dir, "app", "imports-by-value.tf"))).toBe(true);
+    expect(plans() - p0).toBe(1);
+    expect(r.code, r.out).toBe(EXIT.apply);
+    expect(r.out).not.toMatch(/Plan again|came back unchanged/);
+    for (let k = 0; k < 8 && r.code !== EXIT.recovered; k++) {
+      let argv: string[] = [];
+      if (r.code === EXIT.apply) h.apply(/cd (\w+) && /.exec(r.out)![1]!);
+      else argv = pasted(r.out);
+      r = await h.run(argv);
+      expect(r.out).not.toMatch(/Plan again|came back unchanged|import_random_password_w:/);
+    }
+    expect(r.code, r.out).toBe(EXIT.recovered);
+    expect(r.out + r.err).not.toContain(SECRET);
+    for (const f of h.cacheFiles()) expect(readFileSync(f).includes(SECRET), f).toBe(false);
+  });
+
+  it("a chosen read-back stands across a stop: the next run reads it again, asks for no typed value, and plans", async () => {
+    const h = harness({ secret: SECRET, lostSecret: true });
+    await h.run(FIRST);
+    await h.run(["--answer", "backend.app=write"]);
+    await h.run(["--answer", "generated.app.random_password.w=import"]);
+    const base = h.io().intercept!;
+    // Stopped between the choice and the plan: the plan does not start in this run.
+    await h.run(["--answer", "value.app.import_random_password_w=read"], { intercept: (p, i) => (p.startsWith("/api/cold-start/run") && i && String(i.body).includes('"tfplan"') ? Response.json({ error: "stopped for the test" }, { status: 409 }) : base(p, i)) });
+    expect(existsSync(join(h.dir, "app", "imports-by-value.tf"))).toBe(true);
+    // The choice is kept, never the value.
+    for (const f of h.cacheFiles()) expect(readFileSync(f).includes(SECRET), f).toBe(false);
+    const plans = () => h.calls.filter((c) => c.args[0] === "plan" && c.cwd.endsWith("/app")).length;
+    const p0 = plans();
+    const r = await h.run([]);
+    expect(r.out).not.toContain("import_random_password_w=");
+    expect(r.out).not.toMatch(/Pass import_random_password_w again/);
+    expect(plans() - p0).toBe(1);
+    expect(r.code, r.out).toBe(EXIT.apply);
+    // The wizard too: no typed prompt on a resume.
+    const t = scriptedTerm(["q"]);
+    await h.run([], { term: t });
+    expect(t.out.join("")).not.toContain("import_random_password_w: ");
+  });
+
+  it("leaves it out of state: its import goes and what holds it ignores it", async () => {
+    const h = harness({ secret: SECRET });
+    await h.run(FIRST);
+    await h.run(["--answer", "backend.app=write"]);
+    const r = await h.run(["--answer", "generated.app.random_password.w=out"]);
+    expect(r.err).toContain("aws_ssm_parameter.p ignores value");
+    expect(readFileSync(join(h.dir, "app", "imports.tf"), "utf8")).not.toContain("random_password.w");
+    expect(readFileSync(join(h.dir, "app", "secret.tf"), "utf8")).toMatch(/resource "aws_ssm_parameter" "p" \{[\s\S]*ignore_changes = \[value\]/);
+    expect(h.calls.some((c) => c.args.some((x) => x.startsWith("-read-variable")))).toBe(false);
+  });
+});
+
+describe("behold cold-start: --json", () => {
+  it("pins the document's shape", async () => {
+    const h = harness();
+    await h.run(FIRST);
+    await h.run(["--answer", "backend.app=write"]);
+    const { code, doc } = await h.json(OLD);
+    expect(code).toBe(EXIT.apply);
+    expect(Object.keys(doc)).toEqual(["version", "dir", "ending", "step", "steps", "status", "exit", "folders", "holds", "next", "face", "runs"]);
+    expect(doc.version).toBe(JSON_VERSION);
+    expect(doc).toMatchObject({ ending: "state", step: "choose", status: "apply", exit: EXIT.apply });
+    expect(doc.steps.map((s: { id: string }) => s.id)).toEqual(["open", "list", "check", "pair", "choose", "done"]);
+    expect(doc.folders[0]).toEqual({ unit: "app", folder: "app", label: "app", order: 1, state: "ready to apply", plan: "1 to import, 0 to add, 0 to change, 0 to destroy", done: false });
+    expect(Object.keys(doc.next)).toEqual(["kind", "by", "face", "text", "command", "unit", "oldBackend", "then"]);
+    expect(doc.next.face).toBe("plain");
+    expect(doc.face).toBe("plain");
+    expect(doc.next).toMatchObject({ kind: "apply", by: "person", unit: "app" });
+    expect(doc.next.command).toMatch(/^cd app && terraform apply /);
+    const st = await h.json(["--status"]);
+    expect(st.doc.next).toEqual(doc.next);
+    expect(Object.keys(st.doc)).toEqual(["version", "dir", "ending", "step", "steps", "status", "exit", "folders", "holds", "next", "face"]);
+  });
+
+  it("lists each hold with its code, its line, its choices and the flag that answers it", async () => {
+    const h = harness();
+    const { code, doc } = await h.json(FIRST);
+    expect(code).toBe(EXIT.hold);
+    expect(doc.holds[0]).toEqual(expect.objectContaining({ code: "backend.app", text: expect.any(String), detail: expect.any(Array), choices: expect.any(Array), answer: "--answer backend.app=write" }));
+    expect(doc.holds.map((x: { code: string }) => x.code)).toEqual(["backend.app"]);
+    expect(doc.holds[0].ask).toBe("Edit app/main.tf so app's state goes to a file in the folder?");
+    expect(doc.next).toMatchObject({ kind: "answer", answers: ["--answer backend.app=write"] });
+  });
+});
+
+describe("behold cold-start: holds from the data", () => {
+  it("asks which candidate a match is, and adds the chosen line", async () => {
+    const h = harness({ ambiguous: { net: "aws_vpc.main" } });
+    let r = await h.run(FIRST);
+    expect(r.code).toBe(EXIT.hold);
+    expect(r.out).toContain("--answer 'match.net.aws_vpc.main=<n>'");
+    expect(r.out).toContain("leave-out.net");
+    r = await h.run(["--answer", "match.net.aws_vpc.main=2"]);
+    expect(readFileSync(join(h.dir, "net", "pairs.jsonl"), "utf8")).toContain('"id":"vpc-b"');
+    expect(r.out).not.toContain("match.net");
+  });
+
+  it("asks for a value a check names, takes it with --var, and keeps no secret on disk", async () => {
+    const h = harness({ needs: { app: [{ name: "token", secret: true }], net: [{ name: "env" }] } });
+    let r = await h.run(FIRST);
+    expect(r.code).toBe(EXIT.hold);
+    expect(r.out).toMatch(/--var '(token|env)=<value>'/);
+    r = await h.run(["--var", "token=SEKRET-42", "--var", "env=prod"]);
+    expect(r.out).toContain("--answer backend.app=write");
+    // The values reached the check as TF_VAR_ values: the findings are gone.
+    expect(r.out).not.toContain("needs the secret value of token");
+    // Running again without the values asks for them again before a run needs them.
+    r = await h.run(["--answer", "backend.app=write"]);
+    expect(r.code).toBe(EXIT.hold);
+    expect(r.out).toMatch(/Pass (token|env) again/);
+    r = await h.run(["--answer", "backend.app=write", "--var", "token=SEKRET-42", "--var", "env=prod", ...OLD]);
+    expect(r.code).toBe(EXIT.apply);
+    for (const f of [...h.cacheFiles(), join(h.dir, "app", "main.tf")]) expect(readFileSync(f, "utf8"), f).not.toContain("SEKRET-42");
+    expect(r.out + r.err).not.toContain("SEKRET-42");
+  });
+});
+
+describe("code for resources that have none, from a terminal", () => {
+  it("offers them at the end, writes the import blocks and keeps the code only on answers, and plans again for the person's apply", async () => {
+    const h = harness();
+    await recovered(h);
+    h.unclaimed(["qfl-prod-jobs", "other-queue"]);
+    let r = await h.run([]);
+    expect(r.code).toBe(EXIT.recovered);
+    expect(r.out).toMatch(/net: 1 live resource with no code looks like this folder's: qfl-prod-jobs \(its name starts with the folder's prefix [^)]+\)\. To write code for it with terraform's generator: --answer generate\.net=<id,\.\.\.>/);
+    // The object like no folder's is offered nowhere. The closing line counts both, per scope, as the report does.
+    expect(r.out).toContain(`2 resources of the kinds this code uses in AWS account ${ACCT} have no code in this repository.`);
+    expect(r.out).not.toContain("other-queue");
+    r = await h.run(["--answer", "generate.net=qfl-prod-jobs"]);
+    expect(r.code).toBe(EXIT.hold);
+    expect(r.out).toContain("+   to = aws_sqs_queue.qfl_prod_jobs");
+    expect(r.out).toContain("--answer generate-imports.net=write");
+    expect(existsSync(join(h.dir, "net", "generated-imports.tf"))).toBe(false);
+    // --status changes nothing.
+    const s = await h.json(["--status"]);
+    expect(s.doc.holds.map((x: { code: string }) => x.code)).toEqual(["generate-imports.net"]);
+    expect(existsSync(join(h.dir, "net", "generated-imports.tf"))).toBe(false);
+    r = await h.run(["--answer", "generate-imports.net=write"]);
+    expect(r.code).toBe(EXIT.hold);
+    expect(r.err).toMatch(/\[net\] Write code with terraform's generator: done in/);
+    expect(r.out).toContain("terraform wrote this code. Read it before you keep it. It goes in net/generated.tf.");
+    expect(r.out).toContain('+ resource "aws_sqs_queue" "qfl_prod_jobs" {');
+    expect(existsSync(join(h.dir, "net", "generated.tf"))).toBe(false);
+    r = await h.run(["--answer", "generated-code.net=keep"]);
+    expect(r.code).toBe(EXIT.apply);
+    expect(r.out).toMatch(/cd net && terraform apply/);
+    expect(r.out).toContain("1 to import, 0 to add, 0 to change, 0 to destroy");
+    writeFileSync(join(h.dir, "net", ".applied-generated"), "");
+    h.apply("net");
+    r = await h.run([]);
+    expect(r.code).toBe(EXIT.recovered);
+    const gen = h.calls.filter((c) => c.args.some((a) => a.startsWith("-generate-config-out=")));
+    expect(gen).toHaveLength(1);
+    expect(gen[0]!.args.find((a) => a.startsWith("-generate-config-out="))).toContain(h.cache);
+  });
+
+  it("names the resource terraform's error names, drops it on an answer, and runs the generator again", async () => {
+    const h = harness();
+    await recovered(h);
+    h.unclaimed(["qfl-prod-jobs", "qfl-prod-bad"]);
+    await h.run(["--answer", "generate.net=qfl-prod-jobs,qfl-prod-bad"]);
+    let r = await h.run(["--answer", "generate-imports.net=write"]);
+    expect(r.code).toBe(EXIT.hold);
+    expect(r.out).toContain("terraform stopped on aws_sqs_queue.qfl_prod_bad.");
+    expect(r.out).toContain("Error: Conflicting configuration arguments");
+    expect(r.out).toContain("--answer 'generate-drop.net=<id,id,...>'");
+    r = await h.run(["--answer", "generate-drop.net=qfl-prod-bad"]);
+    expect(r.code).toBe(EXIT.hold);
+    expect(r.out).toContain("-   to = aws_sqs_queue.qfl_prod_bad");
+    r = await h.run(["--answer", "generate-imports.net=write"]);
+    expect(r.out).toContain("--answer 'generated-code.net=keep|drop'");
+    expect(h.calls.filter((c) => c.args.some((a) => a.startsWith("-generate-config-out="))).length).toBe(2);
+  });
+});
+
+describe("the terminal and the page answer for each other", () => {
+  /** The page, over HTTP: an app on the same project and cache, as `behold serve` builds it. */
+  const page = (h: ReturnType<typeof harness>) => {
+    const io = h.io();
+    const app = createApp({ projectDir: h.dir, port: 0, coldStartRun: { env: io.env, ...io.coldStartRun } });
+    return {
+      guide: async () => (await app.request("http://127.0.0.1/api/cold-start/guide")).json() as Promise<{ shared?: { at: string; form: string } }>,
+      keep: async (form: string) => app.request("http://127.0.0.1/api/cold-start/guide", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ shared: form }) }),
+    };
+  };
+
+  it("opens the page at a match with two candidates; the page shows it and the terminal answers it", async () => {
+    const h = harness({ ambiguous: { net: "aws_vpc.main" } });
+    const opened: string[] = [];
+    const openPage = async (_d: string, hash: string) => (opened.push(hash), { url: `http://127.0.0.1:4600/${hash}`, pid: 42, started: true });
+    let r = await h.run(FIRST, { stdoutTTY: true, openPage, alive: () => true });
+    expect(r.code).toBe(EXIT.hold);
+    expect(opened).toEqual(["#cold-start=pair&unit=net"]);
+    expect(r.out).toContain("Opened behold at http://127.0.0.1:4600/#cold-start=pair&unit=net: it shows this step.");
+    expect(r.out).toContain("behold keeps serving after this command. To stop it: kill 42");
+    // The page reads the record. A write from its serve is refused: the terminal drives.
+    const p = page(h);
+    const kept = await p.guide();
+    expect(kept.shared).toBeDefined();
+    const state = takeShared(initialColdStartState(), kept.shared!.form);
+    state.leftOut = { ...state.leftOut, net: true };
+    const res = await p.keep(sharedForm(state));
+    expect(res.status).toBe(405);
+    expect(((await res.json()) as { error: string }).error).toBe(TERMINAL_DRIVES);
+    r = await h.run([]);
+    expect(r.out).toContain("match.net");
+  });
+
+  it("what the terminal was told is in the record the page reads", async () => {
+    const h = harness({ ambiguous: { net: "aws_vpc.main" } });
+    await h.run(FIRST);
+    const kept = await page(h).guide();
+    const state = takeShared(initialColdStartState(), kept.shared!.form);
+    expect(state.inputs).toMatchObject({ account: ACCT, regions: "us-east-1", stateWhere: "local" });
+    expect(state.step).toBe(0);
+  });
+
+  it("never opens without a terminal, with --json or --no-open: it prints the line that serves it", async () => {
+    const h = harness({ ambiguous: { net: "aws_vpc.main" } });
+    const openPage = async () => {
+      throw new Error("opened");
+    };
+    let r = await h.run(FIRST, { openPage });
+    expect(r.out).toContain("See it in behold: npx @intentius/behold serve ");
+    r = await h.run(["--no-open"], { stdoutTTY: true, openPage });
+    expect(r.out).toContain("See it in behold:");
+    r = await h.run(["--json"], { stdoutTTY: true, openPage });
+    expect(JSON.parse(r.out).status).toBe("hold");
+    expect(r.err).toContain("See it in behold:");
+  });
+});
+
+describe("behold cold-start: move to a new backend", () => {
+  const MOVE = ["--account", ACCT, "--regions", "us-east-1", "--ending", "stateless", "--bucket", "recs", "--bucket-region", "us-east-1", "--var", "token=s3cret"];
+  const FILES = ["--answer", "estate-file.app=write", "--answer", "estate-file.net=write", "--answer", "old-backend=off"];
+  const NO_OLD = FILES.slice(0, 4);
+
+  it("prints the bucket lines the tool takes, hands over a line that carries the dry run's data home, sees the tags after the write, and ends with Done", async () => {
+    const h = harness({ needs: { app: [{ name: "token", secret: true }] } });
+    const bin = join(h.base, "choudoufu");
+    writeFileSync(bin, "");
+    const env = { PATH: "", XDG_DATA_HOME: join(h.base, "data"), CHOUDOUFU_BIN: bin };
+    const go = async (argv: string[]) => {
+      const r = await h.run(argv, { env });
+      return r;
+    };
+    // The bucket has versioning and no lifecycle rule: the tool refuses it, and the command names every line that sets it up.
+    let r = await go(MOVE);
+    expect(r.code).toBe(EXIT.fix);
+    expect(r.out).toContain("lifecycle: the bucket has no lifecycle configuration.");
+    expect(r.out).toContain("  aws s3api put-bucket-versioning --bucket recs --region us-east-1 --versioning-configuration Status=Enabled");
+    expect(r.out).toContain(`  aws s3api put-bucket-lifecycle-configuration --bucket recs --region us-east-1 --lifecycle-configuration '{"Rules":[{"ID":"records-recovery-window","Status":"Enabled","Filter":{"Prefix":""},"NoncurrentVersionExpiration":{"NoncurrentDays":30}}]}'`);
+    expect(r.out).toContain("The 30 days in the lifecycle rule are the recovery window");
+    // The person set the rule: the next run checks the bucket again.
+    h.engine.bucketOk = true;
+    // Before the first write of tags: one question about the old backend, nothing preselected.
+    r = await go(["--var", "token=s3cret", ...NO_OLD]);
+    expect(r.code).toBe(EXIT.hold);
+    expect(r.out).toContain("Can app.terraform.io (organisation acme) still run terraform on these folders? Answer off once it cannot.");
+    expect(r.out).toContain("--answer old-backend=off");
+    expect(r.out).not.toContain("old-service");
+    // "Yes, or not sure" shows the steps and asks again.
+    r = await go(["--var", "token=s3cret", ...NO_OLD, "--answer", "old-backend=on"]);
+    expect(r.code).toBe(EXIT.hold);
+    expect(r.out).toContain("Lock or delete these folders' workspaces on app.terraform.io (organisation acme).");
+    r = await go(["--var", "token=s3cret", ...FILES]);
+    expect(r.code).toBe(EXIT.apply);
+    const dry = h.engine.dryEnv.find((d) => d.root === "app")!;
+    expect(dry.home).toMatch(/units\/app\/_\/engine-home$/);
+    expect(dry.vars).toEqual(["TF_VAR_token"]);
+    const line = `cd app && CHOUDOUFU_DATA_HOME=${dry.home} ${bin} live-import -ids=pairs.jsonl -approve`;
+    expect(r.out).toContain(`  ${line}\n`);
+    expect(r.out).toContain("app: ready with 0 to add and 0 to destroy: 1 to tag, 1 found by configuration");
+    expect(r.out).toContain("Before it, set TF_VAR_token in that shell to the values you gave behold.");
+    expect(r.out).not.toContain("s3cret");
+    // Not written yet: the release dry run finds no markers, and the same line comes back.
+    r = await go(["--var", "token=s3cret", ...FILES]);
+    expect(r.code).toBe(EXIT.apply);
+    expect(r.out).toContain(`  ${line}\n`);
+    // The person ran it: the release dry run finds app's markers, app is done, and net is next.
+    h.engine.stamped.add("app");
+    r = await go(["--var", "token=s3cret", ...FILES]);
+    expect(r.code).toBe(EXIT.apply);
+    expect(r.out).toMatch(/app\s+tagged/);
+    expect(r.out).toContain(`cd net && CHOUDOUFU_DATA_HOME=${h.engine.dryEnv.find((d) => d.root === "net")!.home} ${bin} live-import -ids=pairs.jsonl -approve`);
+    h.engine.stamped.add("net");
+    const done = await h.run(["--var", "token=s3cret", "--json"], { env });
+    const doc = JSON.parse(done.out);
+    expect(doc.folders.map((f: { state: string }) => f.state)).toEqual(["tagged", "tagged"]);
+    expect(done.code).toBe(EXIT.recovered);
+    expect(doc.report).toMatch(/cold-start\.html$/);
+    // The count is the tool's own reading of each folder, made again after the last line it handed over.
+    expect(doc.next.text[0]).toMatch(/^The tool reads its tags on \d+ resources? in 2 folders, with \d+ records? in the records bucket\. Each folder's plan adds and destroys nothing\.$/);
+    // In a terminal it opens the page at Done, as the first ending does.
+    const opened: string[] = [];
+    const tty = await h.run(["--var", "token=s3cret"], { env, stdoutTTY: true, openPage: async (_d: string, hash: string) => (opened.push(hash), { url: `http://127.0.0.1:4600/${hash}`, pid: 42, started: true }) });
+    expect(tty.code).toBe(EXIT.recovered);
+    expect(opened).toEqual(["#cold-start=done"]);
+    const after = h.calls.map((c) => c.args.join(" ")).slice(-12);
+    expect(after.some((a) => /^-chdir=\S*net\S* plan /.test(a) || /net.*plan -input=false/.test(a))).toBe(true);
+    const ran = h.calls.map((c) => c.args.join(" "));
+    expect(ran.some((a) => a.includes("-approve"))).toBe(false);
+  });
+
+  it("moves a read of another folder onto its published outputs: plan, the person's publish line, a read back, then the edit", async () => {
+    const h = harness({ reads: true });
+    const bin = join(h.base, "choudoufu");
+    writeFileSync(bin, "");
+    const env = { PATH: "", XDG_DATA_HOME: join(h.base, "data"), CHOUDOUFU_BIN: bin };
+    h.engine.bucketOk = true;
+    const go = (argv: string[] = []) => h.run(["--var", "token=s3cret", ...FILES, ...argv], { env });
+    // net goes first: app reads it.
+    let r = await h.run([...MOVE, ...FILES], { env });
+    expect(r.code).toBe(EXIT.apply);
+    expect(r.out).toContain(`cd net && CHOUDOUFU_DATA_HOME=`);
+    h.engine.stamped.add("net");
+    // net is tagged and has published nothing: behold reads, plans net, and stops on a plan that adds.
+    h.engine.plan = "add";
+    r = await go();
+    expect(r.code).toBe(EXIT.fix);
+    expect(r.out).toContain("net's plan would add 1 (aws_s3_bucket.extra). Its apply would do that too. Bring it to 0 to add and 0 to destroy first.");
+    // Changes in place are read and accepted one by one, as in the first ending.
+    h.engine.plan = "inplace";
+    r = await go();
+    expect(r.code).toBe(EXIT.hold);
+    // The table wraps a long line at 100 columns.
+    expect(r.out.replace(/\s+/g, " ")).toContain("net's plan changes 1 resource in place: aws_vpc.main. Read each change below and accept it. Then behold hands over the apply.");
+    for (const l of r.out.split(/\nStep \d/)[0]!.split("\n")) expect(l.length, l).toBeLessThanOrEqual(100);
+    expect(r.out).toContain("--answer changes.net.aws_vpc.main=accept");
+    r = await go(["--answer", "changes.net.aws_vpc.main=accept"]);
+    expect(r.code).toBe(EXIT.apply);
+    const home0 = h.engine.dryEnv.find((d) => d.root === "net")!.home;
+    expect(r.out).toContain(`  cd net && CHOUDOUFU_DATA_HOME=${home0} ${bin} apply\n`);
+    expect(r.out).toContain("net has not published vpc_id yet. It changes 1 resource in place and publishes outputs. The line below applies that plan. You run it yourself.");
+    expect(r.out).toContain("Answer yes only when the plan changes this resource in place and no other: aws_vpc.main. Then run behold cold-start again: behold reads the outputs back.");
+    // Planned again with the same change: the tick holds and the line comes back.
+    r = await go();
+    expect(r.code).toBe(EXIT.apply);
+    expect(r.out).toContain("It changes 1 resource in place and publishes outputs.");
+    // The engine carries the change in its record after the apply; this walk's apply is stood in for by an outputs-only plan.
+    h.engine.plan = "";
+    r = await go();
+    expect(r.code).toBe(EXIT.apply);
+    const home = h.engine.dryEnv.find((d) => d.root === "net")!.home;
+    expect(r.out).toContain(`  cd net && CHOUDOUFU_DATA_HOME=${home} ${bin} apply\n`);
+    expect(r.out).toContain("net has not published vpc_id yet. Its plan changes outputs only. The line below publishes them to the records bucket. You run it yourself.");
+    expect(r.out).toContain("Before it, set TF_VAR_token in that shell to the values you gave behold.");
+    expect(r.out).toContain("Answer yes only when the plan changes outputs and no resource.");
+    // Not run yet: behold reads again and shows the same line.
+    r = await go();
+    expect(r.code).toBe(EXIT.apply);
+    expect(r.out).toContain(`${bin} apply\n`);
+    // The person ran it: the read finds vpc_id, and the edit is offered.
+    h.engine.published.add("vpc_id");
+    r = await go();
+    expect(r.code).toBe(EXIT.hold);
+    expect(r.out).toContain("net has published vpc_id. Read it from the records bucket with the edit below.");
+    expect(r.out).toContain("--answer repoint.app.data.terraform_remote_state.net=write");
+    const estate = /estate = "([^"]+)"/.exec(readFileSync(join(h.dir, "net", "estate.chdf.hcl"), "utf8"))![1];
+    expect(r.out).toContain(`+ data "terraform_estate_outputs" "net" {`);
+    expect(r.out).toContain(`+   estate = "${estate}"`);
+    expect(r.out).toContain('+   names  = ["vpc_id"]');
+    expect(r.out).toContain("+   vpc = data.terraform_estate_outputs.net.values.vpc_id");
+    r = await go(["--answer", "repoint.app.data.terraform_remote_state.net=write"]);
+    expect(r.err).toContain("Edited app/locals.tf and app/remote.tf: data.terraform_remote_state.net now reads net's published outputs.");
+    expect(readFileSync(join(h.dir, "app", "remote.tf"), "utf8")).toBe(`data "terraform_estate_outputs" "net" {\n  estate = "${estate}"\n  names  = ["vpc_id"]\n}\n`);
+    expect(readFileSync(join(h.dir, "app", "locals.tf"), "utf8")).toBe("locals {\n  vpc = data.terraform_estate_outputs.net.values.vpc_id\n}\n");
+    // The read is gone: app's dry run runs and its tag-writing line follows.
+    expect(r.code).toBe(EXIT.apply);
+    expect(r.out).toContain(`cd app && CHOUDOUFU_DATA_HOME=${h.engine.dryEnv.find((d) => d.root === "app")!.home} ${bin} live-import -ids=pairs.jsonl -approve`);
+    const ran = h.calls.map((c) => c.args.join(" "));
+    expect(ran.filter((x) => x.startsWith("apply") || x.includes("-approve"))).toEqual([]);
+  });
+
+  it("plans a tagged folder nobody reads: a live secret overwritten in place has its own stop, then the apply line says what it changes", async () => {
+    const h = harness();
+    const bin = join(h.base, "choudoufu");
+    writeFileSync(bin, "");
+    const env = { PATH: "", XDG_DATA_HOME: join(h.base, "data"), CHOUDOUFU_BIN: bin };
+    h.engine.bucketOk = true;
+    h.engine.planIn = "app";
+    h.engine.plan = "secret";
+    const go = (argv: string[] = []) => h.run(["--var", "token=s3cret", ...FILES, ...argv], { env });
+    let r = await h.run([...MOVE, ...FILES], { env });
+    expect(r.code).toBe(EXIT.apply);
+    h.engine.stamped.add("app");
+    h.engine.stamped.add("net");
+    r = await go();
+    expect(r.code).toBe(EXIT.hold);
+    expect(r.out).toContain("--answer 'overwrite.app.aws_vpc.main=keep|overwrite'");
+    let st = JSON.parse((await h.run(["--var", "token=s3cret", "--status", "--json"], { env })).out);
+    expect(st.folders.find((f: { folder: string }) => f.folder === "app").state).toBe("tagged, read its plan's changes");
+    r = await go(["--answer", "overwrite.app.aws_vpc.main=overwrite"]);
+    expect(r.code).toBe(EXIT.apply);
+    const home = h.engine.dryEnv.find((d) => d.root === "app")!.home;
+    expect(r.out).toContain(`  cd app && CHOUDOUFU_DATA_HOME=${home} ${bin} apply\n`);
+    expect(r.out).toContain("app is tagged. Its plan changes 1 resource in place: aws_vpc.main. The line below applies that plan. You run it yourself.");
+    expect(r.out).toContain("Answer yes only when the plan changes this resource in place and no other: aws_vpc.main. Then run behold cold-start again: behold plans the folder again.");
+    st = JSON.parse((await h.run(["--var", "token=s3cret", "--status", "--json"], { env })).out);
+    expect(st.folders.find((f: { folder: string }) => f.folder === "app").state).toBe("tagged, apply its plan");
+    // The person applied: the plan after it changes nothing, and the folder is tagged with nothing left to apply.
+    h.engine.plan = "";
+    r = await go();
+    expect(r.out).not.toContain(`${bin} apply\n`);
+    expect(r.out).toMatch(/app\s+tagged\n/);
+  });
+
+  it("runs a failed prepare or dry run again on the next invocation, once its cause is fixed", async () => {
+    const h = harness();
+    const bin = join(h.base, "choudoufu");
+    writeFileSync(bin, "");
+    const env = { PATH: "", XDG_DATA_HOME: join(h.base, "data"), CHOUDOUFU_BIN: bin };
+    h.engine.bucketOk = true;
+    h.engine.initFails = true;
+    const count = (what: string) => h.calls.filter((c) => c.args.join(" ").includes(what)).length;
+    let r = await h.run([...MOVE, ...FILES], { env });
+    expect(r.code).toBe(EXIT.failed);
+    expect(count("-no-color -ids=")).toBe(0);
+    h.engine.initFails = false;
+    h.engine.dryFails = true;
+    r = await h.run(["--var", "token=s3cret", ...FILES], { env });
+    expect(r.code).toBe(EXIT.failed);
+    expect(count("init -input=false")).toBe(2);
+    expect(count("-no-color -ids=")).toBe(1);
+    // Nothing in the folder changed: the fix was outside it.
+    h.engine.dryFails = false;
+    r = await h.run(["--var", "token=s3cret", ...FILES], { env });
+    expect(r.code).toBe(EXIT.apply);
+    expect(count("-no-color -ids=")).toBe(2);
+  });
+});
+
+describe("behold cold-start: the engine's classification of the plan it offers", () => {
+  const go = async (kind: "quiet" | "writing" | "none") => {
+    const h = harness({ classify: kind });
+    await h.run(FIRST);
+    const r = await h.run(["--answer", "backend.app=write"]);
+    return { h, r };
+  };
+
+  it("asks the engine once per plan, through a file it removes, and says the quiet update writes nothing", async () => {
+    const { h, r } = await go("quiet");
+    expect(r.code).toBe(EXIT.apply);
+    expect(r.out).toContain("This line writes the state. 1 update writes nothing to your account: tags or labels the live view already holds.");
+    expect(h.classified.length).toBe(1);
+    expect(h.classified[0]).toContain('"aws_vpc.main"');
+    // The plan went on stdin: no classify file was ever in the cache.
+    expect(h.calls.filter((c) => c.args.includes("-classify-plan=-")).length).toBe(1);
+    expect(h.cacheFiles().some((f) => /classify-[0-9a-f]+\.json$/.test(f))).toBe(false);
+    await h.run([]);
+    expect(h.classified.length).toBe(1);
+  });
+
+  it("holds an update the engine says writes, and names the attribute it writes", async () => {
+    const { h, r } = await go("writing");
+    expect(r.code).toBe(EXIT.hold);
+    expect(r.out).toContain("--answer changes.app.aws_vpc.main=accept");
+    const a = await h.run(["--answer", "changes.app.aws_vpc.main=accept"]);
+    expect(a.code).toBe(EXIT.apply);
+    expect(a.out).toContain("It also writes to 1 resource in your account: aws_vpc.main (tags).");
+  });
+
+  it("keeps today's behaviour when the engine gives no classification", async () => {
+    const { r } = await go("none");
+    expect(r.out).not.toContain("writes nothing to your account");
+    expect(r.out).not.toContain("It also writes to");
+  });
+});
+
+describe("behold cold-start: a live secret the apply would overwrite", () => {
+  const CODE = "overwrite.app.aws_ssm_parameter.k";
+
+  it("holds it under its own code, which no answer to changes.* reaches, and lets it through only on overwrite", async () => {
+    const h = harness({ overwrite: true });
+    await h.run(FIRST);
+    let r = await h.run(["--answer", "backend.app=write"]);
+    expect(r.code).toBe(EXIT.hold);
+    // The code's own value, no rotation: lost only if the live one differs.
+    expect(r.out).toContain("The apply writes the code's value to value of aws_ssm_parameter.k. A live value that differs is replaced.");
+    expect(r.out).toContain("The secret attribute: value.");
+    expect(r.out).toContain(`Answer: --answer '${CODE}=keep|overwrite'`);
+    expect(r.out).not.toMatch(/LIVE-SECRET-1|NEW-SECRET-2/);
+    expect(r.out).not.toMatch(/The live value differs from the code/);
+    r = await h.run(["--answer", "changes.app.aws_ssm_parameter.k=accept"]);
+    expect(r.code).toBe(EXIT.hold);
+    expect(r.out).toContain(`--answer '${CODE}=`);
+    expect(r.out).toContain("These answers matched no question on this run: changes.app.aws_ssm_parameter.k.");
+    r = await h.run(["--answer", `${CODE}=overwrite`]);
+    expect(r.out).not.toContain(`--answer '${CODE}=`);
+    expect(JSON.stringify(h.cacheFiles().map((f) => readFileSync(f, "utf8")))).not.toMatch(/LIVE-SECRET-1|NEW-SECRET-2/);
+    const guide = h.posts.filter((p) => p.path === "/api/cold-start/guide" && p.body.accepted).pop()!;
+    expect(guide.body.accepted).toMatchObject({ changes: [{ address: "aws_ssm_parameter.k", attributes: ["value"], kind: "overwrite" }] });
+  });
+
+  it("keeps the live value with the ignore edit, and plans again", async () => {
+    const h = harness({ overwrite: true });
+    await h.run(FIRST);
+    await h.run(["--answer", "backend.app=write"]);
+    const r = await h.run(["--answer", `${CODE}=keep`]);
+    expect(readFileSync(join(h.dir, "app", "key.tf"), "utf8")).toMatch(/ignore_changes\s*=\s*\[\s*value\s*\]/);
+    expect(r.out).not.toContain(`--answer '${CODE}=`);
+  });
+});
+
+/** A printed line as bash or zsh splits it: words, with single quotes taken off. Only the forms the guide prints. */
+function shellSplit(line: string): string[] {
+  const out: string[] = [];
+  let cur = "";
+  let quoted = false;
+  let any = false;
+  for (let i = 0; i < line.length; i++) {
+    const c = line[i]!;
+    if (quoted) {
+      if (c === "'") quoted = false;
+      else cur += c;
+    } else if (c === "'") {
+      quoted = true;
+      any = true;
+    } else if (c === " ") {
+      if (cur || any) out.push(cur);
+      cur = "";
+      any = false;
+    } else {
+      // Unquoted, a shell would glob or expand these: the guide never prints them bare.
+      expect('[]"*$?<>|;&()`'.includes(c), `${c} bare in ${line}`).toBe(false);
+      cur += c;
+    }
+  }
+  if (cur || any) out.push(cur);
+  return out;
+}
+
+/** The line after "Then run:" or "Answer them all...", as argv for the next run (the command and the directory taken off). */
+function pasted(out: string): string[] {
+  const lines = out.split("\n");
+  const i = lines.findIndex((l) => /^(Then run:|Answer them all|Once each line)/.test(l));
+  expect(i, out).toBeGreaterThanOrEqual(0);
+  const words = shellSplit(lines[i + 1]!.trim());
+  expect(words.slice(0, 2)).toEqual(["behold", "cold-start"]);
+  return words.slice(3);
+}
+
+const cand = (address: string, name: string, extra: Record<string, unknown> = {}) => ({ listedType: "AWS::EC2::RouteTable", node: `n-${name}`, native_id: name, name, line: JSON.stringify({ address, id: name, from: "hand" }), ...extra });
+
+describe("behold cold-start: the questions a person pastes answers to", () => {
+  it("quotes every answer, asks a folder's matches at once, parents first, and matches the folder again once for them all", async () => {
+    const ROLE = 'aws_iam_role.this["a"]';
+    const h = harness({
+      report: {
+        net: (hand) => ({
+          ambiguous: [
+            { address: ROLE, type: "aws_iam_role", reason: "two match", candidates: [cand(ROLE, "role-x", { listedType: "AWS::IAM::Role" }), cand(ROLE, "role-y", { listedType: "AWS::IAM::Role" })] },
+            { address: "aws_route_table.public", type: "aws_route_table", reason: "one", candidates: [cand("aws_route_table.public", "rtb-0abc")] },
+          ],
+          unmatched: hand.some((x) => x.id === "rtb-0abc_0.0.0.0/0") ? [] : [{ address: "aws_route.internet", type: "aws_route", reason: "aws_route.internet's import id is built from aws_route_table.public, and not every one of them is paired, so the id cannot be rendered.", candidates: [] }],
+        }),
+      },
+    });
+    let r = await h.run(FIRST);
+    expect(r.code).toBe(EXIT.hold);
+    expect(r.out).toContain(`Answer: --answer 'match.net.${ROLE}=<n>'`);
+    expect(r.out).toContain("2 questions for net:");
+    expect(r.out).toContain("rtb-0abc");
+    // The route waits for its route table: named, not asked.
+    expect(r.out).not.toContain("Answer: --answer match.net.aws_route.internet");
+    expect(r.out).toContain("1 more in net wait for these");
+    // One line answers both; every word is safe to paste in zsh.
+    expect(pasted(r.out)).toEqual(["--answer", `match.net.${ROLE}=<n>`, "--answer", "match.net.aws_route_table.public=<n>"]);
+    const before = h.calls.filter((c) => c.args.some((a) => a.startsWith("-pair-out=")) && c.cwd.endsWith("/net")).length;
+    r = await h.run(["--answer", `match.net.${ROLE}=2`, "--answer", "match.net.aws_route_table.public=1"]);
+    expect(h.calls.filter((c) => c.args.some((a) => a.startsWith("-pair-out=")) && c.cwd.endsWith("/net")).length).toBe(before + 1);
+    expect(r.out).not.toContain("matched no question");
+    // Now the route: its parent's id, the form of its own, and the read-only line that shows the parts.
+    expect(r.code).toBe(EXIT.hold);
+    expect(r.out).toContain("aws_route.internet matches nothing listed.");
+    expect(r.out).toContain("aws_route_table.public is rtb-0abc");
+    expect(r.out).toContain("Its import id has the form <route table id>_<destination CIDR>.");
+    expect(r.out).toContain("aws ec2 describe-route-tables --region us-east-1 --query 'RouteTables[].[RouteTableId,Routes[].DestinationCidrBlock]'");
+    expect(r.out).toContain("Answer: --answer 'match.net.aws_route.internet=id:<import id>'");
+    r = await h.run(["--answer", "match.net.aws_route.internet=id:rtb-0abc_0.0.0.0/0"]);
+    expect(r.out).toContain("--answer backend.app=write");
+    expect(readFileSync(join(h.dir, "net", "pairs.jsonl"), "utf8")).toContain('"id":"rtb-0abc_0.0.0.0/0"');
+  });
+
+  it("recommends one candidate whose name carries the code's name, and writes nothing without an answer", async () => {
+    const Q = 'aws_sqs_queue.outbox["email"]';
+    const h = harness({ report: { net: () => ({ ambiguous: [{ address: Q, type: "aws_sqs_queue", reason: "one", candidates: [cand(Q, "qfl-prod-outbox-email", { listedType: "AWS::SQS::Queue" })] }] }) } });
+    let r = await h.run(FIRST);
+    expect(r.code).toBe(EXIT.hold);
+    expect(r.out).toContain('1: qfl-prod-outbox-email (recommended: the one candidate, and its name carries "email")');
+    expect(readFileSync(join(h.dir, "net", "pairs.jsonl"), "utf8")).not.toContain("qfl-prod-outbox-email");
+    // The one line is pre-filled with its number.
+    const argv = pasted(r.out);
+    expect(argv).toEqual(["--answer", `match.net.${Q}=1`]);
+    r = await h.run(argv);
+    expect(readFileSync(join(h.dir, "net", "pairs.jsonl"), "utf8")).toContain("qfl-prod-outbox-email");
+    expect(r.out).toContain("--answer backend.app=write");
+  });
+
+  it("stops at Match for a resource whose kind the listing could not read, names the kind and the permission, and lists again on the next run", async () => {
+    const Q = "aws_sqs_queue.jobs";
+    let readable = false;
+    const h = harness({
+      report: {
+        net: () =>
+          readable
+            ? { ambiguous: [{ address: Q, type: "aws_sqs_queue", reason: "one", candidates: [cand(Q, "qfl-jobs", { listedType: "AWS::SQS::Queue" })] }] }
+            : { cannot_tell: [{ address: Q, type: "aws_sqs_queue", kinds: ["AWS::SQS::Queue"], reason: "The listing tried and did not observe AWS::SQS::Queue." }], unobserved_kinds: [{ listed_type: "AWS::SQS::Queue", location: "us-east-1", verdict: "denied", detail: "AccessDenied: sqs:ListQueues" }] },
+      },
+    });
+    let r = await h.run(FIRST);
+    expect(r.code).toBe(EXIT.fix);
+    expect(r.out).toContain("aws_sqs_queue.jobs: the listing could not read AWS::SQS::Queue in us-east-1 (AccessDenied: sqs:ListQueues). behold cannot tell whether it exists.");
+    expect(r.out).toContain("Give the AWS sign-in read access to every service the code uses (the ReadOnlyAccess policy covers them). Then run behold cold-start again: it lists and matches again.");
+    // Never offered as unmatched, left out or set aside, and nothing planned.
+    expect(r.out).not.toMatch(/match\.net\.aws_sqs_queue\.jobs|leave-out\.net|set-aside\.net/);
+    expect(h.posts.filter((p) => p.path === "/api/cold-start/run").map((p) => p.body.run)).not.toContain("tfplan");
+    // The sign-in can read it now: the next run lists again and matches again.
+    readable = true;
+    const lists = () => h.posts.filter((p) => p.path === "/api/cold-start/run" && p.body.run === "list").length;
+    const before = lists();
+    r = await h.run([]);
+    expect(lists()).toBe(before + 1);
+    expect(r.out).toContain(`--answer match.net.${Q}=1`);
+  });
+
+  it("says another owner's tag at the first question about it, and recommends leaving it out", async () => {
+    const SUB = 'aws_subnet.this["b"]';
+    const h = harness({
+      report: {
+        net: () => ({
+          estate: "net",
+          ambiguous: [{ address: SUB, type: "aws_subnet", reason: "one", candidates: [cand(SUB, "subnet-0b", { owner: "run11-network", tags: { Name: "qfl-prod-b", "tofu-estate": "run11-network" } })] }],
+          unmatched: [{ address: 'aws_subnet.this["c"]', type: "aws_subnet", reason: "nothing", candidates: [] }],
+          unclaimed: [{ type: "aws_subnet", id: "subnet-0c", name: "qfl-prod-c", owner: "run11-network", tags: { "tofu-estate": "run11-network", "tofu-address": "aws_subnet.this:c" } }],
+        }),
+      },
+    });
+    let r = await h.run(FIRST);
+    expect(r.code).toBe(EXIT.hold);
+    expect(r.out).toContain(`1. ${SUB} carries another owner's tag: tofu-estate = "run11-network" on subnet-0b.`);
+    expect(r.out).toContain(`2. aws_subnet.this["c"] carries another owner's tag: tofu-estate = "run11-network" on qfl-prod-c.`);
+    expect(r.out).toContain("out: Leave it out: it stays out of the state (recommended)");
+    expect(r.out).not.toMatch(/estate"|adoption|step \d/);
+    const argv = pasted(r.out);
+    expect(argv).toEqual(["--answer", `match.net.${SUB}=out`, "--answer", 'match.net.aws_subnet.this["c"]=out']);
+    r = await h.run(argv);
+    expect(r.out).not.toContain("carries another owner's tag");
+    expect(r.out).toContain("--answer backend.app=write");
+  });
+});
+
+describe("behold cold-start: what the next run keeps", () => {
+  it("the printed line never loses a value: plain values are kept, a secret is named in the line", async () => {
+    const h = harness({ needs: { app: [{ name: "token", secret: true }], net: [{ name: "vpc_cidr" }] } });
+    // The code marks token sensitive: its value is never kept, even when it is given before any check names it.
+    writeFileSync(join(h.dir, "app", "vars.tf"), 'variable "token" {\n  type      = string\n  sensitive = true\n}\n');
+    let r = await h.run([...FIRST, "--var", "vpc_cidr=10.42.0.0/16", "--var", "token=SEKRET-42"]);
+    expect(r.code).toBe(EXIT.hold);
+    const argv = pasted(r.out);
+    // A secret is never a flag: one export line, set in the shell first.
+    expect(argv).toEqual(["--answer", "backend.app=write"]);
+    expect(r.out).toContain("Set this secret in this shell first. behold keeps no secret on disk. The wizard asks each with the echo off and keeps it in memory only.\n  export TF_VAR_token=<value>\n");
+    expect(r.out).not.toMatch(/--var '?token=/);
+    r = await h.run(argv, { env: { PATH: "", XDG_DATA_HOME: join(h.base, "data"), TF_VAR_token: "SEKRET-42" } });
+    expect(r.out).not.toMatch(/Pass (token|vpc_cidr) again|needs a value for vpc_cidr/);
+    expect(r.code).toBe(EXIT.apply);
+    // The plain value is kept for the next run; the secret is not.
+    const kept = h.cacheFiles().map((f) => readFileSync(f, "utf8")).join("\n");
+    expect(kept).toContain("10.42.0.0/16");
+    expect(kept).not.toContain("SEKRET-42");
+    // A secret set in the environment needs no flag.
+    r = await h.run(OLD, { env: { PATH: "", XDG_DATA_HOME: join(h.base, "data"), TF_VAR_token: "SEKRET-42" } });
+    expect(r.code).toBe(EXIT.apply);
+  });
+
+  it("goes on when every answer is given on the first run", async () => {
+    const h = harness({ needs: { app: [{ name: "token", secret: true }] } });
+    const r = await h.run([...FIRST, "--answer", "value.app.token=SEKRET-42"]);
+    expect(r.code).toBe(EXIT.hold);
+    expect(r.out).not.toContain("needs the secret value of token");
+    expect(r.out).toContain("--answer backend.app=write");
+  });
+
+  it("says which ending it took, and how to take the other", async () => {
+    const h = harness();
+    const r = await h.run(FIRST.filter((x) => x !== "--state" && x !== "local"));
+    expect(r.code).toBe(EXIT.usage);
+    expect(r.out).toContain("--state local");
+    expect(r.out).toContain("To move to a new backend instead: --ending stateless.");
+  });
+
+  it("shows a module edit's diff in the question, before the answer writes it", async () => {
+    const h = harness({ module: true });
+    let r = await h.run(FIRST);
+    expect(r.code).toBe(EXIT.hold);
+    expect(r.out).toContain("This edit points its source at the copy:");
+    expect(r.out).toMatch(/\+\s+source\s+= "\.\.\/modules\/queue"/);
+    expect(readFileSync(join(h.dir, "app", "mod.tf"), "utf8")).toContain("app.terraform.io");
+    r = await h.run(["--answer", "module.app.queue=use-copy"]);
+    expect(readFileSync(join(h.dir, "app", "mod.tf"), "utf8")).toContain("../modules/queue");
+  });
+});
+
+describe("behold cold-start: the reader's words", () => {
+  it("names the steps as the page and the browser do", () => {
+    expect(stepWords("Correct each match in step 4. Step 2 comes first: list the account.")).toBe("Correct each match in the Match step. The List step comes first: list the account.");
+  });
+
+  it("says another owner's tag where the tool refused a resource, with no word the reader was not given", () => {
+    const line = ownerWords('aws_iam_role.this["a"]: The live object carries tofu-estate = "run11-identity": another estate owns it, and adoption never takes another estate\'s resource. Nothing was written.');
+    expect(line).toBe('aws_iam_role.this["a"]: It carries another owner\'s tag: tofu-estate = "run11-identity". behold imports nothing another owner tagged.');
+    expect(line).not.toMatch(/estate own|adoption/);
+  });
+
+  it("quotes what a shell would expand, and nothing else", () => {
+    expect(answerFlag("backend.app", "write")).toBe("--answer backend.app=write");
+    expect(answerFlag('match.identity.aws_iam_role.this["flow-logs"]', "1")).toBe(`--answer 'match.identity.aws_iam_role.this["flow-logs"]=1'`);
+    expect(varFlag("vpc_cidr", "10.42.0.0/16")).toBe("--var vpc_cidr=10.42.0.0/16");
+    expect(varFlag("name", "it's here")).toBe(`--var 'name=it'\\''s here'`);
+  });
+});
+
+describe("behold cold-start: progress, time and the table", () => {
+  it("says how long a long step takes, on stderr, and keeps stdout for the answer", async () => {
+    const h = harness();
+    const r = await h.run(FIRST);
+    expect(r.err).toContain("Listing the account. About 10 seconds.");
+    expect(r.err).toMatch(/Matching 2 folders\. About \d+ seconds\./);
+    expect(r.err).toMatch(/List the account\.\.\./);
+    expect(r.out).not.toMatch(/done in|Listing the account|Matching|\.\.\.\n/);
+    // The next time a step runs, the time comes from how long it took here: these took under a second.
+    const again = await h.run(["--answer", "backend.app=write"]);
+    expect(again.err).not.toMatch(/About \d+/);
+  });
+
+  it("reads the repository and the graph again only when a file changed or a listing ran", async () => {
+    const h = harness();
+    const base = h.io().intercept!;
+    let rebuilds = 0;
+    const r = await h.run(FIRST, { intercept: (p, i) => ((p.includes("rebuild=1") ? rebuilds++ : 0), base(p, i)) });
+    const runs = h.posts.filter((p) => p.path === "/api/cold-start/run").length;
+    expect(r.code).toBe(EXIT.hold);
+    expect(rebuilds).toBeGreaterThan(0);
+    expect(rebuilds).toBeLessThan(runs);
+    const p0 = projectPrint(h.dir);
+    expect(projectPrint(h.dir)).toBe(p0);
+    writeFileSync(join(h.dir, "app", "extra.tf"), "# x\n");
+    expect(projectPrint(h.dir)).not.toBe(p0);
+  });
+
+  it("names what a folder waits for from the first table on, before any question about it", async () => {
+    const h = harness({ reads: true });
+    const r = await h.run([]);
+    expect(r.code).toBe(EXIT.usage);
+    expect(r.out).toMatch(/app\s+not checked\n\s+This folder reads values from net; finish net first\./);
+    expect(r.out).not.toMatch(/settle|\bhold\b/);
+  });
+
+  it("reads a generated value back when an older build put its note above the imports header, and says what to do when a read fails", async () => {
+    const h = harness({ secret: "s3cret-value" });
+    await h.run(FIRST);
+    let r = await h.run(["--answer", "backend.app=write"]);
+    expect(r.out).toContain("generated.app.random_password.w=");
+    // The file as the earlier build left it: behold's note first.
+    const f = join(h.dir, "app", "imports.tf");
+    const text = readFileSync(f, "utf8").replace(`${IMPORTS_NOTE}\n`, "");
+    writeFileSync(f, `${IMPORTS_NOTE}\n${text}`);
+    r = await h.run(["--answer", "generated.app.random_password.w=import"]);
+    expect(r.code).not.toBe(EXIT.fix);
+    expect(readFileSync(f, "utf8").startsWith(IMPORTS_HEADER)).toBe(true);
+    expect(r.out + r.err).not.toContain("s3cret-value");
+    // A file the engine does not know as its own: the read fails, and the stop says what to do next.
+    const h2 = harness({ secret: "s3cret-value" });
+    await h2.run(FIRST);
+    await h2.run(["--answer", "backend.app=write"]);
+    const f2 = join(h2.dir, "app", "imports.tf");
+    writeFileSync(f2, `# hand edited\n${readFileSync(f2, "utf8")}`);
+    r = await h2.run(["--answer", "generated.app.random_password.w=import"]);
+    expect(r.code).toBe(EXIT.fix);
+    expect(r.out).toContain("behold could not read the value of random_password.w back from aws_ssm_parameter.p.");
+    expect(r.out).toContain("Leave it out of the state (--answer generated.app.random_password.w=out), or give its value with --var 'import_random_password_w=<value>'.");
+    r = await h2.run([]);
+    expect(r.out).toContain("generated.app.random_password.w=");
+  });
+
+  it("drops the wait note once the folders it names are in state", async () => {
+    const h = harness({ reads: true });
+    await h.run(FIRST);
+    await h.run(["--answer", "backend.net=write", ...OLD]);
+    h.apply("net");
+    let r = await h.json([]);
+    let app = r.doc.folders.find((f: { unit: string }) => f.unit === "app");
+    // The repoint is asked after the backend edit: the table does not announce it ahead.
+    expect(app.hold).toBeUndefined();
+    let x = await h.run(["--answer", "backend.app=write"]);
+    x = await h.run(pasted(x.out));
+    r = await h.json([]);
+    app = r.doc.folders.find((f: { unit: string }) => f.unit === "app");
+    // net is in state and the read points at it: nothing is left to wait for.
+    expect(app.hold).toBeUndefined();
+    h.apply("app");
+    r = await h.json([]);
+    for (const f of r.doc.folders) expect(f.hold, f.unit).toBeUndefined();
+  });
+
+  it("--help shows one stop of each kind, by its exit status", () => {
+    const examples = USAGE.split("One stop of each kind")[1]!;
+    for (const code of [0, 1, 2, 3, 4, 5]) expect(examples).toMatch(new RegExp(`^  ${code}  `, "m"));
+    expect(USAGE).toContain("Progress goes to stderr. The answer goes to stdout, so > file keeps only it.");
+  });
+});
+
+describe("behold cold-start: a plan that succeeded", () => {
+  it("is never called stopped: one more plan, then what behold cannot read, said as it is", async () => {
+    const h = harness({ planUnread: ["app"] });
+    await h.run(FIRST);
+    const r = await h.run(["--answer", "backend.net=write", "--answer", "backend.app=write", ...OLD]);
+    expect(r.out).not.toMatch(/terraform plan of \S+ stopped/);
+    expect(r.out).toContain("terraform plan of app finished, and behold cannot read it as a plan of the code as it is now.");
+    expect(h.calls.filter((c) => c.args[0] === "plan" && c.cwd.endsWith("/app"))).toHaveLength(2);
+  });
+});
+
+describe("behold cold-start: a folder deployed twice, through Done", () => {
+  it("never takes its own imports file for one deployment as an edit of the other: prod applied, stage imported and applied, Done, and resumed twice", async () => {
+    const h = harness({ deploy: true });
+    let argv = FIRST;
+    const outs: string[] = [];
+    let applied = 0;
+    for (let i = 0; i < 20; i++) {
+      const r = await h.run(argv);
+      outs.push(r.out);
+      expect(r.out, r.out).not.toContain("is still in app");
+      expect(r.out, r.out).not.toMatch(/terraform plan of .* stopped/);
+      if (r.code === EXIT.recovered) break;
+      if (r.code === EXIT.apply) {
+        const m = /cd (\w+) && \S*terraform apply \S*?(?:units\/\w+\/(\w+)\/)?plan\.tfplan/.exec(r.out)!;
+        expect(m, r.out).toBeTruthy();
+        // The person's apply: the deployment's own local state appears.
+        h.apply(m[1]!, m[2] && m[2] !== "_" ? m[2] : "");
+        applied++;
+        argv = [];
+        continue;
+      }
+      argv = pasted(r.out);
+    }
+    expect(outs.at(-1)).toContain("Recovered.");
+    expect(applied).toBe(3);
+    // Each deployment planned twice: once to apply, once to see no changes. Neither is planned again for the other's imports file.
+    const plans = (d: string) => h.calls.filter((c) => c.args[0] === "plan" && c.args.includes(`-var-file=${d}.tfvars`)).length;
+    expect([plans("prod"), plans("stage")]).toEqual([2, 2]);
+    expect(existsSync(join(h.dir, "app", "terraform.prod.tfstate")) && existsSync(join(h.dir, "app", "terraform.stage.tfstate"))).toBe(true);
+    // Resumed twice: Done each time, nothing planned again, nothing written again.
+    const before = h.calls.length;
+    for (let k = 0; k < 2; k++) {
+      const r = await h.run([]);
+      expect(r.code, r.out).toBe(EXIT.recovered);
+      expect(r.out).not.toContain("is still in app");
+    }
+    expect(h.calls.slice(before).filter((c) => c.args.includes("plan") || c.args.some((a) => a.startsWith("-imports-out=")))).toEqual([]);
+  });
+});
+
+describe("behold cold-start: the walk's prod loop", () => {
+  it("resumed after the prod apply while stage's imports file is in the folder: prod is not planned again and nothing calls stage's file someone else's", async () => {
+    const h = harness({ deploy: true });
+    let r = await h.run(FIRST);
+    for (let k = 0; k < 4 && r.code !== EXIT.apply; k++) r = await h.run(pasted(r.out));
+    expect(r.code, r.out).toBe(EXIT.apply);
+    expect(r.out).toContain("units/app/prod/plan.tfplan");
+    h.apply("app", "prod");
+    // The pass after the apply: prod's no-changes plan takes imports.prod.tf back, stage's imports are written and stage is planned.
+    r = await h.run([]);
+    expect(r.code, r.out).toBe(EXIT.apply);
+    expect(r.out).toContain("units/app/stage/plan.tfplan");
+    expect(existsSync(join(h.dir, "app", "imports.stage.tf"))).toBe(true);
+    expect(existsSync(join(h.dir, "app", "imports.prod.tf"))).toBe(false);
+    const plans = (d: string) => h.calls.filter((c) => c.args[0] === "plan" && c.args.includes(`-var-file=${d}.tfvars`)).length;
+    const was = [plans("prod"), plans("stage")];
+    // Resumed with stage's imports present and its apply not run: the same apply, nothing planned again.
+    for (let k = 0; k < 2; k++) {
+      r = await h.run([]);
+      expect(r.code, r.out).toBe(EXIT.apply);
+      expect(r.out).toContain("units/app/stage/plan.tfplan");
+      expect(r.out).not.toContain("is still in app");
+      expect(r.out).not.toMatch(/terraform plan of .* stopped/);
+    }
+    expect([plans("prod"), plans("stage")]).toEqual(was);
+  });
+});
+
+describe("behold cold-start: several edits of one file in one run", () => {
+  it("writes two module edits of one file in turn: the second is held to its own diff, not to the file before the first", async () => {
+    const h = harness({ module: "two" });
+    let r = await h.run(FIRST);
+    expect(r.code).toBe(EXIT.hold);
+    expect(r.out).toContain("module.app.orders_queue=use-copy");
+    expect(r.out).toContain("module.app.shipments_queue=use-copy");
+    r = await h.run(pasted(r.out));
+    expect(r.out).not.toContain("The file changed since the diff was shown");
+    const mod = readFileSync(join(h.dir, "app", "mod.tf"), "utf8");
+    expect(mod.match(/source\s+= "\.\.\/modules\/queue"/g)).toHaveLength(2);
+    expect(mod).not.toContain("app.terraform.io");
+  });
+
+  it("still stops when someone else changed the file between the diff shown and the write", async () => {
+    const h = harness({ module: "two" });
+    const argv = pasted((await h.run(FIRST)).out);
+    // Someone edits the second call while the run writes the first: its diff is no longer the one shown.
+    const f = join(h.dir, "app", "mod.tf");
+    const base = h.io().intercept!;
+    let asked = 0;
+    const r = await h.run(argv, {
+      intercept: (p, i) => {
+        if (p.startsWith("/api/cold-start/module-edit?") && p.includes("shipments_queue") && ++asked === 2) writeFileSync(f, readFileSync(f, "utf8").replace('version = "1.0.0"', 'version = "1.1.0"'));
+        return base(p, i);
+      },
+    });
+    expect(r.code).toBe(EXIT.hold);
+    expect(r.out).toContain("The file changed since the diff was shown. Run behold cold-start again to see the new one.");
+    expect(readFileSync(f, "utf8")).toContain('version = "1.1.0"');
+  });
+
+  it("writes a backend edit and a repoint of one file in one run", async () => {
+    const h = harness({ reads: "main" });
+    let r = await h.run(FIRST);
+    expect(r.out).toContain("--answer backend.net=write");
+    r = await h.run(["--answer", "backend.net=write", ...OLD]);
+    expect(r.code).toBe(EXIT.apply);
+    h.apply("net");
+    r = await h.run(["--answer", "backend.app=write", "--answer", "repoint.app.data.terraform_remote_state.net=write"]);
+    expect(r.out).not.toContain("The file changed since the diff was shown");
+    expect(r.out).not.toContain("matched no question");
+    const main = readFileSync(join(h.dir, "app", "main.tf"), "utf8");
+    expect(main).toContain('backend "local" {}');
+    expect(main).not.toMatch(/backend = "remote"/);
+  });
+
+  it("keeps a folder in state counted while a repointed folder goes back to Match", async () => {
+    const h = harness({ reads: "main" });
+    await h.run(FIRST);
+    await h.run(["--answer", "backend.net=write", ...OLD]);
+    h.apply("net");
+    await h.run(["--answer", "backend.app=write", "--answer", "repoint.app.data.terraform_remote_state.net=write"]);
+    // app is matched again: its pairs file holds fewer lines than its report.
+    writeFileSync(join(h.dir, "app", "pairs.jsonl"), "");
+    const base = h.io().intercept!;
+    const r = await h.json([], { intercept: (p, i) => (p.startsWith("/api/cold-start/run") && i && String(i.body).includes('"pair"') ? Response.json({ error: "held for the test" }, { status: 409 }) : base(p, i)) });
+    expect(r.doc.steps.find((x: { id: string }) => x.id === "pair").done).toBe(false);
+    const net = r.doc.folders.find((f: { unit: string }) => f.unit === "net");
+    expect(net.done).toBe(true);
+    expect(net.state).toBe("in state");
+  });
+});
+
+describe("behold cold-start: a one-folder repository with nothing to decide", () => {
+  it("reaches the apply line in three runs: the facts behold read, the edit, the apply", async () => {
+    const h = harness({ rootOnly: true });
+    // 1. Bare: the account from the credentials and the region from the code, said as a fact. Only where the state goes is asked. Nothing listed yet.
+    let r = await h.run([]);
+    expect(r.code).toBe(EXIT.usage);
+    expect(r.out).toContain(`Account ${ACCT} (your credentials), region us-east-2 (your code).`);
+    expect(r.out).toContain("--state local keeps a terraform.tfstate in each folder (recommended). For a bucket: --state s3://<bucket>/<prefix>. To move to a new backend instead: --ending stateless.");
+    expect(h.calls).toEqual([]);
+    const first = r.out.split("\n").find((l) => l.trim().startsWith("behold cold-start"))!;
+    expect(first.trim()).toMatch(/ --state local$/);
+    // 2. The pasted line: listed, checked, matched; the backend edit, one stop.
+    r = await h.run(shellSplit(first.trim()).slice(3));
+    expect(r.code).toBe(EXIT.hold);
+    expect(r.out).toMatch(/^\s+1\s+small\s+/m);
+    expect(r.out).not.toMatch(/^\s+1\s+\.\s+/m);
+    expect(r.out).toContain("--answer backend.root=write");
+    expect(r.out).not.toContain("old-service");
+    expect(r.out).toContain("The listing of the account holds 5 resources in us-east-2. The code declares 1 resource.");
+    // 3. The one line: the edit written, planned, the apply line.
+    r = await h.run(pasted(r.out));
+    expect(r.code).toBe(EXIT.apply);
+    expect(r.out).toMatch(/terraform apply \S+plan\.tfplan/);
+  });
+
+  it("still takes the older answer form for the repository root", async () => {
+    const h = harness({ rootOnly: true });
+    await h.run(FIRST);
+    const r = await h.run(["--answer", "backend..=write"]);
+    expect(r.out).not.toContain("matched no question");
+    expect(readFileSync(join(h.dir, "main.tf"), "utf8")).toContain('backend "local" {}');
+  });
+
+  it("ends with the count in state and the report as a file:// URL", async () => {
+    const h = harness({ rootOnly: true });
+    await h.run(FIRST);
+    await h.run(["--answer", "backend.root=write", ...OLD]);
+    const f = join(h.dir, "terraform.tfstate");
+    writeFileSync(f, JSON.stringify({ version: 4, serial: 1, lineage: "l", resources: [{ mode: "managed", type: "aws_vpc", name: "main", instances: [{ attributes: { id: "vpc-small" } }] }] }));
+    const later = new Date(Date.now() + 2000);
+    utimesSync(f, later, later);
+    const r = await h.run([]);
+    expect(r.code).toBe(EXIT.recovered);
+    expect(r.out).toMatch(/\d+ of \d+ resources? in state\./);
+    expect(r.out).toMatch(/The report: file:\/\/\S+cold-start\.html/);
+  });
+});
+
+describe("behold cold-start: the stop the page shows", () => {
+  it("keeps where it stopped in the guide record, and the page's copy line is the line the terminal printed", async () => {
+    const Q = 'aws_sqs_queue.outbox["email"]';
+    const h = harness({ report: { net: () => ({ ambiguous: [{ address: Q, type: "aws_sqs_queue", reason: "one", candidates: [cand(Q, "qfl-prod-outbox-email", { listedType: "AWS::SQS::Queue" })] }] }) } });
+    const r = await h.run(FIRST);
+    expect(r.code).toBe(EXIT.hold);
+    const sent = h.posts.filter((p) => p.path === "/api/cold-start/guide" && typeof p.body.stop === "string").pop();
+    expect(sent).toBeTruthy();
+    const doc = readStop({ stop: { at: "t", doc: sent!.body.stop as string } });
+    expect(doc.status).toBe("hold");
+    const lines = r.out.split("\n");
+    const i = lines.findIndex((l) => /^(Then run:|Answer them all|Once each line)/.test(l));
+    expect(copyLine(doc)).toBe(lines[i + 1]!.trim());
+    // The guide record keeps it, for the page to read.
+    const kept = h.posts.filter((p) => p.path === "/api/cold-start/guide").length;
+    expect(kept).toBeGreaterThan(0);
+  });
+});
+
+describe("behold cold-start: the audit's terminal defects", () => {
+  const READ = 'The provider\'s read of aws_sqs_queue by id "https://sqs.us-east-1.amazonaws.com/1/x" (import id rendered from configuration; no listed object translates to it, so the provider\'s read confirms it) found no object. Pair it from a log or by hand.';
+  const gone = { app: () => ({ unmatched: [{ address: "aws_sqs_queue.x", type: "aws_sqs_queue", reason: READ, candidates: [] }] }) };
+
+  it("D4: a resource left out leaves the plan by a set-aside edit, and the end names it and what to do with it", async () => {
+    const h = harness({ report: gone, planAdds: { app: ["aws_sqs_queue.x"] } });
+    writeFileSync(join(h.dir, "app", "queue.tf"), 'resource "aws_sqs_queue" "x" {\n  name = "x"\n}\n');
+    let r = await h.run(FIRST);
+    // The engine's sentence in the reader's words, with out recommended and pre-filled; the sentence itself only under --json.
+    expect(r.out).toContain("aws_sqs_queue.x is not in your account: nothing exists at the id its code gives (https://sqs.us-east-1.amazonaws.com/1/x).");
+    expect(r.out).toContain("id:<import id>: If it exists under another name, give its import id");
+    expect(r.out).not.toContain("provider's read");
+    expect(pasted(r.out)).toEqual(["--answer", "match.app.aws_sqs_queue.x=out"]);
+    const j = await h.json(["--status"]);
+    expect(j.doc.holds[0].engine).toBe(READ);
+    r = await h.run(pasted(r.out));
+    // One stop: the backend edit and the set-aside together, so the first plan has no add.
+    expect(r.code).toBe(EXIT.hold);
+    expect(r.out).toContain("aws_sqs_queue.x is left out of the match");
+    expect(r.out).toContain('+ # resource "aws_sqs_queue" "x" {');
+    expect(pasted(r.out)).toEqual(expect.arrayContaining(["backend.app=write", "set-aside.app.aws_sqs_queue.x=write"]));
+    r = await h.run(pasted(r.out));
+    expect(h.calls.filter((c) => c.args[0] === "plan" && c.cwd.endsWith("/app"))).toHaveLength(1);
+    expect(readFileSync(join(h.dir, "app", "queue.tf"), "utf8")).toContain("# Set aside by the cold-start guide");
+    expect(r.code).toBe(EXIT.apply);
+    expect(r.out).toContain("1 to import, 0 to add");
+    h.apply("app");
+    r = await h.run(["--answer", "backend.net=write"]);
+    h.apply("net");
+    r = await h.run([]);
+    expect(r.out).toContain("Left out of the state: app aws_sqs_queue.x (set aside in app/queue.tf).");
+    // A resource set aside on purpose is not work left: it counts in no total, and is named with its file.
+    expect(r.out).toMatch(/^Recovered\.$/m);
+    expect(r.out).toMatch(/of 2 resources in state\. 1 set aside: aws_sqs_queue\.x \(app\/queue\.tf\)\./);
+    expect(r.out).toMatch(/put one back and match it/i);
+    expect(r.out).toContain(`grep -n aws_sqs_queue.x ${join(h.dir, "app", "queue.tf")}`);
+  });
+
+  it("D4: an add for a resource that was not left out is a question: match it, or set its block aside on an answer", async () => {
+    const h = harness({ planAdds: { app: ["aws_sqs_queue.y"] } });
+    writeFileSync(join(h.dir, "app", "queue.tf"), 'resource "aws_sqs_queue" "y" {}\n');
+    await h.run(FIRST);
+    const r = await h.run(["--answer", "backend.app=write", ...OLD]);
+    expect(r.code).toBe(EXIT.hold);
+    // The match question first: its id, a listed candidate, or out; never a loop of "check again".
+    expect(r.out).toContain("The plan would make aws_sqs_queue.y. If it exists, give its import id. If it is new, take it out and set its block aside.");
+    expect(r.out).toContain("id:<import id>: Type its import id: a match by hand");
+    expect(r.out).toContain("--answer 'match.app.aws_sqs_queue.y=id:<import id>'");
+    expect(readFileSync(join(h.dir, "app", "queue.tf"), "utf8")).toBe('resource "aws_sqs_queue" "y" {}\n');
+    // Out: then the set-aside, with its edit shown first.
+    const o = await h.run(["--answer", "match.app.aws_sqs_queue.y=out"]);
+    expect(o.out).toContain("--answer set-aside.app.aws_sqs_queue.y=write");
+  });
+
+  it("D5: never offers or takes code generation for an object another owner tagged", async () => {
+    const h = harness();
+    await recovered(h);
+    h.unclaimed(["qfl-prod-jobs", "qfl-prod-theirs"]);
+    const f = coldStartReportFor(h.dir, h.cache, join(h.dir, "net", "pairs.jsonl"))!;
+    const report = JSON.parse(readFileSync(f, "utf8"));
+    report.unclaimed = report.unclaimed.map((u: { id: string }) => (u.id === "qfl-prod-theirs" ? { ...u, owner: "billing", tags: { "tofu-estate": "billing" } } : u));
+    writeFileSync(f, JSON.stringify(report));
+    let r = await h.run([]);
+    expect(r.out).not.toContain("qfl-prod-theirs");
+    r = await h.run(["--answer", "generate.net=qfl-prod-theirs"]);
+    expect(r.out).toContain("qfl-prod-theirs carries tofu-estate=billing");
+    expect(existsSync(join(h.dir, "net", "generated-imports.tf"))).toBe(false);
+  });
+
+  it("D6: a resource of a provider outside the listing is named at the first run and set aside on an answer", async () => {
+    const h = harness();
+    writeFileSync(join(h.dir, "app", "dns.tf"), 'resource "cloudflare_record" "r" {\n  name = "r"\n}\n');
+    let r = await h.run([]);
+    expect(r.out).toContain("app: the listing covers aws only. 1 resource of provider cloudflare is matched by hand or set aside at Match: cloudflare_record.r.");
+    r = await h.run(FIRST);
+    expect(r.out).not.toContain("Match is not done yet.");
+    expect(r.out).toContain("--answer set-aside.app.cloudflare_record.r=write");
+    expect(r.out).toContain('+ # resource "cloudflare_record" "r" {');
+    r = await h.run(["--answer", "set-aside.app.cloudflare_record.r=write"]);
+    expect(readFileSync(join(h.dir, "app", "dns.tf"), "utf8")).toContain("# Set aside by the cold-start guide until after the import: cloudflare_record.r");
+    expect(r.out).toContain("--answer backend.app=write");
+  });
+
+  it("D13: --undo prints the lines that put back the edits so far, quoted, and does nothing", async () => {
+    const h = harness();
+    await h.run(FIRST);
+    await h.run(["--answer", "backend.app=write", ...OLD]);
+    const before = readFileSync(join(h.dir, "app", "main.tf"), "utf8");
+    const r = await h.run(["--undo"], { coldStartRun: { ...h.io().coldStartRun!, git: () => ({ repo: true, branch: "cold-start", changes: [{ status: " M", file: "app/main.tf" }] }) } });
+    expect(r.code).toBe(EXIT.recovered);
+    expect(r.out).toContain(`git -C ${h.dir} checkout -- app/main.tf`);
+    expect(r.out).toMatch(/New files to delete by hand, once you are sure, from the repository's folder:\n {2}.*app\/pairs\.jsonl/);
+    expect(r.out).not.toMatch(/\brm\b/);
+    expect(readFileSync(join(h.dir, "app", "main.tf"), "utf8")).toBe(before);
+  });
+});
+
+describe("behold cold-start: every choice has a terminal answer", () => {
+  it("takes the state layout for a folder deployed more than once", () => {
+    expect(parseOptions(["--state-layout", "workspaces"])).toMatchObject({ options: { stateLayout: "workspaces" } });
+    expect(parseOptions(["--state-layout", "folders"])).toMatchObject({ usage: expect.stringContaining("keys") });
+  });
+
+  it("puts a set-aside resource back on an answer, after showing the edit", async () => {
+    const h = harness();
+    writeFileSync(join(h.dir, "app", "dns.tf"), 'resource "cloudflare_record" "r" {\n  name = "r"\n}\n');
+    await h.run(FIRST);
+    await h.run(["--answer", "set-aside.app.cloudflare_record.r=write"]);
+    expect(readFileSync(join(h.dir, "app", "dns.tf"), "utf8")).toContain("# Set aside");
+    const r = await h.run(["--answer", "put-back.app.cloudflare_record.r=write"]);
+    expect(r.err).toContain("cloudflare_record.r is back.");
+    expect(readFileSync(join(h.dir, "app", "dns.tf"), "utf8")).toBe('resource "cloudflare_record" "r" {\n  name = "r"\n}\n');
+    // Back in the code, it is asked about again.
+    expect(r.out).toContain("set-aside.app.cloudflare_record.r=write");
+  });
+
+  it("names a folder's estate when moving to a new backend", async () => {
+    const h = harness();
+    const bin = join(h.base, "choudoufu");
+    writeFileSync(bin, "");
+    h.engine.bucketOk = true;
+    const env = { PATH: "", XDG_DATA_HOME: join(h.base, "data"), CHOUDOUFU_BIN: bin };
+    let r = await h.run(["--account", ACCT, "--regions", "us-east-1", "--ending", "stateless", "--bucket", "recs", "--bucket-region", "us-east-1"], { env });
+    expect(r.out).toContain("estate-file.");
+    expect(r.out).toMatch(/--answer 'estate\.(app|net)=<name>'/);
+    r = await h.run(["--answer", "estate.app=Bad_Name"], { env });
+    expect(r.out + r.err).toContain("Bad_Name is not a name the tags take");
+    r = await h.run(["--answer", "estate.app=acme-app"], { env });
+    expect(r.out).toContain('estate = "acme-app"');
+    expect(r.out).toContain("--answer estate-file.app=write");
+  });
+});
+
+describe("behold cold-start: the match engine's reasons in plain words", () => {
+  const A = "aws_x.y";
+  const cases: [string, RegExp, { gone?: boolean; out?: boolean }?][] = [
+    ['The provider\'s read of aws_x by id "i-1" (import id rendered from configuration) found no object. Pair it from a log or by hand.', /^aws_x\.y is not in your account: nothing exists at the id its code gives \(i-1\)\.$/, { gone: true, out: true }],
+    ['aws_x.y\'s id "i-1" (on name) could not be confirmed: denied. Pair it from a log or by hand.', /could not read the id its code gives \(i-1\)/],
+    ['aws_x.y\'s id "i-1" is rendered from configuration, and no provider schema for aws_x was loaded to read it with. Pair it from a log or by hand.', /no way to read that id/],
+    ['aws_x.y\'s id "i-1" could not be read to confirm it: its provider configuration aws.west could not be configured: boom', /its provider aws\.west could not be set up/],
+    ['The object aws_x.y\'s id "i-1" names is in the way: owned by b. It is never paired.', /belongs to another owner/, { out: true }],
+    ["provider cloudflare is outside this listing", /provider cloudflare, which the listing does not cover/],
+    ["Its provider configuration google is outside the listing: why Pair it from a log or by hand.", /its provider google is outside the listing/],
+    ["aws_x cannot be imported by its provider, so it cannot be adopted from a pair.", /cannot import this type/, { out: true }],
+    ["aws_x.y's import id is built from aws_a.b, aws_c.d, and not every one of them is paired, so the id cannot be rendered.", /built from aws_a\.b, aws_c\.d, which are not all matched yet/],
+    ["aws_x.y's import id is built from aws_a.b.arn, and aws_a.b is paired but its arn could not be read, so the id cannot be rendered. Pair it by hand.", /built from aws_a\.b's arn, which could not be read/],
+    ["random_password is a value terraform generated. No cloud object holds it, so no listing has it.", /a value terraform generated/],
+    ["No listed AWS type corresponds to aws_x, so a listing of an AWS account cannot name its objects. Its import id does not render from configuration either. Pair it from a log or by hand.", /no AWS type for it\. Its code gives no import id\./],
+    ['The index version read AWS::X in us-east-1 with verdict "denied" (d), so its objects there are not known.', /could not read AWS::X in us-east-1/],
+    ["The index version did not list AWS::X in us-east-1.", /did not cover AWS::X in us-east-1/],
+    ['The configuration gives aws_x.y the import id "i-1", and no listed AWS::X gives an import id to compare it with: w Pair it by hand.', /gives the id i-1, and nothing listed shows that id/],
+    ['No listed AWS::X translates to the import id "i-1" the configuration gives aws_x.y.', /nothing in your account has the id its code gives \(i-1\)\. It may be gone\./, { gone: true }],
+    ["The listed object that matches (tags Name) is in the way: owned. It is never paired.", /the one resource that fits belongs to another owner/, { out: true }],
+    ["One listed object matches (tags Name), and it gives no import id: w", /one resource in your account fits \(tags Name\)/],
+    ["2 listed objects match tags Name, and one to one or nothing gives no pair. Keep the right one's line.", /2 resources in your account fit \(tags Name\)/],
+    ["One listed object (n1) matches 2 declared instances (a, b), and one to one or nothing gives no pair.", /one resource in your account \(n1\) fits 2 resources in your code/],
+    ['The import id "i-1" renders for 2 declared instances (a, b), and one to one or nothing gives no pair.', /gives the id i-1 to 2 resources/],
+    ["aws_x.y's import id is not in configuration, and nothing in its configuration tells one listed AWS::X from another: it has no content-match argument. Pair it from a log or by hand.", /nothing in it tells one AWS::X from another/],
+    ["aws_x.y pairs on tags Name, and the read failed. Pair it from a log or by hand.", /could not read the resources that fit on tags Name/],
+    ["No listed AWS::X has tags Name.", /nothing in your account has tags Name\./],
+  ];
+  it.each(cases)("%s", (reason, want, flags = {}) => {
+    const w = engineWords(A, reason);
+    expect(w.text).toMatch(want);
+    expect(!!w.gone).toBe(!!flags.gone);
+    expect(!!w.out).toBe(!!flags.out);
+  });
+  it("keeps an unknown shape as the engine wrote it", () => {
+    expect(engineWords(A, "Something new.").text).toBe("Something new.");
+  });
+});
+
+describe("behold cold-start: the second reader's audit", () => {
+  it("prints the command the way this process was started", () => {
+    expect(invokedAs({ npm_command: "exec" }, ["/usr/bin/node", "/x/cli.js"])).toBe("npx @intentius/behold");
+    expect(invokedAs({}, ["/usr/bin/node", "/home/u/.npm/_npx/ab12/node_modules/@intentius/behold/dist/cli.js"])).toBe("npx @intentius/behold");
+    const base = mkdtempSync(join(tmpdir(), "behold-inv-"));
+    const bin = join(base, "behold");
+    writeFileSync(bin, "");
+    expect(invokedAs({}, ["/usr/bin/node", bin], () => bin)).toBe("behold");
+    expect(invokedAs({}, ["/usr/bin/node", "/opt/my tools/cli.js"], () => undefined)).toBe("node '/opt/my tools/cli.js'");
+  });
+
+  it("starts every printed line with that command, the view's copy line included", async () => {
+    const h = harness();
+    const r = await h.run(FIRST, { invoked: "npx @intentius/behold" });
+    expect(r.out).toMatch(/^ {2}npx @intentius\/behold cold-start \S+ --answer backend\.app=write/m);
+    expect(r.out).not.toMatch(/(?<![\w/@.-])behold cold-start/);
+    const s = await h.run(["--status", "--json"], { invoked: "npx @intentius/behold" });
+    expect(copyLine(JSON.parse(s.out))).toMatch(/^npx @intentius\/behold cold-start /);
+  });
+
+  it("asks every missing variable of every folder in one stop", async () => {
+    const h = harness({ needs: { app: [{ name: "env" }], net: [{ name: "vpc_cidr" }] } });
+    const r = await h.run(FIRST);
+    expect(r.code).toBe(EXIT.hold);
+    expect(r.out).toContain("env");
+    expect(r.out).toContain("vpc_cidr");
+    expect(pasted(r.out)).toEqual(expect.arrayContaining(["env=<value>", "vpc_cidr=<value>"]));
+  });
+
+  it("says once where behold keeps its working files", async () => {
+    const h = harness();
+    await h.run(FIRST);
+    let r = await h.run(["--answer", "backend.app=write", ...OLD]);
+    expect(r.code).toBe(EXIT.apply);
+    expect(r.out.match(/behold keeps its working files for this repository \(plan files, logs, the report\) in /g)).toHaveLength(1);
+    r = await h.run([]);
+    expect(r.out).not.toContain("behold keeps its working files");
+  });
+
+  it("honours XDG_CACHE_HOME on macOS, and keeps an older cache of this repository in use", () => {
+    const home = mkdtempSync(join(tmpdir(), "behold-home-"));
+    const xdg = join(home, "xdg");
+    expect(userCacheDir("darwin", { XDG_CACHE_HOME: xdg }, home)).toBe(xdg);
+    expect(userCacheDir("darwin", {}, home)).toBe(join(home, "Library", "Caches"));
+    const project = mkdtempSync(join(tmpdir(), "behold-proj-"));
+    expect(beholdCacheDir(project, { XDG_CACHE_HOME: xdg }, "darwin", home)).toBe(join(xdg, "behold"));
+    const other = mkdtempSync(join(tmpdir(), "behold-proj-"));
+    mkdirSync(join(home, "Library", "Caches", "behold", "cold-start", layoutKey(other)), { recursive: true });
+    expect(beholdCacheDir(other, { XDG_CACHE_HOME: xdg }, "darwin", home)).toBe(join(home, "Library", "Caches", "behold"));
+    expect(beholdCacheDir(other, { BEHOLD_CACHE_DIR: "/c" }, "darwin", home)).toBe("/c");
+  });
+
+  it("--undo names .terraform/ and an untracked lock file that the guide's init made", async () => {
+    const h = harness();
+    await h.run(FIRST);
+    await h.run(["--answer", "backend.app=write", ...OLD]);
+    mkdirSync(join(h.dir, "app", ".terraform"), { recursive: true });
+    writeFileSync(join(h.dir, "app", ".terraform.lock.hcl"), "");
+    const r = await h.run(["--undo"]);
+    expect(r.out).toContain("  app/.terraform/: made by terraform init, run by the guide");
+    expect(r.out).toMatch(/New files to delete by hand, once you are sure, from the repository's folder:\n {2}.*app\/\.terraform\/ app\/\.terraform\.lock\.hcl\n/);
+    const t = await h.run(["--undo"], { coldStartRun: { ...h.io().coldStartRun!, git: () => ({ repo: true, branch: "cold-start", changes: [{ status: "A ", file: "app/.terraform.lock.hcl" }] }) } });
+    expect(t.out).not.toContain(".terraform.lock.hcl");
+  });
+
+  it("says in the imports file who wrote it, and the pairs report names no engine command", async () => {
+    const h = harness();
+    await h.run(FIRST);
+    const text = readFileSync(join(h.dir, "app", "imports.tf"), "utf8");
+    // The engine's header stays first: the engine knows its own file by its first bytes.
+    expect(text.split("\n")[0]).toContain(IMPORTS_HEADER);
+    expect(text.split("\n")[1]).toBe(IMPORTS_NOTE);
+    // The report is behold's working file: kept in its cache, never left in the folder.
+    expect(existsSync(join(h.dir, "app", "pairs.jsonl.report.json"))).toBe(false);
+    expect(readFileSync(coldStartReportFor(h.dir, h.cache, join(h.dir, "app", "pairs.jsonl"))!, "utf8")).not.toContain('"next"');
+  });
+
+  it("puts the note back under the header where an older build put it above, before a run reads the folder", () => {
+    const dir = mkdtempSync(join(tmpdir(), "behold-hdr-"));
+    writeFileSync(join(dir, "imports.tf"), `${IMPORTS_NOTE}\n${IMPORTS_HEADER} from pairs.jsonl.\nimport {}\n`);
+    writeFileSync(join(dir, "prod.imports.tf"), `${IMPORTS_HEADER} from prod.pairs.jsonl.\n${IMPORTS_NOTE}\n`);
+    headerFirst(dir);
+    expect(readFileSync(join(dir, "imports.tf"), "utf8")).toBe(`${IMPORTS_HEADER} from pairs.jsonl.\n${IMPORTS_NOTE}\nimport {}\n`);
+    expect(readFileSync(join(dir, "prod.imports.tf"), "utf8")).toBe(`${IMPORTS_HEADER} from prod.pairs.jsonl.\n${IMPORTS_NOTE}\n`);
+  });
+
+  it("prints each folder's match count as it finishes", async () => {
+    const h = harness();
+    const r = await h.run(FIRST);
+    expect(r.err).toContain("matched app: 1 of 1");
+    expect(r.err).toContain("matched net: 1 of 1");
+  });
+});
+
+describe("behold cold-start: the wizard", () => {
+  /** A stand-in for the apply the person lets the wizard run: the state appears, as after terraform's. */
+  const runner = (h: ReturnType<typeof harness>, ran: string[]) => ({
+    runLine: async (line: string, _cwd: string, _env: NodeJS.ProcessEnv, on: (l: string) => void) => {
+      ran.push(line);
+      on("Apply complete! Resources: 1 imported, 0 added, 0 changed, 0 destroyed.");
+      h.apply(/cd (\w+)/.exec(line)![1]!);
+      return 0;
+    },
+    openUrl: () => undefined,
+    copy: () => true,
+  });
+  const text = (t: ReturnType<typeof scriptedTerm>) => t.out.join("");
+
+  it("recovers a small estate in one process: one screen per stop, the import-only applies run on Enter", async () => {
+    const h = harness();
+    const ran: string[] = [];
+    const t = scriptedTerm(["enter", "enter", "enter", "enter", "enter", "?", "enter"]);
+    const r = await h.run([], { term: t, ...runner(h, ran), invoked: "/opt/long/path/behold" });
+    expect(r.code).toBe(EXIT.recovered);
+    expect(t.left()).toBe(0);
+    const out = text(t);
+    // The prose says behold: the path that started it appears only in a resume line.
+    expect(out).not.toContain("/opt/long/path");
+    // Done: the head, the count, what the account saw and the report; the undo line only behind ?.
+    const first = out.indexOf("Recovered.\n");
+    const firstDone = out.slice(first, out.indexOf("[q] stop", first));
+    expect(firstDone).toMatch(/^Recovered\.\n2 of 2 resources in state\.\nNothing in your account changed\.\n\nThe report: file:\/\/\S+\n\n\[o\] open the report   \[v\] view in behold   \[Enter\] finish   \[\?\] more   $/);
+    expect(out.slice(first + firstDone.length)).toContain("To see what undoes the guide's edits: behold cold-start");
+    // No screen asks what behold read: the account and region are a fact line above the first question.
+    expect(out).not.toContain("Recover these?");
+    expect(out).toContain(`Account ${ACCT} (your credentials), region us-east-1 (your code).\n\nWhere does the new state go?`);
+    // The first apply names the old backend in one line; its steps wait behind [?] how. The second apply does not repeat it.
+    const flat = out.replace(/\n(?=\S)/g, " ");
+    expect(flat.match(/app\.terraform\.io \(organisation acme\) may still hold a state for these folders\. Switch it off there before you change anything with this state\./g)?.length).toBeGreaterThan(0);
+    expect(out).toContain("[Enter] run the apply   [s] show the line   [v] view in behold   [?] how   [q] stop");
+    expect(out).not.toContain("Tick each line");
+    expect(out).toContain("› 1  a file in each folder (recommended)\n  2  an S3 bucket\n  3  a new backend");
+    expect(out).toContain("Edit app/main.tf so app's state goes to a file in the folder?");
+    expect(out).toContain("This writes the state file. Nothing in your account changes.");
+    expect(out).toContain("[Enter] run the apply   [s] show the line");
+    expect(out).toMatch(/Cold Start {2}● Open ◉ List ○ Check ○ Match ○ Choose ○ Done {3}0 of 2 folders/);
+    expect(out).toContain("[o] open the report   [v] view in behold   [Enter] finish");
+    // Nothing printed for a pipe: the screens are the output, and no line asks to run the command again.
+    expect(r.out).toBe("");
+    expect(out).not.toMatch(/run behold cold-start again/i);
+    // The wizard ran exactly the printed apply lines, each a saved plan; the runs behold started never apply or approve.
+    expect(ran).toHaveLength(2);
+    for (const l of ran) expect(l).toMatch(/^cd (app|net) && terraform apply \S+plan\.tfplan$/);
+    for (const c of h.calls) expect(c.args.join(" ")).not.toMatch(/\bapply\b|-approve/);
+    const log = readFileSync(h.cacheFiles().find((f) => f.endsWith("_cli-answers.jsonl"))!, "utf8");
+    expect(log).toMatch(/"code":"apply.app","choice":"ran by the wizard at the person's keypress, plan sha256:[0-9a-f]{64}, exit 0, log [^"]+","how":"wizard"/);
+    expect(h.cacheFiles().filter((f) => /applies\/(app|net)\..*\.log$/.test(f))).toHaveLength(2);
+  });
+
+  it("shows the line on s, and runs nothing until a key says so", async () => {
+    const h = harness();
+    const ran: string[] = [];
+    const t = scriptedTerm(["enter", "enter", "s", "q"]);
+    const r = await h.run([], { term: t, ...runner(h, ran) });
+    expect(ran).toEqual([]);
+    expect(text(t)).toMatch(/ {2}cd app && terraform apply \S+plan\.tfplan\n\nOr run the line in another terminal\./);
+    expect(r.code).toBe(EXIT.apply);
+  });
+
+  it("plans again when the plan file changed since its counts were shown, and runs only the new plan", async () => {
+    const h = harness();
+    const ran: string[] = [];
+    let plans = 0;
+    const touch = () => {
+      plans = h.calls.filter((c) => c.args[0] === "plan").length;
+      writeFileSync(h.cacheFiles().find((f) => f.endsWith(join("units", "app", "_", "plan.tfplan")))!, "another plan");
+    };
+    const t = scriptedTerm(["enter", "enter", touch, "enter", "q"]);
+    await h.run([], { term: t, ...runner(h, ran) });
+    expect(ran).toEqual([]);
+    expect(h.calls.filter((c) => c.args[0] === "plan").length).toBe(plans + 1);
+    expect(text(t).match(/This writes the state file/g)!.length).toBe(2);
+  });
+
+  it("a plan that changes a resource in place runs only on the typed word yes", async () => {
+    const h = harness({ overwrite: true });
+    await h.run(FIRST);
+    await h.run(["--answer", "backend.app=write", ...OLD]);
+    await h.run(["--answer", "overwrite.app.aws_ssm_parameter.k=overwrite"]);
+    const ran: string[] = [];
+    const t = scriptedTerm([{ line: "" }, { line: "y" }, { line: "yes" }, "q"]);
+    await h.run([], { term: t, ...runner(h, ran) });
+    const out = text(t);
+    expect(out).toContain("It also changes 1 resource in your account: aws_ssm_parameter.k.");
+    expect(out).toContain("Type yes to run the apply. s shows the line. v shows this folder and what changes. ? shows how. q stops.");
+    expect(out).toContain("Type yes to run the apply.\n");
+    expect(ran).toHaveLength(1);
+    expect(out).not.toMatch(/LIVE-SECRET-1|NEW-SECRET-2/);
+  });
+
+  it("the new backend's tagging write says how many get tags and runs only on the typed word yes", async () => {
+    const h = harness({ needs: { app: [{ name: "token", secret: true }] } });
+    const bin = join(h.base, "choudoufu");
+    writeFileSync(bin, "");
+    const env = { PATH: "", XDG_DATA_HOME: join(h.base, "data"), CHOUDOUFU_BIN: bin };
+    h.engine.bucketOk = true;
+    const move = ["--account", ACCT, "--regions", "us-east-1", "--ending", "stateless", "--bucket", "recs", "--bucket-region", "us-east-1", "--var", "token=s3cret"];
+    expect((await h.run([...move, "--answer", "estate-file.app=write", "--answer", "estate-file.net=write"], { env })).code).toBe(EXIT.hold);
+    // Before the first write of tags: one question, nothing marked. Enter alone takes nothing; 2 shows the steps and asks again; 1 goes on.
+    const q = scriptedTerm(["enter", "2", "1", "q"]);
+    await h.run(["--var", "token=s3cret"], { env, term: q, runLine: async () => 0, openUrl: () => undefined, copy: () => true });
+    const qs = text(q);
+    expect(qs).toContain("Can app.terraform.io (organisation acme) still run terraform on these folders?");
+    expect(qs).toContain("  1  no\n  2  yes or not sure");
+    expect(qs).not.toMatch(/›/);
+    expect(qs).toContain("Switch app.terraform.io (organisation acme) off first:\n  - Lock or delete these folders' workspaces on app.terraform.io (organisation acme).");
+    expect(q.left()).toBe(0);
+    const ran: string[] = [];
+    const t = scriptedTerm([{ line: "" }, { line: "yes" }, "q"]);
+    await h.run(["--var", "token=s3cret"], {
+      env,
+      term: t,
+      runLine: async (line, _cwd, _env, on) => {
+        ran.push(line);
+        on("wrote 1 tag");
+        h.engine.stamped.add("app");
+        return 0;
+      },
+    });
+    const out = text(t);
+    expect(out).toContain("This writes ownership tags on 1 resource in your account.");
+    expect(out.match(/Type yes to run the apply\. s shows the line\. v shows this folder and what changes\. q stops\./g)!.length).toBeGreaterThanOrEqual(2);
+    expect(ran).toEqual([`cd app && CHOUDOUFU_DATA_HOME=${h.engine.dryEnv.find((d) => d.root === "app")!.home} ${bin} live-import -ids=pairs.jsonl -approve`]);
+    expect(out).not.toContain("s3cret");
+  });
+
+  it("v opens behold at the step and the unit the screen is about, starts a serve once and stops it at the end", async () => {
+    const h = harness({ ambiguous: { net: "aws_vpc.main" } });
+    const opened: { hash: string; open: boolean | undefined }[] = [];
+    const stopped: number[] = [];
+    const t = scriptedTerm(["v", "v", "q"]);
+    await h.run(FIRST, {
+      term: t,
+      env: { ...h.io().env, DISPLAY: ":0" },
+      openPage: async (_d: string, hash: string, o?: { open?: boolean }) => (opened.push({ hash, open: o?.open }), { url: `http://127.0.0.1:4600/${hash}`, pid: 4242, started: opened.length === 1 }),
+      stopServe: (pid: number) => void stopped.push(pid),
+    });
+    expect(opened).toEqual([
+      { hash: "#cold-start=pair&unit=net", open: true },
+      { hash: "#cold-start=pair&unit=net", open: true },
+    ]);
+    const out = text(t);
+    expect(out).toContain("[v] view in behold");
+    expect(out.match(/behold is at http:\/\/127\.0\.0\.1:4600\./g)).toHaveLength(1);
+    expect(out).toContain("Opened behold.");
+    expect(stopped).toEqual([4242]);
+    // Over SSH with no display: the address, nothing opened.
+    const g = harness({ ambiguous: { net: "aws_vpc.main" } });
+    const u = scriptedTerm(["v", "q"]);
+    const seen: (boolean | undefined)[] = [];
+    await g.run(FIRST, { term: u, env: { ...g.io().env, SSH_CONNECTION: "10.0.0.1 22 10.0.0.2 22" }, openPage: async (_d: string, hash: string, o?: { open?: boolean }) => (seen.push(o?.open), { url: `http://127.0.0.1:4600/${hash}`, pid: 1, started: false }), stopServe: () => undefined });
+    expect(seen).toEqual([false]);
+    expect(text(u)).toContain("Open http://127.0.0.1:4600/#cold-start=pair&unit=net in a browser on this computer.");
+  });
+
+  it("shows each hint once per run", async () => {
+    const h = harness({ ambiguous: { net: "aws_vpc.main" } });
+    const t = scriptedTerm(["?", "?", "2", "s", "q"]);
+    await h.run(FIRST, { term: t });
+    const screens = t.screens();
+    const answered = screens.findIndex((x) => x.includes("Edit app/main.tf so"));
+    // Shown on the match question (and its redraws), never after it.
+    expect(screens.slice(0, answered).some((x) => x.includes("[v] shows this folder's candidates"))).toBe(true);
+    expect(screens.slice(answered).some((x) => x.includes("[v] shows this folder's candidates"))).toBe(false);
+    // The next screen names the folders view; no later one does.
+    expect(screens[answered]).toContain("See the folders and what reads what: [v]");
+    expect(screens.slice(answered + 1).some((x) => x.includes("See the folders"))).toBe(false);
+  });
+
+  it("fills a step's dot only once it and every step before it are done, and rings the current one", async () => {
+    const h = harness();
+    const t = scriptedTerm(["enter", "enter", "q"]);
+    await h.run([], { term: t });
+    const heads = t.screens().map((x) => x.split("\n").find((l) => l.startsWith("Cold Start"))).filter(Boolean);
+    expect(heads.slice(0, 3)).toEqual([
+      "Cold Start  ● Open ◉ List ○ Check ○ Match ○ Choose ○ Done   0 of 2 folders",
+      "Cold Start  ● Open ● List ● Check ● Match ◉ Choose ○ Done   0 of 2 folders",
+      "Cold Start  ● Open ● List ● Check ● Match ◉ Choose ○ Done   0 of 2 folders",
+    ]);
+  });
+
+  it("asks a folder's deployments in one plain sentence, names from the variables files", async () => {
+    const h = harness();
+    writeFileSync(join(h.dir, "app", "prod.tfvars"), "");
+    writeFileSync(join(h.dir, "app", "stage.tfvars"), "");
+    const main = join(h.dir, "app", "main.tf");
+    writeFileSync(main, readFileSync(main, "utf8").replace('name = "app"', 'tags = ["app"]'));
+    const t = scriptedTerm(["2", { line: "" }, "q"]);
+    await h.run(FIRST, { term: t });
+    const out = text(t);
+    expect(out).toContain("app is deployed more than once. Which deployments?");
+    expect(out).toContain("› 1  prod and stage (from prod.tfvars, stage.tfvars)\n  2  type the deployments");
+    expect(out).toContain("Each one as <name>[:<variables file>], separated by commas.");
+    expect(out.indexOf("Each one as")).toBeGreaterThan(out.indexOf("2  type the deployments"));
+  });
+
+  it("yes to the backend edit in all folders writes the later ones as they come up, with no screen", async () => {
+    const h = harness();
+    const ran: string[] = [];
+    const t = scriptedTerm(["a", "enter", "enter", "enter"]);
+    const r = await h.run(FIRST, { term: t, ...runner(h, ran) });
+    expect(r.code).toBe(EXIT.recovered);
+    const out = text(t);
+    expect(out).toContain("[a] yes in all 2 folders");
+    expect(out).not.toContain("Edit net/main.tf so");
+    expect(readFileSync(join(h.dir, "net", "main.tf"), "utf8")).toContain('backend "local" {}');
+    expect(ran).toHaveLength(2);
+  });
+
+  it("names the new files it leaves on the Done screen", async () => {
+    const h = harness();
+    const g = (...a: string[]) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", ...a], { cwd: h.dir });
+    g("init", "-q");
+    g("add", ".");
+    g("commit", "-qm", "code");
+    const t = scriptedTerm(["a", "enter", "enter", "enter", "enter", "enter"]);
+    const r = await h.run(FIRST, { term: t, ...runner(h, []), coldStartRun: { ...h.io().coldStartRun!, git: (d, env) => defaultGit(d, { ...env, PATH: process.env.PATH }) } });
+    expect(r.code, text(t)).toBe(EXIT.recovered);
+    const done = t.screens().at(-1)!;
+    expect(done).toContain("New files left in the repository:");
+    expect(done).toMatch(/imports\.tf in 2 folders/);
+  });
+
+  it("never shows a check-again screen back unchanged with no engine or terraform call in between, in any flow", async () => {
+    const flows: [string, Opts][] = [
+      ["two folders", {}],
+      ["deployed twice", { deploy: true }],
+      ["a secret read back", { secret: "Zq8vLmN3pRt5wXy2", lostSecret: true }],
+      ["a plan behold cannot read", { planUnread: ["app"] }],
+    ];
+    for (const [name, opts] of flows) {
+      const h = harness(opts);
+      const t = scriptedTerm(Array.from({ length: 60 }, () => "enter"), { eof: "out of keys" });
+      // At each key: the screen it answers, and how many engine or terraform calls ran before it.
+      const seen: { screen: string; calls: number }[] = [];
+      const key = t.key.bind(t);
+      t.key = async () => {
+        seen.push({ screen: t.screens().at(-1) ?? "", calls: h.calls.length });
+        return key();
+      };
+      await h.run(FIRST, { term: t, ...runner(h, []) }).catch(() => undefined);
+      for (let i = 1; i < seen.length; i++) {
+        const a = seen[i - 1]!;
+        const b = seen[i]!;
+        // Enter on check again, and the same screen back (or the guard's note) with nothing run between: behold could have moved and did not.
+        const again = /\[Enter\] check again/.test(a.screen);
+        const same = a.screen === b.screen || /came back unchanged/.test(b.screen);
+        if (again && same && a.calls === b.calls) expect.fail(`${name}: back unchanged with nothing run:\n${b.screen}`);
+      }
+      expect(seen.length, name).toBeGreaterThan(0);
+    }
+  });
+
+  it("keeps yes to the backend edit in all folders across a resume: a later run writes the edit with no screen", async () => {
+    const h = harness();
+    const ran: string[] = [];
+    let t = scriptedTerm(["a", "q"]);
+    await h.run(FIRST, { term: t, ...runner(h, ran) });
+    expect(text(t)).toContain("[a] yes in all 2 folders");
+    // Stopped before net's edit came up.
+    expect(readFileSync(join(h.dir, "net", "main.tf"), "utf8")).not.toContain('backend "local" {}');
+    t = scriptedTerm(["enter", "enter", "enter", "enter"]);
+    await h.run([], { term: t, ...runner(h, ran) });
+    expect(text(t)).not.toContain("Edit net/main.tf so");
+    expect(readFileSync(join(h.dir, "net", "main.tf"), "utf8")).toContain('backend "local" {}');
+  });
+
+  it("the typed-yes screen says what b shows in its one line of keys", async () => {
+    const h = harness({ overwrite: true });
+    await h.run(FIRST);
+    await h.run(["--answer", "backend.app=write", ...OLD]);
+    await h.run(["--answer", "overwrite.app.aws_ssm_parameter.k=overwrite"]);
+    const t = scriptedTerm([{ line: "" }, "q"]);
+    await h.run([], { term: t });
+    const first = t.screens().find((x) => x.includes("Type yes"))!;
+    expect(first.match(/shows this folder and what changes/g)).toHaveLength(1);
+  });
+
+  it("names the resource and what changes on an accept screen", () => {
+    expect(changeAsk("aws_lambda_function.orders_handler", { attrs: ["filename", "source_code_hash", "publish"] })).toBe("terraform apply uploads the code of aws_lambda_function.orders_handler again from this repository.");
+    expect(changeAsk("aws_sqs_queue.q", { attrs: ["visibility_timeout_seconds", "policy"], values: { visibility_timeout_seconds: { before: "30", after: "300" } } })).toBe("terraform apply changes aws_sqs_queue.q: visibility_timeout_seconds from 30 to 300, policy.");
+    expect(changeAsk("aws_ssm_parameter.k", { attrs: ["value"], values: { value: { before: "(secret)", after: "(secret)" } } })).toBe("terraform apply changes aws_ssm_parameter.k: value (sensitive).");
+  });
+
+  it("wraps to the terminal's width, hanging under a list item, and lists Done's changed resources one per line", () => {
+    const lines = wrapLine("  - aws_sns_topic_subscription.to_queue: confirmation_timeout_in_minutes, endpoint_auto_confirms, raw_message_delivery", 50);
+    expect(lines.every((l) => l.length <= 50)).toBe(true);
+    expect(lines[1]).toMatch(/^ {4}\S/);
+    expect(wrapLine(asIs(`  cd app && terraform apply ${"x".repeat(120)}`), 50)).toHaveLength(1);
+    expect(doneLines(['The second listing shows no change beyond the applies. The applies changed 2 resources. Changed in place: aws_lambda_function.h (filename, publish), aws_sns_topic_subscription.to_queue["a, b"] (endpoint_auto_confirms).'])).toEqual([
+      "The second listing shows no change beyond the applies. The applies changed 2 resources.",
+      "Changed in place:",
+      "- aws_lambda_function.h (filename, publish)",
+      '- aws_sns_topic_subscription.to_queue["a, b"] (endpoint_auto_confirms)',
+    ]);
+    // Items given as lines, indented unevenly: each at column 0 with "- ", wrapped lines hanging at 2.
+    const items = doneLines(["Changed in place:", "- aws_sns_topic_subscription.a (confirmation_timeout_in_minutes)", "  - aws_lambda_function.orders_handler (filename, last_modified, publish, source_code_hash)"]);
+    expect(items.slice(1)).toEqual(["- aws_sns_topic_subscription.a (confirmation_timeout_in_minutes)", "- aws_lambda_function.orders_handler (filename, last_modified, publish, source_code_hash)"]);
+    const wrapped = wrapLine(items[2]!, 50);
+    expect(wrapped[0]).toMatch(/^- /);
+    expect(wrapped.slice(1).every((l) => /^ {2}\S/.test(l))).toBe(true);
+    expect(doneLines(["Nothing in your account changed."])).toEqual(["Nothing in your account changed."]);
+  });
+
+  it("never leaves without a word: an engine call that throws ends below the last screen with the reason, the error file and the resume line", async () => {
+    const h = harness();
+    const t = scriptedTerm(["enter"], { live: true });
+    const base = h.io().intercept!;
+    const r = await h.run([], { term: t, intercept: (p, i) => (p.startsWith("/api/cold-start/run") ? Promise.reject(new Error("the engine went away")) : base(p, i)) });
+    expect(r.code).toBe(EXIT.failed);
+    const out = t.out.join("");
+    const at = out.lastIndexOf("behold stopped: the engine went away");
+    expect(at).toBeGreaterThan(0);
+    // Nothing clears the screen after the words.
+    expect(out.slice(at)).not.toContain("\x1b[2J");
+    expect(out.slice(at)).toMatch(/The full error is in \S+errors\/\S+\.log\.\nEverything so far is kept\. To go on: behold cold-start /);
+    const log = h.cacheFiles().find((f) => /\/errors\/.+\.log$/.test(f))!;
+    expect(readFileSync(log, "utf8")).toContain("the engine went away");
+  });
+
+  it("says why when the input closes at the first question, and leaves the screen in place", async () => {
+    const h = harness();
+    const t = scriptedTerm([], { live: true, eof: "The terminal's input closed." });
+    t.closed = "The terminal's input closed.";
+    const r = await h.run([], { term: t });
+    expect(r.code).toBe(EXIT.usage);
+    const out = t.out.join("");
+    const at = out.lastIndexOf("Stopped: the terminal closed.");
+    expect(at).toBeGreaterThan(out.lastIndexOf("Where does the new state go?"));
+    expect(out.slice(at)).not.toContain("\x1b[2J");
+    expect(out.slice(at)).toContain("Everything so far is kept. To go on: behold cold-start ");
+  });
+
+  it("a stop that comes back unchanged after check again says so the second time, and offers to stop", async () => {
+    const Q = "aws_sqs_queue.jobs";
+    const h = harness({ report: { net: () => ({ cannot_tell: [{ address: Q, type: "aws_sqs_queue", kinds: ["AWS::SQS::Queue"], reason: "r" }], unobserved_kinds: [{ listed_type: "AWS::SQS::Queue", location: "us-east-1", verdict: "denied", detail: "AccessDenied" }] }) } });
+    await h.run(FIRST);
+    const t = scriptedTerm(["enter", "enter", "s"]);
+    const r = await h.run([], { term: t });
+    const screens = t.screens().filter((x) => x.includes("aws_sqs_queue.jobs: the listing could not read"));
+    expect(screens.length).toBeGreaterThanOrEqual(2);
+    // The first: check again only. Every later one: what behold needs, and a way to stop.
+    expect(screens[0]).not.toContain("came back unchanged");
+    expect(screens[0]).not.toContain("[s] stop here");
+    expect(screens.at(-1)!.replace(/\s+/g, " ")).toContain("This came back unchanged. behold goes on once what it names above is done. Until then check again shows this screen.");
+    expect(screens.at(-1)).toContain("[s] stop here, keep everything");
+    expect(r.code).toBe(EXIT.hold);
+    expect(t.out.join("")).toContain("Stopped: you chose to stop here.\nStill to do: aws_sqs_queue.jobs: the listing could not read");
+  });
+
+  it("without credentials shows how to sign in, asks nothing, and q says why", async () => {
+    const h = harness({ identity: "" });
+    const t = scriptedTerm(["q"]);
+    const r = await h.run([], { term: t });
+    // The key is the stop, as on every screen: exit 4, and the blocker after it.
+    expect(r.code).toBe(EXIT.hold);
+    const out = t.out.join("");
+    expect(out).toContain("Sign in to AWS in this shell (aws sso login, or set AWS_PROFILE).\n");
+    expect(out).not.toMatch(/, then\n/);
+    expect(out).toContain("[Enter] check again");
+    expect(out).toContain("Stopped: you pressed q.\nStill to do: behold could not read which account your credentials are for");
+  });
+
+  it("a real terminal's key fails once its input ends, and gives raw mode back", async () => {
+    const input = Object.assign(new PassThrough(), { isTTY: true, setRawMode: (on: boolean) => ((raw = on), input) }) as unknown as NodeJS.ReadStream;
+    let raw = false;
+    const output = Object.assign(new PassThrough(), { isTTY: true, columns: 80 }) as unknown as NodeJS.WriteStream;
+    const t = realTerm(input, output, {});
+    const k = t.key();
+    expect(raw).toBe(true);
+    (input as unknown as PassThrough).end();
+    await expect(k).rejects.toThrow("The terminal's input closed.");
+    expect(t.closed).toBe("The terminal's input closed.");
+    await expect(t.key()).rejects.toThrow("The terminal's input closed.");
+    t.close!();
+    expect(raw).toBe(false);
+  });
+
+  it("leaves the Done screen in place at the finish, with no clear after it", async () => {
+    const h = harness();
+    const ran: string[] = [];
+    const t = scriptedTerm(["enter", "enter", "enter", "enter", "enter", "enter"], { live: true });
+    const r = await h.run([], { term: t, ...runner(h, ran) });
+    expect(r.code).toBe(EXIT.recovered);
+    const out = t.out.join("");
+    const done = out.lastIndexOf("[o] open the report");
+    expect(done).toBeGreaterThan(0);
+    expect(out.slice(done)).not.toContain("\x1b[2J");
+    expect(out.trimEnd().endsWith("Recovered.")).toBe(true);
+  });
+
+  it("fits a row of keys: long labels shortened first, then spread evenly, never broken inside a key", () => {
+    const row = ["[Enter] yes", "[s] skip", "[a] yes to every read that points at recovered state", "[v] view in behold", "[?] more", "[q] stop"];
+    expect(keyRow(row, 110)).toEqual(["[Enter] yes   [s] skip   [a] yes to all such reads   [v] view in behold   [?] more   [q] stop"]);
+    const narrow = keyRow(row, 60);
+    expect(narrow).toEqual(["[Enter] yes   [s] skip   [a] yes to all such reads", "[v] view in behold   [?] more   [q] stop"]);
+    for (const l of narrow) expect(l.length).toBeLessThanOrEqual(60);
+  });
+
+  it("writes every key's verb in lower case", async () => {
+    const t = scriptedTerm(["enter"]);
+    await menu(t, { steps: [], folders: { done: 0, total: 0 } }, { question: "Q?", keys: [{ key: "enter", label: "Accept it", value: "a" }] });
+    expect(t.out.join("")).toContain("[Enter] accept it");
+  });
+
+  it("offers a run from the plan's counts only: none for an add, a destroy or counts not read", () => {
+    const u = { key: "app", dir: "app", label: "app" } as never;
+    expect(planOffer({ counts: { import: 2, add: 0, change: 0, destroy: 0 } }, "cd app && terraform apply p", "p", 1, u)?.kind).toBe("imports");
+    expect(planOffer({ counts: { import: 2, add: 0, change: 1, destroy: 0 }, updates: [{ address: "aws_s3_bucket.b" }] }, "l", "p", 1, u)).toMatchObject({ kind: "changes", effect: expect.stringContaining("aws_s3_bucket.b") });
+    expect(planOffer({ counts: { import: 2, add: 1, change: 0, destroy: 0 } }, "l", "p", 1, u)).toBeUndefined();
+    // Every update one the engine says writes nothing: Enter, as an import-only plan. Not so for any other update.
+    expect(planOffer({ counts: { import: 2, add: 0, change: 1, destroy: 0 }, allQuiet: true, quietLine: "1 update writes nothing to your account: tags that repeat the provider's default tags.", updates: [{ address: "aws_sqs_queue.q" }] }, "l", "p", 1, u)).toMatchObject({ kind: "imports", effect: "This writes the state file, and nothing in your account." });
+    expect(planOffer({ counts: { import: 2, add: 0, change: 2, destroy: 0 }, allQuiet: false, updates: [{ address: "a.b" }, { address: "c.d" }] }, "l", "p", 1, u)?.kind).toBe("changes");
+    expect(planOffer({ counts: { import: 2, add: 1, change: 1, destroy: 0 }, allQuiet: true }, "l", "p", 1, u)).toBeUndefined();
+    expect(planOffer({ counts: { import: 2, add: 0, change: 0, destroy: 1 } }, "l", "p", 1, u)).toBeUndefined();
+    expect(planOffer({}, "l", "p", 1, u)).toBeUndefined();
+    expect(planOffer({ counts: { import: 1, add: 0, change: 0, destroy: 0 } }, "l", "", 1, u)).toBeUndefined();
+  });
+
+  it("never offers a plan that adds a resource: the add is a question to set its block aside, and nothing runs", async () => {
+    const h = harness({ planAdds: { app: ["aws_sqs_queue.x"] } });
+    writeFileSync(join(h.dir, "app", "q.tf"), 'resource "aws_sqs_queue" "x" {}\n');
+    const ran: string[] = [];
+    const t = scriptedTerm(["enter", "enter", "?", "q"]);
+    await h.run([], { term: t, ...runner(h, ran) });
+    const out = text(t);
+    expect(out).toContain("The plan would make aws_sqs_queue.x.");
+    expect(out).toContain("Type its import id: a match by hand");
+    expect(out).not.toContain("[Enter] run the apply");
+    expect(ran).toEqual([]);
+  });
+
+  it("without a terminal, with --plain, --json or --answer, prints as before and never runs an apply", async () => {
+    const before = harness();
+    const plain = (await before.run(FIRST)).out;
+    for (const extra of [["--plain"], ["--json"], ["--answer", "leave-out.net=done"]]) {
+      const h = harness();
+      const ran: string[] = [];
+      const t = scriptedTerm([]);
+      const r = await h.run([...FIRST, ...extra], { term: t, ...runner(h, ran) });
+      expect(t.out, extra.join(" ")).toEqual([]);
+      expect(ran).toEqual([]);
+      if (extra[0] === "--plain") expect(r.out.split(h.dir).join("<dir>")).toBe(plain.split(before.dir).join("<dir>"));
+    }
+    // To its apply stop, without a terminal: the line is printed, nothing runs it.
+    const h = harness();
+    const ran: string[] = [];
+    await h.run(FIRST, runner(h, ran));
+    const r = await h.run(["--answer", "backend.app=write", ...OLD], runner(h, ran));
+    expect(r.code).toBe(EXIT.apply);
+    expect(ran).toEqual([]);
+  });
+
+  it("q stops with the one resume line, and the next run opens where it stopped", async () => {
+    const h = harness();
+    const t = scriptedTerm(["enter", "q"]);
+    const r = await h.run([], { term: t, invoked: "/opt/long/path/behold" });
+    expect(r.code).toBe(EXIT.hold);
+    const out = text(t);
+    expect(out).toContain(`Stopped: you pressed q.\nEverything so far is kept. To go on: /opt/long/path/behold cold-start ${h.dir}`);
+    expect(out.match(/\/opt\/long\/path/g)).toHaveLength(1);
+    const again = scriptedTerm(["q"]);
+    await h.run([], { term: again });
+    const first = again.screens().find((x) => x.startsWith("Cold Start"))!;
+    expect(first).toContain("Edit app/main.tf so");
+    expect(first).not.toContain("Recover these?");
+  });
+
+  it("each hold shape: pick one, diff with yes to all, typed value; no checklist about the old backend", async () => {
+    // Pick one: the number picks; the recommended or first is marked.
+    let h = harness({ ambiguous: { net: "aws_vpc.main" } });
+    let t = scriptedTerm(["?", "2", "q"]);
+    await h.run(FIRST, { term: t });
+    expect(text(t)).toContain("› 1  vpc-a\n  2  vpc-b");
+    expect(readFileSync(join(h.dir, "net", "pairs.jsonl"), "utf8")).toContain('"id":"vpc-b"');
+    // A diff: [a] yes to all of its kind in the stop, after the first.
+    h = harness({ module: "two" });
+    t = scriptedTerm(["a", "q"]);
+    await h.run(FIRST, { term: t });
+    expect(text(t)).toContain("[Enter] yes   [s] skip   [a] yes to all 2   [l] list the folders");
+    expect(readFileSync(join(h.dir, "app", "mod.tf"), "utf8").match(/source\s+= "\.\.\/modules\/queue"/g)).toHaveLength(2);
+    // No checklist: the old backend is a line at the first apply.
+    h = harness();
+    t = scriptedTerm(["enter", "q"]);
+    await h.run(FIRST, { term: t });
+    expect(text(t)).not.toContain("Tick each line");
+    expect(readFileSync(h.cacheFiles().find((f) => f.endsWith("_cli-answers.jsonl"))!, "utf8")).not.toContain("old-service");
+  });
+
+  it("reads a secret with echo off and never prints it", async () => {
+    const h = harness({ needs: { app: [{ name: "token", secret: true }], net: [{ name: "env" }] } });
+    // The engine cannot read it back here: the prompt comes first, with no read-back choice to preselect.
+    const t = scriptedTerm([{ line: "SEKRET-42" }, "2", { line: "prod" }, "q"]);
+    await h.run(FIRST, { term: t });
+    const out = text(t);
+    expect(out).not.toContain("Read it back");
+    expect(out).toContain("token: ");
+    expect(out).toContain("It is read with echo off, kept in memory only, and never printed.");
+    expect(out).toContain("env: prod");
+    expect(out).toContain("Edit app/main.tf so");
+    for (const f of [...h.cacheFiles(), join(h.dir, "app", "main.tf")]) expect(readFileSync(f, "utf8"), f).not.toContain("SEKRET-42");
+    expect(out).not.toContain("SEKRET-42");
+  });
+});
+
+describe("behold cold-start: values it finds before asking", () => {
+  const text = (t: ReturnType<typeof scriptedTerm>) => t.out.join("");
+  /** env from net's two variables files, a workspace name app reads and net's validation. */
+  const envRepo = (h: ReturnType<typeof harness>) => {
+    writeFileSync(join(h.dir, "net", "vars.tf"), 'variable "env" {\n  type = string\n  validation {\n    condition     = contains(["prod", "stage", "dev"], var.env)\n    error_message = "x"\n  }\n}\nlocals {\n  ws = "net-${var.env}"\n}\n');
+    writeFileSync(join(h.dir, "net", "prod.tfvars"), 'env = "prod"\n');
+    writeFileSync(join(h.dir, "net", "stage.tfvars"), 'env = "stage"\n');
+    writeFileSync(join(h.dir, "app", "remote.tf"), 'data "terraform_remote_state" "net" {\n  backend = "remote"\n  config = {\n    workspaces = {\n      name = "net-prod"\n    }\n  }\n}\n');
+  };
+
+  it("offers env from the workspace name, the variables files and the validation; the line to paste carries the one the evidence names", async () => {
+    const h = harness({ needs: { net: [{ name: "env" }] } });
+    envRepo(h);
+    const r = await h.run(FIRST);
+    expect(r.code).toBe(EXIT.hold);
+    expect(r.out).toContain("net needs env. Found prod from the workspace name net-prod, in net/prod.tfvars, allowed by its validation.");
+    expect(r.out).toContain("Found: prod (from the workspace name net-prod, in net/prod.tfvars, allowed by its validation), stage (in net/stage.tfvars, allowed by its validation), dev (allowed by its validation).");
+    expect(r.out).toContain("--var env=prod");
+    const s = await h.json(["--status"]);
+    const hold = s.doc.holds.find((x: { code: string }) => x.code === "value.net.env");
+    expect(hold.candidates.map((c: { value: string }) => c.value)).toEqual(["prod", "stage", "dev"]);
+    expect(hold.candidates[1]).toEqual({ value: "stage", source: "in net/stage.tfvars, allowed by its validation" });
+  });
+
+  it("the wizard's env picker: each candidate with where, prod preselected, type another value last; the report keeps the source", async () => {
+    const h = harness({ needs: { net: [{ name: "env" }] } });
+    envRepo(h);
+    const t = scriptedTerm(["enter", "q"]);
+    await h.run(FIRST, { term: t });
+    const out = text(t);
+    expect(out).toContain("net needs env. Found prod from the workspace name net-prod");
+    expect(out).toMatch(/› 1 {2}use prod \(recommended\) {2}from the workspace name net-prod[\s\S]*?\n {2}2 {2}stage {2}in net\/stage\.tfvars[^\n]*\n {2}3 {2}dev {2}allowed by its validation\n {2}4 {2}type another value/);
+    const s = await h.json(["--status"]);
+    expect(s.doc.values).toEqual([{ name: "env", value: "prod", source: "the workspace name net-prod, in net/prod.tfvars, allowed by its validation" }]);
+  });
+
+  it("two values with nothing to tell them apart: both offered, none preselected", async () => {
+    const h = harness({ needs: { net: [{ name: "env" }] } });
+    writeFileSync(join(h.dir, "net", "prod.tfvars"), 'env = "prod"\n');
+    writeFileSync(join(h.dir, "net", "stage.tfvars"), 'env = "stage"\n');
+    const r = await h.run(FIRST);
+    expect(r.out).toContain("net needs env. Choose a value.");
+    expect(r.out).toContain("--var 'env=<value>'");
+    const t = scriptedTerm(["enter", "enter", "2", "q"]);
+    await h.run(FIRST, { term: t });
+    expect(text(t)).toContain("  1  prod  in net/prod.tfvars\n  2  stage  in net/stage.tfvars\n  3  type another value");
+    expect(text(t)).not.toContain("› 1  prod");
+  });
+
+  it("a bool: true and false, none preselected", async () => {
+    const h = harness({ needs: { net: [{ name: "flag" }] } });
+    writeFileSync(join(h.dir, "net", "vars.tf"), 'variable "flag" {\n  type = bool\n}\n');
+    const s = await h.json(FIRST);
+    const hold = s.doc.holds.find((x: { code: string }) => x.code === "value.net.flag");
+    expect(hold.candidates).toEqual([
+      { value: "true", source: "its type is bool" },
+      { value: "false", source: "its type is bool" },
+    ]);
+    expect(hold.answer).toBe("--var 'flag=<value>'");
+  });
+
+  it("no candidates: the value is typed, as before", async () => {
+    const h = harness({ needs: { net: [{ name: "env" }] } });
+    const t = scriptedTerm([{ line: "prod" }, "q"]);
+    await h.run(FIRST, { term: t });
+    expect(text(t)).toContain("env: prod");
+    expect(text(t)).not.toContain("type another value");
+  });
+
+  it("a secret is never looked for: no candidates on its hold", async () => {
+    const h = harness({ needs: { net: [{ name: "token", secret: true }] } });
+    writeFileSync(join(h.dir, "net", "prod.tfvars"), 'token = "SEKRET-1"\n');
+    const s = await h.json(FIRST);
+    const hold = s.doc.holds.find((x: { code: string }) => x.code === "value.net.token");
+    expect(hold.candidates).toBeUndefined();
+    expect(s.out).not.toContain("SEKRET-1");
+  });
+
+  it("an 8-folder shape: env from names, vpc_cidr from the CI log, one screen for both, nothing typed", async () => {
+    const more = ["data", "identity", "messaging", "notifications", "observability", "edge"];
+    const needs = Object.fromEntries(["net", "app", ...more].map((r) => [r, [{ name: "env" }, ...(r === "net" ? [{ name: "vpc_cidr" }] : [])]]));
+    const h = harness({ more, needs });
+    for (const r of ["net", "app", ...more]) writeFileSync(join(h.dir, r, "name.tf"), `locals {\n  name = "qfl-\${var.env}"\n}\n`);
+    writeFileSync(join(h.dir, "net", "vpc.tf"), 'resource "aws_vpc" "x" {\n  cidr_block = var.vpc_cidr\n}\n');
+    writeFileSync(join(h.dir, "app", "remote.tf"), 'data "terraform_remote_state" "net" {\n  config = {\n    workspaces = {\n      name = "qfl-prod"\n    }\n  }\n}\n');
+    const log = join(h.dir, "..", "ci.log");
+    writeFileSync(log, '  # aws_vpc.x will be created\n  + resource "aws_vpc" "x" {\n      + cidr_block = "10.42.0.0/16"\n    }\n\nPlan: 1 to add, 0 to change, 0 to destroy.\n');
+    const t = scriptedTerm(["enter", "q"]);
+    await h.run([...FIRST, "--log", log], { term: t });
+    const out = text(t);
+    expect(out).toContain("Use these values?");
+    expect(out).toMatch(/ {2}env = prod {2}\(workspace name qfl-prod\)\n {2}vpc_cidr = 10\.42\.0\.0\/16 {2}\(CI log\)/);
+    expect(out).toContain("[Enter] yes   [e] change one");
+    expect(out).not.toMatch(/env: |vpc_cidr: /);
+    const s = await h.json(["--status", "--log", log]);
+    expect(s.doc.holds.some((x: { code: string }) => /^value\./.test(x.code))).toBe(false);
+  });
+
+  it("the state bucket picker: the buckets newest first with their regions; one that holds objects under the prefix says so", async () => {
+    const h = harness();
+    const calls: string[] = [];
+    const aws = (args: string[]) => {
+      calls.push(args.slice(0, 2).join(" "));
+      if (args[1] === "list-buckets") return { status: 0, stdout: JSON.stringify({ Buckets: [{ Name: "old-state", CreationDate: "2025-01-01T00:00:00Z", BucketRegion: "us-east-1" }, { Name: "new-state", CreationDate: "2026-11-01T00:00:00Z", BucketRegion: "us-east-2" }, { Name: "estate-data", CreationDate: "2026-12-01T00:00:00Z", BucketRegion: "us-east-1" }] }) };
+      if (args[1] === "get-bucket-versioning") return { status: 0, stdout: JSON.stringify(args[3] === "new-state" ? { Status: "Enabled" } : {}) };
+      if (args[1] === "list-objects-v2") return { status: 0, stdout: JSON.stringify({ KeyCount: args[3] === "old-state" ? 3 : 0 }) };
+      return { status: 1, stdout: "" };
+    };
+    // The estate's own bucket, named in its code: never offered as a home for state.
+    writeFileSync(join(h.dir, "app", "data.tf"), 'resource "aws_s3_bucket" "d" {\n  bucket = "estate-data"\n}\n');
+    const t = scriptedTerm(["2", "q"]);
+    await h.run(["--account", ACCT, "--regions", "us-east-1", ...CUT], { term: t, aws });
+    const out = text(t);
+    expect(out).toContain("Which bucket holds the state?");
+    expect(out).toContain("  1  new-state  us-east-2, made 2026-11-01\n  2  old-state  us-east-1, made 2025-01-01, versioning off, already holds objects under repo/\n  3  type another bucket");
+    expect(out).not.toContain("› 1  new-state");
+    for (const c of calls) expect(c).toMatch(/^s3api (list-buckets|list-objects-v2|get-bucket-versioning)$/);
+  });
+
+  it("a value only a matched resource gives: Match runs without it, then the live argument is offered", async () => {
+    const h = harness({ needs: { net: [{ name: "vpc_cidr" }] } });
+    writeFileSync(join(h.dir, "net", "main.tf"), readFileSync(join(h.dir, "net", "main.tf"), "utf8").replace('resource "aws_vpc" "main" {}', 'resource "aws_vpc" "main" {\n  cidr_block = var.vpc_cidr\n}'));
+    const idx = join(h.dir, "..", "data", "behold", "index", "cloud", "aws", ACCT, "d");
+    mkdirSync(idx, { recursive: true });
+    writeFileSync(join(idx, "20261212T000000Z-000000000000.json"), JSON.stringify({ graph: { nodes: [{ id: `aws/${ACCT}/us-east-1/AWS::EC2::VPC/vpc-net`, kind: "AWS::EC2::VPC", attrs: {}, listedType: "AWS::EC2::VPC", nativeId: "vpc-net", location: "us-east-1" }] } }));
+    const reads: string[] = [];
+    const aws = (args: string[]) => {
+      reads.push(args.slice(0, 2).join(" "));
+      return args[0] === "cloudcontrol" ? { status: 0, stdout: JSON.stringify({ ResourceDescription: { Properties: JSON.stringify({ CidrBlock: "10.9.0.0/16" }) } }) } : { status: 1, stdout: "" };
+    };
+    const r = await h.run(FIRST, { aws });
+    expect(r.out).toContain("net needs vpc_cidr. Found 10.9.0.0/16 on the live aws_vpc.main.");
+    expect(r.out).toContain("--var vpc_cidr=10.9.0.0/16");
+    // Match ran first: the question came after it.
+    expect(existsSync(join(h.dir, "net", "pairs.jsonl"))).toBe(true);
+    expect(reads).toEqual(["cloudcontrol get-resource"]);
+  });
+});
+
+describe("behold cold-start: the screen while work runs", () => {
+  it("says what runs, that nothing waits on an answer, the time left from earlier folders, and only the keys that work: no Enter", () => {
+    let now = 0;
+    const t = scriptedTerm([], { live: true });
+    const live = new Live(t, () => ({ step: 3, steps: ["Open", "List", "Check", "Match", "Choose", "Done"], folders: { done: 0, total: 2 } }) as never, () => now);
+    live.onB = async () => "";
+    live.start();
+    live.feed("[identity] Match the folder...");
+    now = 60_000;
+    live.feed("[identity] Match the folder: done in 60s");
+    live.feed("[network] Match the folder...");
+    now = 72_000;
+    live.feed("matched 14 of 41 blocks");
+    const flat = t.out.join("").replace(/\x1b\[[0-9;]*[A-Za-z]/g, "");
+    const last = flat.slice(flat.lastIndexOf("Cold Start"));
+    expect(last).toContain("Matching network: 14 of 41 blocks");
+    expect(last).toContain("Nothing to answer yet. About a minute left.");
+    expect(last).toContain("[d] detail   [v] view in behold   [q] stop");
+    expect(last).not.toContain("[Enter]");
+    expect(last).not.toMatch(/^\s*1 {2}/m);
+    // The question after a wait of over 20 seconds: one bell; none with --no-bell.
+    now = 100_000;
+    live.pause();
+    expect(t.out.join("")).toContain("\x07");
+    const quiet = scriptedTerm([], { live: true });
+    const l2 = new Live(quiet, () => ({}) as never, () => now);
+    l2.bell = false;
+    l2.start();
+    now = 200_000;
+    l2.pause();
+    expect(quiet.out.join("")).not.toContain("\x07");
+    live.stop();
+    l2.stop();
+  });
+
+  it("puts a step's words as what runs, to what", () => {
+    expect(doing("Match the folder", "network")).toBe("Matching network");
+    expect(doing("Read matches from the log", "app")).toBe("Reading matches from the log for app");
+    expect(doing("Write imports.tf", "net")).toBe("Writing imports.tf for net");
+    expect(doing("Plan", "net")).toBe("Planning for net");
+    expect(doing("List the account", "")).toBe("Listing the account");
+  });
+});
+
+describe("behold cold-start: matches with no import block, by cause", () => {
+  const text = (t: ReturnType<typeof scriptedTerm>) => t.out.join("");
+  const arn = (env: string, n: string) => `arn:aws:iam::${ACCT}:policy/qfl-${env}-${n}`;
+  const idReason = (addr: string, code: string, live: string) => `The configuration gives ${addr} the ARN composed from its configuration and the account, "${code}", and the pair names id "${live}" (the live object reads "${live}"). The pair does not name the object this address declares. Nothing is written for it.`;
+  /** net renders its two policies with env; the live ones are prod's. */
+  const mismatch = (root: string, env: NodeJS.ProcessEnv) =>
+    root === "app" && env.TF_VAR_env !== "prod" ? ["a", "b"].map((n) => ({ address: `aws_iam_policy.${n}`, reason: idReason(`aws_iam_policy.${n}`, arn(String(env.TF_VAR_env), n), arn("prod", n)) })) : [];
+  const envCode = (h: ReturnType<typeof harness>) => {
+    writeFileSync(join(h.dir, "app", "vars.tf"), 'variable "env" {\n  type = string\n}\nlocals {\n  ws = "app-${var.env}"\n}\n');
+    writeFileSync(join(h.dir, "app", "prod.tfvars"), 'env = "prod"\n');
+  };
+
+  it("one value lines every one up: the question offers it marked, and choosing it writes the imports again", async () => {
+    const h = harness({ needs: { app: [{ name: "env" }] }, refused: mismatch });
+    envCode(h);
+    let r = await h.run([...FIRST, "--var", "env=stage", "--answer", "backend.app=write"]);
+    expect(r.out).toContain("app: 2 resources do not line up. With env = stage the code names qfl-stage-a. The live ones are qfl-prod-....");
+    expect(r.out).toContain("--var env=prod");
+    expect(r.out).not.toMatch(/tag off|take the lines|comment/i);
+    const s = await h.json([]);
+    const hold = s.doc.holds.find((x: { code: string }) => x.code === "refused.app");
+    expect(hold.fix).toEqual({ var: "env", value: "prod", explains: 2 });
+    expect(hold.choices.map((c: { value: string }) => c.value)).toEqual(["var:prod", "out", "show"]);
+    const t = scriptedTerm(["enter", "q"]);
+    r = await h.run([], { term: t });
+    expect(text(t)).toMatch(/› 1 {2}use env = prod \(recommended\) {2}all 2 then line up\n {2}2 {2}keep env = stage and take these 2 out of the recovery\n {2}3 {2}show the 2/);
+    const log = readFileSync(h.cacheFiles().find((f) => f.endsWith("_cli-answers.jsonl"))!, "utf8");
+    expect(log).toContain('"code":"refused.app","choice":"var:prod"');
+    const after = await h.json(["--status"]);
+    expect(after.doc.holds.some((x: { code: string }) => x.code === "refused.app")).toBe(false);
+  });
+
+  it("one cause, one question: a provider that could not connect asks to write the blocks again, never to take them out", async () => {
+    const why = 'Provider provider["registry.opentofu.org/hashicorp/kubernetes"] could not be used, so the object could not be read: cannot evaluate the configuration of provider.';
+    const down = (root: string) => (root === "app" ? ["a", "b", "c"].map((n) => ({ address: `kubernetes_config_map_v1.${n}`, reason: why })) : []);
+    const h = harness({ refused: down });
+    const r = await h.run([...FIRST, "--answer", "backend.app=write"]);
+    expect(r.out.split("got no import block").length - 1).toBe(1);
+    expect(r.out).toContain(`app: 3 resources got no import block, for one cause. ${why}`);
+    expect(r.out).toMatch(/again: write the import blocks again: the cause is fixed \(recommended\)/);
+    expect(r.out).toMatch(/--answer refused\.app\.cause-[0-9a-f]{8}=again/);
+    expect(r.out).not.toMatch(/=out/);
+  });
+
+  it("no one value lines them up: each one is taken out or matched to another listed resource, never a hand edit", async () => {
+    const odd = (root: string) => (root === "app" ? [{ address: "aws_iam_policy.a", reason: idReason("aws_iam_policy.a", arn("x", "a"), arn("y", "zz")) }] : []);
+    const h = harness({ refused: odd });
+    const r = await h.run([...FIRST, "--answer", "backend.app=write"]);
+    expect(r.out).toContain("aws_iam_policy.a does not line up.");
+    expect(r.out).toContain("--answer refused.app.aws_iam_policy.a=out");
+    expect(r.out).not.toMatch(/tag off|take the lines|comment/i);
+  });
+
+  it("an id the engine takes only by hand: offered as the person's match, the line marked hand on that answer", async () => {
+    const byHand = (root: string) => {
+      const pairs = readFileSync(join(h.dir, root, "pairs.jsonl"), "utf8");
+      return root === "app" && !pairs.includes('"from":"hand"') ? [{ address: "aws_vpc.main", reason: 'A logged or shown id is the state\'s id attribute, and nothing proves that for aws_vpc it is the whole id the provider imports by. Pair it by hand with its import id ("from":"hand").' }] : [];
+    };
+    const h = harness({ refused: byHand });
+    const r = await h.run([...FIRST, "--answer", "backend.app=write"]);
+    expect(r.out).toContain("aws_vpc.main: the CI log gives the id vpc-app, but a log cannot prove that is the id this kind of resource imports by.");
+    expect(r.out).toContain("use: use vpc-app: behold checks it by reading the resource (recommended)");
+    // Typing the id is a choice too, and the recommended one is what the answer-all line takes.
+    expect(r.out).toContain("id:<import id>: Type its import id: a match by hand");
+    expect(r.out).toContain("--answer logid.app.aws_vpc.main=use");
+    expect(r.out).not.toMatch(/"from"|from":"hand/);
+    await h.run(["--answer", "logid.app.aws_vpc.main=use"]);
+    expect(readFileSync(join(h.dir, "app", "pairs.jsonl"), "utf8")).toContain('{"address":"aws_vpc.main","id":"vpc-app","from":"hand"}');
+  });
+
+  it("a logged id the engine rejected: its words, and typing the id recommended", async () => {
+    const rejects = (root: string) => (root === "app" ? [{ address: "aws_vpc.main", reason: 'A logged or shown id is the state\'s id attribute, and nothing proves that for aws_vpc it is the whole id the provider imports by. Pair it by hand with its import id ("from":"hand").' }] : []);
+    const h = harness({ refused: rejects });
+    await h.run([...FIRST, "--answer", "backend.app=write"]);
+    const u = await h.run(["--answer", "logid.app.aws_vpc.main=use"]);
+    expect(u.out).toContain("The engine did not take vpc-app. A logged or shown id");
+    const r = await h.run([]);
+    expect(r.out).toContain("aws_vpc.main: the engine did not take the logged id vpc-app.");
+    expect(r.out).not.toContain("use: use vpc-app");
+    expect(r.out).toContain("id:<import id>: Type its import id: a match by hand (recommended)");
+    const t = await h.run(["--answer", "logid.app.aws_vpc.main=id:vpc-typed"]);
+    expect(t.out).not.toContain("matched no question");
+    expect(r.out).not.toMatch(/"from"|from":"hand/);
+    expect(readFileSync(join(h.dir, "app", "pairs.jsonl"), "utf8")).toContain('"id":"vpc-typed"');
+  });
+
+  it("another estate's tag: named from the tag, taken out on an answer, the release line shown and never run", async () => {
+    const owned = (root: string) => (root === "app" ? [{ address: "aws_iam_role.r", reason: 'The live object carries tofu-estate = "billing": another estate owns it, and adoption never takes another estate\'s resource. Nothing was written.' }] : []);
+    const h = harness({ refused: owned });
+    const r = await h.run([...FIRST, "--answer", "backend.app=write"]);
+    expect(r.out).toContain('app: 1 resource is tagged as belonging to billing (tofu-estate = "billing").');
+    expect(r.out).toContain("--answer owned.app.billing=out");
+    const t = scriptedTerm(["2", "q"]);
+    await h.run([], { term: t });
+    expect(text(t)).toContain("live-release -estate=billing");
+    for (const c of h.calls) expect(c.args.join(" ")).not.toContain("live-release");
+  });
+
+  it("a value no live name carries, where another is in many: asked once before matching, typed or picked", async () => {
+    const h = harness({ needs: { app: [{ name: "env" }] } });
+    envCode(h);
+    const idx = join(h.dir, "..", "data", "behold", "index", "cloud", "aws", ACCT, "d");
+    mkdirSync(idx, { recursive: true });
+    writeFileSync(join(idx, "20261212T000000Z-000000000000.json"), JSON.stringify({ graph: { nodes: ["app-prod", "app-prod-a", "app-prod-b"].map((n) => ({ id: `aws/${ACCT}/us-east-1/AWS::SQS::Queue/${n}`, kind: "AWS::SQS::Queue", attrs: {}, nativeId: n })) } }));
+    // The value is typed through "type another value".
+    const t = scriptedTerm(["2", { line: "stage" }, "q"]);
+    await h.run(FIRST, { term: t });
+    const out = text(t);
+    expect(out).toContain("No live resource is named with stage. 3 are named with prod. Use prod?");
+    expect(out).toMatch(/› 1 {2}use env = prod \(recommended\) {2}3 live names match\n {2}2 {2}keep env = stage {2}0 live names match/);
+    expect(existsSync(join(h.dir, "app", "pairs.jsonl"))).toBe(false);
+    const p = await h.run(["--var", "env=stage"]);
+    expect(p.out).toContain("--var env=prod");
+  });
+});
+
+describe("behold cold-start: this round's stops and lines", () => {
+  const text = (t: ReturnType<typeof scriptedTerm>) => t.out.join("");
+
+  it("[a] uses every logged id of the folder at once, and the screen shows no file syntax", async () => {
+    const reason = (a: string) => `A logged or shown id is the state's id attribute, and nothing proves that for ${a} it is the whole id the provider imports by. Pair it by hand with its import id ("from":"hand").`;
+    const pairs = () => readFileSync(join(h.dir, "app", "pairs.jsonl"), "utf8");
+    const hand = (a: string) => pairs().split("\n").some((l) => l.includes(`"${a}"`) && l.includes('"from":"hand"'));
+    const h = harness({ refused: (root) => (root === "app" ? ["aws_vpc.main", "aws_subnet.a"].filter((a) => !hand(a)).map((a) => ({ address: a, reason: reason(a) })) : []) });
+    await h.run([...FIRST, "--answer", "backend.app=write"]);
+    // A second logged id in the folder's pairs.
+    writeFileSync(join(h.dir, "app", "pairs.jsonl"), `${pairs()}{"address":"aws_subnet.a","id":"subnet-app","from":"log:ci.log:3"}\n`);
+    const t = scriptedTerm(["a", "q"]);
+    await h.run([], { term: t });
+    const out = text(t);
+    expect(out).toContain("[a] use all the logged ids (2)");
+    expect(out).not.toContain('"from"');
+    expect(hand("aws_vpc.main") && hand("aws_subnet.a")).toBe(true);
+  });
+
+  it("a state already in the folder: its own stop, moved aside on the recommended answer, written over only on a typed yes", async () => {
+    const h = harness();
+    const state = JSON.stringify({ version: 4, serial: 9, lineage: "l", resources: [{ mode: "managed", type: "aws_vpc", name: "old", instances: [{}] }] });
+    writeFileSync(join(h.dir, "app", "terraform.tfstate"), state);
+    const r = await h.run(FIRST);
+    expect(r.code).toBe(EXIT.hold);
+    expect(r.out).toMatch(/app\/terraform\.tfstate already holds a state file \(1 resource, last written \d{4}-\d\d-\d\d\)\./);
+    expect(r.out).toContain("--answer occupied.app=aside");
+    const t = scriptedTerm(["3", { line: "no" }, "q"]);
+    await h.run([], { term: t });
+    expect(text(t)).toContain("Type yes to write over it.");
+    expect(readFileSync(join(h.dir, "app", "terraform.tfstate"), "utf8")).toBe(state);
+    await h.run(["--answer", "occupied.app=aside"]);
+    expect(readFileSync(join(h.dir, "app", "terraform.tfstate.before-behold"), "utf8")).toBe(state);
+    expect(existsSync(join(h.dir, "app", "terraform.tfstate"))).toBe(false);
+  });
+
+  it("an S3 key that already holds a state: its own stop, another key recommended, and the plain path exits with the flag that answers it", async () => {
+    const h = harness();
+    const where = "s3://acme-state/infra/tf/app/terraform.tfstate";
+    const intercept = (p: string, i?: RequestInit) => (p.startsWith("/api/cold-start/state-target") ? Response.json({ target: { where, empty: false, checks: [{ status: "fail", text: "Something is already at the key.", fix: "" }] } }) : h.io().intercept!(p, i));
+    const aws = (args: string[]) => (args[1] === "head-object" ? { status: 0, stdout: JSON.stringify({ LastModified: "2026-11-30T10:00:00Z" }), stderr: "" } : { status: 0, stdout: JSON.stringify({ serial: 4, resources: [{ mode: "managed", type: "aws_vpc", name: "main", instances: [{}] }, { mode: "managed", type: "aws_subnet", name: "a", instances: [{}] }] }), stderr: "" });
+    const r = await h.run([...FIRST, "--state", "s3://acme-state/infra/tf"], { intercept, aws } as unknown as Partial<ColdStartCliIO>);
+    expect(r.code).toBe(EXIT.hold);
+    expect(r.out).toContain("acme-state/infra/tf/app/terraform.tfstate already holds a state file (2 resources, last written 2026-11-30).");
+    expect(r.out).toContain("--answer 'occupied.app=key:<another prefix>'");
+    expect(r.out).toContain("key:<another prefix>: choose another key (recommended)\n");
+    const o = await h.run(["--answer", "occupied.app=overwrite:no"], { intercept, aws } as unknown as Partial<ColdStartCliIO>);
+    expect(o.out + o.err).toContain("Type yes to write over it.");
+  });
+
+  it("an import the provider finds nothing for: said plainly, taken out on an answer, then its block set aside", async () => {
+    const h = harness({ planGone: { app: "aws_vpc.main" } });
+    const r = await h.run([...FIRST, "--answer", "backend.app=write"]);
+    expect(r.code).toBe(EXIT.hold);
+    expect(r.out).toContain("aws_vpc.main: the provider found nothing with the id vpc-app.");
+    expect(r.out).toContain("--answer notfound.app.aws_vpc.main=out");
+    const o = await h.run(["--answer", "notfound.app.aws_vpc.main=out"]);
+    expect(o.out).not.toContain("matched no question");
+    expect(o.out).toContain("--answer set-aside.app.aws_vpc.main=write");
+  });
+
+  it("reads what a state file holds", () => {
+    expect(stateSummary(JSON.stringify({ serial: 3, resources: [{ mode: "managed", type: "a", name: "b", instances: [{}, {}] }, { mode: "data", type: "d", name: "e" }] }), "2026-12-01")).toEqual({ resources: 2, addresses: ["a.b"], serial: 3, when: "2026-12-01" });
+    expect(stateSummary("not json", "")).toBeUndefined();
+  });
+
+  it("the engine's version: the same or later runs (a later one said once); an older one stops before any run", async () => {
+    expect(engineVersionWords("0.35.0", "/e", "0.35.0")).toEqual({});
+    expect(engineVersionWords("0.36.1", "/e", "0.35.0").line).toBe("The engine at /e is 0.36.1. This behold expects 0.35.0 or later, so it runs.");
+    expect(engineVersionWords("", "/e", "0.35.0").line).toContain("reports no version (a local build)");
+    expect(engineVersionWords("0.34.9", "/e", "0.35.0").bar).toContain("older than the 0.35.0 this behold needs");
+    const h = harness();
+    const r = await h.run(FIRST, { engineVersion: () => ({ path: "/old/choudoufu", version: "0.30.0" }) });
+    expect(r.err).toContain("The engine at /old/choudoufu is 0.30.0. This behold needs");
+    expect(r.out + r.err).toContain("older than the");
+    expect(h.calls.some((c) => c.args.join(" ").includes("live-import"))).toBe(false);
+  });
+
+  it("BEHOLD_INVOKED_AS names the command in every printed line", () => {
+    expect(invokedAs({ BEHOLD_INVOKED_AS: "docker run --rm behold" }, ["node", "/x/cli.js"])).toBe("docker run --rm behold");
+  });
+
+  it("keeps a copy of each code file as first seen, and --undo --restore puts an edited one back without git", async () => {
+    const h = harness();
+    const before = readFileSync(join(h.dir, "app", "main.tf"), "utf8");
+    await h.run(FIRST);
+    await h.run(["--answer", "backend.app=write", ...OLD]);
+    expect(readFileSync(join(h.dir, "app", "main.tf"), "utf8")).not.toBe(before);
+    const nogit = { coldStartRun: { ...h.io().coldStartRun!, git: () => ({ repo: false }) } };
+    const u = await h.run(["--undo"], nogit as unknown as Partial<ColdStartCliIO>);
+    expect(u.out).toContain("--undo --restore");
+    const r = await h.run(["--undo", "--restore"], nogit as unknown as Partial<ColdStartCliIO>);
+    expect(r.out).toContain("Put back app/main.tf as it was before behold's first edit.");
+    expect(readFileSync(join(h.dir, "app", "main.tf"), "utf8")).toBe(before);
+    const d = mkdtempSync(join(tmpdir(), "behold-copies-"));
+    mkdirSync(join(d, "x"));
+    writeFileSync(join(d, "x", "a.tf"), "one");
+    keepFirstCopies(d, ["x"], join(d, "keep"));
+    writeFileSync(join(d, "x", "a.tf"), "two");
+    keepFirstCopies(d, ["x"], join(d, "keep"));
+    expect(readFileSync(join(d, "keep", "x", "a.tf"), "utf8")).toBe("one");
+  });
+
+  it("the stop for kinds the listing could not read names each family's permission once", () => {
+    const items = ["azurerm_key_vault.v", "azurerm_storage_account.s", "google_pubsub_topic.t", "kubernetes_secret_v1.k", "cloudflare_record.r"].map((address) => ({ address, text: `${address}: x.` }));
+    const lines = cannotTellWords(items);
+    expect(lines.slice(0, 5)).toEqual(items.map((x) => x.text));
+    expect(lines.slice(5)).toEqual([
+      "Give the Azure sign-in the Reader role on the subscription. Then run behold cold-start again: it lists and matches again.",
+      "Give the Google Cloud sign-in the Viewer role on the project. Then run behold cold-start again: it lists and matches again.",
+      "Give the Kubernetes sign-in get and list on every kind the code uses (the view cluster role, plus secrets if the code holds any). Then run behold cold-start again: it lists and matches again.",
+      "Give the Cloudflare sign-in an API token with read permission for each product the code uses (Account and Zone read). Then run behold cold-start again: it lists and matches again.",
+    ]);
+  });
+
+  it("Done names the new files the recovery leaves in the repository", () => {
+    const changes = [
+      ...["app", "data"].flatMap((d) => [`${d}/imports.tf`, `${d}/pairs.jsonl`, `${d}/terraform.tfvars`, `${d}/.terraform.lock.hcl`].map((file) => ({ status: "??", file }))),
+      { status: "??", file: "network/imports.tf" },
+      { status: "??", file: "cold-start-record/app/imports.tf" },
+      { status: "??", file: "notes.txt" },
+      { status: " M", file: "app/main.tf" },
+    ];
+    const written = ["app/imports.tf", "data/imports.tf", "network/imports.tf", "app/pairs.jsonl", "data/pairs.jsonl"].map((file) => ({ file, how: "created" }));
+    expect(leftFilesLine(changes, written)).toBe("New files left in the repository: imports.tf in 3 folders, .terraform.lock.hcl in 2 folders, pairs.jsonl in 2 folders, terraform.tfvars in 2 folders and cold-start-record/.");
+    expect(leftFilesLine([{ status: " M", file: "app/main.tf" }], [])).toBe("");
+  });
+
+  it("the ids a CI log printed for an address", () => {
+    const d = mkdtempSync(join(tmpdir(), "behold-logids-"));
+    writeFileSync(join(d, "ci.log"), 'cloudflare_record.r: Refreshing state... [id=abc123]\ncloudflare_record.r: Creation complete after 1s [id=abc123]\nother.x: Refreshing state... [id=zzz]\n');
+    expect(logIds([join(d, "ci.log")], "cloudflare_record.r")).toEqual(["abc123"]);
+    // The source a question names: the file and the line that print this very address.
+    writeFileSync(join(d, "ci2.log"), 'aws_s3_bucket.this["raw"]: Creation complete after 1s [id=b-raw]\n\naws_s3_bucket_public_access_block.this["raw"]: Creation complete after 1s [id=b-raw]\n');
+    expect(logIdsAt([join(d, "ci2.log")], 'aws_s3_bucket_public_access_block.this["raw"]')).toEqual([{ id: "b-raw", at: "ci2.log:3" }]);
+  });
+
+  it("a match the engine found only by tags: yes (marked), no and pick another, or out; [a] says yes to the folder's every one", async () => {
+    const fixture = { needs_confirmation: [{ status: "needs_confirmation", address: "aws_s3_bucket.logs", candidate: { id: "qfl-logs-1", name: "qfl-logs-1" }, tags: { service: "logs", env: "prod" } }], paired: [] };
+    const found = tagOnlyMatches(fixture);
+    expect(found).toHaveLength(1);
+    const posts: unknown[] = [];
+    const kept = { matchOut: {} as Record<string, string[]>, confirmed: {} as Record<string, string> };
+    const s = { kept, save: () => undefined, dirty: new Map(), post: async (_p: string, b: unknown) => (posts.push(b), { status: 200, body: {} }) };
+    const h = confirmHold(s as never, { key: "logs", dir: "logs", label: "logs", unit: {} }, found[0]!);
+    expect(h.text).toBe("aws_s3_bucket.logs matches qfl-logs-1 only by its tags (service=logs, env=prod).");
+    expect(h.choices.map((c) => c.label)).toEqual(["yes, that is it", "no, pick another", "take it out"]);
+    expect(h.recommend).toBe("yes");
+    expect(h.screen?.allLabel).toBe("yes to all");
+    expect(await h.apply!("yes")).toBeUndefined();
+    expect(posts).toEqual([{ root: "logs", line: JSON.stringify({ address: "aws_s3_bucket.logs", id: "qfl-logs-1", from: "hand" }) }]);
+    expect(kept.confirmed).toEqual({ "logs|aws_s3_bucket.logs": "qfl-logs-1" });
+  });
+});
+
+describe("behold cold-start: one terminal per recovery", () => {
+  const lockOf = (h: ReturnType<typeof harness>) => h.cacheFiles().find((f) => f.endsWith("session.json"));
+  const other = { pid: 4242, host: hostname(), startedAt: "2026-12-12T09:05:00.000Z", proc: "Sat Dec 12 09:05:00 2026", face: "wizard" };
+  const hhmm = () => { const t = new Date(other.startedAt); return `${String(t.getHours()).padStart(2, "0")}:${String(t.getMinutes()).padStart(2, "0")}`; };
+
+  it("a live session elsewhere stops a new one before any run, plain and --json, with its own exit code", async () => {
+    const h = harness();
+    await h.run(FIRST);
+    const file = lockOf(h)!;
+    expect(file).toBeTruthy();
+    writeFileSync(file, JSON.stringify(other));
+    const lock = { alive: (pid: number) => pid === 4242, procStart: (pid: number) => (pid === 4242 ? other.proc : "me") };
+    const before = h.calls.length;
+    const r = await h.run([], { lock });
+    expect(r.code).toBe(EXIT.busy);
+    expect(r.out).toContain(`Another terminal has this recovery open (pid 4242, started ${hhmm()}). Finish or stop it there.`);
+    expect(h.calls.length).toBe(before);
+    const j = await h.run(["--json"], { lock });
+    expect(JSON.parse(j.out)).toMatchObject({ status: "busy", exit: 7, holder: { pid: 4242 } });
+    // --status only reads: it still answers.
+    const st = await h.run(["--status"], { lock });
+    expect(st.code).not.toBe(EXIT.busy);
+    expect(JSON.parse(readFileSync(file, "utf8")).pid).toBe(4242);
+  });
+
+  it("a holder whose process is gone, or whose pid another process now has, is taken over without a word", async () => {
+    const h = harness();
+    await h.run(FIRST);
+    const file = lockOf(h)!;
+    writeFileSync(file, JSON.stringify(other));
+    const gone = await h.run([], { lock: { alive: () => false } });
+    expect(gone.code).not.toBe(EXIT.busy);
+    expect(gone.out).not.toContain("Another terminal");
+    writeFileSync(file, JSON.stringify(other));
+    const reused = await h.run([], { lock: { alive: () => true, procStart: (pid: number) => (pid === 4242 ? "Sun Dec 13 01:00:00 2026" : "me") } });
+    expect(reused.code).not.toBe(EXIT.busy);
+    // The file is kept, marked released, never deleted.
+    expect(JSON.parse(readFileSync(file, "utf8"))).toHaveProperty("released");
+  });
+
+  it("the read-only view never holds the recovery", async () => {
+    const h = harness();
+    await h.run(FIRST);
+    const io = h.io();
+    const app = createApp({ projectDir: h.dir, port: 0, coldStartRun: { env: io.env, ...io.coldStartRun } });
+    await app.request("http://127.0.0.1/api/cold-start/guide");
+    await app.request("http://127.0.0.1/api/cold-start/runs");
+    const r = await h.run([]);
+    expect(r.code).not.toBe(EXIT.busy);
+  });
+
+  it("claim: last write wins, and a session never blocks itself", () => {
+    const d = mkdtempSync(join(tmpdir(), "behold-lock-"));
+    const f = join(d, "session.json");
+    expect(claim(f, "plain", { pid: 1, host: "h", alive: () => true, procStart: () => "a" })).toEqual({ ok: true });
+    expect(claim(f, "plain", { pid: 1, host: "h", alive: () => true, procStart: () => "a" })).toEqual({ ok: true });
+    expect(claim(f, "wizard", { pid: 2, host: "h", alive: () => true, procStart: () => "a" })).toMatchObject({ held: { pid: 1 } });
+    // Another machine's holder is not this machine's process.
+    expect(claim(f, "wizard", { pid: 2, host: "other", alive: () => true, procStart: () => "a" })).toEqual({ ok: true });
+  });
+});
+
+describe("behold cold-start: an old state file as evidence", () => {
+  it("--from reads matches from an old .tfstate as --log does; a file that is not a state is left out and named", async () => {
+    const h = harness();
+    const st = join(h.base, "old.tfstate");
+    writeFileSync(st, JSON.stringify({ version: 4, serial: 3, resources: [{ mode: "managed", type: "aws_vpc", name: "main", instances: [{ attributes: { id: "vpc-app" } }] }] }));
+    const bad = join(h.base, "bad.tfstate");
+    writeFileSync(bad, "not a state");
+    const r = await h.run([...FIRST, "--from", st, "--from", bad]);
+    // Given from the folder, so the pairs lines in the repository carry no local path.
+    expect(h.calls.some((c) => c.args.some((a) => /^-pairs-from=\.\.\/(\.\.\/)*old\.tfstate$/.test(a)))).toBe(true);
+    expect(h.calls.some((c) => c.args.some((a) => a.startsWith("-pairs-from=") && a.endsWith("bad.tfstate")))).toBe(false);
+    expect(r.out + r.err).toContain(`${bad} is not a state file behold can read. It is left out.`);
+  });
+
+  it("the wizard's first screen names --from behind [?], once", async () => {
+    const h = harness();
+    const t = scriptedTerm(["?", "q"]);
+    await h.run([], { term: t });
+    const out = t.out.join("");
+    expect(out).toContain("I have an old state file: run behold cold-start again with --from <file.tfstate>.");
+    expect(out.split("I have an old state file").length).toBe(2);
+  });
+});
+
+describe("behold cold-start: masking in run output", () => {
+  it("a --var that is not sensitive reaches a pairs line from a log as it is; only a sensitive one is masked", async () => {
+    const h = harness();
+    const log = join(h.base, "ci.log");
+    writeFileSync(log, "x\n");
+    const base = h.io().coldStartRun!.spawn!;
+    const spawn: typeof base = (cmd, args, opts) => {
+      if (!args.some((a) => a.startsWith("-pairs-from="))) return base(cmd, args, opts);
+      const c = fakeChild();
+      const root = opts.cwd.split("/").pop()!;
+      setImmediate(() => {
+        // Marked hand so the stand-in match keeps the line the merge wrote.
+        c.stdout.write(`${JSON.stringify({ address: `aws_sqs_queue.${root}`, id: `projects/${opts.env.TF_VAR_project}/topics/t`, from: "hand" })}\n`);
+        setTimeout(() => c.emit("close", 0, null), 5);
+      });
+      return c as never;
+    };
+    await h.run([...FIRST, "--var", "project=quill-test-4821", "--log", log], { coldStartRun: { ...h.io().coldStartRun!, spawn } });
+    const pairs = readFileSync(join(h.dir, "app", "pairs.jsonl"), "utf8");
+    expect(pairs).toContain('"id":"projects/quill-test-4821/topics/t"');
+    expect(pairs).not.toContain("(sensitive value)");
+  });
+});
+
+describe("behold cold-start: what stops the wizard", () => {
+  const fakeIn = () => {
+    const input = new PassThrough() as unknown as NodeJS.ReadStream & { press(str: string, name?: string): void };
+    input.press = (str, name = str) => void input.emit("keypress", str, { name });
+    return input;
+  };
+  const fakeOut = () => Object.assign(new PassThrough(), { isTTY: false, columns: 100 }) as unknown as NodeJS.WriteStream;
+  const W = { steps: [], folders: { done: 0, total: 1 } };
+
+  it("throws away keys typed before a question is drawn: a buffered q neither quits nor answers it", async () => {
+    const input = fakeIn();
+    const t = realTerm(input, fakeOut(), {});
+    t.listen!(() => undefined)();
+    input.press("q");
+    input.press("2");
+    const pick = menu(t, W, { question: "Which?", options: [{ value: "a", label: "a" }, { value: "b", label: "b" }] });
+    setTimeout(() => input.press("1"), 5);
+    expect(await pick).toBe("a");
+    expect(t.stopKey).toBeUndefined();
+  });
+
+  it("stops work only on the stop key the row shows, and not on keys typed before the work began", async () => {
+    const input = fakeIn();
+    const t = Object.assign(realTerm(input, fakeOut(), {}), { live: false });
+    const live = new Live(t, () => W as never);
+    const stops: string[] = [];
+    t.listen!(() => undefined)();
+    input.press("q");
+    live.start((k) => stops.push(k));
+    expect(stops).toEqual([]);
+    input.press("x");
+    input.press("\u001b[I", undefined);
+    expect(stops).toEqual([]);
+    input.press("q");
+    expect(stops).toEqual(["q"]);
+    live.pause(true);
+    t.close!();
+  });
+
+  it("says what caused every stop", () => {
+    const hold = { kind: "hold", text: ["x"] };
+    expect(stopLine({}, { stopKey: "q" }, hold)).toBe("Stopped: you pressed q.");
+    expect(stopLine({ stopCause: { key: "ctrl-c" } }, {}, hold)).toBe("Stopped: you pressed Ctrl-C.");
+    expect(stopLine({}, { closed: "The terminal's input closed." }, hold)).toBe("Stopped: the terminal closed.");
+    expect(stopLine({ stopCause: { signal: "TERM" } }, {}, hold)).toBe("Stopped by a signal (TERM).");
+    expect(stopLine({ stopCause: { signal: "HUP" } }, { stopKey: "q" }, hold)).toBe("Stopped by a signal (HUP).");
+    expect(stopLine({}, { stopKey: "esc" }, hold)).toBe("Stopped: you pressed Esc to go back.");
+    expect(stopLine({}, {}, { kind: "fix", text: ["Edit app/main.tf. Then go on."] })).toBe("Stopped: Edit app/main.tf.");
+    // The work's own stop names the key, never its own "Stopped." text.
+    expect(stopLine({ stopCause: { key: "q" } }, {}, { kind: "failed", stopped: true, text: ["Stopped. Every run it had started was cancelled."] })).toBe("Stopped: you pressed q.");
+    for (const l of [stopLine({}, {}, hold)]) expect(l).not.toBe("Stopped.");
+  });
+});
+
+describe("behold cold-start: the walks on other providers", () => {
+  it("takes ids for an address from an old state file", () => {
+    const d = mkdtempSync(join(tmpdir(), "old-state-"));
+    const f = join(d, "terraform.tfstate");
+    writeFileSync(f, JSON.stringify({ version: 4, resources: [{ mode: "managed", type: "azurerm_log_analytics_workspace", name: "w", instances: [{ attributes: { id: "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg/providers/Microsoft.OperationalInsights/workspaces/w" } }] }, { mode: "managed", type: "google_pubsub_topic", name: "t", instances: [{ index_key: "a", attributes: { id: "projects/p-0000/topics/a" } }] }] }));
+    expect(oldStateIds([f], "azurerm_log_analytics_workspace.w")).toEqual(["/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg/providers/Microsoft.OperationalInsights/workspaces/w"]);
+    expect(oldStateIds([f], 'google_pubsub_topic.t["a"]')).toEqual(["projects/p-0000/topics/a"]);
+  });
+
+  it("calls a stop that needs a shell setting by that, never a flag", () => {
+    expect(needsWhat({ text: ["Sign in first."], need: { what: "credentials" } })).toBe("Needs a setting in this shell.");
+    expect(needsWhat({ text: ["Set it in this shell: export ARM_SUBSCRIPTION_ID=<id>."] })).toBe("Needs a setting in this shell.");
+    expect(needsWhat({ text: ["--state takes local."] })).toBe("Needs a flag.");
+  });
+
+  it("reads a scope from the shell's environment first, with where it came from", () => {
+    expect(defaultScopeValue("subscription", { ARM_SUBSCRIPTION_ID: "00000000-0000-0000-0000-000000000001", PATH: "" })).toEqual({ value: "00000000-0000-0000-0000-000000000001", source: "the ARM_SUBSCRIPTION_ID variable in this shell" });
+    expect(defaultScopeValue("project", { GOOGLE_CLOUD_PROJECT: "p-0000", PATH: "" })).toEqual({ value: "p-0000", source: "the GOOGLE_CLOUD_PROJECT variable in this shell" });
+    expect(defaultScopeValue("account", { PATH: "" })).toBeUndefined();
+  });
+
+  it("gives typed prompts a way out on Esc and an empty line, shown on the key row", async () => {
+    const W = { steps: [], folders: { done: 0, total: 1 } };
+    const t = scriptedTerm(["esc"]);
+    expect(await typed(t, W, { question: "Which?", prompt: "> " })).toBeUndefined();
+    expect(t.stopKey).toBe("esc");
+    expect(t.out.join("")).toContain("[Enter] with nothing typed goes back   [Esc] back");
+    const t2 = scriptedTerm([{ line: "" }]);
+    expect(await typed(t2, W, { question: "Which?", prompt: "> " })).toBeUndefined();
+    expect(t2.stopKey).toBe("empty");
+  });
+});
+
+describe("behold cold-start: imports.tf follows its matches", () => {
+  it("is stale when the pairs file or a match run is newer than the last imports run", () => {
+    const d = mkdtempSync(join(tmpdir(), "stale-"));
+    mkdirSync(join(d, "app"));
+    writeFileSync(join(d, "app", "pairs.jsonl"), "{}\n");
+    const recs: Record<string, { endedAt: string }> = { imports: { endedAt: "2026-12-12T10:00:00.000Z" } };
+    const s = { project: d, rec: (run: string) => recs[run] };
+    const u = { dir: "app", data: { pairs: "pairs.jsonl", imports: "imports.tf" } };
+    utimesSync(join(d, "app", "pairs.jsonl"), new Date("2026-12-12T09:00:00Z"), new Date("2026-12-12T09:00:00Z"));
+    expect(importsStale(s as never, u)).toBe(false);
+    recs.pair = { endedAt: "2026-12-12T11:00:00.000Z" };
+    expect(importsStale(s as never, u)).toBe(true);
+    delete recs.pair;
+    utimesSync(join(d, "app", "pairs.jsonl"), new Date("2026-12-12T12:00:00Z"), new Date("2026-12-12T12:00:00Z"));
+    expect(importsStale(s as never, u)).toBe(true);
+  });
+});
+
+describe("behold cold-start: the listing line", () => {
+  it("counts the stored listing's objects of the kinds the matches name", () => {
+    const store = mkdtempSync(join(tmpdir(), "kinds-"));
+    const dir = join(store, "index", "cloud", "kubernetes", "kind-x", "d");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "20261213T000000Z-ab.json"), JSON.stringify({ graph: { nodes: [{ listedType: "v1/ConfigMap" }, { listedType: "v1/ConfigMap" }, { listedType: "v1/Secret" }, { listedType: "metrics.k8s.io/v1beta1/PodMetrics" }] } }));
+    const kinds = matchedListedTypes([{ report: { paired: [{ listed_type: "v1/ConfigMap" }], needs_confirmation: [{ candidate: { listed_type: "v1/Secret" } }] } }]);
+    expect([...kinds].sort()).toEqual(["v1/configmap", "v1/secret"]);
+    expect(kindsCount([{ scopeKey: "cloud/kubernetes/kind-x/d", indexVersion: "20261213T000000Z-ab" }], kinds, store)).toEqual({ count: 3, kinds: 2, scopes: [{ family: "kubernetes", scope: "kind-x", count: 3 }] });
+    // An account and a cluster: one number for each scope.
+    const aws = join(store, "index", "cloud", "aws", "123456789012", "d");
+    mkdirSync(aws, { recursive: true });
+    writeFileSync(join(aws, "v1.json"), JSON.stringify({ graph: { nodes: [{ listedType: "AWS::SQS::Queue" }, { listedType: "AWS::SNS::Topic" }] } }));
+    const both = kindsCount([{ scopeKey: "cloud/kubernetes/kind-x/d", indexVersion: "20261213T000000Z-ab" }, { scopeKey: "cloud/aws/123456789012/d", indexVersion: "v1" }], new Set([...kinds, "aws::sqs::queue"]), store);
+    expect(both!.scopes).toEqual([{ family: "kubernetes", scope: "kind-x", count: 3 }, { family: "aws", scope: "123456789012", count: 1 }]);
+    // No kind known yet, or a listing it cannot read: no count, and the line stays neutral.
+    expect(kindsCount([{ scopeKey: "cloud/kubernetes/kind-x/d", indexVersion: "20261213T000000Z-ab" }], new Set(), store)).toBeUndefined();
+    expect(kindsCount([{ scopeKey: "cloud/kubernetes/kind-x/d", indexVersion: "gone" }], kinds, store)).toBeUndefined();
+  });
+});
+
+describe("behold cold-start: --help names the families public text names", () => {
+  it("says the named families, their sign-in, their records schemes and their nouns; Cloudflare stays unnamed", () => {
+    expect(USAGE).toContain("It reads AWS accounts, Kubernetes clusters, Azure subscriptions and Google\nCloud projects. Sign-in:\n  AWS: your credentials in this shell (a profile, or AWS_* variables).\n  Kubernetes:");
+    // Every named provider's sign-in says where its scope comes from, and no line is wider than 79 columns.
+    expect(USAGE).toContain("EKS cluster the code reads: your AWS credentials.");
+    expect(USAGE.replace(/\n +/g, " ")).toContain("Azure: your az login. behold asks az for a token and takes the subscription from az.");
+    expect(USAGE.replace(/\n +/g, " ")).toContain("Google Cloud: your gcloud login. behold asks gcloud for a token and takes the project from gcloud.");
+    const signIn = USAGE.slice(USAGE.indexOf("Sign-in:"), USAGE.indexOf("Sign-in:") + 700).split("\n\n")[0]!;
+    for (const l of signIn.split("\n")) expect(l.length, l).toBeLessThanOrEqual(79);
+    expect(USAGE).toContain("azblob://account/container[/prefix]?resource_group=<group>");
+    expect(USAGE).toContain("gs://bucket[/prefix]");
+    expect(USAGE).toMatch(/It lists the account, cluster,\ssubscription or project the code uses/);
+    expect(USAGE).toMatch(/the regions,\snamespaces or locations from the code/);
+    expect(USAGE).toMatch(/a sign-in for another account, cluster, subscription or\s+project/);
+    expect(USAGE).not.toMatch(/Cloudflare/);
+  });
+});
+
+describe("behold cold-start: an estate rebuilt since its matches", () => {
+  it("says so at the start when most matched objects are gone from the latest listing", () => {
+    const store = mkdtempSync(join(tmpdir(), "rebuilt-"));
+    const dir = join(store, "index", "cloud", "aws", "123456789012", "d");
+    mkdirSync(dir, { recursive: true });
+    const node = (i: number) => `aws/123456789012/us-east-1/AWS::SQS::Queue/q-${i}`;
+    writeFileSync(join(dir, "v2.json"), JSON.stringify({ graph: { nodes: [{ id: node(1) }, { id: "aws/123456789012/us-east-1/AWS::SQS::Queue/new" }] } }));
+    const pairing = [{ report: { paired: [1, 2, 3, 4, 5, 6].map((i) => ({ address: `aws_sqs_queue.q${i}`, node: node(i) })) } }];
+    const src = [{ scopeKey: "cloud/aws/123456789012/d", indexVersion: "v2" }];
+    expect(staleMatches(src, pairing, store)).toBe("5 of 6 matched resources are gone from the latest listing: the estate was rebuilt since these matches were made. Match again before going on: delete each folder's pairs file, then run behold cold-start again.");
+    writeFileSync(join(dir, "v2.json"), JSON.stringify({ graph: { nodes: [1, 2, 3, 4, 5, 6].map((i) => ({ id: node(i) })) } }));
+    expect(staleMatches(src, pairing, store)).toBe("");
+  });
+});
+
+describe("behold cold-start: a generated value read by others, kept in the cloud", () => {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  type Any = any;
+  it("shows behold's edit, writes it on write, and says why when it cannot", async () => {
+    const posts: Any[] = [];
+    let err = "";
+    let refreshed = 0;
+    const shown = { ok: true, sha: "a".repeat(64), variables: ["kept_tls_private_key_k_private_key_pem"], ignores: [{ address: "kubernetes_secret_v1.tls", arguments: ["data"] }], edits: [{ file: "app/kept-values.tf", created: true, diff: ['+variable "kept_tls_private_key_k_private_key_pem" {'] }, { file: "app/main.tf", created: false, diff: ['-resource "tls_private_key" "k" {'] }] };
+    const s = {
+      io: { stderr: (t: string) => (err += t) },
+      get: async () => shown,
+      post: async (path: string, body: Any) => (posts.push({ path, body }), { status: 200, body: { written: ["app/kept-values.tf", "app/main.tf"] } }),
+      noteEdit() {},
+      refresh: async () => void refreshed++,
+    };
+    const k = await keepValueHold(s as Any, { dir: "app", key: "app" }, "tls_private_key.k");
+    if (!("hold" in k)) throw new Error(k.none);
+    expect(k.hold.code).toBe("keep-value.app.tls_private_key.k");
+    expect(k.hold.text).toBe("tls_private_key.k is read by kubernetes_secret_v1.tls (data). No import brings its value back, and the cloud holds it. behold can keep it there.");
+    expect(k.hold.detail!.slice(0, 2)).toEqual(["Its block is commented out. Each reader reads a sensitive variable with an empty default, and ignores changes to that argument.", "No file holds the value. A plain plan needs no input."]);
+    expect(k.hold.recommend).toBe("write");
+    expect(await k.hold.apply!("write")).toBeUndefined();
+    expect(posts).toEqual([{ path: "/api/cold-start/keep-value", body: { root: "app", address: "tls_private_key.k", sha: shown.sha } }]);
+    expect(err).toBe("Edited app/kept-values.tf, app/main.tf: tls_private_key.k is kept where the cloud holds it.\n");
+    expect(refreshed).toBe(1);
+    const none = await keepValueHold({ ...s, get: async () => ({ ok: true, none: "output pem (main.tf:20) reads it another way." }) } as Any, { dir: "app", key: "app" }, "tls_private_key.k");
+    expect(none).toEqual({ none: "output pem (main.tf:20) reads it another way." });
+  });
+});
+
+describe("behold cold-start: a secret's prompt says where the value lives", () => {
+  it("shows the hold's where-line above the echo-off line", () => {
+    const where = "It is inside aws_ssm_parameter.dsn's value, URL-encoded, in this text: \"postgres://orders:${urlencode(random_password.orders_db.result)}@db\"";
+    expect(valueDetail({ secret: true, detail: [where, "It is kept in memory only and never printed or written."] })).toEqual([where]);
+    expect(valueDetail({ detail: [where] })).toEqual([]);
+  });
+});
+
+describe("behold cold-start: Done's list ends where the list ends", () => {
+  it("keeps what wrote nothing on its own line, never inside the last item", () => {
+    expect(doneLines(["The applies changed 2 resources. Changed in place: aws_sns_topic.digest (tags), aws_lambda_function.h (filename).\n1 update wrote nothing to your account."])).toEqual(["The applies changed 2 resources.", "Changed in place:", "- aws_sns_topic.digest (tags)", "- aws_lambda_function.h (filename)", "1 update wrote nothing to your account."]);
+  });
+});
+
+describe("behold cold-start: walk15's small words", () => {
+  it("runs a tool's own words, and keeps a fix sentence whole", () => {
+    expect(doing("terraform plan", "data")).toBe("Running terraform plan for data");
+    expect(wizWords("The tool's own message is below. Fix what it names and run it again.")).toBe("The tool's own message is below. Fix what it names.");
+  });
+  it("offers a folder's non-secret values no tfvars file sets", () => {
+    const dir = mkdtempSync(join(tmpdir(), "tfvars-"));
+    writeFileSync(join(dir, "variables.tf"), 'variable "env" {\n  type = string\n}\nvariable "vpc_cidr" {}\nvariable "token" {\n  sensitive = true\n}\nvariable "region" {}\n');
+    writeFileSync(join(dir, "dev.tfvars"), 'region = "us-east-2"\n');
+    expect(tfvarsValues(dir, { env: "prod", vpc_cidr: "10.0.0.0/16", token: "x", region: "us-east-2", other: "y" }, ["token"])).toEqual({ env: "prod", vpc_cidr: "10.0.0.0/16" });
+  });
+});
+
+describe("behold cold-start: the imports file says when it goes once", () => {
+  it("leaves that to the engine's own line", () => {
+    expect(IMPORTS_NOTE).not.toMatch(/Remove|Delete/);
+  });
+});
+
+describe("behold cold-start: a secret's read back is offered only where a resource holds it", () => {
+  it("names the resource whose argument is exactly the variable, and none otherwise", () => {
+    const d = mkdtempSync(join(tmpdir(), "behold-cs-holder-"));
+    writeFileSync(join(d, "main.tf"), 'resource "azurerm_key_vault_secret" "partner" {\n  name  = "partner"\n  value = var.partner_api_token\n}\n\nresource "x_y" "z" {\n  v = "${var.other}"\n}\n');
+    expect(codeHolder(d, "partner_api_token")).toBe("azurerm_key_vault_secret.partner");
+    expect(codeHolder(d, "other")).toBe("");
+    expect(codeHolder(join(d, "none"), "partner_api_token")).toBe("");
+  });
+});
+
+describe("behold cold-start: the recommended choice is said everywhere", () => {
+  const h = (choices: { value: string; text: string; label?: string }[], extra = {}) => withRecommend({ code: "c", unit: "", text: "t", choices, flag: "f", apply: async () => undefined, ...extra } as never) as { recommend?: string };
+  it("is the one it names, else the one its words mark, else the only choice", () => {
+    expect(h([{ value: "a", text: "A" }, { value: "b", text: "B" }], { recommend: "b" }).recommend).toBe("b");
+    expect(h([{ value: "import", text: "Keep it", label: "keep the live value in state (recommended)" }, { value: "out", text: "Out" }]).recommend).toBe("import");
+    expect(h([{ value: "accept", text: "Accept it" }]).recommend).toBe("accept");
+    expect(h([{ value: "a", text: "A" }, { value: "b", text: "B" }]).recommend).toBeUndefined();
+  });
+});
+
+describe("behold cold-start: a folder that reads another's state", () => {
+  it("is shown after the folder it reads, at every stop, and nothing of it is asked before that folder's state is back", async () => {
+    const h = harness({ reads: true });
+    const outs: string[] = [];
+    let r = await h.run(FIRST);
+    outs.push(r.out);
+    r = await h.run(["--answer", "backend.net=write"]);
+    outs.push(r.out);
+    expect(outs.some((o) => o.includes("Folders in the order to do them:"))).toBe(true);
+    for (const out of outs) {
+      const list = out.slice(out.indexOf("Folders in the order to do them:"));
+      if (!list.includes("Folders in the order")) continue;
+      expect(list.indexOf(" net ")).toBeGreaterThan(-1);
+      expect(list.indexOf(" net ")).toBeLessThan(list.indexOf(" app "));
+      // No question of app's comes while net's state is not back.
+      expect(out).not.toMatch(/--answer [a-z-]+\.app\./);
+    }
+  });
+});
+
+describe("behold cold-start: the apply question counts only what writes", () => {
+  it("leaves a quiet update out of the count and the names", () => {
+    const u = { key: "app", dir: "app", label: "app" } as never;
+    const p = { counts: { import: 24, add: 0, change: 2, destroy: 0 }, allQuiet: false, updates: [{ address: "aws_lambda_function.orders_handler" }, { address: "aws_sns_topic_subscription.order_events_to_handler" }], quiet: [{ address: "aws_sns_topic_subscription.order_events_to_handler" }], overwrites: [], generated: [] };
+    expect(planOffer(p, "l", "p", 1, u)!.effect).toBe("This writes the state. It also changes 1 resource in your account: aws_lambda_function.orders_handler.");
+  });
+});
