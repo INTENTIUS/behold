@@ -44,7 +44,7 @@ import { userIndexDir } from "./graph-db/sources.ts";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { createApp, type ServerOptions } from "./server.ts";
-import { estateFileText, RECORD_DIR, codeEditedAfter, createdIn, planStale as planInputsStale, COLD_START_RUN_TABLE, type RunId, type RunRecord, type RunnerDeps, ACCOUNT, REGION, BUCKET, VAR_NAME, DEPLOYMENT, VAR_FILE, GENERATED_IMPORTS_FILE, openBatch, dropTypedSecrets, ENGINE_VERSION, findEngine, dataDir, pairsReportAt, readPairsReport } from "./cold-start-run.ts";
+import { estateFileText, RECORD_DIR, codeEditedAfter, createdIn, planStale as planInputsStale, COLD_START_RUN_TABLE, type RunId, type RunRecord, type RunnerDeps, ACCOUNT, REGION, BUCKET, VAR_NAME, DEPLOYMENT, VAR_FILE, GENERATED_IMPORTS_FILE, openBatch, dropTypedSecrets, ENGINE_VERSION, findEngine, dataDir, pairsReportAt, readPairsReport, personFiles, unitEnv, unitFiles } from "./cold-start-run.ts";
 import { localStatePath, oldBackendHost, outsideResources, sensitiveVariables } from "./cold-start-backend.ts";
 import { unreadStop, familyOfType, READ_PERMISSION, heldFolders, candidateFilter, decideFamilyLists, decideFamilyRelists, estateScopes, familyPairs, familyScopeLines, listedFamilyNames, usesAws, type EnvNeed, type VarNeed } from "./cold-start-families.ts";
 import { estateFamilies, estateNouns, FAMILY_WORDS, namedFamilies, PUBLIC_FAMILIES, providersOfFamily } from "./cold-start-providers.ts";
@@ -902,6 +902,10 @@ interface Kept {
   keptIgnores?: Record<string, string>;
   /** Each scope variable's value picked from the signed-in tool's list: a scope id, never a secret. */
   scopes?: Record<string, string>;
+  /** Per unit, the pairing run that last succeeded and the hash of the values it read ({@link pairReadPrint}). Never a value. */
+  pairRead?: Record<string, { runId: string; print: string }>;
+  /** The shell settings this recovery answered (a sign-in's scope, say): names only. */
+  envSet?: string[];
 }
 
 const FOLDER_FILE = /\.(tf|tfvars|tfvars\.json|tfstate)$/;
@@ -1103,6 +1107,8 @@ class Session {
           ...(obj(k.valueSources) ? { valueSources: Object.fromEntries(Object.entries(k.valueSources).filter(([n, x]) => VAR_NAME.test(n) && typeof x === "string")) as Record<string, string> } : {}),
           ...(k.oldBackendOff === true ? { oldBackendOff: true } : {}),
           ...(k.readUpstream && typeof k.readUpstream === "object" ? { readUpstream: Object.fromEntries(Object.entries(k.readUpstream).filter(([, v]) => typeof v === "string")) as Record<string, string> } : {}),
+          ...(obj(k.pairRead) ? { pairRead: Object.fromEntries(Object.entries(k.pairRead).filter(([, x]) => obj(x) && typeof (x as Any).runId === "string" && typeof (x as Any).print === "string")) as Record<string, { runId: string; print: string }> } : {}),
+          ...(Array.isArray(k.envSet) ? { envSet: k.envSet.filter((x) => typeof x === "string") } : {}),
         },
       };
     } catch {
@@ -1143,6 +1149,7 @@ class Session {
    */
   setForSession(name: string, value: string): void {
     this.io.env[name] = value;
+    if (!(this.kept.envSet ?? []).includes(name)) this.kept.envSet = [...(this.kept.envSet ?? []), name];
     this.io.stderr(`${name} is ${value} for this session. To keep it in your shell: export ${name}=${value}\n`);
   }
 
@@ -1503,6 +1510,7 @@ class Session {
     if (after) this.say(this.estimate(run, unit ? [unit] : []));
     this.io.stderr(`${label}...\n`);
     const started = this.now();
+    const readPrint = run === "pair" && unit ? pairReadPrint(this, unit) : "";
     const res = await this.post("/api/cold-start/run", { run, ...(unit ? { root: unit.dir } : {}), inputs: { ...this.inputs(unit), ...extra } });
     if (res.status === 422 && res.body.check) return { check: res.body.check };
     if (res.status !== 202) return { error: res.body.error || `behold refused the run (${res.status})` };
@@ -1521,6 +1529,10 @@ class Session {
       await this.sleep();
     }
     const ms = this.now() - started;
+    if (readPrint && unit && record.state === "succeeded") {
+      this.kept.pairRead = { ...(this.kept.pairRead ?? {}), [unit.key]: { runId: record.runId, print: readPrint } };
+      this.save();
+    }
     if (run !== "check") this.forceRereadIfOutside(run);
     this.done.push({ run, ...(unit ? { unit: unit.key } : {}), state: record.state, ms });
     const word = record.state === "succeeded" ? "done" : record.state === "failed" ? `stopped${record.exit !== undefined && record.exit !== null ? ` with exit ${record.exit}` : ""}` : record.state;
@@ -1942,7 +1954,7 @@ function valueHold(s: Session, r: Any, x: Any, found: (Found & { pick?: boolean 
           return undefined;
         }
         // The value is read from a matched resource: match the folder first, as step 4 would.
-        if (!existsSync(join(s.project, r.dir, r.unit.data.pairs))) {
+        if (!existsSync(join(s.project, r.dir, r.unit.data.pairs)) || pairReadStale(s, r.unit)) {
           const ran = await s.run("pair", r.unit);
           if (!("record" in ran) || ran.record.state !== "succeeded") return `Match ${r.label} first. The value is read from a matched resource.`;
         }
@@ -2187,6 +2199,42 @@ async function moduleHold(s: Session, r: Any, m: Any): Promise<Hold> {
   };
 }
 
+/**
+ * The values a unit's pairing reads, hashed: the engine's arguments as the
+ * runner builds them from the run's inputs, the variables files and typed
+ * values they name, each TF_VAR_ of a variable the folder's own code declares,
+ * and each shell setting this recovery answered. A pairing that read another
+ * hash was of other values than a run would get now.
+ */
+export function pairReadPrint(s: Session, unit: Unit): string {
+  const inputs = s.inputs(unit);
+  const rootDir = join(s.project, unit.dir);
+  const h = createHash("sha256");
+  for (const a of COLD_START_RUN_TABLE.pair.argv(inputs, { store: dataDir(s.io.env), unit: unitFiles(unit.dir, inputs, "<unit>") })) h.update(a).update("\0");
+  h.update(String(inputs.vars || "")).update("\0");
+  if (inputs.varFile) h.update(readFileSafeCli(join(rootDir, inputs.varFile))).update("\0");
+  const declared = new Set(personFiles(rootDir).flatMap((f) => [...readFileSafeCli(join(rootDir, f)).matchAll(/^\s*variable\s+"([^"]+)"/gm)].map((m) => m[1]!)));
+  const env = unitEnv("engine", s.io.env, "<unit>", inputs);
+  for (const k of Object.keys(env).filter((k) => k.startsWith("TF_VAR_") && declared.has(k.slice(7))).sort()) h.update(`${k}=`).update(String(env[k])).update("\0");
+  for (const n of [...(s.kept.envSet ?? [])].sort()) h.update(`${n}=`).update(String(s.io.env[n] ?? "")).update("\0");
+  return h.digest("hex");
+}
+
+/**
+ * Whether a unit's last pairing read other values than a run would get now: a
+ * variable, a read-back or a sign-in answered since. Until import blocks are
+ * written from it; from then on the plan holds the matches.
+ */
+function pairReadStale(s: Session, unit: Unit): boolean {
+  const was = (s.kept.pairRead ?? {})[unit.key];
+  const rec = s.rec("pair", unit);
+  if (!was || !rec || rec.state !== "succeeded" || rec.runId !== was.runId) return false;
+  const since = at(rec.startedAt);
+  const written = [s.rec("imports", unit), s.rec("pairimports", unit)].some((x) => !!x && x.state === "succeeded" && at(x.startedAt) >= since);
+  if (written) return false;
+  return was.print !== pairReadPrint(s, unit);
+}
+
 /** Match: every unit matched, each open match settled or left out knowingly. */
 async function decidePair(s: Session): Promise<Action | undefined> {
   // A value no live name carries, where another value is in many: asked once, before any matching runs.
@@ -2208,12 +2256,15 @@ async function decidePair(s: Session): Promise<Action | undefined> {
       }
     }
   }
-  if (G.completed(F, "pair", s.state)) return undefined;
+  // A pairing of other values than a run would get now is matched again before any of its matches is shown.
+  const reread = new Set(rows.filter((r: Any) => pairReadStale(s, r.unit)).map((r: Any) => r.key));
+  if (!reread.size && G.completed(F, "pair", s.state)) return undefined;
   const todo: Unit[] = [];
   for (const r of rows) {
     if (!r.accountListed) return { kind: "fix", unit: r.unit, text: [`${r.label}: list its account ${r.account} first. Run behold cold-start with --account ${r.account} and credentials for it.`] };
     const rec = s.rec("pair", r.unit);
-    const want = !r.hasPairs || (r.section && !r.section.report) || r.stale || r.rematch || (rec && rec.state !== "succeeded") || (!r.section && rec && rec.state === "succeeded" && !s.tried.has(`pair@${r.key}`)) || (r.cannotTell.length > 0 && rec && rec.state === "succeeded" && listedSince(s, at(rec.startedAt)) && !s.tried.has(`pair@${r.key}`));
+    if (reread.has(r.key)) s.tried.delete(`pair@${r.key}`);
+    const want = reread.has(r.key) || !r.hasPairs || (r.section && !r.section.report) || r.stale || r.rematch || (rec && rec.state !== "succeeded") || (!r.section && rec && rec.state === "succeeded" && !s.tried.has(`pair@${r.key}`)) || (r.cannotTell.length > 0 && rec && rec.state === "succeeded" && listedSince(s, at(rec.startedAt)) && !s.tried.has(`pair@${r.key}`));
     if (!want) continue;
     // A folder whose upstream state came back: matched again, its earlier tries forgotten.
     if (r.rematch && rec && rec.state === "succeeded") s.tried.delete(`pair@${r.key}`);

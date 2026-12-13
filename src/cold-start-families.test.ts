@@ -469,6 +469,16 @@ describe("candidates for a match by hand", () => {
     const aws = candidateFilter({ paired: [{ node: "aws/123456789012/us-east-2/AWS::S3::Bucket/a" }] }, []);
     expect(aws({ node: "aws/123456789012/eu-west-1/AWS::S3::Bucket/b" })).toBe(false);
   });
+
+  it("offers nothing while no scope is matched, and nothing another folder of the estate matched", () => {
+    const blank = candidateFilter({ paired: [] }, [{ paired: [] }]);
+    expect(blank({ node: n("qfl-orders", "x"), owner: "" })).toBe(false);
+    const own = { paired: [{ node: n("qfl-orders", "qfl-orders-api") }] };
+    const other = { paired: [{ node: n("qfl-orders", "qfl-orders-db"), id: "qfl-orders/qfl-orders-db" }] };
+    const keep = candidateFilter(own, [own, other]);
+    expect(keep({ node: n("qfl-orders", "qfl-orders-db"), owner: "" })).toBe(false);
+    expect(keep({ node: n("qfl-orders", "qfl-orders-new"), owner: "" })).toBe(true);
+  });
 });
 
 describe("a listing's sign-in from the family's own tool", () => {
