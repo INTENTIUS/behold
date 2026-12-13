@@ -103,7 +103,10 @@ declares the train, and `just release-workflow` renders
 release` dispatches it from main: it cuts main's head once its checks are
 green, releases each product that changed at a label past every version it
 has, stamps that label into the product's manifests (no version-bump PR), and
-publishes; mcp-registry.yml then lists a new behold in the MCP Registry. `just
+publishes; mcp-registry.yml then lists a new behold in the MCP Registry, and
+release-image.yml releases the container image of that behold version
+(release/behold-image, a nested workspace off the train; `just release-image
+<version>` runs it by hand). `just
 release-plan` prints what the next train would cut. Files that pin a published
 release (the plugin and action pins, krew/behold.yaml, artifacthub-pkg.yml)
 move in a pull request of their own after it is out. Never push a release tag

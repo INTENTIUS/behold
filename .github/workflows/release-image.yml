@@ -1,0 +1,149 @@
+name: release-image
+
+# The behold container image (ghcr.io/intentius/behold), once a behold release
+# is on npm. release/behold-image/chant.config.ts declares the release: both
+# image sets (images/Dockerfile.behold and images/Dockerfile.beholdChainguard,
+# rendered by chant from images/src) for linux/amd64 and linux/arm64, each
+# with `@intentius/behold@<version>` installed from npm and the engine from its
+# GitHub release checked against images/engine-sums.json, pushed as
+# <version>, latest, <version>-chainguard and chainguard with the release's
+# provenance statement. Its label is the behold version it carries.
+#
+# It is not a member of the release train: a train cuts every member before it
+# publishes any, so an image cut beside behold would carry the previous
+# behold. release/behold-image is a nested workspace (kind workspace in
+# chant.workspace.json), so it keeps its own release ledger and the train
+# leaves it out. chant's train workflow has no step after its publish that can
+# push images, so this workflow follows the train as mcp-registry.yml does.
+#
+# workflow_run, not `release: published` or a tag push: the release workflow
+# pushes its tags with the run's GITHUB_TOKEN, and GitHub starts no workflow
+# from those. workflow_run reads this file from the default branch.
+on:
+  workflow_run:
+    workflows: ["chant release train"]
+    types: [completed]
+  # Release the image of a behold already on npm, such as the first one, or
+  # one whose image run failed:
+  #   just release-image <behold version>
+  workflow_dispatch:
+    inputs:
+      version:
+        description: The published behold version to build the image of, such as 0.35.0
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-image
+  cancel-in-progress: false
+
+jobs:
+  image:
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    permissions:
+      # The cut records the release on chant/lifecycle and pushes behold-image-v<version>.
+      contents: write
+      # The push to ghcr.io with the run's token.
+      packages: write
+      id-token: write
+      # release.green is forge-checks: the cut reads the commit's checks.
+      checks: read
+      statuses: read
+      actions: read
+    env:
+      GITHUB_TOKEN: ${{ github.token }}
+      GH_TOKEN: ${{ github.token }}
+      OCI_USERNAME: ${{ github.actor }}
+      OCI_PASSWORD: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+
+      # After a train: the behold-v<version> tag its cut pushed on the commit
+      # it was dispatched at, and that commit's images/. By hand: the version
+      # given, and the dispatched ref's images/.
+      - name: the behold version
+        id: v
+        env:
+          EVENT: ${{ github.event_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT" = workflow_dispatch ]; then
+            version="${INPUT_VERSION#v}"
+          else
+            tag="$(git tag --points-at "$HEAD_SHA" --list 'behold-v*' | sort -V | tail -1)"
+            if [ -z "$tag" ]; then
+              echo "the train released no behold-v<version> on ${HEAD_SHA}: no image to build"
+              echo "version=" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            version="${tag#behold-v}"
+            git checkout --quiet --detach "$HEAD_SHA"
+          fi
+          case "$version" in
+            [0-9]*.[0-9]*.[0-9]*) ;;
+            *) echo "no behold version to build (got '${version}')" >&2; exit 1 ;;
+          esac
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "behold ${version}"
+
+      - if: steps.v.outputs.version != ''
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+
+      # The image installs the published package, and npm can take minutes to
+      # serve a fresh publish. Wait up to ten minutes.
+      - name: npm serves the version
+        if: steps.v.outputs.version != ''
+        env:
+          V: ${{ steps.v.outputs.version }}
+        run: |
+          set -euo pipefail
+          for _ in $(seq 1 20); do
+            if [ "$(npm view "@intentius/behold@${V}" version 2>/dev/null)" = "$V" ]; then echo "npm serves @intentius/behold@${V}"; exit 0; fi
+            sleep 30
+          done
+          echo "npm does not serve @intentius/behold@${V}" >&2
+          exit 1
+
+      - if: steps.v.outputs.version != ''
+        run: npm ci --ignore-scripts
+
+      # QEMU for the arm64 half of each image on this amd64 runner. chant's
+      # cut makes its own buildx builder.
+      - if: steps.v.outputs.version != ''
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          platforms: "arm64"
+
+      - if: steps.v.outputs.version != ''
+        run: |
+          git fetch origin 'refs/tags/ci/*:refs/tags/ci/*'
+          git fetch origin chant/lifecycle:chant/lifecycle
+          git config user.name "chant release"
+          git config user.email "chant-release@localhost"
+
+      # release.check refuses a Dockerfile that differs from images/src.
+      - name: cut and publish the image
+        if: steps.v.outputs.version != ''
+        working-directory: release/behold-image
+        env:
+          V: ${{ steps.v.outputs.version }}
+        run: |
+          set -euo pipefail
+          # A run started again after its cut publishes what that cut built.
+          if git rev-parse -q --verify "refs/tags/behold-image-v${V}" >/dev/null; then
+            echo "behold-image-v${V} is cut: publishing it"
+          else
+            npx chant release cut "$V" --yes
+          fi
+          npx chant release publish "$V" --yes

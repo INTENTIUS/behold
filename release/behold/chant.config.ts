@@ -2,7 +2,9 @@
 // The package is the repository root, so this member names it with ../.. and
 // lists in `sources` the paths a release of it is built from: a change to one
 // of them puts behold in the next train, and a change only under surfaces/
-// does not.
+// does not. images/ is a source too: the container image carries the
+// published behold of the same version (release/behold-image), so a change
+// to the image alone releases behold, and its image follows.
 //
 // The cut stamps the label into package.json and server.json, so the version
 // on main never moves; scripts/release-check.sh then checks the packed tarball.
@@ -40,6 +42,7 @@ export default {
       "../../server.json",
       "../../tsconfig.json",
       "../../tsconfig.build.json",
+      "../../images",
     ],
     version: { packages: ["../.."], files: ["../../server.json"], lockfile: false },
     check: ["bash ../../scripts/release-check.sh"],

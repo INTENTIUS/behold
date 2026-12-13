@@ -37,6 +37,12 @@
       "dir": "surfaces/vscode-behold",
       "kind": "chant",
       "because": "the VS Code extension's .vsix, released at its own version on the release train"
+    },
+    {
+      "name": "behold-image",
+      "dir": "release/behold-image",
+      "kind": "workspace",
+      "because": "the container image of the published behold, released after the train by release-image.yml at the behold version it carries; a workspace of its own so it keeps its own release ledger and the train leaves it out"
     }
   ]
 }

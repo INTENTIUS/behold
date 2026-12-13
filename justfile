@@ -54,6 +54,13 @@ check: tsc test build lfs-check pack-lfs-check
 release levels="auto":
     gh workflow run release.yml --ref main -f levels="{{levels}}"
 
+# Release the container image (ghcr.io/intentius/behold) of a behold version
+# already on npm. release-image.yml does this by itself after each train that
+# releases behold; run it for the first image or to release one again.
+#   just release-image 0.35.0
+release-image version:
+    gh workflow run release-image.yml --ref main -f version="{{version}}"
+
 # The train's plan from this checkout: the products and labels the next
 # release would cut. Cuts, tags and pushes nothing.
 release-plan:
