@@ -1038,9 +1038,9 @@ export function checkFacts(state, facts) {
     const raw = u.deployment ? u.data.findings : u.root.findings;
     const checked = raw !== null && raw !== undefined;
     const findings = raw || [];
-    // A variable a matched resource gives (facts.later, the terminal's) waits for Match: it is asked after it.
+    // A variable a matched resource gives (facts.later, the terminal's), or a secret one holds, waits for Match: it is asked after it.
     const later = (facts && facts.later) || [];
-    const blocking = findings.filter((f) => !waitsOnFolder(f, (reads.per[u.dir] || {}).reads) && !(f.kind === "unset_variable" && later.includes(String(f.address || "").replace(/^var\./, "") || (/Variable "([^"]+)"/.exec(String(f.message)) || [])[1])));
+    const blocking = findings.filter((f) => !waitsOnFolder(f, (reads.per[u.dir] || {}).reads) && !((f.kind === "unset_variable" || f.kind === "sensitive_variable") && later.includes(String(f.address || "").replace(/^var\./, "") || (/Variable "([^"]+)"/.exec(String(f.message)) || [])[1])));
     const open = (folders.find((f) => f.dir === u.dir) || {}).deployments;
     return { key: u.key, dir: u.dir, deployment: u.deployment, label: u.label, unit: u, checked, findings: blocking, waits: findings.length - blocking.length, ready: checked && blocking.length === 0 && !(open && open.open) };
   });

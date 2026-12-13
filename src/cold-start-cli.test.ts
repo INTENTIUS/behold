@@ -86,6 +86,8 @@ interface Opts {
   planUnread?: string[];
   /** The saved plan is a zip archive, as terraform writes it: its tfplan member holds every TF_VAR_ value the run had, in clear, and the plan read names them as variables. */
   planArchive?: boolean;
+  /** Per folder, a sensitive variable one of its own resources holds: the engine reads it back from that resource once a pairs line names it. */
+  held?: Record<string, { name: string; address: string; value: string }>;
 }
 
 
@@ -221,6 +223,13 @@ function harness(o: Opts = {}) {
       // The engine knows its own imports file by its first bytes: any other file declaring the variable makes it one it cannot read.
       const ownImports = (f: string) => !existsSync(f) || readFileSync(f, "utf8").startsWith(IMPORTS_HEADER);
       if (a.includes("-read-variable=")) {
+        // A variable a folder's own resource holds: read back from that resource once a pairs line names it.
+        const held = o.held?.[root];
+        const asked = /-read-variable=(\S+)/.exec(a)![1]!;
+        if (held && held.name === asked) {
+          const paired = existsSync(join(opts.cwd, "pairs.jsonl")) && readFileSync(join(opts.cwd, "pairs.jsonl"), "utf8").includes(`"${held.address}"`);
+          return paired ? out(c, JSON.stringify({ variable: asked, address: held.address, attribute: "value", value: held.value })) : out(c, JSON.stringify({ variable: asked, error: `No pair in pairs.jsonl names ${held.address}.value, so there is nothing to read.` }), 1);
+        }
         if (!ownImports(join(opts.cwd, "imports.tf"))) return out(c, JSON.stringify({ variable: VAR, error: `Variable "${VAR}" is not one this can read: it is not declared, it already has a value, or something other than a resource argument set to exactly var.${VAR} reads it.` }), 1);
         return out(c, JSON.stringify({ variable: VAR, address: "aws_ssm_parameter.p", attribute: "value", value: o.secret }));
       }
@@ -735,28 +744,30 @@ describe("behold cold-start: a generated secret", () => {
 
 describe("behold cold-start: a pairing of other values", () => {
   /** app reads a zone by name, and a resource holds a secret read back once app is matched: its zone records match only once the zone's name is given. */
+  const TUNNEL = { address: "aws_secretsmanager_secret_version.tunnel", id: "arn:aws:secretsmanager:us-east-1:123456789012:secret:tunnel|v1" };
   const walk = async (secretFirst: boolean) => {
     const h = harness({
       needs: { app: [{ name: "zone_name" }, { name: "tunnel_secret", secret: true }] },
       report: {
         app: (_hand, env) =>
           env.TF_VAR_zone_name
-            ? { pairs: [{ address: "aws_route53_record.api", id: "Z1_api.example.com_A" }] }
-            : { unmatched: [{ address: "aws_route53_record.api", type: "aws_route53_record", reason: "No listed record has name api." }], unclaimed: [{ node: `aws/${ACCT}/us-east-1/listed/Z9_other`, type: "aws_route53_record", id: "Z9_other", name: "other", tags: {} }] },
+            ? { pairs: [{ address: "aws_route53_record.api", id: "Z1_api.example.com_A" }, TUNNEL] }
+            : { pairs: [TUNNEL], unmatched: [{ address: "aws_route53_record.api", type: "aws_route53_record", reason: "No listed record has name api." }], unclaimed: [{ node: `aws/${ACCT}/us-east-1/listed/Z9_other`, type: "aws_route53_record", id: "Z9_other", name: "other", tags: {} }] },
       },
     });
     writeFileSync(join(h.dir, "app", "zone.tf"), 'variable "zone_name" {\n  type = string\n}\nvariable "tunnel_secret" {\n  type      = string\n  sensitive = true\n}\nresource "aws_route53_record" "api" {\n  name = "api.${var.zone_name}"\n}\nresource "aws_secretsmanager_secret_version" "tunnel" {\n  secret_string = var.tunnel_secret\n}\n');
-    const read: ColdStartCliIO["intercept"] = (path, init) => (path.startsWith("/api/cold-start/read-value") ? Response.json({ variable: "tunnel_secret", address: "aws_secretsmanager_secret_version.tunnel", value: "TUNNEL-SEKRET" }) : h.io().intercept!(path, init));
+    let reads = 0;
+    const read: ColdStartCliIO["intercept"] = (path, init) => (path.startsWith("/api/cold-start/read-value") ? (reads++, Response.json({ variable: "tunnel_secret", address: "aws_secretsmanager_secret_version.tunnel", value: "TUNNEL-SEKRET" })) : h.io().intercept!(path, init));
     const secret = ["--answer", "value.app.tunnel_secret=read"];
     const zone = ["--var", "zone_name=example.com"];
     const first = await h.run([...FIRST, ...(secretFirst ? secret : zone)], { intercept: read });
     expect(first.code).toBe(EXIT.hold);
     const second = await h.run(secretFirst ? zone : secret, { intercept: read });
     const pairs = readFileSync(join(h.dir, "app", "pairs.jsonl"), "utf8");
-    return { h, out: first.out + second.out, pairs };
+    return { h, out: first.out + second.out, pairs, second, reads: () => reads };
   };
 
-  it("matches again once a later answer changes a value the match read, and ends with the pairs of the other order", async () => {
+  it("ends with the same pairs whichever answer comes first: the secret's read-back waits for the match its holder needs", async () => {
     const late = await walk(true);
     const early = await walk(false);
     expect(late.pairs).toContain('"aws_route53_record.api"');
@@ -764,7 +775,10 @@ describe("behold cold-start: a pairing of other values", () => {
     // The stale match's open record is never asked about, and the listed record no code took is never offered.
     expect(late.out).not.toContain("match.app.aws_route53_record.api");
     expect(late.out).not.toContain("Z9_other");
-    expect(late.h.calls.filter((c) => c.cwd.endsWith("/app") && c.args.some((a) => a.startsWith("-pair-out="))).length).toBeGreaterThan(1);
+    // The secret waits for Match: answered first, its read-back is asked again once the folder is matched with the zone's name, and read then.
+    expect(late.reads()).toBe(0);
+    expect(late.second.out).toContain("--answer value.app.tunnel_secret=read");
+    expect(early.reads()).toBe(1);
   });
 });
 
@@ -3042,6 +3056,105 @@ describe("behold cold-start: values it finds before asking", () => {
     // net reached its plan: the last screen is its apply.
     expect(screens[screens.length - 1]).toMatch(/net: Ready: 1 to import/);
     expect(r.code).toBe(EXIT.apply);
+  });
+});
+
+describe("behold cold-start: a folder whose names come from another folder's outputs", () => {
+  const TOKEN = "partner-token-value-0000";
+  const text = (t: ReturnType<typeof scriptedTerm>) => t.out.join("");
+  /** app reads net's state; its parameter's id renders only once net's state is back, and that parameter holds app's sensitive variable. */
+  function upstreamEstate() {
+    const h = harness({
+      reads: true,
+      needs: { app: [{ name: "partner_token", secret: true }] },
+      held: { app: { name: "partner_token", address: "aws_ssm_parameter.partner_token", value: TOKEN } },
+      report: {
+        app: () =>
+          existsSync(join(h.dir, "net", "terraform.tfstate"))
+            ? { pairs: [{ address: "aws_ssm_parameter.partner_token", id: "/net-outputs/partner-token", from: "config" }] }
+            : { unpaired: [{ address: "aws_ssm_parameter.partner_token", type: "aws_ssm_parameter", status: "not_listed" }] },
+      },
+    });
+    writeFileSync(join(h.dir, "app", "token.tf"), 'variable "partner_token" {\n  type      = string\n  sensitive = true\n}\n\nresource "aws_ssm_parameter" "partner_token" {\n  name  = local.vpc\n  value = var.partner_token\n}\n');
+    return h;
+  }
+  const runner = (h: ReturnType<typeof harness>, ran: string[]) => ({
+    runLine: async (line: string, _cwd: string, _env: NodeJS.ProcessEnv, on: (l: string) => void) => {
+      ran.push(line);
+      on("Apply complete! Resources: 1 imported, 0 added, 0 changed, 0 destroyed.");
+      h.apply(/cd (\w+)/.exec(line)![1]!);
+      return 0;
+    },
+    openUrl: () => undefined,
+    copy: () => true,
+  });
+
+  it("works the folder it reads through its apply first, matches it again, reads the secret back once it is matched, and asks nothing twice", async () => {
+    const h = upstreamEstate();
+    const ran: string[] = [];
+    // net's backend edit and apply, app's backend edit and read repoint, the secret, app's apply, Done: the marked choice each time.
+    const t = scriptedTerm(Array.from({ length: 7 }, () => "enter"));
+    const r = await h.run(FIRST, { term: t, ...runner(h, ran) });
+    const screens = t.screens();
+    const show = screens.map((x, i) => `===== ${i}\n${x}`).join("\n");
+    expect(t.left(), show).toBe(0);
+    for (let i = 1; i < screens.length; i++) expect(screens[i], show).not.toBe(screens[i - 1]);
+    expect(show).not.toContain("so there is nothing to read");
+    expect(show).not.toContain("Nothing moves on until");
+    // Both folders reached their apply, net first.
+    expect(ran.map((l) => /cd (\w+)/.exec(l)![1]), show).toEqual(["net", "app"]);
+    // The secret is asked once, after net's apply, with the read-back marked.
+    const asked = screens.map((x, i) => (x.includes("app needs the secret value of partner_token.") ? i : -1)).filter((i) => i >= 0);
+    expect(asked, show).toHaveLength(1);
+    expect(asked[0]!, show).toBeGreaterThan(screens.findIndex((x) => x.includes("net: Ready:")));
+    expect(screens[asked[0]!]).toContain("› 1  Read it back from aws_ssm_parameter.partner_token.");
+    // app was matched again once net's state was back, and the secret came back from the parameter that pairing found.
+    expect(h.calls.filter((c) => c.cwd.endsWith("/app") && c.args.some((a) => a.startsWith("-pair-out="))).length).toBeGreaterThan(1);
+    expect(h.posts.filter((p) => p.path === "/api/cold-start/read-value" && p.body.variable === "partner_token")).toHaveLength(1);
+    expect(readFileSync(join(h.dir, "app", "pairs.jsonl"), "utf8")).toContain('"aws_ssm_parameter.partner_token"');
+    expect(r.code, show).toBe(EXIT.recovered);
+    for (const f of h.cacheFiles()) expect(readFileSync(f).includes(TOKEN), f).toBe(false);
+  });
+
+  it("asks the secret before Match only as a value to type: read-back comes once its holder is matched", async () => {
+    const h = upstreamEstate();
+    const r = await h.run(FIRST);
+    expect(r.out).not.toContain("value.app.partner_token=read");
+    expect(r.out).not.toContain("so there is nothing to read");
+  });
+
+  it("s on a question of a folder no other folder reads goes on with the others, then asks it again", async () => {
+    const h = harness({ needs: { app: [{ name: "zone_label" }] } });
+    const ran: string[] = [];
+    // Skip app's value; net's backend edit and apply; then app's question again, skipped again: that one is a stop.
+    const t = scriptedTerm(["s", "enter", "enter", "s", "q"]);
+    const r = await h.run(FIRST, { term: t, ...runner(h, ran) });
+    const screens = t.screens();
+    const show = screens.map((x, i) => `===== ${i}\n${x}`).join("\n");
+    expect(t.left(), show).toBe(0);
+    expect(ran.map((l) => /cd (\w+)/.exec(l)![1]), show).toEqual(["net"]);
+    const asked = screens.map((x, i) => (x.includes("app needs a value for zone_label.") ? i : -1)).filter((i) => i >= 0);
+    const applied = screens.findIndex((x) => x.includes("net: Ready:"));
+    expect(asked[0]!, show).toBeLessThan(applied);
+    expect(asked[1]!, show).toBeGreaterThan(applied);
+    expect(screens.findIndex((x) => x.includes("Nothing moves on until")), show).toBeGreaterThan(asked[1]!);
+    expect(r.code).toBe(EXIT.hold);
+  });
+
+  it("a stop keeps the ending and the records store the session started with: the resume line goes on the same way", async () => {
+    const h = harness();
+    const t = scriptedTerm(["q"]);
+    await h.run(["--account", ACCT, "--regions", "us-east-1", "--ending", "stateless", "--records", "s3://acme-records/estate"], { term: t, invoked: "behold" });
+    const line = /To go on: (.+)\n/.exec(text(t))![1]!;
+    expect(line).toBe(`behold cold-start ${h.dir}`);
+    // The kept answers carry both: the line with nothing more takes the same ending and store.
+    const kept = JSON.parse(readFileSync(h.cacheFiles().find((f) => f.endsWith("_cli.json"))!, "utf8"));
+    const panel = JSON.parse(kept.panel);
+    expect(panel.choice).toBe("stateless");
+    expect(panel.inputs.records).toBe("s3://acme-records/estate");
+    const again = await h.run([]);
+    expect(again.out).not.toContain("--ending");
+    expect(again.out).not.toContain("Say where the new state lives");
   });
 });
 
