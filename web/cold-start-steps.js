@@ -1621,7 +1621,7 @@ export function planView(plan, opts = {}) {
   const importReplaces = (read && read.importReplaces) || [];
   for (const r of importReplaces)
     if (r.generated) todo.push(`${r.address} would be made again: its import cannot carry ${r.attrs.length ? r.attrs.join(", ") : "an argument"} the code sets. Ignore ${r.attrs.length === 1 ? "it" : "them"} in the code to keep the imported value. Then plan again.`);
-    else todo.push(`${r.address} would be made again because ${r.attrs.length ? r.attrs.join(", ") : "an argument"} in the code differs from what the import read. Set ${r.attrs.length === 1 ? "it" : "them"} in the code to the live value, or ignore ${r.attrs.length === 1 ? "it" : "them"}. Then plan again.`);
+    else todo.push(`${r.address} would be made again because ${r.attrs.length ? r.attrs.join(", ") : "an argument"} in the code differs from what the import read. Ignore ${r.attrs.length === 1 ? "it" : "them"} in the code, or set ${r.attrs.length === 1 ? "it" : "them"} to the value the import read. Then plan again.`);
   const line = `${counts.import} to import, ${counts.add} to add, ${counts.change} to change, ${counts.destroy} to destroy`;
   const secrets = secretUpdates(updates, { readBack: opts.readBack || {}, importedValues: (read && read.importedValues) || [], chosen: opts.overwrite instanceof Set ? opts.overwrite : new Set() });
   const overwritten = new Set(secrets.overwrites.map((o) => o.address));

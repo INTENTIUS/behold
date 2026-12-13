@@ -20,7 +20,7 @@ import { copyLine, readStop } from "../web/cold-start-layers.js";
 import { Live, asIs, doing, headerLine, keyRow, menu, realTerm, scriptedTerm, typed, wrapLine } from "./cold-start-wizard.ts";
 import { claim } from "./cold-start-lock.ts";
 import { hostname } from "node:os";
-import { tfvarsValues, wizWords, valueDetail, keepValueHold, staleMatches, kindsCount, matchedListedTypes, importsStale, secretImportHold, stopLine, needsWhat, oldStateIds, defaultScopeValue, codeHolder, withRecommend, EXIT, JSON_VERSION, confirmHold, engineVersionWords, keepFirstCopies, logIds, logIdsAt, leftFilesLine, cannotTellWords, stateSummary, tagOnlyMatches, changeAsk, doneLines, planOffer, USAGE, answerFlag, engineWords, invokedAs, ownerWords, parseOptions, projectPrint, runColdStartCli, signInText, stepWords, varFlag, type ColdStartCliIO } from "./cold-start-cli.ts";
+import { IMPORT_READ_NOTE, tfvarsValues, wizWords, valueDetail, keepValueHold, staleMatches, kindsCount, matchedListedTypes, importsStale, secretImportHold, stopLine, needsWhat, oldStateIds, defaultScopeValue, codeHolder, withRecommend, EXIT, JSON_VERSION, confirmHold, engineVersionWords, keepFirstCopies, logIds, logIdsAt, leftFilesLine, cannotTellWords, stateSummary, tagOnlyMatches, changeAsk, doneLines, planOffer, USAGE, answerFlag, engineWords, invokedAs, ownerWords, parseOptions, projectPrint, runColdStartCli, signInText, stepWords, varFlag, type ColdStartCliIO } from "./cold-start-cli.ts";
 import { findSecrets, zipOf } from "./secret-scan.ts";
 import { heldPlanFile, unitCacheDir, coldStartReportFor, COLD_START_RUN_TABLE, defaultGit, IMPORTS_HEADER, IMPORTS_NOTE, RUN_IDS, headerFirst, TERMINAL_DRIVES, type ReadIdentity, type ResolveTool, type SpawnRun } from "./cold-start-run.ts";
 
@@ -89,6 +89,10 @@ interface Opts {
   /** Per folder, a sensitive variable one of its own resources holds: the engine reads it back from that resource once a pairs line names it. */
   /** A variable a folder's own resource holds, as -read-variable reads it back once paired; with error, the engine's refusal in its place. */
   held?: Record<string, { name: string; address: string; value: string; attribute?: string; error?: string }>;
+  /** A folder's saved plan as terraform show -json gives it, worked out from the folder (its code and pairs file); undefined falls through to the stock ones. */
+  show?: (root: string, cwd: string) => object | undefined;
+  /** The plan document -classify-plan answers with, in place of the stock one. */
+  classifyPlan?: Record<string, unknown>;
 }
 
 
@@ -300,6 +304,8 @@ function harness(o: Opts = {}) {
         if (adds.length) return out(c, `${adds.map((a) => `  # ${a} will be created\n  + resource "${a.split(".")[0]}" "${a.split(".")[1]}" {\n    }\n\n`).join("")}Plan: ${done ? 0 : 1} to import, ${adds.length} to add, 0 to change, 0 to destroy.\n`);
         return out(c, existsSync(join(opts.cwd, "terraform.tfstate")) ? "No changes. Your infrastructure matches the configuration.\n" : "Plan: 1 to import, 0 to add, 0 to change, 0 to destroy.\n");
       }
+      const shown = args[0] === "show" && o.show ? o.show(root, opts.cwd) : undefined;
+      if (shown) return out(c, JSON.stringify(shown));
       if (args[0] === "show" && gen(root) && o.lostSecret && !existsSync(join(opts.cwd, "terraform.tfstate"))) {
         const byValue = existsSync(join(opts.cwd, "imports-by-value.tf"));
         return out(c, JSON.stringify({ resource_changes: [{ address: "aws_vpc.main", mode: "managed", type: "aws_vpc", provider_name: "registry.terraform.io/hashicorp/aws", change: { actions: ["no-op"], importing: { id: "v" }, before: {}, after: {} } }, { address: "aws_ssm_parameter.p", mode: "managed", type: "aws_ssm_parameter", provider_name: "registry.terraform.io/hashicorp/aws", change: { actions: ["no-op"], importing: { id: "/p" }, before: { name: "/p", value: o.secret }, after: { name: "/p", value: o.secret }, before_sensitive: { value: true }, after_sensitive: { value: true } } }, ...(byValue ? [] : [{ address: "random_password.w", mode: "managed", type: "random_password", provider_name: "registry.terraform.io/hashicorp/random", change: { actions: ["create"], before: null, after: { special: false }, after_unknown: { result: true } } }])] }));
@@ -332,6 +338,7 @@ function harness(o: Opts = {}) {
     // The tool's own plan of a tagged folder: the unread proof's class, or a writing update.
     if (engine.classify === "unread") return out(c, JSON.stringify({ format: "live-import-classify/v1", plan_file: "p", plan: { ran: true, update: 1, quiet_updates: [{ address: "aws_vpc.main", classes: ["unread_only"], unread_only: ["example_flag"], attribute_classes: { example_flag: "unread_only" } }], writing_updates: [] } }));
     if (engine.classify === "writing") return out(c, JSON.stringify({ format: "live-import-classify/v1", plan_file: "p", plan: { ran: true, update: 1, quiet_updates: [], writing_updates: [{ address: "aws_vpc.main", attributes: ["example_flag"] }] } }));
+    if (o.classifyPlan) return out(c, JSON.stringify({ format: "live-import-classify/v1", plan_file: "p", plan: o.classifyPlan }));
     const plan = o.classify === "quiet" ? { ran: true, update: 1, quiet_updates: [{ address: "aws_vpc.main", classes: ["merged_view_unchanged"], merged_view_unchanged: ["tags.team:tags_all"], attribute_classes: { "tags.team:tags_all": "merged_view_unchanged" } }], writing_updates: [] } : { ran: true, update: 1, quiet_updates: [], writing_updates: ["aws_vpc.main", "aws_subnet.a"].filter((x) => text.includes(`"${x}"`)).map((x) => ({ address: x, attributes: ["tags"], ...(o.writing || {}) })) };
     return out(c, JSON.stringify({ format: "live-import-classify/v1", plan_file: "p", plan }));
   };
@@ -4280,3 +4287,170 @@ describe("behold cold-start: a value the listed resources carry beside the code'
   });
 });
 
+
+describe("behold cold-start: an import the code would make again, and an add left out at Match", () => {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  type Any = any;
+  const CODE = 'resource "aws_vpc" "main" {\n  instance_tenancy = "dedicated"\n}\n';
+  /** app's aws_vpc.main sets instance_tenancy otherwise than the import read it: a replace until the code ignores it or says the read value. */
+  const tenancy = (o: { sensitive?: boolean; update?: boolean; root?: string } = {}) => (root: string, cwd: string) => {
+    if (root !== (o.root ?? "app") || existsSync(join(cwd, "terraform.tfstate"))) return undefined;
+    const code = readFileSync(join(cwd, "main.tf"), "utf8");
+    if (!code.includes('instance_tenancy = "dedicated"') || code.includes("ignore_changes")) return undefined;
+    return {
+      resource_changes: [
+        { address: "aws_vpc.main", mode: "managed", type: "aws_vpc", provider_name: "registry.terraform.io/hashicorp/aws", change: { actions: ["delete", "create"], importing: { id: "vpc-app" }, replace_paths: [["instance_tenancy"]], before: { instance_tenancy: o.sensitive ? "(sensitive value)" : "default", id: "vpc-app" }, after: { instance_tenancy: o.sensitive ? "(sensitive value)" : "dedicated" }, after_unknown: { id: true }, ...(o.sensitive ? { before_sensitive: { instance_tenancy: true }, after_sensitive: { instance_tenancy: true } } : {}) } },
+        ...(o.update ? [{ address: "aws_subnet.a", mode: "managed", type: "aws_subnet", provider_name: "registry.terraform.io/hashicorp/aws", change: { actions: ["update"], importing: { id: "subnet-a" }, before: { tags: {} }, after: { tags: { team: "a" } }, after_unknown: {} } }] : []),
+      ],
+    };
+  };
+  const start = async (h: ReturnType<typeof harness>, root = "app") => {
+    writeFileSync(join(h.dir, root, "main.tf"), readFileSync(join(h.dir, root, "main.tf"), "utf8").replace('resource "aws_vpc" "main" {}\n', CODE));
+    await h.run(FIRST);
+    return h.run(["--answer", `backend.${root === "." ? "root" : root}=write`, ...OLD]);
+  };
+  const hold = async (h: ReturnType<typeof harness>, code: string) => ((await h.json(["--status"])).doc.holds as Any[]).find((x) => x.code === code);
+
+  it("asks one question with three choices, marks none without evidence, and says why", async () => {
+    const h = harness({ show: tenancy() });
+    const r = await start(h);
+    expect(r.code).toBe(EXIT.hold);
+    expect(r.out).toContain("aws_vpc.main would be made again because instance_tenancy in the code differs from what the import read.");
+    expect(r.out).toContain("--answer 'ignore.app.aws_vpc.main=ignore|set|leave'");
+    expect(r.out).toContain("An import may fill an argument the cloud does not return with the provider's default");
+    expect(r.out).not.toMatch(/check again|terraform apply/);
+    // --status --json carries the same question and choices, none recommended.
+    const j = await hold(h, "ignore.app.aws_vpc.main");
+    expect(j.choices.map((c: Any) => c.value)).toEqual(["ignore", "set", "leave"]);
+    expect(j.answer).toBe("--answer 'ignore.app.aws_vpc.main=ignore|set|leave'");
+    expect(j.detail).toContain(IMPORT_READ_NOTE);
+    expect(r.out).not.toContain("(recommended)");
+    expect(j.choices.find((c: Any) => c.value === "set").text).toBe('Set the code to what the import read: instance_tenancy = "default"');
+  });
+
+  it("ignore writes the lifecycle edit and plans again", async () => {
+    const h = harness({ show: tenancy() });
+    await start(h);
+    const r = await h.run(["--answer", "ignore.app.aws_vpc.main=ignore"]);
+    expect(readFileSync(join(h.dir, "app", "main.tf"), "utf8")).toContain("ignore_changes = [instance_tenancy]");
+    expect(r.err).toContain("aws_vpc.main ignores instance_tenancy. It plans again.");
+    expect(r.out).not.toContain("would be made again");
+    expect(r.out).toContain("1 to import, 0 to add, 0 to change, 0 to destroy");
+  });
+
+  it("set writes the value the import read into the code and plans again", async () => {
+    const h = harness({ show: tenancy() });
+    await start(h);
+    const r = await h.run(["--answer", "ignore.app.aws_vpc.main=set"]);
+    const code = readFileSync(join(h.dir, "app", "main.tf"), "utf8");
+    expect(code).toContain('instance_tenancy = "default"');
+    expect(code).not.toContain("ignore_changes");
+    expect(r.out).not.toContain("would be made again");
+    expect(r.out).toContain("1 to import, 0 to add, 0 to change, 0 to destroy");
+  });
+
+  it("leave sets the folder aside so the others go on, and stops as before when none can", async () => {
+    const h = harness({ show: tenancy() });
+    await start(h);
+    const r = await h.run(["--answer", "ignore.app.aws_vpc.main=leave"]);
+    expect(r.err).toContain("app waits for you. behold goes on with the other folders");
+    expect(r.out).toContain("backend.net");
+    expect(readFileSync(join(h.dir, "app", "main.tf"), "utf8")).toContain('instance_tenancy = "dedicated"');
+    // The only folder cannot wait: the stop as it was, nothing written.
+    const k = harness({ show: tenancy({ root: "small" }), rootOnly: true });
+    await start(k, ".");
+    const once = await k.run(["--answer", "ignore.root.aws_vpc.main=leave"]);
+    expect(once.code).toBe(EXIT.fix);
+    expect(once.out).toContain("Not ready: 1 to import, 1 to add, 0 to change, 1 to destroy.");
+    expect(readFileSync(join(k.dir, "main.tf"), "utf8")).toContain('instance_tenancy = "dedicated"');
+  });
+
+  it("recommends ignore only when the engine shows the forcing argument is not read back from the cloud", async () => {
+    const unread = { ran: true, update: 1, quiet_updates: [{ address: "aws_vpc.main", classes: ["unread_only"], unread_only: ["instance_tenancy"] }], writing_updates: [{ address: "aws_subnet.a", attributes: ["tags"] }] };
+    const h = harness({ show: tenancy({ update: true }), classifyPlan: unread });
+    let r = await start(h);
+    expect(r.out).toContain("--answer 'ignore.app.aws_vpc.main=ignore|set|leave'");
+    expect(r.out).toMatch(/^ {2}ignore: .*\(recommended\)$/m);
+    expect(pasted(r.out)).toContain("ignore.app.aws_vpc.main=ignore");
+    expect(r.out).toContain("The engine shows the provider does not read this value back from the cloud");
+    expect(r.out).not.toContain("An import may fill an argument");
+    // The same plan with no such class: neither is marked.
+    const k = harness({ show: tenancy({ update: true }), classifyPlan: { ran: true, update: 1, quiet_updates: [], writing_updates: [{ address: "aws_subnet.a", attributes: ["tags"] }] } });
+    r = await start(k);
+    expect(r.out).not.toContain("(recommended)");
+    expect(r.out).not.toContain("ignore.app.aws_vpc.main=ignore\n");
+    expect(r.out).toContain("An import may fill an argument");
+  });
+
+  it("on screens: the question marks no choice, and a digit picks one", async () => {
+    const h = harness({ show: tenancy() });
+    await start(h);
+    const t = scriptedTerm(["2", "q"]);
+    await h.run([], { term: t });
+    const out = t.out.join("");
+    expect(out.replace(/\s+/g, " ")).toContain("terraform would make aws_vpc.main again: instance_tenancy in the code differs from what the import read.");
+    expect(out).toContain("[Enter] choose   [v] view in behold   [q] stop");
+    expect(out).toContain("  1  ignore it in the code\n  2  set the code to what the import read\n  3  leave it for me");
+    expect(out).not.toContain("(recommended)");
+    expect(readFileSync(join(h.dir, "app", "main.tf"), "utf8")).toContain('instance_tenancy = "default"');
+  });
+
+  it("never offers to write a sensitive argument's value", async () => {
+    const h = harness({ show: tenancy({ sensitive: true }) });
+    const r = await start(h);
+    expect(r.out).toContain("--answer 'ignore.app.aws_vpc.main=ignore|leave'");
+    const j = await hold(h, "ignore.app.aws_vpc.main");
+    expect(j.choices.map((c: Any) => c.value)).toEqual(["ignore", "leave"]);
+    expect(r.out).not.toContain("sensitive value");
+    expect((await h.run(["--answer", "ignore.app.aws_vpc.main=set"])).out).toContain("set is not a choice here");
+  });
+
+  it("an EKS-shaped plan: a create-time argument in a block is ignored or left, and the OIDC provider left out at Match goes back to Match", async () => {
+    const OIDC = "aws_iam_openid_connect_provider.cluster";
+    const ARN = `arn:aws:iam::${ACCT}:oidc-provider/oidc.example/id/0`;
+    const report = { app: () => ({ pairs: [{ address: "aws_eks_cluster.main", id: "demo" }, { address: "aws_iam_role.tracker", id: "tracker" }], unpaired: [{ address: OIDC, type: "aws_iam_openid_connect_provider", status: "not_listed" }] }) };
+    const show = (root: string, cwd: string) => {
+      if (root !== "app" || existsSync(join(cwd, "terraform.tfstate"))) return undefined;
+      const code = readFileSync(join(cwd, "eks.tf"), "utf8");
+      const paired = readFileSync(join(cwd, "pairs.jsonl"), "utf8").includes(OIDC);
+      return {
+        resource_changes: [
+          ...(code.includes("ignore_changes")
+            ? []
+            : [{ address: "aws_eks_cluster.main", mode: "managed", type: "aws_eks_cluster", provider_name: "registry.terraform.io/hashicorp/aws", change: { actions: ["delete", "create"], importing: { id: "demo" }, replace_paths: [["access_config", 0, "bootstrap_cluster_creator_admin_permissions"]], before: { name: "demo", access_config: [{ authentication_mode: "API", bootstrap_cluster_creator_admin_permissions: true }] }, after: { name: "demo", access_config: [{ authentication_mode: "API", bootstrap_cluster_creator_admin_permissions: false }] }, after_unknown: { access_config: [{}] } } }]),
+          ...(paired ? [] : [{ address: OIDC, mode: "managed", type: "aws_iam_openid_connect_provider", provider_name: "registry.terraform.io/hashicorp/aws", change: { actions: ["create"], before: null, after: { url: "https://oidc.example/id/0" }, after_unknown: { arn: true } } }]),
+          { address: "aws_iam_role.tracker", mode: "managed", type: "aws_iam_role", provider_name: "registry.terraform.io/hashicorp/aws", change: { actions: [paired ? "no-op" : "update"], importing: { id: "tracker" }, before: { assume_role_policy: "{}" }, after: { assume_role_policy: paired ? "{}" : null }, after_unknown: paired ? {} : { assume_role_policy: true } } },
+        ],
+        configuration: { root_module: { resources: [{ address: "aws_eks_cluster.main", expressions: {} }, { address: OIDC, expressions: {} }, { address: "aws_iam_role.tracker", expressions: { assume_role_policy: { references: [`${OIDC}.arn`, OIDC] } } }] } },
+      };
+    };
+    const h = harness({ report, show });
+    writeFileSync(join(h.dir, "app", "eks.tf"), `resource "aws_eks_cluster" "main" {\n  name = "demo"\n\n  access_config {\n    authentication_mode                         = "API"\n    bootstrap_cluster_creator_admin_permissions = false\n  }\n}\n\nresource "aws_iam_openid_connect_provider" "cluster" {\n  url = "https://oidc.example/id/0"\n}\n\nresource "aws_iam_role" "tracker" {\n  name               = "tracker"\n  assume_role_policy = jsonencode({ Federated = aws_iam_openid_connect_provider.cluster.arn })\n}\n`);
+    let r = await h.run(FIRST);
+    expect(r.out).toContain(`match.app.${OIDC}`);
+    // Left out at Match, as the walk did.
+    r = await h.run(["--answer", `match.app.${OIDC}=out`, "--answer", "backend.app=write", ...OLD]);
+    for (let i = 0; i < 3 && !r.out.includes(`left-out.app.${OIDC}`); i++) r = await h.run(["--answer", "backend.app=write", ...OLD]);
+    expect(r.code).toBe(EXIT.hold);
+    // Two questions, never a lone "check again": the add left out at Match, and the replace.
+    expect(r.out).toContain(`${OIDC} was left out at Match, so this plan would make it new. aws_iam_role.tracker refers to it in the code.`);
+    expect(r.out).toContain(`--answer 'left-out.app.${OIDC}=match|leave'`);
+    expect(r.out).toContain("--answer 'ignore.app.aws_eks_cluster.main=ignore|leave'");
+    expect(r.out).not.toMatch(/check again|create it/i);
+    const st = await h.json(["--status"]);
+    const holds = st.doc.holds as Any[];
+    expect(holds.map((x) => x.code)).toEqual([`left-out.app.${OIDC}`, "ignore.app.aws_eks_cluster.main"]);
+    expect(holds[0].choices.map((c: Any) => c.value)).toEqual(["match", "leave"]);
+    expect(holds[1].choices.map((c: Any) => c.value)).toEqual(["ignore", "leave"]);
+    expect(r.out).not.toContain("(recommended)");
+    // The replace ignored; the OIDC provider back at Match, where its import id is typed.
+    r = await h.run(["--answer", "ignore.app.aws_eks_cluster.main=ignore", "--answer", `left-out.app.${OIDC}=match`]);
+    expect(readFileSync(join(h.dir, "app", "eks.tf"), "utf8")).toContain("ignore_changes = [access_config]");
+    expect(r.out).toContain(`match.app.${OIDC}`);
+    expect(r.out).toContain("id:<import id>");
+    r = await h.run(["--answer", `match.app.${OIDC}=id:${ARN}`]);
+    expect(readFileSync(join(h.dir, "app", "pairs.jsonl"), "utf8")).toContain(ARN);
+    expect(r.out).not.toContain(`left-out.app.${OIDC}`);
+    expect(r.out).not.toContain("would be made again");
+  });
+});

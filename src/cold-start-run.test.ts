@@ -430,6 +430,8 @@ describe("the routes", () => {
       "POST /api/cold-start/set-aside",
       "GET /api/cold-start/lifecycle-edit",
       "POST /api/cold-start/lifecycle-edit",
+      "GET /api/cold-start/argument-edit",
+      "POST /api/cold-start/argument-edit",
       "GET /api/cold-start/module-edit",
       "POST /api/cold-start/module-edit",
       "GET /api/cold-start/git",
@@ -1428,7 +1430,7 @@ describe("reading a saved plan", () => {
         },
       ],
     };
-    expect(readPlanJson(doc)!.importReplaces).toEqual([{ address: "x_topic.t", type: "x_topic", attrs: ["name"], generated: false }]);
+    expect(readPlanJson(doc)!.importReplaces).toEqual([{ address: "x_topic.t", type: "x_topic", attrs: ["name"], generated: false, forced: true, read: { name: "old" } }]);
   });
 
   it("keeps each in-place change's old and new value, and only \"(secret)\" for a sensitive one, through to the kept guide", () => {
@@ -1973,6 +1975,21 @@ describe("what the recovery leaves for an expert to check", () => {
     expect(m).toMatchObject({ lineage: "abc", serial: 3, resources: 3 });
     expect(m.sha256).toMatch(/^[0-9a-f]{64}$/);
     expect(localStateMeta(join(dir, "none"))).toEqual({});
+  });
+
+  it("sets an argument given as a literal to the value an import read, and leaves an expression or an unset argument to the person", async () => {
+    const h = harness();
+    writeFileSync(join(h.dir, "app", "vpc.tf"), 'resource "aws_vpc" "v" {\n  instance_tenancy = "dedicated" # chosen\n  cidr_block       = var.cidr\n  enable_dns       = false\n}\n');
+    const q = (attr: string, value: unknown) => `/api/cold-start/argument-edit?root=app&address=aws_vpc.v&attr=${attr}&value=${encodeURIComponent(JSON.stringify(value))}`;
+    const shown = (await h.get(q("instance_tenancy", "default"))) as { edit: { sha: string; diff: string[] } };
+    expect(shown.edit.diff).toEqual(['-   instance_tenancy = "dedicated" # chosen', '+   instance_tenancy = "default" # chosen']);
+    expect((await h.post("/api/cold-start/argument-edit", { root: "app", address: "aws_vpc.v", attr: "instance_tenancy", value: "default", sha: shown.edit.sha })).status).toBe(200);
+    const bool = (await h.get(q("enable_dns", true))) as { edit: { sha: string } };
+    expect((await h.post("/api/cold-start/argument-edit", { root: "app", address: "aws_vpc.v", attr: "enable_dns", value: true, sha: bool.edit.sha })).status).toBe(200);
+    expect(readFileSync(join(h.dir, "app", "vpc.tf"), "utf8")).toBe('resource "aws_vpc" "v" {\n  instance_tenancy = "default" # chosen\n  cidr_block       = var.cidr\n  enable_dns       = true\n}\n');
+    expect(await h.get(q("cidr_block", "10.0.0.0/16"))).toEqual({ none: "aws_vpc.v sets cidr_block from an expression in the code. Change it there yourself." });
+    expect(await h.get(q("tenancy", "x"))).toEqual({ none: "aws_vpc.v leaves tenancy to the provider in the code. Set it there yourself." });
+    expect((await h.post("/api/cold-start/argument-edit", { root: "app", address: "aws_vpc.v", attr: "instance_tenancy", value: { a: 1 }, sha: shown.edit.sha })).status).toBe(400);
   });
 
   it("keeps the ignores, the reads and the backend it wrote as code edits, and takes an ignore back out with its own edit", async () => {
@@ -2866,8 +2883,8 @@ describe("an import an EKS setting would replace, and what follows it", () => {
       ],
     })!;
     expect(r.importReplaces).toEqual([
-      { address: "aws_eks_cluster.main", type: "aws_eks_cluster", attrs: ["access_config"], generated: false },
-      { address: "aws_iam_openid_connect_provider.cluster", type: "aws_iam_openid_connect_provider", attrs: ["url"], generated: false, knockOn: true },
+      { address: "aws_eks_cluster.main", type: "aws_eks_cluster", attrs: ["access_config"], generated: false, forced: true },
+      { address: "aws_iam_openid_connect_provider.cluster", type: "aws_iam_openid_connect_provider", attrs: ["url"], generated: false, knockOn: true, forced: true },
     ]);
   });
 });
