@@ -260,7 +260,7 @@ function fakeChild() {
 }
 
 /** A project of Kubernetes folders (and an AWS one with `aws`), and the stand-ins around the command. */
-function harness(o: { aws?: boolean; engineScopes?: boolean; both?: boolean; azure?: boolean; io?: Partial<ColdStartCliIO> } = {}) {
+function harness(o: { aws?: boolean; engineScopes?: boolean; both?: boolean; azure?: boolean; contextVar?: boolean; io?: Partial<ColdStartCliIO> } = {}) {
   const base = tmp("cs-fam-cli-");
   const dir = join(base, "repo");
   const cache = join(base, "cache");
@@ -269,6 +269,8 @@ function harness(o: { aws?: boolean; engineScopes?: boolean; both?: boolean; azu
   writeFileSync(kc, KUBECONFIG());
   mkdirSync(join(dir, "apps"), { recursive: true });
   writeFileSync(join(dir, "apps", "main.tf"), K8S_MAIN("kind-kind-qfl").replace("  type    = string\n", `  type    = string\n  default = "${kc}"\n`));
+  // The context named by a variable with no value, as the walk's estate names it.
+  if (o.contextVar) writeFileSync(join(dir, "apps", "main.tf"), readFileSync(join(dir, "apps", "main.tf"), "utf8").replace('config_context = "kind-kind-qfl"', "config_context = var.kube_context") + 'variable "kube_context" {\n  type = string\n}\n');
   if (o.aws) {
     mkdirSync(join(dir, "net"), { recursive: true });
     writeFileSync(join(dir, "net", "main.tf"), AWS_MAIN);
@@ -591,6 +593,30 @@ describe("a provider's scope from a shell setting the shell lacks", () => {
   it("reads the need from the stop's own line", () => {
     expect(envNeedOf(["ARM_SUBSCRIPTION_ID=<subscription id> behold cold-start ."])).toEqual({ what: "env", name: "ARM_SUBSCRIPTION_ID", holds: "subscription id" });
     expect(envNeedOf(["--var project=<project id>"])).toBeUndefined();
+  });
+});
+
+describe("a kubernetes provider whose context is a variable with no value", () => {
+  it("on the wizard: the kubeconfig's contexts are the choices, its current one first and marked, Enter takes it, and the kubeconfig is left as it was", async () => {
+    const t = scriptedTerm(["enter", "q"]);
+    const h = harness({ contextVar: true, io: { term: t } });
+    const kc = h.kc;
+    const before = readFileSync(kc, "utf8");
+    await h.run(["--state", "local"]);
+    const screens = t.screens();
+    const pick = screens.find((x) => x.includes("Which context for var.kube_context?"))!;
+    expect(pick).toBeDefined();
+    expect(pick).toMatch(/› 1 {2}kind-kind-qfl/);
+    expect(pick).toContain("kind-kind-qfl  the kubeconfig's current context");
+    expect(pick).toMatch(/2 {2}other/);
+    expect(pick).toContain("type another value");
+    expect(pick).not.toContain("kube_context = ");
+    // Enter took the current context: the listing names it, and the question is not asked again.
+    const after = screens.slice(screens.indexOf(pick) + 1).join("\n");
+    expect(after).not.toContain("Which context for var.kube_context?");
+    const listing = h.calls.find((c) => c.args.includes("index") && c.args.includes("kubernetes"));
+    expect(listing?.args).toEqual(expect.arrayContaining(["--context", "kind-kind-qfl"]));
+    expect(readFileSync(kc, "utf8")).toBe(before);
   });
 });
 

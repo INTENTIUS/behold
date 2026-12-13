@@ -403,6 +403,48 @@ export function defaultKubeconfig(env: NodeJS.ProcessEnv, home: string): { path:
   return { path: join(home, ".kube", "config"), from: "your kubeconfig" };
 }
 
+/** The contexts of a kubeconfig, and its current one. */
+export interface KubeContexts {
+  path: string;
+  current: string;
+  contexts: string[];
+}
+
+/**
+ * For each kubernetes provider of a folder that names its context with
+ * var.<name>, the contexts of the kubeconfig that provider reads (its
+ * config_path, else KUBE_CONFIG_PATH): read, never written. A provider whose
+ * kubeconfig is unknown before a plan, or unreadable, gives none.
+ */
+export function kubeContextsFor(dir: string, name: string, ctx: ScopeContext): KubeContexts[] {
+  const home = ctx.home ?? homedir();
+  const vars = ctx.vars ?? {};
+  const out: KubeContexts[] = [];
+  for (const f of folderFamilies(dir)) {
+    if (f.family !== "kubernetes") continue;
+    for (const cfg of f.configs) {
+      const c = argValue(dir, cfg.attrs.config_context, vars, ctx.env, ctx.upstream);
+      if (!c || !("variable" in c) || c.variable !== name) continue;
+      // With no config_path the provider reads KUBE_CONFIG_PATH(S) only, as kubernetesScope says.
+      if (cfg.attrs.config_path === undefined && !ctx.env.KUBE_CONFIG_PATH && !ctx.env.KUBE_CONFIG_PATHS) continue;
+      const p = argValue(dir, cfg.attrs.config_path, vars, ctx.env, ctx.upstream);
+      if (p && !("value" in p)) continue;
+      const path = p && "value" in p ? resolve(dir, tilde(p.value, home)) : defaultKubeconfig(ctx.env, home).path;
+      if (out.some((x) => x.path === path)) continue;
+      let doc: Rec;
+      try {
+        doc = (parseYAML(readFileSync(path, "utf8")) ?? {}) as Rec;
+      } catch {
+        continue;
+      }
+      const contexts = (Array.isArray(doc.contexts) ? doc.contexts : []).map((e) => (e as Rec)?.name).filter((n): n is string => typeof n === "string" && n !== "");
+      const cur = typeof doc["current-context"] === "string" ? (doc["current-context"] as string) : "";
+      if (contexts.length) out.push({ path, current: contexts.includes(cur) ? cur : "", contexts });
+    }
+  }
+  return out;
+}
+
 function kubernetesScope(dir: string, label: string, cfg: ProviderConfig | undefined, ctx: ScopeContext): FamilyScope | ScopeStop {
   const home = ctx.home ?? homedir();
   const vars = ctx.vars ?? {};
