@@ -31,7 +31,7 @@ export interface FamilySession {
 export type FamilyStop = { kind: "usage" | "fix" | "failed"; text: string[]; lines?: string[]; tail?: string[]; need?: VarNeed | EnvNeed };
 
 /** A value a folder's provider block needs before its scope is known: the variable and what it holds ("kubeconfig file"). */
-export type VarNeed = { what: "var"; name: string; holds: string; initial?: string };
+export type VarNeed = { what: "var"; name: string; holds: string; initial?: string; choices?: { value: string; source: string }[] };
 
 /** A setting in this shell a provider's scope comes from (ARM_SUBSCRIPTION_ID): asked for this session only. */
 export type EnvNeed = { what: "env"; name: string; holds: string; initial?: string; source?: string };
@@ -59,17 +59,22 @@ export function usesAws(s: FamilySession): boolean {
   return estateFamilies(folders(s).map((f) => join(s.project, f.dir))).includes("aws");
 }
 
+/** The folder a remote state read names, from the Open step's reads. */
+export function rootUpstream(s: Pick<FamilySession, "project" | "F">): Upstream {
+  const roots = s.F.roots?.roots ?? [];
+  return (dir, name) => {
+    const root = roots.find((r) => join(s.project, r.dir) === dir);
+    const up = root?.reads?.find((x) => x.address === `data.terraform_remote_state.${name}`)?.upstream;
+    return up ? { dir: join(s.project, up), label: up === "." ? "the root folder" : up } : undefined;
+  };
+}
+
 /** Every other family's scope across the folders, each once, and every stop. */
 export function estateScopes(s: FamilySession): { scopes: FamilyScope[]; stops: ScopeStop[] } {
   const scopes: FamilyScope[] = [];
   const stops: ScopeStop[] = [];
   // A remote state read names a folder of this repository: the Open step's reads say which.
-  const roots = s.F.roots?.roots ?? [];
-  const upstream: Upstream = (dir, name) => {
-    const root = roots.find((r) => join(s.project, r.dir) === dir);
-    const up = root?.reads?.find((x) => x.address === `data.terraform_remote_state.${name}`)?.upstream;
-    return up ? { dir: join(s.project, up), label: up === "." ? "the root folder" : up } : undefined;
-  };
+  const upstream = rootUpstream(s);
   for (const f of folders(s)) {
     const r = folderScopes(join(s.project, f.dir), f.label, { env: s.io.env, vars: s.memory, upstream });
     for (const x of r.scopes) if (!scopes.some((y) => y.family === x.family && y.scopeId === x.scopeId && y.context === x.context)) scopes.push(x);

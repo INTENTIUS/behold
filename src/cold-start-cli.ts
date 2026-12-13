@@ -46,8 +46,8 @@ import { pathToFileURL } from "node:url";
 import { createApp, type ServerOptions } from "./server.ts";
 import { dropCachedPlans, dropHeldPlan, dropHeldPlans, estateFileText, RECORD_DIR, codeEditedAfter, createdIn, planStale as planInputsStale, COLD_START_RUN_TABLE, type RunId, type RunRecord, type RunnerDeps, ACCOUNT, REGION, BUCKET, VAR_NAME, DEPLOYMENT, VAR_FILE, GENERATED_IMPORTS_FILE, openBatch, dropTypedSecrets, ENGINE_VERSION, findEngine, dataDir, pairsReportAt, readPairsReport, personFiles, unitEnv, unitFiles, planAnswers, answerEnv, codePrint, parseInputs } from "./cold-start-run.ts";
 import { localStatePath, oldBackendHost, outsideResources, sensitiveVariables } from "./cold-start-backend.ts";
-import { unreadStop, familyOfType, READ_PERMISSION, heldFolders, candidateFilter, untakenFilter, decideFamilyLists, decideFamilyRelists, estateScopes, familyPairs, familyScopeLines, listedFamilyNames, usesAws, type EnvNeed, type VarNeed } from "./cold-start-families.ts";
-import { ACCOUNT_SCOPED, estateFamilies, estateNouns, FAMILY_WORDS, folderFamilies, namedFamilies, PUBLIC_FAMILIES, providerSignInEnv, providerSignInLines, providersOfFamily } from "./cold-start-providers.ts";
+import { unreadStop, familyOfType, READ_PERMISSION, heldFolders, candidateFilter, untakenFilter, decideFamilyLists, decideFamilyRelists, estateScopes, familyPairs, familyScopeLines, listedFamilyNames, rootUpstream, usesAws, type EnvNeed, type VarNeed } from "./cold-start-families.ts";
+import { ACCOUNT_SCOPED, estateFamilies, estateNouns, FAMILY_WORDS, folderFamilies, kubeContextsFor, namedFamilies, PUBLIC_FAMILIES, providerSignInEnv, providerSignInLines, providersOfFamily } from "./cold-start-providers.ts";
 import { checksBucket, chosenStore, localStoreReads, parseRecordsUrl, recordsGiven, recordsUrl, storesHold, type StoreSplit } from "./cold-start-records.ts";
 import { fromScope, type ScopeKind, fromFiles, fromLive as liveFinds, fromLogs, fromNames, fromTags, fromValidation, listedTags, listedNames, liveNameCount, merge as mergeFinds, varType, varUses, nameValues, literals, bucketVersioned, listBuckets, listRegions, prefixHolds, type AwsCall, type BucketPick, type CloudRead, type Found, type VarUse } from "./cold-start-finds.ts";
 import { beholdCacheDir, layoutKey } from "./layout.ts";
@@ -1610,8 +1610,38 @@ function failedAction(s: Session, run: RunId, rec: RunRecord, unit: Unit | null)
   // The plan read an import id and the provider found nothing: take it out, as a question.
   const missing = run === "tfplan" && unit ? [...new Set([...(rec.tail || []).join("\n").matchAll(/import an existing object to "([^"]+)", the provider detected that no object exists/g)].map((m) => m[1]!))] : [];
   if (missing.length && unit) return { kind: "hold", holds: missing.map((address) => notFoundHold(s, unit, address)) };
+  // The folder's plan stops at live objects a tagging write left untagged: that same write again is the fix the engine names.
+  const retag = run === "outputsplan" && unit ? retagAction(s, unit, rec) : undefined;
+  if (retag) return retag;
   const help = G.failureHelp(run, rec, s.inputs(unit));
   return { kind: "failed", run, unit, text: [`${G.RUN_LABELS[run] || run}${unit ? ` (${unit.label})` : ""}: ${help.what}`, help.fix], ...(help.line ? { lines: [help.line] } : {}), tail: rec.tail || [] };
+}
+
+/**
+ * After a tagging write that stamped part of a folder, the folder's plan
+ * stops with the engine's "Unlabelled live object holds the declared name"
+ * for each object left untagged. The engine names writing the label as the
+ * fix, and the tagging write is the line that writes it: offered again, for
+ * the objects still untagged. A stop the same write already came back with
+ * (approveRefused, for this folder's code and values) is shown instead.
+ */
+function retagAction(s: Session, unit: Unit, rec: RunRecord): Action | undefined {
+  const tail = (rec.tail || []).join("\n");
+  if (!/Unlabelled live object holds the declared name/.test(tail)) return undefined;
+  const row = G.statelessFacts(s.state, s.F).rows.find((r: Any) => r.key === unit.key);
+  if (!row || !row.approveLine) return undefined;
+  const refused = s.approveRefused.get(unit.key);
+  if (refused && refused.print === approvePrint(s, unit)) return { kind: "fix", unit, text: refused.text };
+  const addrs = [...new Set([...tail.replace(/\s+/g, " ").matchAll(/(\S+) declares, and carries no tofu-estate/g)].map((m) => m[1]!))];
+  const what = addrs.length ? `${addrs.length} live object${addrs.length === 1 ? "" : "s"} the tagging write left untagged: ${addrs.join(", ")}` : "live objects the tagging write left untagged";
+  const offer: Offer | undefined = s.wizard ? { kind: "tags", line: row.approveLine, effect: "This writes ownership tags on the objects of this folder still untagged. It checks every match again first.", unit } : undefined;
+  return {
+    kind: "apply",
+    unit,
+    command: row.approveLine,
+    ...(offer ? { offer } : {}),
+    text: [`${row.label}: its plan stops at ${what}. Each holds the name its block declares. The engine names the tag as the fix, and the line below is the same tagging write.`, ...needsText(s, unit), ...(s.wizard ? [] : signInText(s, row.dir)), G.STOCK_TERRAFORM_WARNING],
+  };
 }
 
 /** Run it unless it already ran and failed in this process: then say why it failed. */
@@ -1661,9 +1691,35 @@ function scopeGuess<A>(s: Session, a: A): A {
     return g ? { ...(a as Any), text: [...(a as Any).text, `${g.source[0]!.toUpperCase()}${g.source.slice(1)} is ${g.value}.`], need: { ...need, initial: g.value, source: g.source } } : a;
   }
   if (!need || need.what !== "var") return a;
+  const contexts = contextFinds(s, need.name);
+  if (contexts.length) {
+    const pick = contexts.find((f) => f.pick);
+    return { ...(a as Any), need: { ...need, choices: contexts.map((f) => ({ value: f.value, source: f.source })), ...(pick ? { initial: pick.value } : {}) } };
+  }
   const roots = ((s.F.files && s.F.files.roots) || []).map((r: Any) => join(s.project, r.dir));
   const g = fromScope(roots, need.name, (kind) => (s.io.scopeValue ?? defaultScopeValue)(kind, s.io.env))[0];
   return g ? { ...(a as Any), text: [...(a as Any).text, `${g.source[0]!.toUpperCase()}${g.source.slice(1)} is ${g.value}.`], need: { ...need, initial: g.value } } : a;
+}
+
+/**
+ * The contexts of the kubeconfig each kubernetes provider reads whose context
+ * is var.<name>: each a candidate, the current context (or the only one)
+ * marked `pick` and listed first. The kubeconfig is read, never written.
+ */
+export function contextFinds(s: Pick<Session, "project" | "F" | "io" | "memory">, name: string): (Found & { pick?: boolean })[] {
+  const roots: string[] = [...new Set<string>(((s.F.files && s.F.files.roots) || []).map((r: Any) => join(s.project, r.dir)))];
+  const ctx = { env: s.io.env, vars: s.memory, upstream: rootUpstream(s as Any) };
+  const files = roots.flatMap((d) => kubeContextsFor(d, name, ctx)).filter((k, i, all) => all.findIndex((x) => x.path === k.path) === i);
+  const out: Found[] = [];
+  for (const k of files) {
+    for (const c of k.contexts) {
+      if (!out.some((f) => f.value === c)) out.push({ value: c, source: c === k.current ? "the kubeconfig's current context" : "in the kubeconfig", route: "env" });
+    }
+  }
+  const currents = [...new Set(files.map((k) => k.current).filter(Boolean))];
+  const pick = currents.length === 1 ? currents[0] : out.length === 1 ? out[0]!.value : undefined;
+  out.sort((x, y) => Number(y.value === pick) - Number(x.value === pick));
+  return out.map((f) => (f.value === pick ? { ...f, pick: true } : f));
 }
 
 /**
@@ -2112,7 +2168,9 @@ function findsFor(s: Session, name: string, live: boolean): (Found & { pick?: bo
     const have = how && uses.some((u) => u.arg === how.arg) ? how.env.find((n) => s.io.env[n]) : undefined;
     return have ? [{ value: String(s.io.env[have]), source: `the ${have} variable in this shell`, route: "env" as const }] : [];
   });
-  const all = mergeFinds(fromLive, ownFiles, logs, names, tagged, files, scope, account, typed);
+  // A variable that names a kubernetes provider's context: each context of the kubeconfig that provider reads, a candidate.
+  const contexts = complex ? [] : contextFinds(s, name);
+  const all = mergeFinds(fromLive, ownFiles, logs, names, tagged, files, scope, contexts, account, typed);
   // Live names that hold the value where the code puts it: the ranking's evidence, said beside the candidate.
   const counted = all.map((f) => {
     const n = complex ? 0 : liveNameCount(roots, name, f.value, listed);
@@ -2120,6 +2178,9 @@ function findsFor(s: Session, name: string, live: boolean): (Found & { pick?: bo
   });
   const evidence = new Set([...fromLive.length === 1 ? fromLive : [], ...ownFiles, ...logs, ...names, ...tagged].map((f) => f.value));
   for (const f of counted) if (f.count) evidence.add(f.value);
+  // With nothing else to go on, the kubeconfig's current context (or its only one) is the pick.
+  const context = contexts.find((f) => f.pick);
+  if (!evidence.size && context) evidence.add(context.value);
   counted.sort((p1, p2) => Number(evidence.has(p2.value)) - Number(evidence.has(p1.value)) || p2.count - p1.count);
   const one = evidence.size === 1 ? [...evidence][0] : counted.length === 1 && !typed.length ? counted[0]!.value : undefined;
   return counted.map(({ count: _c, ...f }) => (f.value === one ? { ...f, pick: true } : f));
@@ -4819,6 +4880,44 @@ export function approveWroteNothing(lines: readonly string[]): { reason: string;
   return { reason, pairs: Number(counts[1]), refused: Number(counts[2]) };
 }
 
+/**
+ * The engine's own stop lines from an approve's text report: each
+ * "-approve: FAILED: <why>" line and each refused pair's reason, the same
+ * words once each with how many objects they were given for.
+ */
+export function engineStopLines(lines: readonly string[]): string[] {
+  const seen = new Map<string, number>();
+  const add = (k: string) => seen.set(k, (seen.get(k) ?? 0) + 1);
+  let refused = false;
+  let reasonDue = false;
+  for (const raw of lines) {
+    const l = raw.replace(/\s+$/, "");
+    const group = /^([A-Za-z]+) \(\d+\) - /.exec(l);
+    if (group) {
+      refused = group[1] === "REFUSED";
+      reasonDue = false;
+      continue;
+    }
+    const failed = /^\s*-approve: FAILED: (.+)$/.exec(l);
+    if (failed) {
+      add(`FAILED: ${failed[1]!.trim()}`);
+      continue;
+    }
+    if (!refused) continue;
+    if (/^ {2}\S/.test(l)) {
+      // An entry's first line: its address, type and id. Its reason follows.
+      reasonDue = true;
+      continue;
+    }
+    if (reasonDue && /^ {4}\S/.test(l) && !/^ {4}(from|identity|tags|record \(|-approve):?/.test(l)) {
+      add(`REFUSED: ${l.trim()}`);
+      reasonDue = false;
+    }
+    if (!l.trim()) refused = false;
+  }
+  return [...seen].map(([k, n]) => (n > 1 ? `${k} (${n} objects)` : k));
+}
+
 /** Step 6: the second listing, the comparison, and the report. */
 export async function decideDone(s: Session): Promise<Action | undefined> {
   const stateless = s.state.choice === "stateless";
@@ -6476,6 +6575,24 @@ async function usageScreens(s: Session, t: Term, out: Outcome): Promise<"again" 
     await s.refresh(true);
     return "again";
   }
+  if (n && n.what === "var" && n.choices && n.choices.length) {
+    // The values the code's own provider can take (a kubeconfig's contexts): a pick, or a value typed.
+    const pick = await menu(t, where(s), {
+      top: factTop(s),
+      question: `Which ${n.holds} for var.${n.name}?`,
+      body: out.text.map(wizWords).filter(Boolean),
+      options: [...n.choices.map((c) => ({ label: c.value, value: c.value, source: c.source })), { label: "type another value", value: "\u0000type" }],
+      noDefault: !n.initial,
+      ...beholdKey(s),
+    });
+    if (pick === "quit") return "quit";
+    if (pick !== "\u0000type") {
+      s.give(n.name, pick);
+      s.save();
+      await s.refresh(true);
+      return "again";
+    }
+  }
   if (n && n.what === "var") {
     const v = await typed(t, where(s), { question: `Which ${n.holds} for var.${n.name}?`, prompt: `${n.name} = `, ...(n.initial ? { initial: n.initial } : {}), body: out.text.map(wizWords).filter(Boolean) });
     if (v === undefined) return "quit";
@@ -6662,6 +6779,8 @@ async function runOffer(s: Session, offer: Offer, shownHash: string): Promise<{ 
   const tail: string[] = [];
   // The engine's summary lines, kept whole: whether its approve wrote anything is read from them.
   const summary: string[] = [];
+  // Every line, for the engine's own FAILED and refusal lines (engineStopLines).
+  const all: string[] = [];
   s.live!.start();
   s.io.stderr(`${label}...\n`);
   const started = s.now();
@@ -6672,11 +6791,26 @@ async function runOffer(s: Session, offer: Offer, shownHash: string): Promise<{ 
     appendFileSync(log, `${m}\n`);
     tail.push(m);
     if (tail.length > 12) tail.shift();
-    if (/^\s*(\d+ pair\(s\): |Nothing was written: )/.test(m)) summary.push(m);
+    all.push(m);
+    if (/^\s*(\d+ pair\(s\): |Nothing was written: |\d+ resource\(s\) stamped, )/.test(m)) summary.push(m);
   });
   s.io.stderr(`${label}: ${exit === 0 ? "done" : `stopped with exit ${exit}`} in ${secs(s.now() - started)}\n`);
   s.live!.pause();
   s.record(code, `ran by the wizard at the person's keypress${offer.planFile ? `, plan sha256:${shownHash}` : ""}, exit ${exit}, log ${log}`, "wizard");
+  // The folder's plan is made again after a tagging write, whatever it wrote.
+  if (offer.kind === "tags" && u) s.tried.delete(`outputsplan@${u.key}`);
+  // A tagging write that stopped with the engine's own FAILED or refusal lines: those lines are the stop, never the same write offered again.
+  const quoted = offer.kind === "tags" && u ? engineStopLines(all) : [];
+  if (exit !== 0 && quoted.length && u) {
+    const stamped = summary.find((l) => /^\s*\d+ resource\(s\) stamped, /.test(l));
+    s.approveRefused.set(u.key, {
+      at: s.now(),
+      print: approvePrint(s, u),
+      text: [`${u.label}: the tagging write stopped with exit ${exit}.${stamped ? ` ${stamped.trim()}` : ""} The engine's lines:`, ...quoted.map((l) => `  ${l}`), "Fix what they name, then check again.", `The whole output: ${log}`],
+    });
+    await s.refresh(true);
+    return { ok: true };
+  }
   if (exit !== 0) return { ok: false, lines: [...tail.filter((l) => l.trim()).slice(-8), "", `The whole output: ${log}`] };
   // Exit 0 with the engine's own "Nothing was written": a stop with the engine's reason, never a success to offer again.
   const none = offer.kind === "tags" && u ? approveWroteNothing(summary) : undefined;
@@ -6685,11 +6819,12 @@ async function runOffer(s: Session, offer: Offer, shownHash: string): Promise<{ 
     s.approveRefused.set(u.key, {
       at: s.now(),
       print: approvePrint(s, u),
-      text: [`${u.label}: the engine wrote no tags.${refusedWords} Its reason: ${none.reason}`, "Fix that, then check again: behold runs the folder's dry run again before it offers the write.", `The whole output: ${log}`],
+      text: [`${u.label}: the engine wrote no tags.${refusedWords} Its reason: ${none.reason}`, ...(quoted.length ? ["The engine's lines:", ...quoted.map((l) => `  ${l}`)] : []), "Fix that, then check again: behold runs the folder's dry run again before it offers the write.", `The whole output: ${log}`],
     });
     await s.refresh(true);
     return { ok: true };
   }
+  if (offer.kind === "tags" && u) s.approveRefused.delete(u.key);
   // An applied plan is never applied again, and it holds variable values: it goes now.
   if (offer.planFile) dropHeldPlan(offer.planFile);
   await s.refresh(true);

@@ -130,7 +130,7 @@ function harness(o: Opts = {}) {
   const gen = (root: string) => !!o.secret && root === "app";
   let listed = false;
   /** The engine's side of moving to a new backend: the bucket's settings, the folders the person's line stamped, and what each dry run was given. */
-  const engine = { bucketOk: false, initFails: false, dryFails: false, stamped: new Set<string>(), dryEnv: [] as { root: string; home: string; vars: string[] }[], published: new Set<string>(), plan: "" as "" | "add" | "inplace" | "secret", planIn: "net" };
+  const engine = { bucketOk: false, initFails: false, dryFails: false, stamped: new Set<string>(), dryEnv: [] as { root: string; home: string; vars: string[] }[], published: new Set<string>(), plan: "" as "" | "add" | "inplace" | "secret", planIn: "net", planError: "" };
   const calls: { cmd: string; args: string[]; cwd: string }[] = [];
   /** What each -classify-plan call read from the file behold gave it. */
   const classified: string[] = [];
@@ -173,6 +173,7 @@ function harness(o: Opts = {}) {
       // The outputs a tagged folder has published, and its plan: outputs only unless told otherwise.
       const sub = args[0]?.startsWith("-chdir=") ? args[1] : "";
       if (sub === "output") return out(c, JSON.stringify(Object.fromEntries([...engine.published].map((n) => [n, { sensitive: false, type: "string", value: `${n}-${root}` }]))));
+      if (sub === "plan" && engine.planError && root === engine.planIn) return out(c, engine.planError, 1);
       if (sub === "plan") {
         const outputs = engine.published.has("vpc_id") ? "" : 'Changes to Outputs:\n  + vpc_id = "vpc-net"\n\nYou can apply this plan to save these new output values to the OpenTofu\nstate, without changing any real infrastructure.\n';
         const mine = root === engine.planIn ? engine.plan : "";
@@ -2428,6 +2429,90 @@ describe("behold cold-start: the wizard", () => {
       expect(out).toContain("Pass token again.");
       expect(out).toContain("Before it, set TF_VAR_token in that shell to the values you gave behold.");
       expect(out).not.toContain("s3cret");
+    });
+
+    /** The engine's approve where two writes would also change a value: FAILED twice with the same words, the cloud block warning last, exit 2. */
+    const FAILED_WHY = "Stamping this aws_vpc would also change example_flag (null -> cty.True). Approve is a tags-only write; nothing was written. Run live-plan to see what else has drifted and resolve that first.";
+    const failedTwice = (on: (l: string) => void, stamped: number) => {
+      on("TAGS (3) - checked; -approve writes these tags:");
+      on("  aws_vpc.main                               aws_vpc                  id: vpc-app");
+      on(`    -approve: FAILED: ${FAILED_WHY}`);
+      on("  aws_vpc.other                              aws_vpc                  id: vpc-other");
+      on(`    -approve: FAILED: ${FAILED_WHY}`);
+      on("  aws_subnet.a                               aws_subnet               id: subnet-a");
+      on(`    -approve: ${stamped ? "STAMPED: Wrote tofu-estate and tofu-address." : "ALREADY_STAMPED: Already carries this estate's markers; nothing written."}`);
+      on("");
+      on("3 pair(s): 0 refused, 0 missing, 3 to tag, 0 found by configuration, 0 record-carried (0 with a record to write), 0 not written.");
+      on(`${stamped} resource(s) stamped, ${1 - stamped} already stamped, 0 recorded, 0 re-recorded for sensitivity only, 0 already recorded, 2 failed, 0 skipped. Plan the root again before anything else.`);
+      on("Warning: Cloud configuration ignored under live resource markers");
+    };
+
+    it("an approve that exits 2 with FAILED lines is one stop quoting them once each with a count, never the cloud warning, never the same write offered again", async () => {
+      const { h, env } = await atTags({ app: [{ name: "kube_context" }] }, ["--var", "kube_context=kind-test"], 'variable "kube_context" {\n  type = string\n}\n');
+      let runs = 0;
+      const t = scriptedTerm([{ line: "yes" }, "enter", "s"]);
+      await h.run(["--var", "kube_context=kind-test"], {
+        env,
+        term: t,
+        runLine: async (_line, _cwd, _e, on) => {
+          runs++;
+          failedTwice(on, 0);
+          return 2;
+        },
+      });
+      expect(runs).toBe(1);
+      const flat = text(t).replace(/\s+/g, " ");
+      expect(flat).toContain("app: the tagging write stopped with exit 2. 0 resource(s) stamped, 1 already stamped");
+      expect(flat).toContain(`FAILED: ${FAILED_WHY} (2 objects)`);
+      expect(flat.match(/FAILED: Stamping this aws_vpc/g)!.length).toBe(2);
+      expect(flat).not.toContain("The apply stopped.");
+      expect(flat).not.toContain("Cloud configuration ignored");
+      expect(flat.match(/Type yes to run the apply\. s shows/g)).toHaveLength(1);
+    });
+
+    it("after a partial stamp the folder's plan stopping at unlabelled objects offers the same tagging write again, and it runs on yes", async () => {
+      const { h, env, bin } = await atTags({ app: [{ name: "kube_context" }] }, ["--var", "kube_context=kind-test"], 'variable "kube_context" {\n  type = string\n}\n');
+      h.engine.planIn = "app";
+      const unlabelled = [
+        "Error: Unlabelled live object holds the declared name",
+        'A live aws_vpc already exists at "vpc-other", the name aws_vpc.other',
+        "declares, and carries no tofu-estate label, so this estate does not own it.",
+        'To adopt the object, write the label tofu-estate="acme-app" onto it and re-run.',
+        "",
+      ].join("\n");
+      // The first session: the write stamps part of the folder and fails the rest.
+      const first = scriptedTerm([{ line: "yes" }, "s"]);
+      await h.run(["--var", "kube_context=kind-test"], {
+        env,
+        term: first,
+        runLine: async (_line, _cwd, _e, on) => {
+          failedTwice(on, 1);
+          h.engine.stamped.add("app");
+          h.engine.planError = unlabelled;
+          return 2;
+        },
+      });
+      // In that session the stop quotes the engine's lines, not the plan's dead end.
+      expect(text(first).replace(/\s+/g, " ")).toContain(`FAILED: ${FAILED_WHY} (2 objects)`);
+      // The next session: the plan stops at the unlabelled object, and the tagging write is offered again.
+      const ran: string[] = [];
+      const t = scriptedTerm([{ line: "yes" }, "q"]);
+      await h.run(["--var", "kube_context=kind-test"], {
+        env,
+        term: t,
+        runLine: async (line, _cwd, _e, on) => {
+          ran.push(line);
+          on("1 resource(s) stamped, 2 already stamped, 0 recorded, 0 re-recorded for sensitivity only, 0 already recorded, 0 failed, 0 skipped. Plan the root again before anything else.");
+          h.engine.planError = "";
+          return 0;
+        },
+      });
+      const out = text(t);
+      const flat = out.replace(/\s+/g, " ");
+      expect(flat).toContain("app: its plan stops at 1 live object the tagging write left untagged: aws_vpc.other.");
+      expect(flat).toContain("This writes ownership tags on the objects of this folder still untagged.");
+      expect(out).not.toContain("[Enter] check again");
+      expect(ran).toEqual([`cd app && CHOUDOUFU_DATA_HOME=${h.engine.dryEnv.find((d) => d.root === "app")!.home} ${bin} live-import -ids=pairs.jsonl -approve`]);
     });
 
     it("an approve that exits 0 having written nothing is one stop with the engine's reason, never the same write offered again", async () => {
