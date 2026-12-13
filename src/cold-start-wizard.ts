@@ -514,7 +514,7 @@ export function doing(what: string, who: string): string {
   // A tool's own words ("terraform plan") are run, never conjugated.
   if (!/^[A-Z]/.test(what)) return `Running ${what}${who ? ` for ${who}` : ""}`;
   const [verb = "", ...rest] = what.split(" ");
-  const ing = /^(Plan|Run|Set|Get|Stop|Put)$/.test(verb) ? `${verb}${verb.slice(-1)}ing` : /[^e]e$/.test(verb) ? `${verb.slice(0, -1)}ing` : `${verb}ing`;
+  const ing = /^[A-Z][a-z]{2,}ing$/.test(verb) ? verb : /^(Plan|Run|Set|Get|Stop|Put)$/.test(verb) ? `${verb}${verb.slice(-1)}ing` : /[^e]e$/.test(verb) ? `${verb.slice(0, -1)}ing` : `${verb}ing`;
   const tail = rest.join(" ");
   if (!who) return `${ing}${tail ? ` ${tail}` : ""}`;
   if (/^the folder\b/.test(tail)) return `${ing} ${who}${tail.slice("the folder".length)}`;

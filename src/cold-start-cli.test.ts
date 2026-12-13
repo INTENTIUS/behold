@@ -2638,6 +2638,7 @@ describe("behold cold-start: the screen while work runs", () => {
     expect(doing("Write imports.tf", "net")).toBe("Writing imports.tf for net");
     expect(doing("Plan", "net")).toBe("Planning for net");
     expect(doing("List the account", "")).toBe("Listing the account");
+    expect(doing("Listing the account", "")).toBe("Listing the account");
   });
 });
 
