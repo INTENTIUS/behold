@@ -2879,7 +2879,6 @@ describe("behold cold-start: values it finds before asking", () => {
     expect(t.left()).toBe(0);
     const out = text(t);
     const screens = t.screens();
-    writeFileSync("/private/tmp/claude-501/s/345860062113/scratchpad/t1.out", out);
     // No hand screen, no stop, and nothing typed: every answer was a key.
     expect(out).not.toContain("the listing does not hold this kind of resource");
     expect(out).not.toContain("Type its import id");
