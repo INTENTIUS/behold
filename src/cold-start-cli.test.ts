@@ -2037,7 +2037,7 @@ describe("behold cold-start: the wizard", () => {
     await h.run([], { term: t, ...runner(h, ran) });
     const out = text(t);
     expect(out).toContain("It also changes 1 resource in your account: aws_ssm_parameter.k.");
-    expect(out).toContain("Type yes to run the apply. s shows the line. v shows this folder and what changes. ? shows how. q stops.");
+    expect(out).toContain("Type yes to run the apply. s shows the line. v shows this folder and what changes. ? shows how. q then Enter stops.");
     expect(out).toContain("Type yes to run the apply.\n");
     expect(ran).toHaveLength(1);
     expect(out).not.toMatch(/LIVE-SECRET-1|NEW-SECRET-2/);
@@ -2074,7 +2074,7 @@ describe("behold cold-start: the wizard", () => {
     });
     const out = text(t);
     expect(out).toContain("This writes ownership tags on 1 resource in your account.");
-    expect(out.match(/Type yes to run the apply\. s shows the line\. v shows this folder and what changes\. q stops\./g)!.length).toBeGreaterThanOrEqual(2);
+    expect(out.match(/Type yes to run the apply\. s shows the line\. v shows this folder and what changes\. q then Enter stops\./g)!.length).toBeGreaterThanOrEqual(2);
     expect(ran).toEqual([`cd app && CHOUDOUFU_DATA_HOME=${h.engine.dryEnv.find((d) => d.root === "app")!.home} ${bin} live-import -ids=pairs.jsonl -approve`]);
     expect(out).not.toContain("s3cret");
   });

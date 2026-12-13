@@ -213,6 +213,8 @@ Exit statuses:
      that writes tags). Then run behold cold-start again.
   4  a choice is needed: --answer <code>=<choice>, or --var for a value. A
      wizard you stop with q at a question exits 4 too: the question is open.
+     At the apply screen, where yes is typed, q then Enter stops with 3: the
+     apply is still yours to run.
   5  something to fix by hand first. Then run behold cold-start again.
   6  --status only: behold has runs to do. Otherwise --status exits with
      the status the next run would stop with.
@@ -6470,7 +6472,7 @@ async function applyScreen(s: Session, t: Term, out: Outcome, same: boolean): Pr
       // One line of keys: b names what it shows here.
       t.write("\n");
       // One line, never wrapped: the keys of this screen read together.
-      say(t, asIs(dim(t, `Type yes to run the apply. ${showLine ? "c copies the line" : "s shows the line"}. v shows this folder and what changes.${old ? " ? shows how." : ""} q stops.`)));
+      say(t, asIs(dim(t, `Type yes to run the apply. ${showLine ? "c copies the line" : "s shows the line"}. v shows this folder and what changes.${old ? " ? shows how." : ""} q then Enter stops.`)));
       let v: string;
       try {
         v = (await t.line("> ")).trim();
