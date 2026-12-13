@@ -2162,7 +2162,11 @@ describe("behold cold-start: the wizard", () => {
   it("stops on a read-back the provider could not sign in for: the engine's reason once, with its fix, and no loop back to the question", async () => {
     const why = 'Provider provider["registry.opentofu.org/hashicorp/aws"] could not be used, so the object could not be read: cannot configure provider: no valid credential sources found.';
     const make = () => {
-      const h = harness({ needs: { app: [{ name: "tunnel_secret", secret: true }] } });
+      // The pairs line names the holder, so the read-back is offered: a secret its folder's own resource holds waits for that pairing.
+      const h = harness({
+        needs: { app: [{ name: "tunnel_secret", secret: true }] },
+        report: { app: () => ({ pairs: [{ address: "aws_secretsmanager_secret_version.tunnel", id: "tunnel-0000", from: "config" }] }) },
+      });
       writeFileSync(join(h.dir, "app", "zone.tf"), 'variable "tunnel_secret" {\n  type      = string\n  sensitive = true\n}\nresource "aws_secretsmanager_secret_version" "tunnel" {\n  secret_string = var.tunnel_secret\n}\n');
       let reads = 0;
       const intercept: ColdStartCliIO["intercept"] = (path, init) => {
