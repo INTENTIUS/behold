@@ -511,6 +511,88 @@ export function listedNames(indexDir: string, scopeKeys: string[]): string[] {
   return [...out];
 }
 
+/**
+ * The key/value maps of a folder's code that set one key to exactly
+ * var.<name>, each with the literal entries beside it: `{ "team" = "platform",
+ * "env" = var.env }` gives key env and the literals { team: platform }.
+ */
+export function tagMaps(dir: string, name: string): { key: string; literals: Record<string, string> }[] {
+  const out: { key: string; literals: Record<string, string> }[] = [];
+  const entry = /^\s*"?([A-Za-z0-9][A-Za-z0-9_.\/-]*)"?\s*=\s*(.+?)\s*$/;
+  for (const file of tfFilesIn(dir)) {
+    const ls = lines(read(file));
+    // Each map's entries at its own depth: a key set to the variable, and the literal strings beside it.
+    const stack: { key?: string; literals: Record<string, string> }[] = [];
+    for (const { code, raw } of ls) {
+      const top = stack[stack.length - 1];
+      const e = top && !/[{}]/.test(code) ? entry.exec(raw.replace(/\s+(#|\/\/).*$/, "")) : null;
+      if (top && e) {
+        const v = e[2]!;
+        if (v === `var.${name}`) top.key = e[1]!;
+        else if (/^"[^"$\\]*"$/.test(v)) top.literals[e[1]!] = v.slice(1, -1);
+      }
+      for (const ch of code) {
+        if (ch === "{") stack.push({ literals: {} });
+        else if (ch === "}") {
+          const m = stack.pop();
+          if (m && m.key && Object.keys(m.literals).length) out.push({ key: m.key, literals: m.literals });
+        }
+      }
+    }
+  }
+  return out;
+}
+
+/** The key/value pairs each listed resource carries (tags, labels), from the newest listing of each scope. */
+export function listedTags(indexDir: string, scopeKeys: string[]): Record<string, string>[] {
+  const out: Record<string, string>[] = [];
+  for (const key of scopeKeys) {
+    const dir = join(indexDir, key);
+    let files: string[] = [];
+    try {
+      files = readdirSync(dir).filter((f) => /^\d{8}T\d{6}Z-[0-9a-f]{12}\.json$/.test(f)).sort();
+    } catch {
+      continue;
+    }
+    const f = files[files.length - 1];
+    if (!f) continue;
+    try {
+      const doc = JSON.parse(read(join(dir, f))) as { graph?: { nodes?: Array<Record<string, unknown>> } };
+      for (const n of doc.graph?.nodes ?? []) {
+        const tags = (n.attrs as Record<string, unknown> | undefined)?.Tags ?? n.tags;
+        const t: Record<string, string> = {};
+        if (Array.isArray(tags)) for (const x of tags) if (x && typeof (x as { Key?: unknown }).Key === "string") t[(x as { Key: string }).Key] = scalarOf((x as { Value?: unknown }).Value) ?? "";
+        if (tags && !Array.isArray(tags) && typeof tags === "object") for (const [k, v] of Object.entries(tags as Record<string, unknown>)) if (scalarOf(v) !== undefined) t[k] = scalarOf(v)!;
+        if (Object.keys(t).length) out.push(t);
+      }
+    } catch {
+      continue;
+    }
+  }
+  return out;
+}
+
+/**
+ * The variable's value from the listing's tags: a map in the code that sets
+ * a key to the variable beside literal entries is read on each listed
+ * resource that carries every one of those entries. Answers one value only
+ * when every such resource carries the same one.
+ */
+export function fromTags(dirs: string[], name: string, listed: Record<string, string>[]): Found[] {
+  const values = new Map<string, { key: string; n: number }>();
+  for (const m of dirs.flatMap((d) => tagMaps(d, name))) {
+    for (const t of listed) {
+      const v = t[m.key];
+      if (v === undefined || !VALUE.test(v) || !Object.entries(m.literals).every(([k, x]) => t[k] === x)) continue;
+      const had = values.get(v);
+      values.set(v, { key: had?.key ?? m.key, n: (had?.n ?? 0) + 1 });
+    }
+  }
+  if (values.size !== 1) return [];
+  const [value, { key, n }] = [...values][0]!;
+  return [{ value, source: `from ${key} on ${n} live resource${n === 1 ? "" : "s"}`, route: "live" }];
+}
+
 export const isVarName = (n: string): boolean => VAR.test(n);
 
 /** The body of `variable "<name>"` in these folders' .tf files, as raw text. */

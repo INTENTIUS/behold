@@ -97,7 +97,7 @@ import { userIndexDir } from "./graph-db/sources.ts";
 import { awsCredentialSource, tfFiles } from "./index-defaults.ts";
 import { beholdCacheDir, layoutKey } from "./layout.ts";
 import { proxyFetch } from "./proxy-fetch.ts";
-import { parseRecordsUrl, recordStoreLines, recordsUrl, storeOfEstateFile, storeSplits, type RecordStore } from "./cold-start-records.ts";
+import { localReadsText, parseRecordsUrl, recordStoreLines, recordsUrl, storeOfEstateFile, storeSplits, type RecordStore } from "./cold-start-records.ts";
 import { KUBE_EXEC_ENV } from "./behold-index.ts";
 import { estateFamilies, reportNouns, listingTokenEnv, TOKEN_COMMANDS, toolOnPath, ENGINE_AWS_ONLY, FAMILIES, FAMILY_TOKENS, FAMILY_WORDS, engineTakesIndexScope, familyListArgv, folderFamilies, isFamily, lacksIndexScope, mergePairingReports, pairStages, providersOfFamily, type Family } from "./cold-start-providers.ts";
 
@@ -964,7 +964,7 @@ const MISSING_TEXT: Record<InputField, string> = {
   regions: "Type the regions the resources are in, such as us-east-1.",
   bucket: "Name the records bucket: an S3 bucket that keeps what the cloud cannot hold.",
   bucketRegion: "Type the region the records bucket is in.",
-  records: "Name where the records go: s3://bucket, gs://bucket, azblob://account/container?resource_group=<group> or file:///path.",
+  records: "Name where the records go: s3://bucket, gs://bucket, azblob://account/container?resource_group=<group> or file://<folder>.",
   estate: "Type the name this folder's resources will be marked with.",
   log: "Name the log file to read pairs from.",
   stateWhere: "Choose where the state will live.",
@@ -4187,6 +4187,8 @@ export function coldStartRunner(deps: RunnerDeps) {
       ...remoteReads(join(abs, root)).flatMap((x) => upstreamCandidates(x, ws, root).slice(0, 1).map((up) => ({ reader: root, upstream: up }))),
       ...rootsFor(project).filter((d) => d !== root).flatMap((d) => remoteReads(join(abs, d)).flatMap((x) => upstreamCandidates(x, ws, d).slice(0, 1).filter((up) => up === root).map(() => ({ reader: d, upstream: root })))),
     ];
+    const localRead = mine.kind === "local" ? joined.find((j) => j.upstream && j.upstream !== j.reader) : undefined;
+    if (localRead) return { ok: false, status: 409, error: localReadsText(localRead.reader, localRead.upstream), field: "records" };
     const split = storeSplits(joined, (d) => (d === root ? mine : storeOfEstateFile(readFileSafe(join(abs, d, ESTATE_FILE)))))[0];
     if (split) return { ok: false, status: 409, error: `${split.reader} reads ${split.upstream}, and their records would be in different stores: ${split.reader} in ${split.readerStore}, ${split.upstream} in ${split.upstreamStore}. Keep both in one store.`, field: "records" };
     const text = several ? estateFileText("", inputs.bucket, inputs.bucketRegion, store) : estateFileText(inputs.estate, inputs.bucket, inputs.bucketRegion, store);

@@ -3595,3 +3595,89 @@ describe("behold cold-start: the apply question counts only what writes", () => 
     expect(planOffer(p, "l", "p", 1, u)!.effect).toBe("This writes the state. It also changes 1 resource in your account: aws_lambda_function.orders_handler.");
   });
 });
+
+describe("behold cold-start: --records names the store each estate file is written with", () => {
+  const STORES: [string, string][] = [
+    ["file://.tofu-records", 'record_store "local" {\n  path = ".tofu-records"\n}'],
+    ["gs://acme-records", 'record_store "gcs" {\n  bucket = "acme-records"\n}'],
+    ["azblob://acmerecords/records?resource_group=rg-1", 'record_store "azurerm" {\n  storage_account_name = "acmerecords"\n  container_name       = "records"\n  resource_group_name  = "rg-1"\n}'],
+  ];
+  /** Walk to Choose and answer each question as pasted, until every folder's estate file is written. */
+  async function walk(h: ReturnType<typeof harness>, records: string, folders: string[]) {
+    const bin = join(h.base, "choudoufu");
+    writeFileSync(bin, "");
+    const env = { PATH: "", XDG_DATA_HOME: join(h.base, "data"), CHOUDOUFU_BIN: bin };
+    let argv = ["--account", ACCT, "--regions", "us-east-1", "--ending", "stateless", "--records", records];
+    const shown: string[] = [];
+    for (let i = 0; i < 16 && !folders.every((f) => existsSync(join(h.dir, f, "estate.chdf.hcl"))); i++) {
+      const r = await h.run(argv, { env });
+      expect(r.out + r.err, r.out).not.toMatch(/\b(bucket|bucketRegion) is needed/);
+      expect(r.out + r.err, r.out).not.toContain("The file was refused");
+      if (r.out.includes("behold writes this file as")) shown.push(r.out);
+      // The person's line that writes the tags: the folder is stamped, and the next run goes on.
+      const line = /cd (\w+) && \S+ \S+ live-import /.exec(r.out);
+      if (r.code === EXIT.apply && line) {
+        h.engine.stamped.add(line[1]!);
+        argv = [];
+        continue;
+      }
+      argv = pasted(r.out);
+    }
+    return shown;
+  }
+
+  for (const [records, block] of STORES) {
+    it(`writes each folder's file with ${records.split(":")[0]} records, as the screen showed it`, async () => {
+      const h = harness();
+      const shown = await walk(h, records, ["net", "app"]);
+      for (const f of ["net", "app"]) {
+        const text = readFileSync(join(h.dir, f, "estate.chdf.hcl"), "utf8");
+        expect(text).toContain(block);
+        expect(text).toContain(`estate = "`);
+      }
+      // The screen's preview is the file written.
+      expect(shown.join("\n")).toContain(block.split("\n")[0]);
+      expect(h.posts.filter((p) => p.path === "/api/cold-start/estate-file").every((p) => (p.body.inputs as { records?: string }).records)).toBe(true);
+    });
+  }
+
+  it("writes the file of a folder deployed twice with a local store: no estate, the store relative to the folder", async () => {
+    const h = harness({ deploy: true });
+    await walk(h, "file://.tofu-records", ["net", "app"]);
+    const text = readFileSync(join(h.dir, "app", "estate.chdf.hcl"), "utf8");
+    expect(text).toContain("# This folder is deployed more than once");
+    expect(text).not.toContain("estate = ");
+    expect(text).toContain('record_store "local" {\n  path = ".tofu-records"\n}');
+  });
+
+  it("names the stores two folders joined by a read can share, before any work", async () => {
+    const h = harness({ reads: true });
+    const r = await h.run(["--account", ACCT, "--regions", "us-east-1", "--ending", "stateless", "--records", "file://.tofu-records"]);
+    expect(r.code).toBe(EXIT.usage);
+    expect(r.out).toContain("app reads net's outputs, and a file:// store keeps each folder's records inside that folder, so give the two a store they share: --records s3://bucket[/prefix], gs://bucket[/prefix] or azblob://account/container[/prefix]?resource_group=<group>.");
+    expect(h.calls).toEqual([]);
+  });
+
+  it("takes a folder inside each Terraform folder at the flag", async () => {
+    const h = harness();
+    const r = await h.run(["--ending", "stateless", "--records", "file:///var/records"]);
+    expect(r.code).toBe(EXIT.usage);
+    expect(r.err).toContain("--records file:///var/records: file://<folder> names a folder inside each Terraform folder, such as file://.tofu-records.");
+  });
+});
+
+describe("behold cold-start: a value the listed resources carry beside the code's literal tags", () => {
+  it("offers it marked before Match, with how many resources carry it", async () => {
+    const h = harness({ needs: { app: [{ name: "env" }] } });
+    writeFileSync(join(h.dir, "app", "vars.tf"), 'variable "env" {\n  type = string\n}\nlocals {\n  labels = {\n    "example.com/team" = "orders"\n    "example.com/env"  = var.env\n  }\n}\n');
+    const idx = join(h.dir, "..", "data", "behold", "index", "cloud", "aws", ACCT, "d");
+    mkdirSync(idx, { recursive: true });
+    const node = (n: string, team: string, env: string) => ({ id: `x/${n}`, kind: "K", attrs: {}, nativeId: n, tags: { "example.com/team": team, "example.com/env": env } });
+    // Another team's resources carry another value: only the ones with every literal entry count.
+    writeFileSync(join(idx, "20261212T000000Z-000000000000.json"), JSON.stringify({ graph: { nodes: [node("a", "orders", "prod"), node("b", "orders", "prod"), node("c", "comms", "stage")] } }));
+    const r = await h.run(FIRST);
+    expect(r.out).toContain("app needs env. Found prod from example.com/env on 2 live resources.");
+    expect(r.out).toContain("--var env=prod");
+  });
+});
+

@@ -148,6 +148,8 @@ describe("each family's scope", () => {
     expect(without.stops[0]!.text[0]).toMatch(/cannot read that before the folder is planned/);
     const asked = folderScopes(join(base, "orders"), "orders", { env: { KUBE_CONFIG_PATH: kc }, vars: {}, upstream });
     expect(asked.stops[0]).toMatchObject({ kind: "usage", lines: ["--var kube_context=<context>"] });
+    // The stop says where the folder's value comes from: the other folder's output, and the variable there.
+    expect(asked.stops[0]!.text[0]).toBe("orders: its kubernetes provider names its context with platform's output kube_context (var.kube_context in platform), which has no value. behold lists no context the code does not name.");
     const r = folderScopes(join(base, "orders"), "orders", { env: { KUBE_CONFIG_PATH: kc }, vars: { kube_context: "kind-kind-qfl" }, upstream });
     // KUBECONFIG alone: the provider would read no kubeconfig, so the stop names KUBE_CONFIG_PATH.
     const only = folderScopes(join(base, "orders"), "orders", { env: { KUBECONFIG: kc }, vars: { kube_context: "kind-kind-qfl" }, upstream });

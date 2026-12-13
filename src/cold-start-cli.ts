@@ -48,11 +48,12 @@ import { dropCachedPlans, dropHeldPlan, dropHeldPlans, estateFileText, RECORD_DI
 import { localStatePath, oldBackendHost, outsideResources, sensitiveVariables } from "./cold-start-backend.ts";
 import { unreadStop, familyOfType, READ_PERMISSION, heldFolders, candidateFilter, untakenFilter, decideFamilyLists, decideFamilyRelists, estateScopes, familyPairs, familyScopeLines, listedFamilyNames, usesAws, type EnvNeed, type VarNeed } from "./cold-start-families.ts";
 import { ACCOUNT_SCOPED, estateFamilies, estateNouns, FAMILY_WORDS, namedFamilies, PUBLIC_FAMILIES, providersOfFamily } from "./cold-start-providers.ts";
-import { checksBucket, chosenStore, parseRecordsUrl, recordsUrl, storesHold, type StoreSplit } from "./cold-start-records.ts";
-import { fromScope, type ScopeKind, fromFiles, fromLive as liveFinds, fromLogs, fromNames, fromValidation, listedNames, liveNameCount, merge as mergeFinds, varType, varUses, nameValues, literals, bucketVersioned, listBuckets, listRegions, prefixHolds, type AwsCall, type BucketPick, type CloudRead, type Found, type VarUse } from "./cold-start-finds.ts";
+import { checksBucket, chosenStore, localStoreReads, parseRecordsUrl, recordsGiven, recordsUrl, storesHold, type StoreSplit } from "./cold-start-records.ts";
+import { fromScope, type ScopeKind, fromFiles, fromLive as liveFinds, fromLogs, fromNames, fromTags, fromValidation, listedTags, listedNames, liveNameCount, merge as mergeFinds, varType, varUses, nameValues, literals, bucketVersioned, listBuckets, listRegions, prefixHolds, type AwsCall, type BucketPick, type CloudRead, type Found, type VarUse } from "./cold-start-finds.ts";
 import { beholdCacheDir, layoutKey } from "./layout.ts";
 import { secretId, valueImportsFile, valueVariable } from "./cold-start-values.ts";
 import { claim, heldWords, liveHolder, readHolder, release, type LockDeps } from "./cold-start-lock.ts";
+import { dropScratchMadeHere } from "./terraform-member.ts";
 import { runExport } from "./export.ts";
 import { canOpenBrowser, offerPage, openPage, openUrl, type PageOpener } from "./cold-start-open.ts";
 import { ESC_LINE, Live, asIs, say, clear, copyLine, diffLines, dim, firstSentence, headerLine, isDiff, menu, progressRow, realTerm, tickList, typed, visible, type MenuKey, type Term, type Where } from "./cold-start-wizard.ts";
@@ -130,8 +131,8 @@ const helpPlaces = () => orList(namedFamilies().map((f) => `${FAMILY_WORDS[f].pl
 
 /** The --records schemes, from the families public text names, and a local folder. */
 function helpRecords(): string {
-  const schemes = [...namedFamilies().flatMap((f) => PUBLIC_FAMILIES[f].records), "file:///path"];
-  const text = `${schemes.slice(0, -1).join(", ")}${schemes.length > 1 ? " or " : ""}${schemes[schemes.length - 1]}.${namedFamilies().includes("aws") ? " --bucket is s3:// shorthand." : ""}`;
+  const schemes = [...namedFamilies().flatMap((f) => PUBLIC_FAMILIES[f].records), "file://<folder>"];
+  const text = `${schemes.slice(0, -1).join(", ")}${schemes.length > 1 ? " or " : ""}${schemes[schemes.length - 1]}. file://<folder> is a folder inside each Terraform folder; folders that read each other's outputs share one of the other stores.${namedFamilies().includes("aws") ? " --bucket is s3:// shorthand." : ""}`;
   const out: string[] = [];
   let line = "";
   for (const w of text.split(" ")) {
@@ -2067,6 +2068,8 @@ function findsFor(s: Session, name: string, live: boolean): (Found & { pick?: bo
   const names = fromNames(roots, name, roots, listed);
   const type = varType(dirs, name);
   const complex = /^(list|map|object|set|tuple)\b/.test(type);
+  // A map in the code that sets a key to the variable beside literal entries: the value the listed resources carrying those entries hold.
+  const tagged = complex ? [] : fromTags(dirs, name, listedTags(indexDir, ((s.F.graph && s.F.graph.sources) || []).map((x: Any) => String(x.scopeKey || "")).filter(Boolean)));
   const typed = complex ? [] : type === "bool" ? (["true", "false"] as const).map((value) => ({ value, source: "its type is bool", route: "file" as const })) : fromValidation(dirs, name);
   const fromLive = live
     ? usesOf(s, name).flatMap(({ row, uses: u }) => {
@@ -2083,13 +2086,13 @@ function findsFor(s: Session, name: string, live: boolean): (Found & { pick?: bo
     const have = how && uses.some((u) => u.arg === how.arg) ? how.env.find((n) => s.io.env[n]) : undefined;
     return have ? [{ value: String(s.io.env[have]), source: `the ${have} variable in this shell`, route: "env" as const }] : [];
   });
-  const all = mergeFinds(fromLive, ownFiles, logs, names, files, scope, account, typed);
+  const all = mergeFinds(fromLive, ownFiles, logs, names, tagged, files, scope, account, typed);
   // Live names that hold the value where the code puts it: the ranking's evidence, said beside the candidate.
   const counted = all.map((f) => {
     const n = complex ? 0 : liveNameCount(roots, name, f.value, listed);
     return n ? { ...f, source: `${f.source}, ${n} live name${n === 1 ? "" : "s"} match`, count: n } : { ...f, count: 0 };
   });
-  const evidence = new Set([...fromLive.length === 1 ? fromLive : [], ...ownFiles, ...logs, ...names].map((f) => f.value));
+  const evidence = new Set([...fromLive.length === 1 ? fromLive : [], ...ownFiles, ...logs, ...names, ...tagged].map((f) => f.value));
   for (const f of counted) if (f.count) evidence.add(f.value);
   counted.sort((p1, p2) => Number(evidence.has(p2.value)) - Number(evidence.has(p1.value)) || p2.count - p1.count);
   const one = evidence.size === 1 ? [...evidence][0] : counted.length === 1 && !typed.length ? counted[0]!.value : undefined;
@@ -4519,7 +4522,7 @@ async function decideStateless(s: Session): Promise<Action | undefined> {
             code: `estate-file.${r.dir}`,
             unit: r.key,
             text: `behold writes this file as ${r.dir === "." ? "" : `${r.dir}/`}estate.chdf.hcl.`,
-            detail: (r.written || !s.o.records ? String(r.fileText) : estateFileText(r.deployment ? "" : r.name, s.state.inputs.bucket || "", s.state.inputs.bucketRegion || "", chosenStore(s))).split("\n"),
+            detail: (r.written || !recordsGiven(s) ? String(r.fileText) : estateFileText(r.deployment ? "" : r.name, s.state.inputs.bucket || "", s.state.inputs.bucketRegion || "", chosenStore(s))).split("\n"),
             choices: [{ value: "write", text: "Write this file" }],
             flag: answerFlag(`estate-file.${r.dir}`, "write"), recommend: "write",
             apply: async (choice) => {
@@ -4988,6 +4991,9 @@ async function decide(s: Session): Promise<Action> {
 async function decideInner(s: Session): Promise<Action> {
   const back = await putBack(s);
   if (back) return back;
+  // A local store keeps each folder's records inside it: a read between folders needs a store they share, said before any work.
+  const local = localStoreReads(s);
+  if (local) return { kind: "usage", text: [local.text] };
   for (const step of [decideOpen, decideList, decideCheck, decidePair, decideLater]) {
     const a = await step(s);
     if (a) return a;
@@ -5528,6 +5534,8 @@ export async function runColdStartCli(argv: string[], io: ColdStartCliIO = defau
     return await afterClaim(s, o, io, wiz, plainErr);
   } finally {
     dropHeldPlans();
+    // The reader's scratch project in the temp directory, when this run made it, goes the same way.
+    dropScratchMadeHere();
     if (!reads) release(lockFile, io.lock);
   }
 }
