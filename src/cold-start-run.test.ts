@@ -52,6 +52,8 @@ import {
   importsDoc,
   newestImportsRun,
   findEngine,
+  engineInstallDir,
+  ENGINE_VERSION,
   initializedForOther,
   defaultResolve,
   unitEnv,
@@ -1333,6 +1335,24 @@ describe("a CHOUDOUFU_BIN that names no file", () => {
     expect(findEngine(env)).toBeUndefined();
     expect(defaultResolve("engine", env)).toMatchObject({ missing: `CHOUDOUFU_BIN is set to ${join(dir, "gone")}, and there is no file there.` });
     expect(findEngine({ PATH: dir })).toMatchObject({ path: onPath, from: "path" });
+  });
+});
+
+describe("an engine on PATH older than the pinned version", () => {
+  it("gives way to behold's installed engine; CHOUDOUFU_BIN still wins", () => {
+    const dir = mkdtempSync(join(tmpdir(), "cs-old-"));
+    const bin = (d: string, v: string) => {
+      mkdirSync(d, { recursive: true });
+      const f = join(d, "choudoufu");
+      writeFileSync(f, `#!/bin/sh\necho '{"choudoufu_version":"${v}"}'\n`, { mode: 0o755 });
+      return f;
+    };
+    const old = bin(join(dir, "bin"), "0.1.0");
+    const env = { PATH: join(dir, "bin"), XDG_DATA_HOME: join(dir, "data") };
+    expect(findEngine(env)).toMatchObject({ path: old, from: "path" });
+    const mine = bin(engineInstallDir(env), ENGINE_VERSION);
+    expect(findEngine(env)).toMatchObject({ path: mine, from: "installed" });
+    expect(findEngine({ ...env, CHOUDOUFU_BIN: old })).toMatchObject({ path: old, from: "CHOUDOUFU_BIN" });
   });
 });
 

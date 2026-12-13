@@ -47,7 +47,7 @@ import { createApp, type ServerOptions } from "./server.ts";
 import { estateFileText, RECORD_DIR, codeEditedAfter, createdIn, planStale as planInputsStale, COLD_START_RUN_TABLE, type RunId, type RunRecord, type RunnerDeps, ACCOUNT, REGION, BUCKET, VAR_NAME, DEPLOYMENT, VAR_FILE, GENERATED_IMPORTS_FILE, openBatch, dropTypedSecrets, ENGINE_VERSION, findEngine, dataDir, pairsReportAt, readPairsReport, personFiles, unitEnv, unitFiles } from "./cold-start-run.ts";
 import { localStatePath, oldBackendHost, outsideResources, sensitiveVariables } from "./cold-start-backend.ts";
 import { unreadStop, familyOfType, READ_PERMISSION, heldFolders, candidateFilter, decideFamilyLists, decideFamilyRelists, estateScopes, familyPairs, familyScopeLines, listedFamilyNames, usesAws, type EnvNeed, type VarNeed } from "./cold-start-families.ts";
-import { estateFamilies, estateNouns, FAMILY_WORDS, namedFamilies, PUBLIC_FAMILIES, providersOfFamily } from "./cold-start-providers.ts";
+import { ACCOUNT_SCOPED, estateFamilies, estateNouns, FAMILY_WORDS, namedFamilies, PUBLIC_FAMILIES, providersOfFamily } from "./cold-start-providers.ts";
 import { checksBucket, chosenStore, parseRecordsUrl, recordsUrl, storesHold, type StoreSplit } from "./cold-start-records.ts";
 import { fromScope, type ScopeKind, fromFiles, fromLive as liveFinds, fromLogs, fromNames, fromValidation, listedNames, liveNameCount, merge as mergeFinds, varType, varUses, nameValues, literals, bucketVersioned, listBuckets, listRegions, prefixHolds, type AwsCall, type BucketPick, type CloudRead, type Found, type VarUse } from "./cold-start-finds.ts";
 import { beholdCacheDir, layoutKey } from "./layout.ts";
@@ -213,6 +213,8 @@ Exit statuses:
      that writes tags). Then run behold cold-start again.
   4  a choice is needed: --answer <code>=<choice>, or --var for a value. A
      wizard you stop with q at a question exits 4 too: the question is open.
+     At the apply screen, where yes is typed, q then Enter stops with 3: the
+     apply is still yours to run.
   5  something to fix by hand first. Then run behold cold-start again.
   6  --status only: behold has runs to do. Otherwise --status exits with
      the status the next run would stop with.
@@ -644,7 +646,7 @@ export interface ColdStartCliIO {
   /** Put a line on the clipboard; answers whether it went (tests stand in). */
   copy?: (text: string) => boolean;
   /** The engine's path and the version it reports ("" for a local build), or undefined when none is in place (tests stand in). */
-  engineVersion?: (env: NodeJS.ProcessEnv) => { path: string; version: string } | undefined;
+  engineVersion?: (env: NodeJS.ProcessEnv) => { path: string; version: string; from?: "CHOUDOUFU_BIN" | "path" | "installed" } | undefined;
   /** Whether a serve behold started still runs (tests stand in). */
   alive?: (pid: number) => boolean;
   /** What the environment implies for a scope variable: the active project, the default subscription, the account (tests stand in). */
@@ -687,26 +689,29 @@ export function invokedAs(env: NodeJS.ProcessEnv, argv: readonly string[], onPat
  * older one stops before any run. A local build reports no version: it runs,
  * said once.
  */
-export function engineVersionWords(found: string, path: string, want: string): { line?: string; bar?: string } {
+export function engineVersionWords(found: string, path: string, want: string, from?: "CHOUDOUFU_BIN" | "path" | "installed"): { line?: string; bar?: string } {
   const parts = (v: string) => v.replace(/^v/, "").split(/[.-]/).slice(0, 3).map((x) => Number.parseInt(x, 10) || 0);
   if (!found) return { line: `The engine at ${path} reports no version (a local build). This behold expects ${want} or later.` };
   const [a, b] = [parts(found), parts(want)];
   const cmp = a[0]! - b[0]! || a[1]! - b[1]! || a[2]! - b[2]!;
   if (cmp === 0) return {};
   if (cmp > 0) return { line: `The engine at ${path} is ${found}. This behold expects ${want} or later, so it runs.` };
-  return { line: `The engine at ${path} is ${found}. This behold needs ${want} or later.`, bar: `The engine at ${path} is ${found}, older than the ${want} this behold needs. Put ${want} or later in its place, or unset CHOUDOUFU_BIN to use behold's own. Then run behold cold-start again.` };
+  const how = from === "CHOUDOUFU_BIN" ? ` CHOUDOUFU_BIN names it. Put ${want} or later in its place, or unset CHOUDOUFU_BIN to use behold's own.`
+    : from === "path" ? ` It is the first choudoufu on PATH, and behold has none of its own installed. Put ${want} or later on PATH ahead of it, or point CHOUDOUFU_BIN at one.`
+    : from === "installed" ? ` It is the engine behold installed. Install ${want} again.` : ` Put ${want} or later in its place.`;
+  return { line: `The engine at ${path} is ${found}. This behold needs ${want} or later.`, bar: `The engine at ${path} is ${found}, older than the ${want} this behold needs.${how} Then run behold cold-start again.` };
 }
 
 /** The engine in place and the version it reports, from `version -json`. */
-function defaultEngineVersion(env: NodeJS.ProcessEnv): { path: string; version: string } | undefined {
+function defaultEngineVersion(env: NodeJS.ProcessEnv): { path: string; version: string; from?: "CHOUDOUFU_BIN" | "path" | "installed" } | undefined {
   const e = findEngine(env);
   if (!e) return undefined;
   const r = spawnSync(e.path, ["version", "-json"], { encoding: "utf8", env, timeout: 15_000 });
   try {
     const v = JSON.parse(r.stdout || "{}") as { choudoufu_version?: string };
-    return { path: e.path, version: String(v.choudoufu_version ?? "") };
+    return { path: e.path, version: String(v.choudoufu_version ?? ""), from: e.from };
   } catch {
-    return { path: e.path, version: "" };
+    return { path: e.path, version: "", from: e.from };
   }
 }
 
@@ -1486,7 +1491,7 @@ class Session {
     this.engineSaid = true;
     const found = (this.io.engineVersion ?? defaultEngineVersion)(this.io.env);
     if (!found) return undefined;
-    const v = engineVersionWords(found.version, found.path, ENGINE_VERSION);
+    const v = engineVersionWords(found.version, found.path, ENGINE_VERSION, found.from);
     if (v.line) this.io.stderr(`${v.line}\n`);
     this.engineBar = v.bar;
     return v.bar;
@@ -1871,6 +1876,14 @@ async function decideCheck(s: Session): Promise<Action | undefined> {
         if (a.kind === "run" && n > 0 && !older) continue;
         return a;
       }
+      // The check ran and the facts still say it did not: they were read before its answer was written. Read them again once, rather than stop on "check it".
+      const again = `reread@${r.key}`;
+      if (!r.checked && n > 0 && !s.tried.has(again)) {
+        s.tried.set(again, 1);
+        s.forceReread = true;
+        await s.refresh(true);
+        return decideCheck(s);
+      }
     }
   }
   // What every unit still asks, in one stop: each value once, however many folders need it.
@@ -2051,7 +2064,12 @@ function findsFor(s: Session, name: string, live: boolean): (Found & { pick?: bo
   const ownFiles = files.filter((f) => [...own].some((o) => f.source.endsWith(`/${o}`) || f.source === `in ${o}`));
   // A scope variable: what the environment implies (the active project, the default subscription, the account), as a candidate only.
   const scope = complex ? [] : fromScope(dirs, name, (kind) => (s.io.scopeValue ?? defaultScopeValue)(kind, s.io.env));
-  const all = mergeFinds(fromLive, ownFiles, logs, names, files, scope, typed);
+  // A variable a resource gives as its provider's account argument: the account variable the shell already holds, a candidate with its source.
+  const account: Found[] = complex ? [] : Object.values(ACCOUNT_SCOPED).flatMap((how) => {
+    const have = how && uses.some((u) => u.arg === how.arg) ? how.env.find((n) => s.io.env[n]) : undefined;
+    return have ? [{ value: String(s.io.env[have]), source: `the ${have} variable in this shell`, route: "env" as const }] : [];
+  });
+  const all = mergeFinds(fromLive, ownFiles, logs, names, files, scope, account, typed);
   // Live names that hold the value where the code puts it: the ranking's evidence, said beside the candidate.
   const counted = all.map((f) => {
     const n = complex ? 0 : liveNameCount(roots, name, f.value, listed);
@@ -5834,7 +5852,8 @@ function where(s: Session): Where & { inState: { done: number; total: number } }
     rows = [];
   }
   const done = rows.filter((r) => r.done).length;
-  const v = { steps, folders: { done, total: rows.length }, inState: { done, total: rows.length } };
+  const noun = s.units().some((u: Unit) => u.deployment) ? "deployment" : "folder";
+  const v = { steps, noun, folders: { done, total: rows.length }, inState: { done, total: rows.length } };
   s.whereCache = { at: now, v };
   return v;
 }
@@ -6361,8 +6380,10 @@ async function textScreen(s: Session, t: Term, out: Outcome, repeat = false): Pr
   const [q, rest] = firstSentence(text[0] ?? "");
   const body = [...(rest ? [rest] : []), ...text.slice(1), ...(out.lines ?? []).map((l) => `  ${l}`), ...(out.tail ?? []).map((l) => dim(t, `  ${l}`))];
   // Back unchanged after check again: behold says what it needs, and stopping is offered beside checking again.
-  const needs = repeat ? ["This came back unchanged. behold goes on once what it names above is done. Until then check again shows this screen."] : [];
-  const keys = [{ key: "enter", label: "check again", value: "again" }, ...(repeat ? [{ key: "s", label: "stop here, keep everything", value: "stop" }] : [])];
+  // A screen that asks for a new plan says Enter plans: the check it runs is terraform plan.
+  const again = /^plan again\b/i.test(text[0] ?? "") ? "plan again" : "check again";
+  const needs = repeat ? [`This came back unchanged. behold goes on once what it names above is done. Until then ${again} shows this screen.`] : [];
+  const keys = [{ key: "enter", label: again, value: "again" }, ...(repeat ? [{ key: "s", label: "stop here, keep everything", value: "stop" }] : [])];
   return menu(t, where(s), { question: q || (out.kind === "failed" ? "A run failed." : "Something to fix first."), body: [...body, ...(needs.length ? ["", ...needs] : [])], keys, ...beholdKey(s, out.unit ?? "") });
 }
 
@@ -6518,7 +6539,7 @@ async function applyScreen(s: Session, t: Term, out: Outcome, same: boolean): Pr
       // One line of keys: b names what it shows here.
       t.write("\n");
       // One line, never wrapped: the keys of this screen read together.
-      say(t, asIs(dim(t, `Type yes to run the apply. ${showLine ? "c copies the line" : "s shows the line"}. v shows this folder and what changes.${old ? " ? shows how." : ""} q stops.`)));
+      say(t, asIs(dim(t, `Type yes to run the apply. ${showLine ? "c copies the line" : "s shows the line"}. v shows this folder and what changes.${old ? " ? shows how." : ""} q then Enter stops.`)));
       let v: string;
       try {
         v = (await t.line("> ")).trim();

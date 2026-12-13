@@ -53,7 +53,7 @@
  *    public serve and in preview.
  *
  * WHICH ENGINE. `CHOUDOUFU_BIN` when set (a local build), else `choudoufu` on
- * PATH, else the release behold put in its data directory with `install`
+ * PATH (an older one than ENGINE_VERSION gives way to the installed one), else the release behold put in its data directory with `install`
  * (`$XDG_DATA_HOME/behold/engine/choudoufu-<version>/choudoufu`, else under
  * ~/.local/share), fetched from the release page the same way terragucci's
  * `install choudoufu` does: `choudoufu_v<version>_<os>_<arch>.tar.gz`, checked
@@ -1051,10 +1051,33 @@ export function findEngine(env: NodeJS.ProcessEnv = process.env): EngineFound | 
     return undefined;
   }
   const p = onPath("choudoufu", env);
-  if (p) return { path: p, command: "choudoufu", from: "path" };
   const mine = join(engineInstallDir(env), "choudoufu");
+  // behold's own wins over a PATH engine older than the version behold pins; a PATH engine of any other version, or one that reports none, stays first.
+  if (p && existsSync(mine) && engineOlder(p, env)) return { path: mine, command: mine, from: "installed" };
+  if (p) return { path: p, command: "choudoufu", from: "path" };
   if (existsSync(mine)) return { path: mine, command: mine, from: "installed" };
   return undefined;
+}
+
+const engineVersionSeen = new Map<string, boolean>();
+/** True when the engine at path reports a version below ENGINE_VERSION. One that reports none, or does not run, is not older. */
+function engineOlder(path: string, env: NodeJS.ProcessEnv): boolean {
+  const hit = engineVersionSeen.get(path);
+  if (hit !== undefined) return hit;
+  let old = false;
+  try {
+    const r = spawnSync(path, ["version", "-json"], { encoding: "utf8", env, timeout: 15_000 });
+    const found = String((JSON.parse(r.stdout || "{}") as { choudoufu_version?: string }).choudoufu_version ?? "");
+    if (found) {
+      const parts = (v: string) => v.replace(/^v/, "").split(/[.-]/).slice(0, 3).map((x) => Number.parseInt(x, 10) || 0);
+      const [a, b] = [parts(found), parts(ENGINE_VERSION)];
+      old = (a[0]! - b[0]! || a[1]! - b[1]! || a[2]! - b[2]!) < 0;
+    }
+  } catch {
+    old = false;
+  }
+  engineVersionSeen.set(path, old);
+  return old;
 }
 
 export interface Resolved {

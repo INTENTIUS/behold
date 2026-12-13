@@ -17,7 +17,7 @@ import { initialColdStartState } from "../web/cold-start-steps.js";
 import { sharedForm, takeShared } from "../web/cold-start-handoff.js";
 // @ts-expect-error plain browser ESM, shared with the page
 import { copyLine, readStop } from "../web/cold-start-layers.js";
-import { Live, asIs, doing, keyRow, menu, realTerm, scriptedTerm, typed, wrapLine } from "./cold-start-wizard.ts";
+import { Live, asIs, doing, headerLine, keyRow, menu, realTerm, scriptedTerm, typed, wrapLine } from "./cold-start-wizard.ts";
 import { claim } from "./cold-start-lock.ts";
 import { hostname } from "node:os";
 import { tfvarsValues, wizWords, valueDetail, keepValueHold, staleMatches, kindsCount, matchedListedTypes, importsStale, secretImportHold, stopLine, needsWhat, oldStateIds, defaultScopeValue, codeHolder, withRecommend, EXIT, JSON_VERSION, confirmHold, engineVersionWords, keepFirstCopies, logIds, logIdsAt, leftFilesLine, cannotTellWords, stateSummary, tagOnlyMatches, changeAsk, doneLines, planOffer, USAGE, answerFlag, engineWords, invokedAs, ownerWords, parseOptions, projectPrint, runColdStartCli, stepWords, varFlag, type ColdStartCliIO } from "./cold-start-cli.ts";
@@ -2073,7 +2073,7 @@ describe("behold cold-start: the wizard", () => {
     await h.run([], { term: t, ...runner(h, ran) });
     const out = text(t);
     expect(out).toContain("It also changes 1 resource in your account: aws_ssm_parameter.k.");
-    expect(out).toContain("Type yes to run the apply. s shows the line. v shows this folder and what changes. ? shows how. q stops.");
+    expect(out).toContain("Type yes to run the apply. s shows the line. v shows this folder and what changes. ? shows how. q then Enter stops.");
     expect(out).toContain("Type yes to run the apply.\n");
     expect(ran).toHaveLength(1);
     expect(out).not.toMatch(/LIVE-SECRET-1|NEW-SECRET-2/);
@@ -2110,7 +2110,7 @@ describe("behold cold-start: the wizard", () => {
     });
     const out = text(t);
     expect(out).toContain("This writes ownership tags on 1 resource in your account.");
-    expect(out.match(/Type yes to run the apply\. s shows the line\. v shows this folder and what changes\. q stops\./g)!.length).toBeGreaterThanOrEqual(2);
+    expect(out.match(/Type yes to run the apply\. s shows the line\. v shows this folder and what changes\. q then Enter stops\./g)!.length).toBeGreaterThanOrEqual(2);
     expect(ran).toEqual([`cd app && CHOUDOUFU_DATA_HOME=${h.engine.dryEnv.find((d) => d.root === "app")!.home} ${bin} live-import -ids=pairs.jsonl -approve`]);
     expect(out).not.toContain("s3cret");
   });
@@ -2394,6 +2394,12 @@ describe("behold cold-start: the wizard", () => {
     expect(t.out.join("")).toContain("[Enter] accept it");
   });
 
+  it("names what the header counts: folders, or deployments once a folder has several", () => {
+    const t = scriptedTerm([]);
+    expect(headerLine(t, { steps: [], folders: { done: 0, total: 7 } })).toContain("0 of 7 folders");
+    expect(headerLine(t, { steps: [], folders: { done: 0, total: 8 }, noun: "deployment" })).toContain("0 of 8 deployments");
+  });
+
   it("offers a run from the plan's counts only: none for an add, a destroy or counts not read", () => {
     const u = { key: "app", dir: "app", label: "app" } as never;
     expect(planOffer({ counts: { import: 2, add: 0, change: 0, destroy: 0 } }, "cd app && terraform apply p", "p", 1, u)?.kind).toBe("imports");
@@ -2516,6 +2522,15 @@ describe("behold cold-start: values it finds before asking", () => {
     const hold = s.doc.holds.find((x: { code: string }) => x.code === "value.net.env");
     expect(hold.candidates.map((c: { value: string }) => c.value)).toEqual(["prod", "stage", "dev"]);
     expect(hold.candidates[1]).toEqual({ value: "stage", source: "in net/stage.tfvars, allowed by its validation" });
+  });
+
+  it("offers the account variable the shell holds for a variable a resource gives as its account argument", async () => {
+    const h = harness({ needs: { net: [{ name: "account_id" }] } });
+    writeFileSync(join(h.dir, "net", "vars.tf"), 'variable "account_id" {\n  type = string\n}\nresource "cloudflare_record" "r" {\n  account_id = var.account_id\n}\n');
+    const r = await h.run(FIRST, { env: { PATH: "", XDG_DATA_HOME: join(h.base, "data"), CLOUDFLARE_ACCOUNT_ID: "0000000000000000000000000000000a" } });
+    expect(r.code).toBe(EXIT.hold);
+    expect(r.out).toContain("--var account_id=0000000000000000000000000000000a");
+    expect(r.out).toContain("Found: 0000000000000000000000000000000a (the CLOUDFLARE_ACCOUNT_ID variable in this shell).");
   });
 
   it("the wizard's env picker: each candidate with where, prod preselected, type another value last; the report keeps the source", async () => {
@@ -2674,6 +2689,7 @@ describe("behold cold-start: the screen while work runs", () => {
     expect(doing("Write imports.tf", "net")).toBe("Writing imports.tf for net");
     expect(doing("Plan", "net")).toBe("Planning for net");
     expect(doing("List the account", "")).toBe("Listing the account");
+    expect(doing("Listing the account", "")).toBe("Listing the account");
   });
 });
 
@@ -2864,6 +2880,9 @@ describe("behold cold-start: this round's stops and lines", () => {
     expect(engineVersionWords("0.36.1", "/e", "0.35.0").line).toBe("The engine at /e is 0.36.1. This behold expects 0.35.0 or later, so it runs.");
     expect(engineVersionWords("", "/e", "0.35.0").line).toContain("reports no version (a local build)");
     expect(engineVersionWords("0.34.9", "/e", "0.35.0").bar).toContain("older than the 0.35.0 this behold needs");
+    expect(engineVersionWords("0.34.9", "/e", "0.35.0", "path").bar).toContain("first choudoufu on PATH");
+    expect(engineVersionWords("0.34.9", "/e", "0.35.0", "path").bar).not.toContain("unset CHOUDOUFU_BIN");
+    expect(engineVersionWords("0.34.9", "/e", "0.35.0", "CHOUDOUFU_BIN").bar).toContain("CHOUDOUFU_BIN names it");
     const h = harness();
     const r = await h.run(FIRST, { engineVersion: () => ({ path: "/old/choudoufu", version: "0.30.0" }) });
     expect(r.err).toContain("The engine at /old/choudoufu is 0.30.0. This behold needs");

@@ -75,7 +75,7 @@ Run this in the repository that holds your Terraform code:
 npx @intentius/behold cold-start .
 ```
 
-What to list comes from your code and your credentials. If the estate was rebuilt since an earlier run made its matches, behold says so first. The first question is where the new state goes.
+The count at the right of the header names its unit: folders until a folder turns out to be deployed more than once, then deployments. What to list comes from your code and your credentials. If the estate was rebuilt since an earlier run made its matches, behold says so first. The first question is where the new state goes.
 
 ```
 Cold Start  ● Open ◉ List ○ Check ○ Match ○ Choose ○ Done   0 of 7 folders
@@ -107,7 +107,7 @@ Listing only reads.
 It finds the values each folder needs and says where.
 
 ```
-Cold Start  ● Open ● List ◉ Check ○ Match ○ Choose ○ Done   0 of 8 folders
+Cold Start  ● Open ● List ◉ Check ○ Match ○ Choose ○ Done   0 of 8 deployments
 
 Use these values?
   env = prod  (workspace name network-prod, 37 live names match)
@@ -126,6 +126,8 @@ You type any value it cannot find. A secret is read with echo off.
 
 behold pairs each resource in your code with a live one. It lists the candidates of each open pair. A resource you leave out keeps its block, commented out. A refusal is asked by its cause with the fix offered. When the live names contradict a value you typed, it offers the value they carry.
 
+Every match and terraform run of behold shares one provider plugin cache: the folder `TF_PLUGIN_CACHE_DIR` names in your shell, else `plugin-cache` in behold's cache folder. The engine holds a lock on a provider version in that folder while a match runs. A `terraform init` you start by hand in another shell with `TF_PLUGIN_CACHE_DIR` set to the same folder waits until the lock is free. Leave `TF_PLUGIN_CACHE_DIR` unset in that shell and terraform downloads the providers into the folder's own `.terraform` directory, or start the init after the match ends.
+
 </section>
 
 <section class="cs-step">
@@ -135,7 +137,7 @@ behold pairs each resource in your code with a live one. It lists the candidates
 `a` makes the same edit in every folder.
 
 ```
-Cold Start  ● Open ● List ● Check ● Match ◉ Choose ○ Done   0 of 8 folders
+Cold Start  ● Open ● List ● Check ● Match ◉ Choose ○ Done   0 of 8 deployments
 
 Edit identity/terraform.tf so identity's state goes to a file in the folder?
   -   cloud {
@@ -169,7 +171,7 @@ Your state moves to a new backend that keeps it on the resources themselves. Thi
 Enter runs a plan that only imports. So does a plan whose updates all write nothing. The screen counts them and says why they write nothing. Tags that repeat the provider's default tags are one cause.
 
 ```
-Cold Start  ● Open ● List ● Check ● Match ◉ Choose ○ Done   1 of 8 folders
+Cold Start  ● Open ● List ● Check ● Match ◉ Choose ○ Done   1 of 8 deployments
 
 network: Ready: 20 to import, 0 to add, 0 to change, 0 to destroy.
 This writes the state file. Nothing in your account changes.
@@ -182,13 +184,13 @@ The first apply also names the old backend. `?` lists the steps that switch it o
 A plan that changes live resources runs on a typed `yes`.
 
 ```
-Cold Start  ● Open ● List ● Check ● Match ◉ Choose ○ Done   7 of 8 folders
+Cold Start  ● Open ● List ● Check ● Match ◉ Choose ○ Done   7 of 8 deployments
 
 app: Ready: 24 to import, 0 to add, 2 to change, 0 to destroy.
 This writes the state. It also changes 2 resources in your account: aws_lambda_function.orders_handler,
 aws_sns_topic_subscription.order_events_to_handler.
 
-Type yes to run the apply. s shows the line. v shows this folder and what changes. q stops.
+Type yes to run the apply. s shows the line. v shows this folder and what changes. q then Enter stops.
 >
 ```
 
@@ -197,7 +199,7 @@ A plan that adds or destroys gives you its line to run.
 A generated secret gets its own choice.
 
 ```
-Cold Start  ● Open ● List ● Check ● Match ◉ Choose ○ Done   7 of 8 folders
+Cold Start  ● Open ● List ● Check ● Match ◉ Choose ○ Done   7 of 8 deployments
 
 random_password.webhook_signing holds a generated secret. Its live value is in aws_ssm_parameter.webhook_signing_secret.
 
@@ -219,7 +221,7 @@ A question after a long wait rings the bell.
 
 ## 6. Done
 
-It lists again and compares. Done says "Recovered." and names each resource an apply changed. It counts how ownership is held: by tag, label or record. The report lists every file behold left in your repository. The AWS demo estate ended with 108 of 108 resources in state.
+It lists again and compares. Done says "Recovered." and names each resource an apply changed. It counts how ownership is held: by tag, label or record. The report's table "How each resource was matched" counts the same resources by the evidence that paired them: code identifiers, tags, settings, a parent resource, a CI log or a person. The report lists every file behold left in your repository. The AWS demo estate ended with 108 of 108 resources in state.
 
 ![The recovery report of the demo estate shows 8 of 8 state files and 104 of 104 resources in state with a plan that has no changes.](../../../assets/cold-start/report.png)
 
