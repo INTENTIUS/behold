@@ -644,7 +644,7 @@ export interface ColdStartCliIO {
   /** Put a line on the clipboard; answers whether it went (tests stand in). */
   copy?: (text: string) => boolean;
   /** The engine's path and the version it reports ("" for a local build), or undefined when none is in place (tests stand in). */
-  engineVersion?: (env: NodeJS.ProcessEnv) => { path: string; version: string } | undefined;
+  engineVersion?: (env: NodeJS.ProcessEnv) => { path: string; version: string; from?: "CHOUDOUFU_BIN" | "path" | "installed" } | undefined;
   /** Whether a serve behold started still runs (tests stand in). */
   alive?: (pid: number) => boolean;
   /** What the environment implies for a scope variable: the active project, the default subscription, the account (tests stand in). */
@@ -687,26 +687,29 @@ export function invokedAs(env: NodeJS.ProcessEnv, argv: readonly string[], onPat
  * older one stops before any run. A local build reports no version: it runs,
  * said once.
  */
-export function engineVersionWords(found: string, path: string, want: string): { line?: string; bar?: string } {
+export function engineVersionWords(found: string, path: string, want: string, from?: "CHOUDOUFU_BIN" | "path" | "installed"): { line?: string; bar?: string } {
   const parts = (v: string) => v.replace(/^v/, "").split(/[.-]/).slice(0, 3).map((x) => Number.parseInt(x, 10) || 0);
   if (!found) return { line: `The engine at ${path} reports no version (a local build). This behold expects ${want} or later.` };
   const [a, b] = [parts(found), parts(want)];
   const cmp = a[0]! - b[0]! || a[1]! - b[1]! || a[2]! - b[2]!;
   if (cmp === 0) return {};
   if (cmp > 0) return { line: `The engine at ${path} is ${found}. This behold expects ${want} or later, so it runs.` };
-  return { line: `The engine at ${path} is ${found}. This behold needs ${want} or later.`, bar: `The engine at ${path} is ${found}, older than the ${want} this behold needs. Put ${want} or later in its place, or unset CHOUDOUFU_BIN to use behold's own. Then run behold cold-start again.` };
+  const how = from === "CHOUDOUFU_BIN" ? ` CHOUDOUFU_BIN names it. Put ${want} or later in its place, or unset CHOUDOUFU_BIN to use behold's own.`
+    : from === "path" ? ` It is the first choudoufu on PATH, and behold has none of its own installed. Put ${want} or later on PATH ahead of it, or point CHOUDOUFU_BIN at one.`
+    : from === "installed" ? ` It is the engine behold installed. Install ${want} again.` : ` Put ${want} or later in its place.`;
+  return { line: `The engine at ${path} is ${found}. This behold needs ${want} or later.`, bar: `The engine at ${path} is ${found}, older than the ${want} this behold needs.${how} Then run behold cold-start again.` };
 }
 
 /** The engine in place and the version it reports, from `version -json`. */
-function defaultEngineVersion(env: NodeJS.ProcessEnv): { path: string; version: string } | undefined {
+function defaultEngineVersion(env: NodeJS.ProcessEnv): { path: string; version: string; from?: "CHOUDOUFU_BIN" | "path" | "installed" } | undefined {
   const e = findEngine(env);
   if (!e) return undefined;
   const r = spawnSync(e.path, ["version", "-json"], { encoding: "utf8", env, timeout: 15_000 });
   try {
     const v = JSON.parse(r.stdout || "{}") as { choudoufu_version?: string };
-    return { path: e.path, version: String(v.choudoufu_version ?? "") };
+    return { path: e.path, version: String(v.choudoufu_version ?? ""), from: e.from };
   } catch {
-    return { path: e.path, version: "" };
+    return { path: e.path, version: "", from: e.from };
   }
 }
 
@@ -1479,7 +1482,7 @@ class Session {
     this.engineSaid = true;
     const found = (this.io.engineVersion ?? defaultEngineVersion)(this.io.env);
     if (!found) return undefined;
-    const v = engineVersionWords(found.version, found.path, ENGINE_VERSION);
+    const v = engineVersionWords(found.version, found.path, ENGINE_VERSION, found.from);
     if (v.line) this.io.stderr(`${v.line}\n`);
     this.engineBar = v.bar;
     return v.bar;

@@ -2829,6 +2829,9 @@ describe("behold cold-start: this round's stops and lines", () => {
     expect(engineVersionWords("0.36.1", "/e", "0.35.0").line).toBe("The engine at /e is 0.36.1. This behold expects 0.35.0 or later, so it runs.");
     expect(engineVersionWords("", "/e", "0.35.0").line).toContain("reports no version (a local build)");
     expect(engineVersionWords("0.34.9", "/e", "0.35.0").bar).toContain("older than the 0.35.0 this behold needs");
+    expect(engineVersionWords("0.34.9", "/e", "0.35.0", "path").bar).toContain("first choudoufu on PATH");
+    expect(engineVersionWords("0.34.9", "/e", "0.35.0", "path").bar).not.toContain("unset CHOUDOUFU_BIN");
+    expect(engineVersionWords("0.34.9", "/e", "0.35.0", "CHOUDOUFU_BIN").bar).toContain("CHOUDOUFU_BIN names it");
     const h = harness();
     const r = await h.run(FIRST, { engineVersion: () => ({ path: "/old/choudoufu", version: "0.30.0" }) });
     expect(r.err).toContain("The engine at /old/choudoufu is 0.30.0. This behold needs");
