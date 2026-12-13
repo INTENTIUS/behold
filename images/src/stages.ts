@@ -90,7 +90,7 @@ export function beholdStages(base: ImageBase): CiImageStage[] {
   const stages = productImageStages({
     name: "behold",
     product: "behold",
-    description: `behold with its engine (choudoufu ${ENGINE_VERSION}), git and the AWS lister, for Cold Start${base === "chainguard" ? ", on Chainguard images" : ""}`,
+    description: `behold with its engine (choudoufu ${ENGINE_VERSION}), git and the listers for AWS, Azure, Google Cloud and Kubernetes, for Cold Start${base === "chainguard" ? ", on Chainguard images" : ""}`,
     source: "https://github.com/INTENTIUS/behold",
     tools: [engine],
     base: base satisfies CiImageBase,
