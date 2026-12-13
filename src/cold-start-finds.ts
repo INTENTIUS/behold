@@ -447,6 +447,9 @@ export function indexNodeByCloudId(indexDir: string, id: string): ReturnType<typ
  * line) by its id among the listed nodes. Every use must give the same value;
  * a use with no matched resource or no value does not count.
  */
+/** The markers a stored listing writes in place of a value it masked. */
+const MASK_MARKERS = new Set(["<masked>", "[REDACTED]"]);
+
 export function fromLive(dir: string, reportFile: string, uses: VarUse[], indexDir: string, readCloud: CloudRead): Found[] {
   let report: { paired?: Array<{ address?: string; node?: string }>; kept?: Array<{ address?: string; id?: string }> } = {};
   try {
@@ -467,7 +470,8 @@ export function fromLive(dir: string, reportFile: string, uses: VarUse[], indexD
     };
     let v = pick(n.attrs);
     if (v === undefined && n.listedType && n.nativeId) v = pick(readCloud(n.listedType, n.nativeId, n.location));
-    if (v !== undefined) values.push({ value: v, address: u.address });
+    // A value the listing left out is no find: its marker stands where a credential was.
+    if (v !== undefined && !MASK_MARKERS.has(v)) values.push({ value: v, address: u.address });
   }
   const distinct = [...new Set(values.map((x) => x.value))];
   if (distinct.length !== 1) return distinct.length > 1 ? values.map((x) => ({ value: x.value, source: `on the live ${x.address}`, route: "live" as const })) : [];

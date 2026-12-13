@@ -63,6 +63,11 @@ describe("where a variable's value is", () => {
     expect(reads).toEqual(["AWS::EC2::SecurityGroupIngress sgr-1"]);
     write({ CidrIpv4: "10.0.0.0/8" });
     expect(fromLive(join(d, "net"), report, uses, index, () => ({})).map((f) => f.value)).toEqual(["10.42.0.0/16", "10.0.0.0/8"]);
+    // A value the listing masked is no find.
+    for (const marker of ["<masked>", "[REDACTED]"]) {
+      write({ CidrIpv4: marker });
+      expect(fromLive(join(d, "net"), report, uses, index, () => ({})).map((f) => f.value)).toEqual(["10.42.0.0/16"]);
+    }
   });
 
   it("live: a resource matched by hand or confirmed by its tags (a kept line, no node) is found among the listed nodes by its id", () => {
