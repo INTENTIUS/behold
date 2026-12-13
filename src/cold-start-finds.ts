@@ -67,11 +67,20 @@ export function fromScope(dirs: string[], name: string, probe: (kind: ScopeKind)
   return out;
 }
 
-/** A resource argument whose whole expression is the variable: `arg = var.x`. */
+/**
+ * A resource argument that holds the variable whole: `arg = var.x`, a list of
+ * it alone (`arg = [var.x]`, `list`), or either inside nested blocks of the
+ * resource (`block { arg = var.x }`, the block names in `blocks`).
+ */
 export interface VarUse {
   address: string;
   arg: string;
+  list?: boolean;
+  blocks?: string[];
 }
+
+/** Blocks of a resource that are about the resource's handling rather than its object: an argument in them is never on the live object. */
+const META_BLOCKS = new Set(["lifecycle", "provisioner", "connection", "dynamic", "content", "timeouts"]);
 
 const VAR = /^[A-Za-z_][A-Za-z0-9_-]*$/;
 
@@ -153,11 +162,14 @@ function usesIn(dir: string, depth: number): Map<string, VarUse[]> {
   const out = new Map<string, VarUse[]>();
   const add = (name: string, u: VarUse) => {
     const list = out.get(name) ?? [];
-    if (!list.some((x) => x.address === u.address && x.arg === u.arg)) list.push(u);
+    const key = (x: VarUse) => `${x.address}\0${(x.blocks ?? []).join(".")}\0${x.arg}`;
+    if (!list.some((x) => key(x) === key(u))) list.push(u);
     out.set(name, list);
   };
   for (const file of tfFilesIn(dir)) {
     let level = 0;
+    // The blocks open inside the resource, outermost first: a name for a nested block, "" for a map or object.
+    const open: string[] = [];
     let at: { kind: "resource"; address: string } | { kind: "module"; name: string; inputs: Map<string, string>; source: string } | undefined;
     for (const { code, raw } of lines(read(file))) {
       if (level === 0) {
@@ -166,25 +178,36 @@ function usesIn(dir: string, depth: number): Map<string, VarUse[]> {
         if (r) at = { kind: "resource", address: `${r[1]}.${r[2]}` };
         else if (m) at = { kind: "module", name: m[1]!, inputs: new Map(), source: "" };
       }
-      if (level === 1 && at) {
+      if (level === 1 && at && at.kind === "module") {
         const a = /^\s*([A-Za-z_][A-Za-z0-9_-]*)\s*=\s*var\.([A-Za-z_][A-Za-z0-9_-]*)\s*$/.exec(code);
-        if (a) {
-          if (at.kind === "resource") add(a[2]!, { address: at.address, arg: a[1]! });
-          else at.inputs.set(a[1]!, a[2]!);
-        }
+        if (a) at.inputs.set(a[1]!, a[2]!);
         const src = /^\s*source\s*=\s*"(\.{1,2}\/[^"]*)"\s*$/.exec(raw);
-        if (src && at.kind === "module") at.source = src[1]!;
+        if (src) at.source = src[1]!;
       }
+      if (level >= 1 && at && at.kind === "resource") {
+        const blocks = open.slice(0, level - 1);
+        if (blocks.every((b) => b && !META_BLOCKS.has(b))) {
+          const a = /^\s*([A-Za-z_][A-Za-z0-9_-]*)\s*=\s*(\[\s*)?var\.([A-Za-z_][A-Za-z0-9_-]*)\s*(,?\s*\])?\s*$/.exec(code);
+          if (a && !!a[2] === !!a[4]) add(a[3]!, { address: at.address, arg: a[1]!, ...(a[2] ? { list: true } : {}), ...(blocks.length ? { blocks } : {}) });
+        }
+      }
+      let first = true;
       for (const ch of code) {
-        if (ch === "{") level++;
-        else if (ch === "}") {
+        if (ch === "{") {
+          // A nested block opens with its type name alone (and labels): `ebs_block_device {`, not `tags = {`.
+          if (level >= 1) open[level - 1] = first ? (/^\s*([A-Za-z_][A-Za-z0-9_-]*)\s*(""\s*)*\{/.exec(code)?.[1] ?? "") : "";
+          first = false;
+          level++;
+        } else if (ch === "}") {
           level--;
+          if (level >= 1) open.length = level - 1;
           if (level === 0) {
+            open.length = 0;
             if (at && at.kind === "module" && at.source && depth < 3) {
               const sub = resolve(dir, at.source);
               if (existsSync(sub) && statSync(sub).isDirectory()) {
                 const inner = usesIn(sub, depth + 1);
-                for (const [input, name] of at.inputs) for (const u of inner.get(input) ?? []) add(name, { address: `module.${at.name}.${u.address}`, arg: u.arg });
+                for (const [input, name] of at.inputs) for (const u of inner.get(input) ?? []) add(name, { ...u, address: `module.${at.name}.${u.address}` });
               }
             }
             at = undefined;
@@ -334,7 +357,8 @@ export function fromLogs(logs: string[], name: string, uses: VarUse[]): Found[] 
     if (!text) continue;
     for (const m of text.matchAll(new RegExp(`(?:-var[ =]+['"]?|TF_VAR_)${esc}=("([^"]*)"|'([^']*)'|([^\\s'"]+))`, "g"))) values.add(m[2] ?? m[3] ?? m[4] ?? "");
     const ls = text.split("\n");
-    for (const u of uses) {
+    // The plan prints a list or a nested block over several lines: only an argument that is the variable itself is read from it.
+    for (const u of uses.filter((x) => !x.list && !x.blocks)) {
       const head = new RegExp(`^\\s*# ${u.address.replace(/[.[\]"()]/g, "\\$&")} (will be|must be)`);
       for (let i = 0; i < ls.length; i++) {
         if (!head.test(ls[i]!)) continue;
@@ -358,6 +382,35 @@ const loose = (k: string) => k.replace(/[_-]/g, "").toLowerCase();
 
 function scalarOf(x: unknown): string | undefined {
   return typeof x === "string" || typeof x === "number" || typeof x === "boolean" ? String(x) : undefined;
+}
+
+/** A key of an object by its loose name. */
+function fieldOf(x: unknown, name: string): unknown {
+  if (!x || typeof x !== "object" || Array.isArray(x)) return undefined;
+  const k = Object.keys(x).find((y) => loose(y) === loose(name));
+  return k ? (x as Record<string, unknown>)[k] : undefined;
+}
+
+/** The one value a list of one holds, through objects of one key (a list kept under its own name: { addressPrefixes: [...] }). */
+function onlyOf(x: unknown, depth = 0): string | undefined {
+  if (depth > 3) return undefined;
+  if (Array.isArray(x)) return x.length === 1 ? scalarOf(x[0]) : undefined;
+  if (x && typeof x === "object") {
+    const vals = Object.values(x);
+    return vals.length === 1 ? onlyOf(vals[0], depth + 1) : undefined;
+  }
+  return undefined;
+}
+
+/** A use's value in one read of its resource: down its nested blocks (a block read as a list of one), then the argument; a list of the variable alone gives its one element. */
+function argOf(bag: unknown, u: VarUse): string | undefined {
+  let cur: unknown = bag;
+  for (const b of u.blocks ?? []) {
+    cur = fieldOf(cur, b);
+    if (Array.isArray(cur)) cur = cur.length === 1 ? cur[0] : undefined;
+  }
+  const v = fieldOf(cur, u.arg);
+  return u.list ? onlyOf(v) : scalarOf(v);
 }
 
 /** The node an index holds under this id, from the newest version that has it. */
@@ -465,8 +518,12 @@ export function fromLive(dir: string, reportFile: string, uses: VarUse[], indexD
     const n = p && p.node ? indexNode(indexDir, p.node) : k && typeof k.id === "string" ? indexNodeByCloudId(indexDir, k.id) : undefined;
     if (!n) continue;
     const pick = (attrs: Record<string, unknown>) => {
-      const k = Object.keys(attrs).find((x) => loose(x) === loose(u.arg));
-      return k ? scalarOf(attrs[k]) : undefined;
+      // The argument at the top of the read, else in its properties bag (where some clouds keep an object's settings).
+      for (const bag of [attrs, attrs.properties]) {
+        const v = argOf(bag, u);
+        if (v !== undefined) return v;
+      }
+      return undefined;
     };
     let v = pick(n.attrs);
     if (v === undefined && n.listedType && n.nativeId) v = pick(readCloud(n.listedType, n.nativeId, n.location));

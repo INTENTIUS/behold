@@ -3061,6 +3061,91 @@ describe("behold cold-start: values it finds before asking", () => {
     expect(screens[screens.length - 1]).toMatch(/net: Ready: 1 to import/);
     expect(r.code).toBe(EXIT.apply);
   });
+
+  /** net's vpc_cidr has no default and no find before Match; a list of it alone is an argument of net's own aws_vpc.main. `attrs`: what the listing holds for that VPC. */
+  const heldInList = (h: ReturnType<typeof harness>, attrs: Record<string, unknown>) => {
+    writeFileSync(join(h.dir, "net", "main.tf"), readFileSync(join(h.dir, "net", "main.tf"), "utf8").replace('resource "aws_vpc" "main" {}', 'resource "aws_vpc" "main" {\n  address_space = [var.vpc_cidr]\n}'));
+    writeFileSync(join(h.dir, "net", "vars.tf"), 'variable "vpc_cidr" {\n  type = string\n}\n');
+    const idx = join(h.dir, "..", "data", "behold", "index", "cloud", "aws", ACCT, "d");
+    mkdirSync(idx, { recursive: true });
+    writeFileSync(join(idx, "20261212T000000Z-000000000000.json"), JSON.stringify({ graph: { nodes: [{ id: `aws/${ACCT}/us-east-1/AWS::EC2::VPC/vpc-net`, kind: "AWS::EC2::VPC", attrs, listedType: "AWS::EC2::VPC", nativeId: "vpc-net", location: "us-east-1" }] } }));
+  };
+  const noCloudRead = () => ({ status: 1, stdout: "" });
+  const applies = (h: ReturnType<typeof harness>, ran: string[]) => ({
+    runLine: async (line: string, _cwd: string, _env: NodeJS.ProcessEnv, on: (l: string) => void) => {
+      ran.push(line);
+      on("Apply complete! Resources: 1 imported, 0 added, 0 changed, 0 destroyed.");
+      h.apply(/cd (\w+)/.exec(line)![1]!);
+      return 0;
+    },
+    openUrl: () => undefined,
+    copy: () => true,
+  });
+  const pairRuns = (h: ReturnType<typeof harness>, root: string) => h.calls.filter((c) => c.cwd.endsWith(`/${root}`) && c.args.some((a) => a.startsWith("-pair-out="))).length;
+
+  it("a value a list argument of its own folder holds: Check lets Match run, then the live value is marked, asked once, and Enter reaches Done", async () => {
+    const h = harness({ needs: { net: [{ name: "vpc_cidr" }] } });
+    heldInList(h, { properties: { addressSpace: { addressPrefixes: ["10.42.0.0/16"] } } });
+    const ran: string[] = [];
+    const t = scriptedTerm(Array.from({ length: 12 }, () => "enter"));
+    const r = await h.run(FIRST, { term: t, aws: noCloudRead, ...applies(h, ran) });
+    const screens = t.screens();
+    const show = screens.map((x, i) => `===== ${i}\n${x}`).join("\n");
+    expect(show).not.toContain("net needs a value for vpc_cidr.");
+    expect(show).not.toContain("Nothing moves on until");
+    expect(text(t)).not.toMatch(/vpc_cidr: /);
+    const asked = screens.map((x, i) => (x.includes("net needs vpc_cidr. Found 10.42.0.0/16 on the live aws_vpc.main.") ? i : -1)).filter((i) => i >= 0);
+    expect(asked, show).toHaveLength(1);
+    expect(screens[asked[0]!], show).toContain("use 10.42.0.0/16 (recommended)");
+    expect(readFileSync(join(h.dir, "net", "pairs.jsonl"), "utf8")).toContain('"aws_vpc.main"');
+    expect(ran.map((l) => /cd (\w+)/.exec(l)![1]).sort(), show).toEqual(["app", "net"]);
+    expect(r.code, show).toBe(EXIT.recovered);
+  });
+
+  it("the same value with nothing on the live resource: asked after Match as a value to type, and s sets net aside while app goes on", async () => {
+    const h = harness({ needs: { net: [{ name: "vpc_cidr" }] } });
+    heldInList(h, {});
+    const ran: string[] = [];
+    // Skip net's value; app's backend edit and apply; net's question again, skipped again: that one is a stop.
+    const t = scriptedTerm(["s", "enter", "enter", "s", "q"]);
+    const r = await h.run(FIRST, { term: t, aws: noCloudRead, ...applies(h, ran) });
+    const screens = t.screens();
+    const show = screens.map((x, i) => `===== ${i}\n${x}`).join("\n");
+    expect(t.left(), show).toBe(0);
+    const asked = screens.map((x, i) => (x.includes("net needs a value for vpc_cidr.") ? i : -1)).filter((i) => i >= 0);
+    const applied = screens.findIndex((x) => x.includes("app: Ready:"));
+    expect(asked.length, show).toBeGreaterThan(1);
+    expect(asked[0]!, show).toBeLessThan(applied);
+    expect(asked[asked.length - 1]!, show).toBeGreaterThan(applied);
+    // net was matched before its question came.
+    expect(pairRuns(h, "net"), show).toBeGreaterThan(0);
+    expect(ran.map((l) => /cd (\w+)/.exec(l)![1]), show).toEqual(["app"]);
+    expect(screens.findIndex((x) => x.includes("Nothing moves on until")), show).toBeGreaterThan(applied);
+    expect(r.code).toBe(EXIT.hold);
+  });
+
+  it("a value with a find before Match keeps its place at Check, even where a list argument holds it", async () => {
+    const h = harness({ needs: { net: [{ name: "env" }] } });
+    envRepo(h);
+    writeFileSync(join(h.dir, "net", "main.tf"), readFileSync(join(h.dir, "net", "main.tf"), "utf8").replace('resource "aws_vpc" "main" {}', 'resource "aws_vpc" "main" {\n  tags_list = [var.env]\n}'));
+    const r = await h.run(FIRST);
+    expect(r.out).toContain("net needs env. Found prod from the workspace name net-prod");
+    expect(pairRuns(h, "net")).toBe(0);
+  });
+
+  it("--status --json: before Match the value is not the question; once Match ran, the question carries the live value", async () => {
+    const h = harness({ needs: { net: [{ name: "vpc_cidr" }] } });
+    heldInList(h, { properties: { addressSpace: { addressPrefixes: ["10.42.0.0/16"] } } });
+    const before = await h.json(["--status"]);
+    expect((before.doc.holds ?? []).some((x: { code: string }) => x.code === "value.net.vpc_cidr")).toBe(false);
+    const s = await h.json(FIRST, { aws: noCloudRead });
+    expect(existsSync(join(h.dir, "net", "pairs.jsonl"))).toBe(true);
+    const hold = s.doc.holds.find((x: { code: string }) => x.code === "value.net.vpc_cidr");
+    expect(hold.candidates).toEqual([{ value: "10.42.0.0/16", source: "on the live aws_vpc.main" }]);
+    expect(hold.answer).toBe("--var vpc_cidr=10.42.0.0/16");
+    const after = await h.json(["--status"], { aws: noCloudRead });
+    expect(after.doc.holds.find((x: { code: string }) => x.code === "value.net.vpc_cidr").candidates[0].value).toBe("10.42.0.0/16");
+  });
 });
 
 describe("behold cold-start: a folder whose names come from another folder's outputs", () => {

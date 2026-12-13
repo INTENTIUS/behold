@@ -2143,7 +2143,7 @@ function findsFor(s: Session, name: string, live: boolean): (Found & { pick?: bo
   const scope = complex ? [] : fromScope(dirs, name, (kind) => (s.io.scopeValue ?? defaultScopeValue)(kind, s.io.env));
   // A variable a resource gives as its provider's account argument: the account variable the shell already holds, a candidate with its source.
   const account: Found[] = complex ? [] : Object.values(ACCOUNT_SCOPED).flatMap((how) => {
-    const have = how && uses.some((u) => u.arg === how.arg) ? how.env.find((n) => s.io.env[n]) : undefined;
+    const have = how && uses.some((u) => u.arg === how.arg && !u.list && !u.blocks) ? how.env.find((n) => s.io.env[n]) : undefined;
     return have ? [{ value: String(s.io.env[have]), source: `the ${have} variable in this shell`, route: "env" as const }] : [];
   });
   const all = mergeFinds(fromLive, ownFiles, logs, names, tagged, files, scope, account, typed);
@@ -2226,10 +2226,15 @@ function cloudRead(s: Session): CloudRead {
 }
 
 /**
- * The variables Check lets Match run without: plain, with no value, no find
- * before Match, and an argument that is exactly the variable, so a matched
- * resource can give it; and a secret a resource of its folder's own code
- * holds, read back from that resource once it is matched.
+ * The variables Check lets Match run without, one rule for both kinds: a
+ * resource of the folder's own code holds the value, so its match gives it.
+ * Plain: with no value, no find before Match, and a use in varUses (an
+ * argument that is the variable, a list of it alone, or either in a nested
+ * block), asked after Match with the live value marked when the matched
+ * resource carries it; a secret: read back from its holder once matched.
+ * Match runs with such a variable unset: the engine pairs from the listing,
+ * and an id that renders from the variable pairs once the value is given
+ * (decidePair asks it first for a folder whose match is still open).
  */
 function laterVars(s: Session): string[] {
   const out: string[] = [];
