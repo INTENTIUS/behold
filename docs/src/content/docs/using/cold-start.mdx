@@ -254,6 +254,8 @@ Your repository mounts at `/work`. The `behold-cache` volume keeps your answers 
 
 The first run fetches the newest terraform your `required_version` allows. It checks the download against the published SHA256SUMS and keeps it on the volume. `-e TERRAFORM_VERSION=1.9.8` picks a version.
 
+Behind a proxy, pass `-e HTTPS_PROXY -e HTTP_PROXY -e NO_PROXY` on `docker run`. The terraform and engine downloads go through the proxy, and hosts listed in `NO_PROXY` go direct.
+
 ## Without a terminal
 
 With no terminal or with `--plain` each run goes as far as it can and prints the line that goes on. `--json` prints a document. `--help` lists every flag.

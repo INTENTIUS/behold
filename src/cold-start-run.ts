@@ -96,6 +96,7 @@ import { applyEstateOutputsEdit, enginePlanRead, estateOutputsEdit, publishedOut
 import { userIndexDir } from "./graph-db/sources.ts";
 import { awsCredentialSource, tfFiles } from "./index-defaults.ts";
 import { beholdCacheDir, layoutKey } from "./layout.ts";
+import { proxyFetch } from "./proxy-fetch.ts";
 import { parseRecordsUrl, recordStoreLines, recordsUrl, storeOfEstateFile, storeSplits, type RecordStore } from "./cold-start-records.ts";
 import { KUBE_EXEC_ENV } from "./behold-index.ts";
 import { estateFamilies, reportNouns, listingTokenEnv, TOKEN_COMMANDS, toolOnPath, ENGINE_AWS_ONLY, FAMILIES, FAMILY_TOKENS, FAMILY_WORDS, engineTakesIndexScope, familyListArgv, folderFamilies, isFamily, lacksIndexScope, mergePairingReports, pairStages, providersOfFamily, type Family } from "./cold-start-providers.ts";
@@ -1116,8 +1117,8 @@ export function checksumFor(sums: string, asset: string): string | undefined {
 }
 
 export type Download = (url: string, signal: AbortSignal) => Promise<Uint8Array>;
-const defaultDownload: Download = async (url, signal) => {
-  const res = await fetch(url, { signal });
+export const defaultDownload: Download = async (url, signal) => {
+  const res = await proxyFetch(url, { signal });
   if (!res.ok) throw new Error(`${url} answered HTTP ${res.status}`);
   return new Uint8Array(await res.arrayBuffer());
 };
