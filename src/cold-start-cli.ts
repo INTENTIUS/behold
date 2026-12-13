@@ -5692,6 +5692,9 @@ async function runPairs(s: Session, units: Unit[]): Promise<void> {
           const c = (rep && rep.counts) || null;
           // The engine's own count of declared resources with a pairs line: paired, and kept from the file.
           if (c && typeof c.declared === "number" && typeof c.paired === "number") s.io.stderr(`matched ${u.label}: ${c.paired + (Number(c.kept) || 0)} of ${c.declared}\n`);
+          // Ids read from a log with no check against the type's import format: said, a count line when several.
+          const loose = G.unprovenLogged(rep);
+          if (loose.length) s.io.stderr(`${[G.unprovenLine(loose), ...(loose.length > 1 ? loose.map((x: Any) => `  ${x.address}: ${x.id} (${x.from})`) : [])].join("\n")}\n`);
         }
         // Refused because another run holds the folder: try it again later in this pass.
         if ("check" in r && (r.check.checks || []).some((c: Any) => c.key === "busy")) {
