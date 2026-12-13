@@ -99,6 +99,7 @@ import {
   noteValueSources,
   planInputPrint,
   answersHandedTo,
+  planAnswers,
   planStale,
   resourceName,
   objectName,
@@ -2842,18 +2843,31 @@ describe("answers held in memory as part of a plan's inputs", () => {
     expect(answersHandedTo({ PATH: "/bin", TF_VAR_a: "1", TF_VAR_b: "2" }, "size = 2")).toEqual({ TF_VAR_a: "1", TF_VAR_b: "2", "typed:size": "2" });
   });
 
-  it("reads a plan as stale once an answer it read changes, and as fresh while the answers stay", async () => {
+  it("gives a plan's answers as the runner hands them: a typed value of a sensitive variable as its TF_VAR_, and the same once split", () => {
+    const d = mkdtempSync(join(tmpdir(), "behold-answers-"));
+    writeFileSync(join(d, "vars.tf"), 'variable "db_password" {\n  sensitive = true\n}\nvariable "size" {}\n');
+    const { inputs } = parseInputs({ vars: `db_password = "${SECRET}"\nsize = 2`, secrets: { token: "t" } });
+    const a = planAnswers({ PATH: "/bin", TF_VAR_region: "us-east-1" }, d, inputs);
+    expect(a).toEqual({ TF_VAR_region: "us-east-1", TF_VAR_token: "t", TF_VAR_db_password: SECRET, "typed:size": "2" });
+    const split = parseInputs({ vars: "size = 2", secrets: { token: "t", db_password: SECRET } }).inputs;
+    expect(planAnswers({ PATH: "/bin", TF_VAR_region: "us-east-1" }, d, split)).toEqual(a);
+  });
+
+  it("reads its own plan as fresh in this process, whatever answers a later run of init is handed", async () => {
     const h = harness();
     await plan(h, 0, { db_password: SECRET });
     expect(await planAt(h)).not.toBeNull();
-    // The same answers again: fresh.
-    await h.post("/api/cold-start/run", { run: "tfinit", root: "net", inputs: { secrets: { db_password: SECRET } } });
+    // A run without the answers, as a status read or the page starts none with them: the plan stays.
+    await h.post("/api/cold-start/run", { run: "tfinit", root: "net", inputs: {} });
     h.children[h.children.length - 1]!.emit("close", 0, null);
     await tick();
     expect(await planAt(h)).not.toBeNull();
-    // Another terraform run is handed a different answer: the plan is of other inputs.
+    // Only a plan sets the answers a plan is checked against: init handed another answer leaves it as it was.
     const next = await h.post("/api/cold-start/run", { run: "tfinit", root: "net", inputs: { secrets: { db_password: `${SECRET}-changed` } } });
     expect(next.status, JSON.stringify(await next.clone().json())).toBe(202);
+    expect(await planAt(h)).not.toBeNull();
+    // The folder's own files still count.
+    writeFileSync(join(h.dir, "net", "extra.tf"), "locals {}\n");
     expect(await planAt(h)).toBeNull();
   });
 
