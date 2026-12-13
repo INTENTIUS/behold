@@ -415,7 +415,7 @@ function kubernetesScope(dir: string, label: string, cfg: ProviderConfig | undef
     if (!n || !("value" in n) || !region) {
       return stop("fix", [`${label}: its kubernetes provider reaches the EKS cluster data.aws_eks_cluster.${eks}. behold cannot read its ${!region ? "region" : "name"} before the folder is planned.`, !region ? "Set region in the aws provider block, or AWS_REGION. Then run behold cold-start again." : "Set its name to a value, a variable, or another folder's output of one. Then run behold cold-start again."]);
     }
-    return { family: "kubernetes", scopeId: n.value, kubeconfig: eksKubeconfig(region, n.value), context: n.value, words: `Cluster ${n.value} (EKS in ${region}, ${n.from}). behold reads its address with aws eks describe-cluster and a token with aws eks get-token for each listing, in memory.` };
+    return { family: "kubernetes", scopeId: n.value, kubeconfig: eksKubeconfig(region, n.value), context: n.value, words: `Cluster ${n.value} (EKS in ${region}, ${n.from}). behold reads its address and a token from your AWS sign-in for each listing, in memory.` };
   }
   if (attrs.host !== undefined && attrs.config_path === undefined) {
     return stop("fix", [`${label}: its kubernetes provider connects with host and credentials in its code. behold lists a cluster through a kubeconfig context.`, "Add config_path and config_context to the provider block, naming a context that reaches the same cluster. Then run behold cold-start again."]);
