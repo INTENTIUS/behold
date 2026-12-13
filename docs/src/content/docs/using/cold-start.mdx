@@ -319,4 +319,6 @@ behold Cold Start and terrafound start from the code you already have; Terraform
 
 Checked on 2026-12-12 against these pages: [Spacelift Break Glass](https://spacelift.io/break-glass) and its [migration tool](https://docs.spacelift.io/product/migrating-to-spacelift), [Terraform import](https://developer.hashicorp.com/terraform/language/import), [OpenTofu import](https://opentofu.org/docs/language/import/), [Terraformer](https://github.com/GoogleCloudPlatform/terraformer), [terrafound](https://github.com/indent-com/terrafound).
 
+Cold Start owes a debt to two of these projects. Terraformer's public issue history showed what a listing of an account has to cover and why each id is confirmed with a provider read before its import block is written. terrafound showed that the code alone is enough to rebuild a state file, and its handling of generated values and of arguments that live only in state informed how Cold Start reads a first plan.
+
 </details>
