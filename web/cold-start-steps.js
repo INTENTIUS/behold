@@ -334,10 +334,17 @@ export function engineEnv(unit) {
   return home ? `${ENGINE_DATA_HOME}=${shellWord(home)} ` : "";
 }
 
-/** The values a person's engine line needs set, by name only: the ones behold's dry run got as TF_VAR_<name>. "" when none. */
-export function engineVarsLine(names) {
-  const n = [...(names || [])].sort();
-  return n.length ? `Before it, set ${n.map((x) => `TF_VAR_${x}`).join(", ")} in that shell to the values you gave behold. The dry run had them.` : "";
+/**
+ * The values a person's line needs set: the ones behold's dry run got as
+ * TF_VAR_<name>. `plain` are shown with their value ({name, value}); `named`
+ * are shown by name only, never a value. "" when none.
+ */
+export function engineVarsLine(plain, named = []) {
+  const p = [...(plain || [])].sort((a, b) => (a.name < b.name ? -1 : 1)).map((x) => `TF_VAR_${x.name}=${shellWord(x.value)}`);
+  const s = [...(named || [])].sort().map((x) => `TF_VAR_${x}`);
+  if (p.length && s.length) return `Before it, set ${p.join(" ")} in that shell, and ${s.join(", ")} to the values you gave behold. The dry run had them.`;
+  if (p.length) return `Before it, set ${p.join(" ")} in that shell. The dry run had these values.`;
+  return s.length ? `Before it, set ${s.join(", ")} in that shell to the values you gave behold. The dry run had them.` : "";
 }
 
 /** Move to a new backend, per unit: the one line that writes tags, for the person to run, with the data home its dry run used. */
@@ -386,6 +393,22 @@ export function recordsBucketLines(bucket, region, days = RECORDS_RECOVERY_DAYS)
     `aws s3api put-bucket-lifecycle-configuration --bucket ${b}${at} --lifecycle-configuration '${rule}'`,
     `aws s3api put-public-access-block --bucket ${b}${at} --public-access-block-configuration BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true`,
   ];
+}
+
+/** The setting of the engine's bucket check each of recordsBucketLines' lines sets, by index. */
+const BUCKET_SETTING_LINE = { versioning: 1, lifecycle: 2, public_access_block: 3 };
+
+/**
+ * The lines that set what a records bucket the engine read lacks: one per
+ * failing setting, in recordsBucketLines' order. A setting with no line of
+ * its own gives every setting's line. The bucket is there, so no line makes it.
+ */
+export function bucketFixLines(record, bucket, region) {
+  const all = recordsBucketLines(bucket, region);
+  const failing = (record && record.bucketCheck && record.bucketCheck.failing) || [];
+  const at = failing.map((f) => BUCKET_SETTING_LINE[f.setting]);
+  if (!at.length || at.some((i) => i === undefined)) return all.slice(1);
+  return [...new Set(at)].sort().map((i) => all[i]);
 }
 
 /** Said with the bucket lines: what the lifecycle rule's days mean. */

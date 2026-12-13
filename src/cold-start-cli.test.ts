@@ -979,11 +979,14 @@ describe("behold cold-start: move to a new backend", () => {
       const r = await h.run(argv, { env });
       return r;
     };
-    // The bucket has versioning and no lifecycle rule: the tool refuses it, and the command names every line that sets it up.
+    // The bucket has versioning and no lifecycle rule: a fix that names the setting and the one line that sets it.
     let r = await go(MOVE);
     expect(r.code).toBe(EXIT.fix);
+    expect(r.out).toContain("Set up the records bucket recs for the tool.");
     expect(r.out).toContain("lifecycle: the bucket has no lifecycle configuration.");
-    expect(r.out).toContain("  aws s3api put-bucket-versioning --bucket recs --region us-east-1 --versioning-configuration Status=Enabled");
+    expect(r.out).toContain("This line sets it. Run it in another terminal, then run behold cold-start again.");
+    expect(r.out).not.toContain("put-bucket-versioning");
+    expect(r.out).not.toContain("create-bucket");
     expect(r.out).toContain(`  aws s3api put-bucket-lifecycle-configuration --bucket recs --region us-east-1 --lifecycle-configuration '{"Rules":[{"ID":"records-recovery-window","Status":"Enabled","Filter":{"Prefix":""},"NoncurrentVersionExpiration":{"NoncurrentDays":30}}]}'`);
     expect(r.out).toContain("The 30 days in the lifecycle rule are the recovery window");
     // The person set the rule: the next run checks the bucket again.
@@ -2308,6 +2311,108 @@ describe("behold cold-start: the wizard", () => {
     expect(out.match(/Type yes to run the apply\. s shows the line\. v shows this folder and what changes\. q then Enter stops\./g)!.length).toBeGreaterThanOrEqual(2);
     expect(ran).toEqual([`cd app && CHOUDOUFU_DATA_HOME=${h.engine.dryEnv.find((d) => d.root === "app")!.home} ${bin} live-import -ids=pairs.jsonl -approve`]);
     expect(out).not.toContain("s3cret");
+  });
+
+  describe("the tagging write gets the answers its dry run got", () => {
+    /** The engine's approve as it answers without a value: every pair refused, nothing written, exit 0. */
+    const wroteNothing = (on: (l: string) => void) => {
+      on("REFUSED (1) - refused; nothing is written for these:");
+      on("- Failed to request input from user for variable var.kube_context");
+      on("1 pair(s): 1 refused, 0 missing, 0 to tag, 0 found by configuration, 0 record-carried (0 with a record to write), 0 not written.");
+      on('Nothing was written: the root\'s plan is the bar, and the root could not be planned: No value for required variable: The root module input variable "kube_context" is not set, and has no default value.');
+      on("Warning: Cloud configuration ignored under live resource markers");
+    };
+    /** A move to a new backend brought to app's tagging write, the old backend answered and the estate files written. */
+    const atTags = async (needs: Opts["needs"], vars: string[], code: string) => {
+      const h = harness({ needs });
+      // The folder's code declares the variable, as a real folder does.
+      writeFileSync(join(h.dir, "app", "variables.tf"), code);
+      const bin = join(h.base, "choudoufu");
+      writeFileSync(bin, "");
+      const env = { PATH: "", XDG_DATA_HOME: join(h.base, "data"), CHOUDOUFU_BIN: bin };
+      h.engine.bucketOk = true;
+      const move = ["--account", ACCT, "--regions", "us-east-1", "--ending", "stateless", "--bucket", "recs", "--bucket-region", "us-east-1", ...vars];
+      const r = await h.run([...move, "--answer", "estate-file.app=write", "--answer", "estate-file.net=write", "--answer", "old-backend=off"], { env });
+      expect(r.code).toBe(EXIT.apply);
+      return { h, env, bin };
+    };
+
+    it("a plain value given with --var goes to the run as TF_VAR_<name>, and the shown line names it with its value", async () => {
+      const { h, env } = await atTags({ app: [{ name: "kube_context" }] }, ["--var", "kube_context=kind-test"], 'variable "kube_context" {\n  type = string\n}\n');
+      const envs: NodeJS.ProcessEnv[] = [];
+      const t = scriptedTerm([{ line: "s" }, { line: "yes" }, "q"]);
+      await h.run(["--var", "kube_context=kind-test"], {
+        env,
+        term: t,
+        runLine: async (_line, _cwd, e, on) => {
+          envs.push(e);
+          if (!e.TF_VAR_kube_context) {
+            wroteNothing(on);
+            return 0;
+          }
+          on("1 resource(s) stamped");
+          h.engine.stamped.add("app");
+          return 0;
+        },
+      });
+      expect(h.engine.dryEnv.find((d) => d.root === "app")!.vars).toContain("TF_VAR_kube_context");
+      expect(envs).toHaveLength(1);
+      expect(envs[0]!.TF_VAR_kube_context).toBe("kind-test");
+      const out = text(t);
+      expect(out).toContain("Before it, set TF_VAR_kube_context=kind-test in that shell. The dry run had these values.");
+      expect(out).not.toContain("the engine wrote no tags");
+    });
+
+    it("a secret typed in the wizard goes to the run as TF_VAR_<name>, and the shown line names it without its value", async () => {
+      const { h, env } = await atTags({ app: [{ name: "token", secret: true }] }, ["--var", "token=s3cret"], 'variable "token" {\n  type      = string\n  sensitive = true\n}\n');
+      const envs: NodeJS.ProcessEnv[] = [];
+      // No --var this time: the wizard asks for the secret, typed with echo off.
+      const t = scriptedTerm([{ line: "s3cret" }, { line: "s" }, { line: "yes" }, "q"]);
+      await h.run([], {
+        env,
+        term: t,
+        runLine: async (_line, _cwd, e, on) => {
+          envs.push(e);
+          on("1 resource(s) stamped");
+          h.engine.stamped.add("app");
+          return 0;
+        },
+      });
+      expect(envs).toHaveLength(1);
+      expect(envs[0]!.TF_VAR_token).toBe("s3cret");
+      const out = text(t);
+      expect(out).toContain("Pass token again.");
+      expect(out).toContain("Before it, set TF_VAR_token in that shell to the values you gave behold.");
+      expect(out).not.toContain("s3cret");
+    });
+
+    it("an approve that exits 0 having written nothing is one stop with the engine's reason, never the same write offered again", async () => {
+      const { h, env } = await atTags({ app: [{ name: "kube_context" }] }, ["--var", "kube_context=kind-test"], 'variable "kube_context" {\n  type = string\n}\n');
+      let runs = 0;
+      const t = scriptedTerm([{ line: "yes" }, "enter", "s"]);
+      const r = await h.run(["--var", "kube_context=kind-test"], {
+        env,
+        term: t,
+        runLine: async (_line, _cwd, _e, on) => {
+          runs++;
+          wroteNothing(on);
+          return 0;
+        },
+      });
+      expect(runs).toBe(1);
+      expect(t.left()).toBe(0);
+      const out = text(t);
+      expect(out).not.toContain("The state has not changed yet.");
+      const flat = out.replace(/\s+/g, " ");
+      expect(flat).toContain("app: the engine wrote no tags. It refused 1 of 1 pair. Its reason: the root's plan is the bar, and the root could not be planned: No value for required variable");
+      // The stop once, and once more after check again: no apply screen in between.
+      expect(flat.match(/Its reason: /g)).toHaveLength(2);
+      expect(flat.match(/Type yes to run the apply\. s shows/g)).toHaveLength(1);
+      expect(out).toContain("Fix that, then check again");
+      // Checked again with nothing changed: the same stop, and stopping is offered beside it.
+      expect(out).toContain("This came back unchanged.");
+      expect(r.code).not.toBe(EXIT.recovered);
+    });
   });
 
   it("v opens behold at the step and the unit the screen is about, starts a serve once and stops it at the end", async () => {

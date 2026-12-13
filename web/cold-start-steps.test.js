@@ -16,6 +16,7 @@ import {
   overwriteText,
   RECORDS_RECOVERY_LINE,
   bucketProblems,
+  bucketFixLines,
   dryRunCounts,
   markersFound,
   recordsBucketLines,
@@ -442,6 +443,14 @@ describe("step 5, run without a state", () => {
     const s = statelessFacts({ ...ticked(), inputs: { ...ticked().inputs, bucket: "acme-records", bucketRegion: "us-east-2" } }, facts({ runs: runs({ bucket: failing }, { engine: { path: "/e", command: "/e", from: "installed" } }) }));
     expect(s.bucketDone).toBe(false);
     expect(s.bucketLines).toHaveLength(4);
+  });
+
+  it("names the line for each setting the bucket lacks, and never the one that makes it", () => {
+    const check = (...settings) => ({ run: "bucket", state: "succeeded", bucketCheck: { correct: false, failing: settings.map((setting) => ({ setting, found: "x" })) } });
+    const lines = recordsBucketLines("acme-records", "us-east-2");
+    expect(bucketFixLines(check("lifecycle"), "acme-records", "us-east-2")).toEqual([lines[2]]);
+    expect(bucketFixLines(check("public_access_block", "versioning"), "acme-records", "us-east-2")).toEqual([lines[1], lines[3]]);
+    expect(bucketFixLines(check("something_new"), "acme-records", "us-east-2")).toEqual(lines.slice(1));
   });
 });
 
