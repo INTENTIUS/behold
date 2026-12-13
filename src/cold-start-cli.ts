@@ -1864,6 +1864,14 @@ async function decideCheck(s: Session): Promise<Action | undefined> {
         if (a.kind === "run" && n > 0 && !older) continue;
         return a;
       }
+      // The check ran and the facts still say it did not: they were read before its answer was written. Read them again once, rather than stop on "check it".
+      const again = `reread@${r.key}`;
+      if (!r.checked && n > 0 && !s.tried.has(again)) {
+        s.tried.set(again, 1);
+        s.forceReread = true;
+        await s.refresh(true);
+        return decideCheck(s);
+      }
     }
   }
   // What every unit still asks, in one stop: each value once, however many folders need it.
@@ -6316,8 +6324,10 @@ async function textScreen(s: Session, t: Term, out: Outcome, repeat = false): Pr
   const [q, rest] = firstSentence(text[0] ?? "");
   const body = [...(rest ? [rest] : []), ...text.slice(1), ...(out.lines ?? []).map((l) => `  ${l}`), ...(out.tail ?? []).map((l) => dim(t, `  ${l}`))];
   // Back unchanged after check again: behold says what it needs, and stopping is offered beside checking again.
-  const needs = repeat ? ["This came back unchanged. behold goes on once what it names above is done. Until then check again shows this screen."] : [];
-  const keys = [{ key: "enter", label: "check again", value: "again" }, ...(repeat ? [{ key: "s", label: "stop here, keep everything", value: "stop" }] : [])];
+  // A screen that asks for a new plan says Enter plans: the check it runs is terraform plan.
+  const again = /^plan again\b/i.test(text[0] ?? "") ? "plan again" : "check again";
+  const needs = repeat ? [`This came back unchanged. behold goes on once what it names above is done. Until then ${again} shows this screen.`] : [];
+  const keys = [{ key: "enter", label: again, value: "again" }, ...(repeat ? [{ key: "s", label: "stop here, keep everything", value: "stop" }] : [])];
   return menu(t, where(s), { question: q || (out.kind === "failed" ? "A run failed." : "Something to fix first."), body: [...body, ...(needs.length ? ["", ...needs] : [])], keys, ...beholdKey(s, out.unit ?? "") });
 }
 
