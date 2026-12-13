@@ -44,7 +44,7 @@ import { userIndexDir } from "./graph-db/sources.ts";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { createApp, type ServerOptions } from "./server.ts";
-import { dropCachedPlans, dropHeldPlan, dropHeldPlans, estateFileText, RECORD_DIR, codeEditedAfter, createdIn, planStale as planInputsStale, COLD_START_RUN_TABLE, type RunId, type RunRecord, type RunnerDeps, ACCOUNT, REGION, BUCKET, VAR_NAME, DEPLOYMENT, VAR_FILE, GENERATED_IMPORTS_FILE, openBatch, dropTypedSecrets, ENGINE_VERSION, findEngine, dataDir, pairsReportAt, readPairsReport, personFiles, unitEnv, unitFiles } from "./cold-start-run.ts";
+import { dropCachedPlans, dropHeldPlan, dropHeldPlans, estateFileText, RECORD_DIR, codeEditedAfter, createdIn, planStale as planInputsStale, COLD_START_RUN_TABLE, type RunId, type RunRecord, type RunnerDeps, ACCOUNT, REGION, BUCKET, VAR_NAME, DEPLOYMENT, VAR_FILE, GENERATED_IMPORTS_FILE, openBatch, dropTypedSecrets, ENGINE_VERSION, findEngine, dataDir, pairsReportAt, readPairsReport, personFiles, unitEnv, unitFiles, planAnswers, parseInputs } from "./cold-start-run.ts";
 import { localStatePath, oldBackendHost, outsideResources, sensitiveVariables } from "./cold-start-backend.ts";
 import { unreadStop, familyOfType, READ_PERMISSION, heldFolders, candidateFilter, decideFamilyLists, decideFamilyRelists, estateScopes, familyPairs, familyScopeLines, listedFamilyNames, usesAws, type EnvNeed, type VarNeed } from "./cold-start-families.ts";
 import { ACCOUNT_SCOPED, estateFamilies, estateNouns, FAMILY_WORDS, namedFamilies, PUBLIC_FAMILIES, providersOfFamily } from "./cold-start-providers.ts";
@@ -955,10 +955,16 @@ function codeStale(s: Session, r: Any, rec: Any): boolean {
   return codeEditedAfter(join(s.project, r.dir), rec.endedAt ?? rec.startedAt, rec.codeSha, createdIn((s.F.written as Any[]) || [], r.dir));
 }
 
-/** Whether a unit's plan is of other inputs than its folder holds now: the person's files and behold's own writes for this deployment. */
-function planInputsChanged(s: Session, r: Any, rec: Any): boolean {
+/**
+ * Whether a unit's plan is of other inputs than a plan would get now: the
+ * person's files, behold's own writes for this deployment, and the answers a
+ * plan run of this session is handed, worked out as the runner does.
+ */
+function planInputsChanged(s: Session, u: Unit, rec: Any): boolean {
   if (!rec) return false;
-  return planInputsStale(join(s.project, r.dir), r.deployment || "", rec, createdIn((s.F.written as Any[]) || [], r.dir));
+  const dir = join(s.project, u.dir);
+  const answers = planAnswers(s.io.coldStartRun?.env ?? s.io.env, dir, parseInputs(s.inputs(u), s.project).inputs);
+  return planInputsStale(dir, u.deployment || "", rec, createdIn((s.F.written as Any[]) || [], u.dir), answers);
 }
 
 /** When a unit's own local state file last changed: an apply of that deployment, never another's. */
@@ -3082,7 +3088,7 @@ async function decideState(s: Session): Promise<Action | undefined> {
     // A person's edit of the code (by content), this deployment's own state written (an apply), or its init or imports since: planned again.
     // behold's own import files, for this deployment or another, never make a finished plan stale.
     const since = Math.max(stateTime(join(s.project, r.dir), r.deployment || ""), at(init.endedAt), at(s.rec("imports", u)?.endedAt), at(s.rec("pairimports", u)?.endedAt));
-    const edited = !!plan && (plan.state === "succeeded" || plan.state === "failed") && planInputsChanged(s, r, plan);
+    const edited = !!plan && (plan.state === "succeeded" || plan.state === "failed") && planInputsChanged(s, u, plan);
     // An unchanged screen came back after check again: plan once more before saying so (read-only, and cheap).
     const forced = s.forcePlan.has(r.key) || (s.forcePlan.has("*") && !(r.plan && r.plan.status === "applied"));
     if (forced) {
@@ -6492,7 +6498,7 @@ function runLineInShell(line: string, cwd: string, env: NodeJS.ProcessEnv, onLin
 
 /**
  * Run an offered apply: the saved plan whose counts were shown, refused and
- * planned again when the file changed since. One live line; the full output
+ * planned again when the file or an answer it read changed since. One live line; the full output
  * goes to a log in the working files. Answers "" when it ran, "replanned",
  * or the failure's lines for the screen.
  */
@@ -6500,7 +6506,7 @@ async function runOffer(s: Session, offer: Offer, shownHash: string): Promise<{ 
   const u = offer.unit ?? null;
   if (offer.planFile) {
     const now = fileHash(offer.planFile);
-    const changed = !now || now !== shownHash || (offer.readAt ? statSync(offer.planFile).mtimeMs > offer.readAt + 1000 : false);
+    const changed = !now || now !== shownHash || (offer.readAt ? statSync(offer.planFile).mtimeMs > offer.readAt + 1000 : false) || (!!u && planInputsChanged(s, u, s.rec("tfplan", u)));
     if (changed) {
       s.live!.start();
       s.tried.delete(`tfplan@${u ? u.key : ""}`);

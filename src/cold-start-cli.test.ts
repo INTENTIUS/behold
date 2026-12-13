@@ -2148,6 +2148,60 @@ describe("behold cold-start: the wizard", () => {
     expect(text(t).match(/This writes the state file/g)!.length).toBe(2);
   });
 
+  describe("a plan the answers in memory took part in", () => {
+    const SECRET = "pw-0000-held-in-memory";
+    const sensitive = (h: ReturnType<typeof harness>) => writeFileSync(join(h.dir, "app", "vars.tf"), 'variable "db_password" {\n  type      = string\n  sensitive = true\n}\n');
+    const plansOfApp = (h: ReturnType<typeof harness>) => h.calls.filter((c) => c.args[0] === "plan" && c.cwd.endsWith("/app")).length;
+
+    it("reaches the apply with one plan after the last answer when the value is a TF_VAR_ of the shell, and applies it at the keypress", async () => {
+      const h = harness();
+      sensitive(h);
+      const env = { ...h.io().env, TF_VAR_db_password: SECRET };
+      let before = -1;
+      let atApply = -1;
+      const ran: string[] = [];
+      const t = scriptedTerm(["enter", () => (before = plansOfApp(h)), "enter", () => (atApply = plansOfApp(h)), "enter", "q"]);
+      await h.run([], { term: t, env, ...runner(h, ran) });
+      expect(atApply - before).toBe(1);
+      expect(ran).toEqual([expect.stringMatching(/^cd app && terraform apply \S+plan\.tfplan$/)]);
+      expect(text(t)).not.toMatch(/ran twice/);
+    });
+
+    it("reaches the apply with one plan after the last answer when the value is typed at the wizard, and applies it at the keypress", async () => {
+      const h = harness({ needs: { app: [{ name: "db_password", secret: true }] } });
+      sensitive(h);
+      let before = -1;
+      let atApply = -1;
+      const ran: string[] = [];
+      const t = scriptedTerm(["enter", { line: SECRET }, () => (before = plansOfApp(h)), "enter", () => (atApply = plansOfApp(h)), "enter", "q"]);
+      await h.run([], { term: t, ...runner(h, ran) });
+      expect(text(t)).toContain("db_password: ");
+      expect(atApply - before).toBe(1);
+      expect(ran).toEqual([expect.stringMatching(/^cd app && terraform apply \S+plan\.tfplan$/)]);
+      expect(text(t)).not.toMatch(/ran twice/);
+    });
+
+    it("plans again once when an answer changed between the plan and the keypress, and applies only the new plan", async () => {
+      const h = harness();
+      sensitive(h);
+      const env: NodeJS.ProcessEnv = { ...h.io().env, TF_VAR_db_password: SECRET };
+      let atChange = -1;
+      let atApply = -1;
+      const ran: string[] = [];
+      const change = () => {
+        atChange = plansOfApp(h);
+        env.TF_VAR_db_password = `${SECRET}-changed`;
+      };
+      const t = scriptedTerm(["enter", "enter", change, "enter", () => (atApply = plansOfApp(h)), "enter", "q"]);
+      await h.run([], { term: t, env, ...runner(h, ran) });
+      // The keypress after the change ran no apply: app was planned once more and its apply screen came back.
+      expect(atApply - atChange).toBe(1);
+      expect(text(t).match(/app: Ready: /g)).toHaveLength(2);
+      expect(ran).toEqual([expect.stringMatching(/^cd app && terraform apply \S+plan\.tfplan$/)]);
+      expect(text(t)).not.toMatch(/ran twice/);
+    });
+  });
+
   it("keeps a sensitive variable's value out of every file it leaves: the saved plan is held outside the cache and goes when the session ends", async () => {
     const SECRET = "pw-0000-planted-secret";
     const h = harness({ planArchive: true, needs: { app: [{ name: "db_password", secret: true }] } });
