@@ -300,7 +300,18 @@ export function candidateFilter(own: PairReport, estate: readonly PairReport[]):
   const scopesOf = (rs: readonly PairReport[]) => new Set(rs.flatMap((r) => (r?.paired ?? []).map((p) => scopeOfNode(p.node))).filter(Boolean));
   const mine = scopesOf([own]);
   const scopes = mine.size ? mine : scopesOf(estate);
-  const keys = (x: Listed) => [x.node, x.id, x.native_id].filter((k) => k !== undefined && k !== null && k !== "").map(String);
-  const taken = new Set([own, ...estate].flatMap((r) => [...(r?.paired ?? []), ...(r?.kept ?? [])]).flatMap(keys));
-  return (c) => !String(c.owner ?? "") && scopes.has(scopeOfNode(c.node)) && !keys(c).some((k) => taken.has(k));
+  const free = untakenFilter(own, estate);
+  return (c) => !String(c.owner ?? "") && scopes.has(scopeOfNode(c.node)) && free(c);
+}
+
+const listedKeys = (x: Listed) => [x.node, x.id, x.native_id].filter((k) => k !== undefined && k !== null && k !== "").map(String);
+
+/**
+ * Whether a listed object is still free: no folder of the estate (this one
+ * included) matched it, by the listing or by a kept line. The engine's own
+ * candidates for an open match are narrowed by it, as the hand-pick list is.
+ */
+export function untakenFilter(own: PairReport, estate: readonly PairReport[]): (c: Listed) => boolean {
+  const taken = new Set([own, ...estate].flatMap((r) => [...(r?.paired ?? []), ...(r?.kept ?? [])]).flatMap(listedKeys));
+  return (c) => !listedKeys(c).some((k) => taken.has(k));
 }

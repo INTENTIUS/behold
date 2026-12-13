@@ -65,6 +65,19 @@ describe("where a variable's value is", () => {
     expect(fromLive(join(d, "net"), report, uses, index, () => ({})).map((f) => f.value)).toEqual(["10.42.0.0/16", "10.0.0.0/8"]);
   });
 
+  it("live: a resource matched by hand or confirmed by its tags (a kept line, no node) is found among the listed nodes by its id", () => {
+    const d = repo({ "net/main.tf": NET, "net/pairs.jsonl.report.json": JSON.stringify({ paired: [], kept: [{ address: "aws_vpc.main", id: "vpc-1", from: "hand" }] }) });
+    const index = join(d, "index");
+    mkdirSync(join(index, "cloud", "aws", "1", "k"), { recursive: true });
+    // The listing holds only the VPC's id: the cloud read gives its CIDR.
+    writeFileSync(join(index, "cloud", "aws", "1", "k", "20261212T000000Z-000000000000.json"), JSON.stringify({ graph: { nodes: [{ id: "aws/1/us-east-2/AWS::EC2::VPC/vpc-1", kind: "AWS::EC2::VPC", attrs: { VpcId: "vpc-1" }, listedType: "AWS::EC2::VPC", nativeId: "vpc-1", location: "us-east-2" }, { id: "aws/1/us-east-2/AWS::EC2::VPC/vpc-2", kind: "AWS::EC2::VPC", attrs: { VpcId: "vpc-2" }, listedType: "AWS::EC2::VPC", nativeId: "vpc-2", location: "us-east-2" }] } }));
+    const uses = varUses(join(d, "net")).get("vpc_cidr")!;
+    const reads: string[] = [];
+    const read = (t: string, id: string) => (reads.push(`${t} ${id}`), id === "vpc-1" ? { CidrBlock: "10.42.0.0/16" } : {});
+    expect(fromLive(join(d, "net"), join(d, "net", "pairs.jsonl.report.json"), uses, index, read)).toEqual([{ value: "10.42.0.0/16", source: "on the live aws_vpc.main", route: "live" }]);
+    expect(reads).toEqual(["AWS::EC2::VPC vpc-1"]);
+  });
+
   it("file: every variables file in the folder that sets it, .tfvars and .tfvars.json", () => {
     const d = repo({ "n/main.tf": NET, "n/prod.tfvars": 'env = "prod" # live\nvpc_cidr = "10.42.0.0/16"\n', "n/stage.tfvars.json": '{"env": "stage"}', "n/other.tfvars": "count = 3\n" });
     expect(fromFiles(d, join(d, "n"), "env")).toEqual([

@@ -396,22 +396,67 @@ export function indexNode(indexDir: string, id: string): { attrs: Record<string,
 export type CloudRead = (listedType: string, nativeId: string, location: string) => Record<string, unknown>;
 
 /**
- * The live route: each use's paired resource and the argument's value on it,
- * from the listing, else from one read of the resource. Every use must give
- * the same value; a use with no paired resource or no value does not count.
+ * The one listed node whose id (its native id, physical id or a cloud id the
+ * listing recorded) is `id`, in the newest version of each listed scope; or
+ * undefined when none is, or more than one.
+ */
+export function indexNodeByCloudId(indexDir: string, id: string): ReturnType<typeof indexNode> {
+  if (!id) return undefined;
+  const found: NonNullable<ReturnType<typeof indexNode>>[] = [];
+  const subdirs = (d: string) => {
+    try {
+      return readdirSync(d).map((x) => join(d, x)).filter((x) => statSync(x).isDirectory());
+    } catch {
+      return [];
+    }
+  };
+  const needle = JSON.stringify(id).slice(1, -1);
+  for (const family of subdirs(join(indexDir, "cloud"))) {
+    for (const scope of subdirs(family).flatMap(subdirs)) {
+      let files: string[] = [];
+      try {
+        files = readdirSync(scope).filter((f) => /^\d{8}T\d{6}Z-[0-9a-f]{12}\.json$/.test(f)).sort();
+      } catch {
+        continue;
+      }
+      const f = files[files.length - 1];
+      if (!f) continue;
+      const text = read(join(scope, f));
+      if (!text.includes(needle)) continue;
+      try {
+        const doc = JSON.parse(text) as { graph?: { nodes?: Array<Record<string, unknown>> } };
+        for (const n of doc.graph?.nodes ?? []) {
+          const ids = [n.nativeId, n.physicalId, ...(((n.facts as { cloudIds?: Array<{ value?: unknown }> } | undefined)?.cloudIds ?? []).map((c) => c && c.value))].map((x) => (typeof x === "string" ? x : ""));
+          if (ids.includes(id)) found.push({ attrs: (n.attrs as Record<string, unknown>) ?? {}, listedType: String(n.listedType ?? n.kind ?? ""), nativeId: String(n.nativeId ?? n.physicalId ?? ""), location: String(n.location ?? "") });
+        }
+      } catch {
+        continue;
+      }
+    }
+  }
+  return found.length === 1 ? found[0] : undefined;
+}
+
+/**
+ * The live route: each use's matched resource and the argument's value on it,
+ * from the listing, else from one read of the resource. A resource matched by
+ * the listing is found by its node; one matched by hand or confirmed (a kept
+ * line) by its id among the listed nodes. Every use must give the same value;
+ * a use with no matched resource or no value does not count.
  */
 export function fromLive(dir: string, reportFile: string, uses: VarUse[], indexDir: string, readCloud: CloudRead): Found[] {
-  let report: { paired?: Array<{ address?: string; node?: string }> } = {};
+  let report: { paired?: Array<{ address?: string; node?: string }>; kept?: Array<{ address?: string; id?: string }> } = {};
   try {
     report = JSON.parse(read(reportFile)) as typeof report;
   } catch {
     return [];
   }
+  const at = (x: { address?: string }, u: VarUse) => x.address === u.address || (x.address ?? "").replace(/\[[^\]]*\]$/, "") === u.address;
   const values: { value: string; address: string }[] = [];
   for (const u of uses) {
-    const p = (report.paired ?? []).find((x) => x.address === u.address || (x.address ?? "").replace(/\[[^\]]*\]$/, "") === u.address);
-    if (!p || !p.node) continue;
-    const n = indexNode(indexDir, p.node);
+    const p = (report.paired ?? []).find((x) => at(x, u));
+    const k = p ? undefined : (report.kept ?? []).find((x) => at(x, u));
+    const n = p && p.node ? indexNode(indexDir, p.node) : k && typeof k.id === "string" ? indexNodeByCloudId(indexDir, k.id) : undefined;
     if (!n) continue;
     const pick = (attrs: Record<string, unknown>) => {
       const k = Object.keys(attrs).find((x) => loose(x) === loose(u.arg));

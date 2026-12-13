@@ -67,7 +67,7 @@ interface Opts {
   /** A folder's match report, worked out from the hand lines its pairs file has: the open matches go once a hand line names them. */
   /** app calls module queue from a registry, and a copy of it is in modules/queue; "two" calls it twice in one file. */
   module?: boolean | "two";
-  report?: Record<string, (hand: { address: string; id: string }[], env: NodeJS.ProcessEnv) => { ambiguous?: unknown[]; unmatched?: unknown[]; unclaimed?: unknown[]; estate?: string; cannot_tell?: unknown[]; unobserved_kinds?: unknown[]; pairs?: { address: string; id: string }[] }>;
+  report?: Record<string, (hand: { address: string; id: string }[], env: NodeJS.ProcessEnv) => { ambiguous?: unknown[]; unmatched?: unknown[]; unclaimed?: unknown[]; estate?: string; cannot_tell?: unknown[]; unobserved_kinds?: unknown[]; pairs?: { address: string; id: string; from?: string }[]; unpaired?: { address: string; type: string; status: string }[] }>;
   /** More folders beside net and app, each one resource. */
   more?: string[];
   /** Entries the imports run refuses, by folder, given the run's environment. */
@@ -196,8 +196,10 @@ function harness(o: Opts = {}) {
           const amb = ((rep.ambiguous as { address: string }[]) || []).filter((x) => open.includes(x));
           const unm = ((rep.unmatched as { address: string }[]) || []).filter((x) => open.includes(x));
           const more = rep.pairs ?? [];
-          writeFileSync(file, [JSON.stringify({ address: "aws_vpc.main", id: `vpc-${root}`, from: "index:v1" }), ...more.map((x) => JSON.stringify({ ...x, from: "index:v1" })), ...hand].map((l) => `${l}\n`).join(""));
-          const report = { estate: rep.estate ?? root, counts: { declared: 1 + more.length + handPairs.length + open.length, paired: 1 + more.length, ambiguous: amb.length, unmatched: unm.length }, paired: [{ address: "aws_vpc.main", id: `vpc-${root}`, on: "tags Name", node: `aws/${ACCT}/us-east-1/AWS::EC2::VPC/vpc-${root}` }, ...more.map((x) => ({ ...x, on: "tags Name", node: `aws/${ACCT}/us-east-1/listed/${x.id}` }))], ambiguous: amb, unmatched: unm, unclaimed: rep.unclaimed ?? [], ...(rep.cannot_tell ? { cannot_tell: rep.cannot_tell, unobserved_kinds: rep.unobserved_kinds ?? [] } : {}) };
+          // A pair the configuration renders keeps its own source.
+          writeFileSync(file, [JSON.stringify({ address: "aws_vpc.main", id: `vpc-${root}`, from: "index:v1" }), ...more.map((x) => JSON.stringify({ ...x, from: x.from ?? "index:v1" })), ...hand].map((l) => `${l}\n`).join(""));
+          const unpaired = (rep.unpaired ?? []).filter((x) => !handPairs.some((h) => h.address === x.address));
+          const report = { estate: rep.estate ?? root, counts: { declared: 1 + more.length + handPairs.length + open.length + unpaired.length, paired: 1 + more.length, ambiguous: amb.length, unmatched: unm.length }, paired: [{ address: "aws_vpc.main", id: `vpc-${root}`, on: "tags Name", node: `aws/${ACCT}/us-east-1/AWS::EC2::VPC/vpc-${root}` }, ...more.map((x) => ({ ...x, on: "tags Name", node: `aws/${ACCT}/us-east-1/listed/${x.id}` }))], ambiguous: amb, unmatched: unm, unclaimed: rep.unclaimed ?? [], ...(rep.unpaired ? { unpaired } : {}), ...(rep.cannot_tell ? { cannot_tell: rep.cannot_tell, unobserved_kinds: rep.unobserved_kinds ?? [] } : {}) };
           writeFileSync(`${file}.report.json`, JSON.stringify(report));
           return out(c, JSON.stringify(report));
         }
@@ -809,6 +811,23 @@ describe("behold cold-start: holds from the data", () => {
     r = await h.run(["--answer", "match.net.aws_vpc.main=2"]);
     expect(readFileSync(join(h.dir, "net", "pairs.jsonl"), "utf8")).toContain('"id":"vpc-b"');
     expect(r.out).not.toContain("match.net");
+  });
+
+  it("an open match's candidates leave out the ones another folder matched: one left is the one offered", async () => {
+    const q = (n: string) => ({ node: `aws/${ACCT}/us-east-1/listed/${n}`, id: n, native_id: n, name: n, listed_type: "AWS::SQS::Queue", tags: {}, line: JSON.stringify({ address: "aws_sqs_queue.callbacks", id: n, from: "hand" }) });
+    const h = harness({
+      report: {
+        // net matched two of the queues the listing holds.
+        net: () => ({ pairs: [{ address: "aws_sqs_queue.email", id: "qfl-prod-notify-email" }, { address: "aws_sqs_queue.push", id: "qfl-prod-notify-push" }] }),
+        app: () => ({ ambiguous: [{ address: "aws_sqs_queue.callbacks", reason: "3 listed objects match tags, and one to one or nothing gives no pair.", candidates: [q("qfl-prod-callbacks-x"), q("qfl-prod-notify-email"), q("qfl-prod-notify-push")] }] }),
+      },
+    });
+    const { doc } = await h.json(FIRST);
+    const hold = doc.holds.find((x: { code: string }) => x.code === "match.app.aws_sqs_queue.callbacks");
+    expect(hold.text).toContain("has one candidate");
+    expect(JSON.stringify(hold.choices)).toContain("qfl-prod-callbacks-x");
+    expect(JSON.stringify(hold.choices)).not.toContain("qfl-prod-notify");
+    expect(hold.choices[0]).toEqual({ value: "1", text: 'qfl-prod-callbacks-x (recommended: the one candidate, and its name carries "callbacks")' });
   });
 
   it("asks for a value a check names, takes it with --var, and keeps no secret on disk", async () => {
@@ -2821,6 +2840,60 @@ describe("behold cold-start: values it finds before asking", () => {
     // Match ran first: the question came after it.
     expect(existsSync(join(h.dir, "net", "pairs.jsonl"))).toBe(true);
     expect(reads).toEqual(["cloudcontrol get-resource"]);
+  });
+
+  it("a rule whose id reads a value Match left for later: the live value is offered first, pairing renders the id, and no hand screen or typed value comes", async () => {
+    const needs = { net: [{ name: "env" }, { name: "vpc_cidr" }] };
+    const sg = "sg-00000000000000001";
+    // The listing holds no rule of this kind: the rule that reads var.vpc_cidr is not listed until the value comes, then its id renders from the code.
+    const pairsOf = (env: NodeJS.ProcessEnv) => [
+      { address: "aws_security_group_rule.https_out", id: `${sg}_egress_tcp_443_443_0.0.0.0/0`, from: "config" },
+      ...(env.TF_VAR_vpc_cidr ? [{ address: "aws_security_group_rule.postgres_in", id: `${sg}_ingress_tcp_5432_5432_${env.TF_VAR_vpc_cidr}`, from: "config" }] : []),
+    ];
+    const h = harness({
+      needs,
+      report: {
+        net: (_hand, env) => ({
+          pairs: pairsOf(env),
+          ...(env.TF_VAR_vpc_cidr ? {} : { unpaired: [{ address: "aws_security_group_rule.postgres_in", type: "aws_security_group_rule", status: "not_listed" }] }),
+        }),
+      },
+    });
+    envRepo(h);
+    writeFileSync(join(h.dir, "net", "main.tf"), readFileSync(join(h.dir, "net", "main.tf"), "utf8").replace('resource "aws_vpc" "main" {}', 'resource "aws_vpc" "main" {\n  cidr_block = var.vpc_cidr\n}'));
+    writeFileSync(
+      join(h.dir, "net", "rules.tf"),
+      [
+        'variable "vpc_cidr" {\n  type = string\n}\n',
+        'resource "aws_security_group_rule" "postgres_in" {\n  type        = "ingress"\n  protocol    = "tcp"\n  from_port   = 5432\n  to_port     = 5432\n  cidr_blocks = [var.vpc_cidr]\n}\n',
+        'resource "aws_security_group_rule" "https_out" {\n  type        = "egress"\n  protocol    = "tcp"\n  from_port   = 443\n  to_port     = 443\n  cidr_blocks = ["0.0.0.0/0"]\n}\n',
+      ].join("\n"),
+    );
+    const idx = join(h.dir, "..", "data", "behold", "index", "cloud", "aws", ACCT, "d");
+    mkdirSync(idx, { recursive: true });
+    writeFileSync(join(idx, "20261212T000000Z-000000000000.json"), JSON.stringify({ graph: { nodes: [{ id: `aws/${ACCT}/us-east-1/AWS::EC2::VPC/vpc-net`, kind: "AWS::EC2::VPC", attrs: { VpcId: "vpc-net" }, listedType: "AWS::EC2::VPC", nativeId: "vpc-net", location: "us-east-1" }] } }));
+    const aws = (args: string[]) => (args[0] === "cloudcontrol" ? { status: 0, stdout: JSON.stringify({ ResourceDescription: { Properties: JSON.stringify({ VpcId: "vpc-net", CidrBlock: "10.42.0.0/16" }) } }) } : { status: 1, stdout: "" });
+    // env, vpc_cidr, the backend edit, then the apply screen: four keys, no typed line.
+    const t = scriptedTerm(["enter", "enter", "enter", "q"]);
+    const r = await h.run(FIRST, { term: t, aws });
+    expect(t.left()).toBe(0);
+    const out = text(t);
+    const screens = t.screens();
+    writeFileSync("/private/tmp/claude-501/s/345860062113/scratchpad/t1.out", out);
+    // No hand screen, no stop, and nothing typed: every answer was a key.
+    expect(out).not.toContain("the listing does not hold this kind of resource");
+    expect(out).not.toContain("Type its import id");
+    expect(out).not.toContain("has no value");
+    expect(out).not.toMatch(/vpc_cidr: |env: /);
+    // The value Match left for later is offered from the live VPC, before any question about the rule.
+    expect(out).toContain("net needs vpc_cidr. Found 10.42.0.0/16 on the live aws_vpc.main.");
+    // The rule's id rendered from the code once the value came: its pairs line is from the configuration.
+    const pairs = readFileSync(join(h.dir, "net", "pairs.jsonl"), "utf8");
+    expect(pairs).toContain(`{"address":"aws_security_group_rule.postgres_in","id":"${sg}_ingress_tcp_5432_5432_10.42.0.0/16","from":"config"}`);
+    expect(pairs).not.toContain('"from":"hand"');
+    // net reached its plan: the last screen is its apply.
+    expect(screens[screens.length - 1]).toMatch(/net: Ready: 1 to import/);
+    expect(r.code).toBe(EXIT.apply);
   });
 });
 
