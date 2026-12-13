@@ -132,7 +132,7 @@ function harness(o: Opts = {}) {
   const gen = (root: string) => !!o.secret && root === "app";
   let listed = false;
   /** The engine's side of moving to a new backend: the bucket's settings, the folders the person's line stamped, and what each dry run was given. */
-  const engine = { bucketOk: false, initFails: false, dryFails: false, stamped: new Set<string>(), dryEnv: [] as { root: string; home: string; vars: string[] }[], published: new Set<string>(), plan: "" as "" | "add" | "inplace" | "secret", planIn: "net", planError: "" };
+  const engine = { bucketOk: false, initFails: false, dryFails: false, stamped: new Set<string>(), dryEnv: [] as { root: string; home: string; vars: string[] }[], published: new Set<string>(), plan: "" as "" | "add" | "inplace" | "secret" | "unread", planIn: "net", planError: "", classify: "" as "" | "unread" | "writing" };
   const calls: { cmd: string; args: string[]; cwd: string }[] = [];
   /** What each -classify-plan call read from the file behold gave it. */
   const classified: string[] = [];
@@ -174,13 +174,24 @@ function harness(o: Opts = {}) {
       }
       // The outputs a tagged folder has published, and its plan: outputs only unless told otherwise.
       const sub = args[0]?.startsWith("-chdir=") ? args[1] : "";
+      // The tool's show of its saved plan: the update the unread mode plans, else nothing.
+      if (sub === "show") {
+        const mine = root === engine.planIn ? engine.plan : "";
+        return out(c, JSON.stringify({ resource_changes: mine === "unread" ? [{ address: "aws_vpc.main", mode: "managed", type: "aws_vpc", provider_name: "registry.terraform.io/hashicorp/aws", change: { actions: ["update"], before: { example_flag: null }, after: { example_flag: true }, after_unknown: {} } }] : [] }));
+      }
       if (sub === "output") return out(c, JSON.stringify(Object.fromEntries([...engine.published].map((n) => [n, { sensitive: false, type: "string", value: `${n}-${root}` }]))));
       if (sub === "plan" && engine.planError && root === engine.planIn) return out(c, engine.planError, 1);
       if (sub === "plan") {
+        // The tool's saved plan, when asked for one.
+        const planOut = args.find((x) => x.startsWith("-out="))?.slice(5);
+        if (planOut) {
+          mkdirSync(join(planOut, ".."), { recursive: true });
+          writeFileSync(planOut, `engine plan ${root} ${engine.plan}`);
+        }
         const outputs = engine.published.has("vpc_id") ? "" : 'Changes to Outputs:\n  + vpc_id = "vpc-net"\n\nYou can apply this plan to save these new output values to the OpenTofu\nstate, without changing any real infrastructure.\n';
         const mine = root === engine.planIn ? engine.plan : "";
         const inPlace = (line: string) => `  # aws_vpc.main will be updated in-place\n  ~ resource "aws_vpc" "main" {\n${line}\n        id = "vpc-${root}"\n    }\n\n`;
-        const res = mine === "add" ? `  # aws_s3_bucket.extra will be created\n  + resource "aws_s3_bucket" "extra" {\n    }\n\nPlan: 1 to add, 0 to change, 0 to destroy.\n\n` : mine === "inplace" ? `${inPlace("      + endpoint_auto_confirms = false")}Plan: 0 to add, 1 to change, 0 to destroy.\n\n` : mine === "secret" ? `${inPlace("      ~ password = (sensitive value)")}Plan: 0 to add, 1 to change, 0 to destroy.\n\n` : "";
+        const res = mine === "unread" ? `${inPlace("      + example_flag = true")}Plan: 0 to add, 1 to change, 0 to destroy.\n\n` : mine === "add" ? `  # aws_s3_bucket.extra will be created\n  + resource "aws_s3_bucket" "extra" {\n    }\n\nPlan: 1 to add, 0 to change, 0 to destroy.\n\n` : mine === "inplace" ? `${inPlace("      + endpoint_auto_confirms = false")}Plan: 0 to add, 1 to change, 0 to destroy.\n\n` : mine === "secret" ? `${inPlace("      ~ password = (sensitive value)")}Plan: 0 to add, 1 to change, 0 to destroy.\n\n` : "";
         const outs = root === "net" ? outputs : "";
         return out(c, res + outs || "No changes. Your infrastructure matches the configuration.\n");
       }
@@ -316,6 +327,9 @@ function harness(o: Opts = {}) {
   const answerClassify = (c: ReturnType<typeof fakeChild>, text: string) => {
     classified.push(text);
     if (o.classify === "none") return out(c, "flag provided but not defined: -classify-plan\n", 1);
+    // The tool's own plan of a tagged folder: the unread proof's class, or a writing update.
+    if (engine.classify === "unread") return out(c, JSON.stringify({ format: "live-import-classify/v1", plan_file: "p", plan: { ran: true, update: 1, quiet_updates: [{ address: "aws_vpc.main", classes: ["unread_only"], unread_only: ["example_flag"], attribute_classes: { example_flag: "unread_only" } }], writing_updates: [] } }));
+    if (engine.classify === "writing") return out(c, JSON.stringify({ format: "live-import-classify/v1", plan_file: "p", plan: { ran: true, update: 1, quiet_updates: [], writing_updates: [{ address: "aws_vpc.main", attributes: ["example_flag"] }] } }));
     const plan = o.classify === "quiet" ? { ran: true, update: 1, quiet_updates: [{ address: "aws_vpc.main", classes: ["merged_view_unchanged"], merged_view_unchanged: ["tags.team:tags_all"], attribute_classes: { "tags.team:tags_all": "merged_view_unchanged" } }], writing_updates: [] } : { ran: true, update: 1, quiet_updates: [], writing_updates: ["aws_vpc.main", "aws_subnet.a"].filter((x) => text.includes(`"${x}"`)).map((x) => ({ address: x, attributes: ["tags"], ...(o.writing || {}) })) };
     return out(c, JSON.stringify({ format: "live-import-classify/v1", plan_file: "p", plan }));
   };
@@ -1156,6 +1170,91 @@ describe("behold cold-start: move to a new backend", () => {
     r = await go();
     expect(r.out).not.toContain(`${bin} apply\n`);
     expect(r.out).toMatch(/app\s+tagged\n/);
+  });
+
+  describe("a tagged folder's own plan, in the wizard", () => {
+    const text = (t: ReturnType<typeof scriptedTerm>) => t.out.join("");
+    /** Both folders tagged; app's plan updates aws_vpc.main's example_flag, classified as the engine says. */
+    const tagged = async (classify: "unread" | "writing") => {
+      const h = harness();
+      const bin = join(h.base, "choudoufu");
+      writeFileSync(bin, "");
+      const env = { PATH: "", XDG_DATA_HOME: join(h.base, "data"), CHOUDOUFU_BIN: bin };
+      h.engine.bucketOk = true;
+      h.engine.planIn = "app";
+      h.engine.plan = "unread";
+      h.engine.classify = classify;
+      expect((await h.run([...MOVE, ...FILES], { env })).code).toBe(EXIT.apply);
+      h.engine.stamped.add("app");
+      h.engine.stamped.add("net");
+      return { h, env, bin };
+    };
+    /** The person's yes runs the saved plan: the engine's next plan of app has no changes. */
+    const applies = (h: ReturnType<typeof harness>, ran: { line: string; env: NodeJS.ProcessEnv }[]) => ({
+      runLine: async (line: string, _cwd: string, e: NodeJS.ProcessEnv, on: (l: string) => void) => {
+        ran.push({ line, env: e });
+        on("Apply complete! Resources: 0 added, 1 changed, 0 destroyed.");
+        h.engine.plan = "";
+        return 0;
+      },
+      openUrl: () => undefined,
+      copy: () => true,
+    });
+
+    it("an update the engine proves writes nothing is said, asked nothing, and its saved plan runs at a typed yes with the folder's answers", async () => {
+      const { h, env, bin } = await tagged("unread");
+      // Without a terminal: no accept or keep, and the line is the person's.
+      const plain = await h.run(["--var", "token=s3cret", ...FILES], { env });
+      expect(plain.code).toBe(EXIT.apply);
+      expect(plain.out).not.toContain("--answer changes.app.aws_vpc.main");
+      expect(plain.out.replace(/\s+/g, " ")).toContain("app is tagged. Its plan updates 1 resource in place: aws_vpc.main. 1 update writes nothing to your account: settings the provider never reads back. The apply records its setting, so the next plan has no change for it.");
+      expect(h.calls.filter((c) => c.args.includes("-classify-plan=-")).length).toBe(1);
+      const ran: { line: string; env: NodeJS.ProcessEnv }[] = [];
+      const t = scriptedTerm([{ line: "yes" }, "q"]);
+      await h.run(["--var", "token=s3cret"], { env, term: t, ...applies(h, ran) });
+      const out = text(t);
+      const flat = out.replace(/\s+/g, " ");
+      expect(flat).not.toContain("terraform apply changes aws_vpc.main");
+      expect(flat).not.toContain("You run it yourself");
+      expect(flat).toContain("This applies the plan. Its update writes nothing to your account.");
+      expect(flat).toContain("s sets this folder aside.");
+      expect(ran).toHaveLength(1);
+      const home = h.engine.dryEnv.find((d) => d.root === "app")!.home;
+      expect(ran[0]!.line).toMatch(new RegExp(`^cd app && CHOUDOUFU_DATA_HOME=${home.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&")} ${bin.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&")} apply \\S+plan\\.tfplan$`));
+      expect(ran[0]!.env.TF_VAR_token).toBe("s3cret");
+      expect(out).not.toContain("s3cret");
+      // The plan after the apply has no changes: app's apply is not offered again, and the walk goes on to net.
+      expect(flat.match(/This applies the plan\./g)).toHaveLength(1);
+      expect(h.calls.filter((c) => c.cwd.endsWith("/app") && c.args.includes("plan")).length).toBeGreaterThanOrEqual(2);
+    });
+
+    it("an update the engine says writes is asked accept or keep, naming its folder, then runs at a typed yes", async () => {
+      const { h, env } = await tagged("writing");
+      const plain = await h.run(["--var", "token=s3cret", ...FILES], { env });
+      expect(plain.code).toBe(EXIT.hold);
+      expect(plain.out).toContain("--answer changes.app.aws_vpc.main=accept");
+      const ran: { line: string; env: NodeJS.ProcessEnv }[] = [];
+      const t = scriptedTerm(["enter", { line: "yes" }, "q"]);
+      await h.run(["--var", "token=s3cret"], { env, term: t, ...applies(h, ran) });
+      const flat = text(t).replace(/\s+/g, " ");
+      expect(flat).toContain("app: terraform apply changes aws_vpc.main: example_flag.");
+      expect(flat).toContain("This changes 1 resource in your account: aws_vpc.main.");
+      expect(ran).toHaveLength(1);
+    });
+
+    it("s sets the folder aside, and the other folders go on", async () => {
+      const { h, env } = await tagged("unread");
+      const ran: { line: string; env: NodeJS.ProcessEnv }[] = [];
+      const t = scriptedTerm([{ line: "s" }, { line: "q" }]);
+      await h.run(["--var", "token=s3cret"], { env, term: t, ...applies(h, ran) });
+      const out = text(t);
+      expect(out).toContain("app waits. behold goes on with the other folders and comes back to it after them.");
+      // The next screen is net's, not app's apply.
+      const after = out.slice(out.indexOf("app waits."));
+      expect(after).toContain("net");
+      expect(after).not.toContain("This applies the plan.");
+      expect(ran).toHaveLength(0);
+    });
   });
 
   it("runs a failed prepare or dry run again on the next invocation, once its cause is fixed", async () => {

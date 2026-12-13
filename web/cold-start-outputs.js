@@ -3,13 +3,14 @@
 // folder it reads is tagged and has published its outputs to the records
 // bucket, the read moves onto the engine's `data "terraform_estate_outputs"`
 // with an edit the person accepts. The outputs are published by an apply of
-// the tool, which only the person runs. The guide plans the folder first. A
+// the tool: the wizard runs its saved plan on a typed yes, and without a
+// terminal the line is the person's. The guide plans the folder first. A
 // plan that adds, destroys or replaces stops. Each in-place change is read and
 // accepted the way the first ending reads a stock plan (planView): a live
 // secret it overwrites has its own stop. Then the guide hands over the line
 // and says what the apply changes. src/cold-start-outputs.ts makes the edit.
 
-import { engineApplyLine, engineCommand, engineEnv, planView, readVariables } from "./cold-start-steps.js";
+import { engineApplyLine, engineCommand, engineEnv, engineQuiet, notRunOf, planView, quietLine, readVariables, shellWord } from "./cold-start-steps.js";
 
 const joinAnd = (xs) => (xs.length <= 1 ? xs.join("") : `${xs.slice(0, -1).join(", ")} and ${xs[xs.length - 1]}`);
 const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
@@ -19,6 +20,29 @@ export function publishLine(root, runs, unit = null, estate = "") {
   const line = engineApplyLine(root, runs, unit, estate);
   const env = engineEnv(unit);
   return env ? line.replace(`${engineCommand(runs)} apply`, `${env}${engineCommand(runs)} apply`) : line;
+}
+
+/**
+ * The line that applies a tagged folder's saved plan with the tool: the plan
+ * the guide read and the engine classified, with the data home behold's runs
+ * used. The plan carries its estate and variables.
+ */
+export function savedPlanLine(root, runs, unit, planFile) {
+  const line = `${engineEnv(unit)}${engineCommand(runs)} apply ${shellWord(planFile)}`;
+  return root === "." || !root ? line : `cd ${shellWord(root)} && ${line}`;
+}
+
+/**
+ * The engine's classification of a tagged unit's newest plan, when it gave one
+ * for that very plan: kept beside the plan by the server (outputsPlanClass),
+ * else asked in this session (state.planClass). Null otherwise.
+ */
+export function taggedPlanClass(row, state, plan) {
+  const when = plan && (plan.endedAt || plan.at);
+  if (!when) return null;
+  const data = (row.unit && row.unit.data) || {};
+  for (const c of [data.outputsPlanClass, state && state.planClass && state.planClass[row.key]]) if (c && c.at === when && c.doc && c.doc.plan) return c;
+  return null;
 }
 
 /** The words that go with the apply line: what to answer yes to, by the resources its plan lists. */
@@ -71,7 +95,9 @@ export function taggedPlan(row, state, runs, need = [], after = "") {
   let view = null;
   if (s && !s.noChanges) {
     const c = chosen(state, row.key, planAt);
-    view = planView(s, { updates: plan.updates || [], ticked: c.ticked, overwrite: c.overwrite });
+    // The engine's word on each update of this very plan: an update it proves writes nothing is said, never asked.
+    const cls = taggedPlanClass(row, state, plan);
+    view = planView(s, { updates: plan.updates || [], ticked: c.ticked, overwrite: c.overwrite, ...(cls ? { quiet: engineQuiet(cls.doc), applied: cls, notRun: notRunOf(cls) } : {}) });
     if (view.status === "blocked") return out({ status: "changes", view, text: `${label}'s plan would ${stopWords(s)}. Its apply would do that too. Bring it to 0 to add and 0 to destroy first.` });
   }
   const inPlace = view ? view.updates.map((u) => u.address).concat(view.overwrites.map((o) => o.address)) : [];
@@ -79,9 +105,15 @@ export function taggedPlan(row, state, runs, need = [], after = "") {
   const unpublishable = need.filter((n) => !(plan.outputs || []).includes(n));
   if (need.length && unpublishable.length) return out({ status: "unpublishable", view, unpublishable, text: `${label} publishes no value for ${joinAnd(unpublishable)}: a sensitive output stays in its folder.` });
   if (!need.length && !inPlace.length) return out({ status: "clean", view, text: "" });
-  const changes = inPlace.length ? `It changes ${plural(inPlace.length, "resource", "resources")} in place${need.length ? " and publishes outputs" : ""}.` : "Its plan changes outputs only.";
-  const what = need.length ? `${label} has not published ${joinAnd(need)} yet. ${changes} The line below ${inPlace.length ? "applies that plan" : "publishes them to the records bucket"}. You run it yourself.` : `${label} is tagged. Its plan changes ${plural(inPlace.length, "resource", "resources")} in place: ${joinAnd(inPlace)}. The line below applies that plan. You run it yourself.`;
-  return out({ status: "apply", view, inPlace, line: publishLine(row.dir, runs, row.unit, row.name || ""), note: publishNote(inPlace, need.length > 0), text: what });
+  // The updates the engine proves write nothing, said apart: the apply keeps their settings, and the next plan has none.
+  const quiet = view ? view.quiet || [] : [];
+  const quietNames = new Set(quiet.map((q) => q.address));
+  const writes = inPlace.filter((a) => !quietNames.has(a));
+  const kept = quiet.length ? ` ${quietLine(quiet)} The apply records ${quiet.length === 1 ? "its setting" : "their settings"}, so the next plan has no change for ${quiet.length === 1 ? "it" : "them"}.` : "";
+  const changes = inPlace.length ? (writes.length ? `It changes ${plural(writes.length, "resource", "resources")} in place${need.length ? " and publishes outputs" : ""}.` : `Its plan updates ${plural(inPlace.length, "resource", "resources")} in place${need.length ? " and publishes outputs" : ""}.`) : "Its plan changes outputs only.";
+  const tagged = writes.length ? `${label} is tagged. Its plan changes ${plural(writes.length, "resource", "resources")} in place: ${joinAnd(writes)}.` : `${label} is tagged. Its plan updates ${plural(inPlace.length, "resource", "resources")} in place: ${joinAnd(inPlace)}.`;
+  const what = need.length ? `${label} has not published ${joinAnd(need)} yet. ${changes}${kept} The line below ${inPlace.length ? "applies that plan" : "publishes them to the records bucket"}. You run it yourself.` : `${tagged}${kept} The line below applies that plan. You run it yourself.`;
+  return out({ status: "apply", view, inPlace, writes, quiet: quiet.map((q) => q.address), line: publishLine(row.dir, runs, row.unit, row.name || ""), note: publishNote(inPlace, need.length > 0), text: what });
 }
 
 /**
@@ -126,7 +158,7 @@ export function outputReads(row, rows, runs, edits = {}, state = {}) {
     if (!missing.length) return { ...base, status: "repoint", text: `${up} has published ${joinAnd(x.outputs)}. Read ${x.outputs.length === 1 ? "it" : "them"} from the records bucket with the edit below.` };
     const t = taggedPlan(upRow, state, runs, missing, published.at);
     if (t.status === "unpublishable") return { ...base, status: "variables", text: `${t.text} ${readVariables(x)}` };
-    if (t.status === "apply") return { ...base, status: "publish", publish: t.line, note: t.note, inPlace: t.inPlace, text: t.text };
+    if (t.status === "apply") return { ...base, status: "publish", publish: t.line, note: t.note, inPlace: t.inPlace, writes: t.writes, quiet: t.quiet, text: t.text };
     return { ...base, status: t.status, plan: t, text: t.text };
   });
 }

@@ -67,7 +67,7 @@ import * as Page from "../web/cold-start-page.js";
 // @ts-expect-error plain browser ESM: the URL of the comparison of two listings
 import { diffUrl } from "../web/index-diff.js";
 // @ts-expect-error plain browser ESM: the words that go with the publish line
-import { PUBLISH_NOTE } from "../web/cold-start-outputs.js";
+import { PUBLISH_NOTE, savedPlanLine } from "../web/cold-start-outputs.js";
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 const G = Guide as any;
@@ -536,7 +536,7 @@ type Action =
   /** Matches read only the listing: the panel runs up to four at once, a folder's deployments one after another. */
   | { kind: "pairs"; units: Unit[] }
   | { kind: "hold"; holds: Hold[]; note?: string[] }
-  | { kind: "apply"; unit?: Unit; command: string; text: string[]; offer?: Offer; oldBackend?: { line: string; steps: string[] } }
+  | { kind: "apply"; unit?: Unit; command: string; text: string[]; offer?: Offer; oldBackend?: { line: string; steps: string[] }; aside?: boolean }
   | { kind: "fix"; text: string[]; lines?: string[]; unit?: Unit }
   | { kind: "failed"; text: string[]; tail?: string[]; lines?: string[]; unit?: Unit; run?: RunId }
   | { kind: "usage"; text: string[]; lines?: string[]; after?: string[]; need?: Need }
@@ -558,6 +558,8 @@ export interface Offer {
   planFile?: string;
   readAt?: number;
   unit?: Unit;
+  /** The run that made the saved plan, and plans it again: terraform's plan, or the tool's own plan of a tagged folder. */
+  planRun?: "tfplan" | "outputsplan";
 }
 
 /** The offer for a saved plan, from its counts: none for an add, a destroy, or counts not read. */
@@ -604,6 +606,8 @@ export interface Outcome {
   need?: Need;
   /** An apply the wizard may offer to run. */
   offer?: Offer;
+  /** The folder of this apply may be set aside with s in the wizard, while the other folders go on. */
+  aside?: boolean;
   /** At the first apply: the old backend's one line, and its steps behind `?`. */
   oldBackend?: { line: string; steps: string[] };
   /** The wizard: the person pressed q. */
@@ -4362,7 +4366,7 @@ async function planChoiceHolds(s: Session, r: Any, p: Any): Promise<Hold[]> {
       if (key === "unread") {
         const n = p.unread.reduce((a: number, x: Any) => a + Math.max(1, (x.attrs || []).length), 0);
         const m = p.unread.length;
-        holds.push(tick(key, "terraform sets what it could not read back. The apply sends the code's value. Apply these as the code says.", p.unread.map((x: Any) => `${x.address}: ${x.effect}.`), `changes.${r.key}.unread`, { ask: `${n} setting${n === 1 ? "" : "s"} on ${m} resource${m === 1 ? "" : "s"} get the code's value on apply.`, body: p.unread.map((x: Any) => `  - ${x.address}: ${(x.attrs || []).join(", ")}`) }));
+        holds.push(tick(key, "terraform sets what it could not read back. The apply sends the code's value. Apply these as the code says.", p.unread.map((x: Any) => `${x.address}: ${x.effect}.`), `changes.${r.key}.unread`, { ask: `${r.label ? `${r.label}: ` : ""}${n} setting${n === 1 ? "" : "s"} on ${m} resource${m === 1 ? "" : "s"} get the code's value on apply.`, body: p.unread.map((x: Any) => `  - ${x.address}: ${(x.attrs || []).join(", ")}`) }));
       }
       else if (key.startsWith("new:")) {
         const g = p.generated.find((x: Any) => `new:${x.address}` === key);
@@ -4384,7 +4388,7 @@ async function planChoiceHolds(s: Session, r: Any, p: Any): Promise<Hold[]> {
           : asked.length
             ? `The plan updates ${key}. Your code sets ${asked.join(", ")}; the provider plans ${unasked.join(", ")}.`
             : `The plan updates ${key} (${unasked.join(", ")}). ${G.UNASKED_WORDS[0].toUpperCase()}${G.UNASKED_WORDS.slice(1)}.`;
-        holds.push(tick(key, says, detail, `changes.${r.key}.${key}`, { ask: changeAsk(key, c), ...(detail.length ? { body: detail } : {}) }, keep));
+        holds.push(tick(key, says, detail, `changes.${r.key}.${key}`, { ask: `${r.label ? `${r.label}: ` : ""}${changeAsk(key, c)}`, ...(detail.length ? { body: detail } : {}) }, keep));
       }
     }
     return holds;
@@ -4814,13 +4818,65 @@ async function decideTagged(s: Session, f: Any, r: Any): Promise<Action | undefi
   if (shown && readBy && read && at(read.startedAt) < at(shown) && !s.tried.has(`outputs@${r.key}`)) return runOrFail(s, "outputs", u);
   if (t.status === "changes" && !s.tried.has(`outputsplan@${r.key}`)) return runOrFail(s, "outputsplan", u);
   if (t.status === "changes") return { kind: "fix", unit: u, text: [t.text] };
-  if (t.status === "accept") return { kind: "hold", holds: await planChoiceHolds(s, { key: r.key, dir: r.dir, planAt: t.planAt }, t.view) };
+  // The engine classifies this very plan before any of its updates is asked or applied: one it proves writes nothing is said, never asked.
+  if ((t.status === "accept" || t.status === "apply") && (await classifyTagged(s, u))) {
+    const again = G.statelessFacts(s.state, s.F);
+    const row = again.rows.find((x: Any) => x.key === r.key);
+    return row ? decideTagged(s, again, row) : undefined;
+  }
+  if (t.status === "accept") return { kind: "hold", holds: await planChoiceHolds(s, { key: r.key, dir: r.dir, planAt: t.planAt, label: r.label }, t.view) };
   if (t.status !== "apply") return undefined;
+  // A saved plan lives as long as the process that made it: the wizard plans again to have one to run.
+  if (s.wizard && !(u.data as Any).planFile && !s.o.status && !s.tried.has(`outputsplan@${r.key}`)) return runOrFail(s, "outputsplan", u);
   if (!s.o.status) {
     s.kept.shown[key] = new Date(s.now()).toISOString();
     s.save();
   }
+  // In the wizard the saved plan runs at a typed yes, with the folder's answers and sign-in; the line stays for another terminal.
+  const offer = s.wizard ? taggedOffer(s, u, t) : undefined;
+  if (offer) return { kind: "apply", unit: u, command: offer.line, offer, aside: true, text: [t.text.replace(/ You run it yourself\.$/, "")] };
   return { kind: "apply", unit: u, command: t.line, text: [t.text, ...needsText(s, u), ...(s.wizard ? [] : signInText(s, r.dir)), t.note] };
+}
+
+/**
+ * The engine's classification of a tagged unit's newest plan
+ * (`live-import -classify-plan`, the same the first ending asks of
+ * terraform's plan), asked once per plan. True when it was asked now, so the
+ * caller reads the folder again.
+ */
+async function classifyTagged(s: Session, u: Unit): Promise<boolean> {
+  if (s.o.status) return false;
+  const plan = (u.data as Any).outputsPlan;
+  const when = plan && (plan.endedAt || plan.at);
+  if (!when || !(u.data as Any).planFile) return false;
+  if ((u.data as Any).outputsPlanClass && (u.data as Any).outputsPlanClass.at === when) return false;
+  if (s.state.planClass && s.state.planClass[u.key] && s.state.planClass[u.key].at === when) return false;
+  const res = await s.post("/api/cold-start/classify-plan", { root: u.dir, inputs: s.inputs(u) });
+  const c = res.status === 200 && res.body && res.body.plan ? { at: when, doc: { plan: res.body.plan } } : { at: when, doc: null, error: String((res.body && res.body.error) || "no classification") };
+  s.state.planClass = { ...(s.state.planClass || {}), [u.key]: c };
+  s.save();
+  await s.refresh();
+  return true;
+}
+
+/**
+ * A tagged unit's saved plan, offered to run at a typed yes: the resources it
+ * changes in the account are named, and the updates the engine proves write
+ * nothing are said apart. None without a saved plan this process holds.
+ */
+function taggedOffer(s: Session, u: Unit, t: Any): Offer | undefined {
+  const d = u.data as Any;
+  const plan = d.outputsPlan;
+  if (!plan || !d.planFile) return undefined;
+  const writes: string[] = t.writes ?? t.inPlace ?? [];
+  const quiet: string[] = t.quiet ?? [];
+  const scope = G.nouns().scope;
+  const said = writes.length
+    ? `This changes ${writes.length} resource${writes.length === 1 ? "" : "s"} in your ${scope}: ${writes.join(", ")}.`
+    : quiet.length
+      ? `This applies the plan. Its ${quiet.length === 1 ? "update writes" : `${quiet.length} updates write`} nothing to your ${scope}.`
+      : `This applies the plan. Nothing in your ${scope} changes.`;
+  return { kind: "changes", line: savedPlanLine(u.dir, s.F.runs, u, d.planFile), effect: said, planFile: d.planFile, readAt: at(plan.endedAt ?? plan.at), unit: u, planRun: "outputsplan" };
 }
 
 /**
@@ -4839,7 +4895,11 @@ async function decideOutputs(s: Session, f: Any, r: Any): Promise<Action | undef
     if (x.status === "plan") return runOrFail(s, "outputsplan", up);
     // A keep edit changed the folder since its plan: plan it again.
     if ((x.status === "changes" || x.status === "accept" || x.status === "publish") && planStale(s, upRow)) return runOrFail(s, "outputsplan", up);
-    if (x.status === "accept") return { kind: "hold", holds: await planChoiceHolds(s, { key: upRow.key, dir: upRow.dir, planAt: x.plan.planAt }, x.plan.view) };
+    if ((x.status === "accept" || x.status === "publish") && up && (await classifyTagged(s, up))) {
+      const again = G.statelessFacts(s.state, s.F);
+      return decideOutputs(s, again, again.rows.find((o: Any) => o.key === r.key) ?? r);
+    }
+    if (x.status === "accept") return { kind: "hold", holds: await planChoiceHolds(s, { key: upRow.key, dir: upRow.dir, planAt: x.plan.planAt, label: upRow.label }, x.plan.view) };
     // The person may have brought the folder back since: plan it again once per pass.
     if (x.status === "changes" && !s.tried.has(`outputsplan@${up.key}`)) return runOrFail(s, "outputsplan", up);
     if (x.status === "changes") return { kind: "fix", unit: up, text: [`${r.label}: ${x.text}`] };
@@ -4853,6 +4913,10 @@ async function decideOutputs(s: Session, f: Any, r: Any): Promise<Action | undef
         s.kept.shown[key] = new Date(s.now()).toISOString();
         s.save();
       }
+      // In the wizard the saved plan runs at a typed yes, as a tagged folder's own apply does; a plan of an ended process is made again.
+      if (s.wizard && !(up.data as Any).planFile && !s.o.status && !s.tried.has(`outputsplan@${up.key}`)) return runOrFail(s, "outputsplan", up);
+      const saved = s.wizard ? taggedOffer(s, up, x) : undefined;
+      if (saved) return { kind: "apply", unit: up, command: saved.line, offer: { ...saved, effect: `This publishes the outputs of ${upRow.label}. ${saved.effect}` }, text: [`${r.label}: ${x.text.replace(/ You run it yourself\.$/, "")}`] };
       const offer: Offer | undefined = s.wizard ? { kind: "tags", line: x.publish, effect: `This publishes the outputs of ${upRow.label}. ${x.text}`, unit: up } : undefined;
       return { kind: "apply", unit: up, command: x.publish, ...(offer ? { offer } : {}), text: [`${r.label}: ${x.text}`, ...needsText(s, up), ...(s.wizard ? [] : signInText(s, up.dir)), x.note || PUBLISH_NOTE] };
     }
@@ -5753,7 +5817,7 @@ function toOutcome(a: Action, status: boolean): Outcome {
       a.holds.forEach(readableHold);
       return { exit: EXIT.hold, kind: "hold", text: [a.holds[0]!.text], holds: a.holds, ...(a.note ? { note: a.note } : {}), ...(a.holds[0]!.unit ? { unit: a.holds[0]!.unit } : {}) };
     case "apply":
-      return { exit: EXIT.apply, kind: "apply", text: a.text, command: a.command, ...(a.unit ? { unit: a.unit.key } : {}), ...(a.offer ? { offer: a.offer } : {}), ...(a.oldBackend ? { oldBackend: a.oldBackend } : {}) };
+      return { exit: EXIT.apply, kind: "apply", text: a.text, command: a.command, ...(a.unit ? { unit: a.unit.key } : {}), ...(a.offer ? { offer: a.offer } : {}), ...(a.oldBackend ? { oldBackend: a.oldBackend } : {}), ...(a.aside ? { aside: true } : {}) };
     case "fix":
       return { exit: EXIT.fix, kind: "fix", text: a.text, ...(a.lines ? { lines: a.lines } : {}), ...(a.unit ? { unit: a.unit.key } : {}) };
     case "failed":
@@ -6596,6 +6660,17 @@ function asideDirs(s: Session, skipped: Hold[]): string[] {
     if (!u) return [];
     dirs.add(String(u.dir));
   }
+  return asideOf(s, units, dirs);
+}
+
+/** The folder of a unit, when it may be set aside now by the same rule as a skip ([asideDirs]); "" when it may not. */
+function asideFolder(s: Session, unitKey: string): string {
+  const units = s.units() as Any[];
+  const u = units.find((x) => x.key === unitKey);
+  return u ? (asideOf(s, units, new Set([String(u.dir)]))[0] ?? "") : "";
+}
+
+function asideOf(s: Session, units: Any[], dirs: Set<string>): string[] {
   const per = G.readsFacts(s.F).per || {};
   const readBy = (dir: string) => Object.entries(per).some(([other, v]: [string, Any]) => other !== dir && ((v && v.reads) || []).some((x: Any) => x.upstream === dir));
   if ([...dirs].some((d) => s.asideOnce.has(d) || readBy(d))) return [];
@@ -6870,11 +6945,12 @@ async function runOffer(s: Session, offer: Offer, shownHash: string): Promise<{ 
   const u = offer.unit ?? null;
   if (offer.planFile) {
     const now = fileHash(offer.planFile);
-    const changed = !now || now !== shownHash || (offer.readAt ? statSync(offer.planFile).mtimeMs > offer.readAt + 1000 : false) || (!!u && planInputsChanged(s, u, s.rec("tfplan", u)));
+    const planRun = offer.planRun ?? "tfplan";
+    const changed = !now || now !== shownHash || (offer.readAt ? statSync(offer.planFile).mtimeMs > offer.readAt + 1000 : false) || (!!u && planInputsChanged(s, u, s.rec(planRun, u)));
     if (changed) {
       s.live!.start();
-      s.tried.delete(`tfplan@${u ? u.key : ""}`);
-      await s.run("tfplan", u);
+      s.tried.delete(`${planRun}@${u ? u.key : ""}`);
+      await s.run(planRun, u);
       s.live!.pause();
       return { ok: true, replanned: true };
     }
@@ -6911,7 +6987,7 @@ async function runOffer(s: Session, offer: Offer, shownHash: string): Promise<{ 
   s.live!.pause();
   s.record(code, `ran by the wizard at the person's keypress${offer.planFile ? `, plan sha256:${shownHash}` : ""}, exit ${exit}, log ${log}`, "wizard");
   // The folder's plan is made again after a tagging write, whatever it wrote.
-  if (offer.kind === "tags" && u) s.tried.delete(`outputsplan@${u.key}`);
+  if ((offer.kind === "tags" || offer.planRun === "outputsplan") && u) s.tried.delete(`outputsplan@${u.key}`);
   // A tagging write that stopped with the engine's own FAILED or refusal lines: those lines are the stop, never the same write offered again.
   const quoted = offer.kind === "tags" && u ? engineStopLines(all) : [];
   if (exit !== 0 && quoted.length && u) {
@@ -6961,10 +7037,13 @@ async function applyScreen(s: Session, t: Term, out: Outcome, same: boolean): Pr
   const needs = out.offer ? body.filter((l) => /^Before it, set /.test(l)) : [];
   const oldLine = old ? ["", old.line] : [];
   const how = old ? { helpLabel: "how" } : {};
-  let note = same ? "The state has not changed yet." : "";
   const offer = out.offer;
+  // The tool's own plan of a tagged folder: no state file is written, so the screen says the plan is unchanged.
+  let note = same ? (offer && offer.planRun === "outputsplan" ? "The folder's plan has not changed yet." : "The state has not changed yet.") : "";
   const shownHash = offer && offer.planFile ? fileHash(offer.planFile) : "";
-  let showLine = !offer;
+  // A folder this apply belongs to may wait while the others go on: s sets it aside, and the line is on screen from the start.
+  const asideDir = out.aside && out.unit ? asideFolder(s, out.unit) : "";
+  let showLine = !offer || !!asideDir;
   const bk = beholdKey(s, out.unit ?? "", offer && offer.kind !== "imports" ? "[v] shows this folder and what changes" : "");
   const copy = () => {
     const ok = (s.io.copy ?? copyLine)(out.command ?? "");
@@ -7018,7 +7097,7 @@ async function applyScreen(s: Session, t: Term, out: Outcome, same: boolean): Pr
       // One line of keys: b names what it shows here.
       t.write("\n");
       // One line, never wrapped: the keys of this screen read together.
-      say(t, asIs(dim(t, `Type yes to run the apply. ${showLine ? "c copies the line" : "s shows the line"}. v shows this folder and what changes.${old ? " ? shows how." : ""} q then Enter stops.`)));
+      say(t, asIs(dim(t, `Type yes to run the apply. ${showLine ? "c copies the line" : "s shows the line"}.${asideDir ? " s sets this folder aside." : ""} v shows this folder and what changes.${old ? " ? shows how." : ""} q then Enter stops.`)));
       let v: string;
       try {
         v = (await t.line("> ")).trim();
@@ -7032,7 +7111,8 @@ async function applyScreen(s: Session, t: Term, out: Outcome, same: boolean): Pr
       if (v === "yes") {
         const r = await run();
         if (r) return r;
-      } else if (v === "s") showLine = true;
+      } else if (v === "s" && asideDir) return `aside:${asideDir}`;
+      else if (v === "s") showLine = true;
       else if (v === "c") copy();
       else if (v === "v") note = await bk.b();
       else if (v === "?" && old) note = steps.join("\n");
@@ -7046,7 +7126,7 @@ async function applyScreen(s: Session, t: Term, out: Outcome, same: boolean): Pr
     const pick = await menu(t, where(s), {
       question: text[0] ?? "Your apply.",
       body: [...body, ...oldLine, "", ...line, "", "Run this in another terminal."],
-      keys: [{ key: "enter", label: "when the apply has finished", value: "again" }, { key: "c", label: "copy the line", value: "copy" }],
+      keys: [{ key: "enter", label: "when the apply has finished", value: "again" }, { key: "c", label: "copy the line", value: "copy" }, ...(asideDir ? [{ key: "s", label: "set this folder aside", value: `aside:${asideDir}` }] : [])],
       help: aside,
       ...how,
       note,
@@ -7202,6 +7282,15 @@ async function wizardSteps(s: Session, t: Term, drive: () => Promise<Outcome>): 
     }
     if (out.kind === "apply" || out.kind === "hold" || out.kind === "usage") lastFix = "";
     if (out.kind !== "apply") lastApply = "";
+    if (go.startsWith("aside:")) {
+      // The folder waits for this process: the other folders go on, and it comes back once they have nothing left to do.
+      const d = go.slice("aside:".length);
+      s.aside.add(d);
+      s.asideOnce.add(d);
+      t.write(`\n${G.folderLabel(d, s.F)} waits. behold goes on with the other folders and comes back to it after them.\n`);
+      await s.refresh(true);
+      continue;
+    }
     if (go === "stop") return stopped(s, t, { ...out, quit: true }, "you chose to stop here.");
     if (go === "quit") return stopped(s, t, { ...out, quit: true }, t.closed ? "" : (t.stopKey && STOP_KEYS[t.stopKey]) || STOP_KEYS.q!);
   }
