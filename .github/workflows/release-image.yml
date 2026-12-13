@@ -144,6 +144,6 @@ jobs:
           if git rev-parse -q --verify "refs/tags/behold-image-v${V}" >/dev/null; then
             echo "behold-image-v${V} is cut: publishing it"
           else
-            npx chant release cut "$V" --yes
+            npx chant release cut "$V" --yes --wait-checks
           fi
           npx chant release publish "$V" --yes
