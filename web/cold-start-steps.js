@@ -1376,6 +1376,32 @@ export function engineUpdates(doc, field) {
   return new Map(q.filter((x) => x && typeof x.address === "string").map((x) => [x.address, Array.isArray(x.attributes) ? x.attributes.map(String) : []]));
 }
 
+/**
+ * The engine's writing updates the code did not ask for: address to the changed
+ * attributes its configuration leaves unset (the engine's `unasked`). An update of
+ * class default_fills_null is the provider's default throughout. An older engine
+ * sends neither, and the map is empty.
+ */
+export function engineUnasked(doc) {
+  const q = doc && typeof doc === "object" && doc.plan && Array.isArray(doc.plan.writing_updates) ? doc.plan.writing_updates : [];
+  const out = new Map();
+  for (const x of q) {
+    if (!x || typeof x.address !== "string") continue;
+    const un = Array.isArray(x.unasked) ? x.unasked.map(String) : x.class === "default_fills_null" && Array.isArray(x.attributes) ? x.attributes.map(String) : [];
+    if (un.length) out.set(x.address, un);
+  }
+  return out;
+}
+
+/** What the engine says of a writing update whose every change the configuration leaves unset. */
+export const UNASKED_WORDS = "the provider plans this; your code asks for no change";
+
+/** An update the code asked for in part or not at all: "x: the provider plans this; ... (a, b)", or which attributes the code sets and which the provider plans. */
+export function unaskedText(address, attrs, unasked) {
+  const asked = attrs.filter((a) => !unasked.includes(a));
+  return asked.length ? `${address}: your code sets ${asked.join(", ")}; the provider plans ${unasked.join(", ")}` : `${address}: ${UNASKED_WORDS} (${unasked.join(", ")})`;
+}
+
 /** The top-level attribute a classified path names: "tags.env:tags_all" is tags, "terraform_labels.demo" is terraform_labels. */
 const topOf = (path) => String(path).split(":")[0].split(".")[0];
 
@@ -1578,6 +1604,7 @@ export function planView(plan, opts = {}) {
   const applied = opts.applied && opts.applied.doc ? opts.applied.doc : null;
   const writingOf = applied ? engineUpdates(applied, "writing_updates") : new Map();
   const unknownOf = applied ? engineUpdates(applied, "computed_unknown_updates") : new Map();
+  const unaskedOf = applied ? engineUnasked(applied) : new Map();
   const changeList = updates.filter((u) => !overwritten.has(u.address)).map((u) => {
     const attrs = u.attrs || [];
     const q = quietOf && quietOf.get(u.address);
@@ -1604,6 +1631,9 @@ export function planView(plan, opts = {}) {
       const named = shown.length ? shown.join(", ") : "attributes left unnamed in the plan text";
       const same = sameValue.get(u.address);
       if (same) return { address: u.address, attrs, onlyUnread: false, effect: "", sameValue: true, text: same.text };
+      // The engine names the changed attributes the code leaves unset: the provider plans those.
+      const unasked = (unaskedOf.get(u.address) || []).filter((a) => shown.includes(a));
+      if (unasked.length) return { address: u.address, attrs: shown, onlyUnread: false, effect: "", unasked, unaskedAll: unasked.length === shown.length, text: unaskedText(u.address, shown, unasked), ...(u.values ? { values: u.values } : {}) };
       return { address: u.address, attrs: shown, onlyUnread: false, effect: "", text: `${u.address}: ${named}`, ...(u.values ? { values: u.values } : {}) };
     }
     const unread = (u.unread || []).filter((a) => attrs.includes(a));

@@ -75,6 +75,8 @@ interface Opts {
   planGone?: Record<string, string>;
   /** app's plan updates aws_vpc.main's tags, and the engine's -classify-plan says so: quiet, writing, or no document. "two": aws_subnet.a's tags too, both writing; each update goes once its block ignores tags. */
   classify?: "quiet" | "writing" | "none" | "two";
+  /** Fields the engine adds to each writing update of -classify-plan: unasked, class. */
+  writing?: Record<string, unknown>;
   /** app is deployed twice, prod and stage, each with its variables file, pairs file, imports file and local state. */
   deploy?: boolean;
   /** With secret: the engine reads the secret back from nothing. The plan read holds aws_ssm_parameter.p's live value, so behold reads it back itself. */
@@ -293,7 +295,7 @@ function harness(o: Opts = {}) {
   const answerClassify = (c: ReturnType<typeof fakeChild>, text: string) => {
     classified.push(text);
     if (o.classify === "none") return out(c, "flag provided but not defined: -classify-plan\n", 1);
-    const plan = o.classify === "quiet" ? { ran: true, update: 1, quiet_updates: [{ address: "aws_vpc.main", classes: ["merged_view_unchanged"], merged_view_unchanged: ["tags.team:tags_all"], attribute_classes: { "tags.team:tags_all": "merged_view_unchanged" } }], writing_updates: [] } : { ran: true, update: 1, quiet_updates: [], writing_updates: ["aws_vpc.main", "aws_subnet.a"].filter((x) => text.includes(`"${x}"`)).map((x) => ({ address: x, attributes: ["tags"] })) };
+    const plan = o.classify === "quiet" ? { ran: true, update: 1, quiet_updates: [{ address: "aws_vpc.main", classes: ["merged_view_unchanged"], merged_view_unchanged: ["tags.team:tags_all"], attribute_classes: { "tags.team:tags_all": "merged_view_unchanged" } }], writing_updates: [] } : { ran: true, update: 1, quiet_updates: [], writing_updates: ["aws_vpc.main", "aws_subnet.a"].filter((x) => text.includes(`"${x}"`)).map((x) => ({ address: x, attributes: ["tags"], ...(o.writing || {}) })) };
     return out(c, JSON.stringify({ format: "live-import-classify/v1", plan_file: "p", plan }));
   };
   const sections = () => {
@@ -1136,8 +1138,8 @@ describe("behold cold-start: move to a new backend", () => {
 });
 
 describe("behold cold-start: the engine's classification of the plan it offers", () => {
-  const go = async (kind: "quiet" | "writing" | "none" | "two") => {
-    const h = harness({ classify: kind });
+  const go = async (kind: "quiet" | "writing" | "none" | "two", writing?: Record<string, unknown>) => {
+    const h = harness({ classify: kind, writing });
     await h.run(FIRST);
     const r = await h.run(["--answer", "backend.app=write"]);
     return { h, r };
@@ -1181,6 +1183,32 @@ describe("behold cold-start: the engine's classification of the plan it offers",
     expect(k.code).toBe(EXIT.apply);
     expect(k.out).not.toContain("changes.app.aws_vpc.main=");
     expect(k.out).toContain("This line writes the state. The plan changes nothing in your account.");
+  });
+
+  it("words an update the code did not ask for as the provider's, still accept or keep", async () => {
+    const { h, r } = await go("writing", { unasked: ["tags"] });
+    expect(r.code).toBe(EXIT.hold);
+    expect(r.out.replace(/\s+/g, " ")).toContain("The plan updates aws_vpc.main (tags). The provider plans this; your code asks for no change.");
+    expect(r.out).not.toContain("The apply sends the code's value: aws_vpc.main");
+    expect(r.out).toContain("--answer 'changes.app.aws_vpc.main=accept|keep'");
+    const a = await h.run(["--answer", "changes.app.aws_vpc.main=accept"]);
+    expect(a.code).toBe(EXIT.apply);
+    expect(a.out).toContain("It also writes to 1 resource in your account: aws_vpc.main (tags).");
+  });
+
+  it("words a schema default filling a null the same way, and it still holds for an answer and writes", async () => {
+    // An engine that sends the class and no unasked list: the class says it is the provider's default throughout.
+    const { h, r } = await go("writing", { class: "default_fills_null", default_filled: ["tags"], sensitive: [] });
+    expect(r.code).toBe(EXIT.hold);
+    expect(r.out.replace(/\s+/g, " ")).toContain("The plan updates aws_vpc.main (tags). The provider plans this; your code asks for no change.");
+    const a = await h.run(["--answer", "changes.app.aws_vpc.main=accept"]);
+    expect(a.code).toBe(EXIT.apply);
+    expect(a.out).toContain("It also writes to 1 resource in your account: aws_vpc.main (tags).");
+  });
+
+  it("names which attributes the code sets and which the provider plans", async () => {
+    const { r } = await go("writing", { attributes: ["tags", "enable_dns_support"], unasked: ["enable_dns_support"] });
+    expect(r.out.replace(/\s+/g, " ")).toContain("The plan updates aws_vpc.main. Your code sets tags; the provider plans enable_dns_support.");
   });
 
   it("takes accept and keep per update in one plan: the kept one goes, the accepted one is written", async () => {

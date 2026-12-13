@@ -4179,7 +4179,15 @@ async function planChoiceHolds(s: Session, r: Any, p: Any): Promise<Hold[]> {
         const keep = e && e.edit ? { attrs, e } : undefined;
         const detail = [...(dead !== undefined ? [dead] : []), ...(keep ? [`accept: ${G.UPDATE_COURSES.accept.cost}`, `keep: ${G.UPDATE_COURSES.keep.cost}`, "The edit for keep:", ...e.edit.diff] : [])];
         // Only what the plan shows: an attribute it names, never a difference it does not show.
-        holds.push(tick(key, `The plan updates this resource. The apply sends the code's value: ${c ? c.text : key}.`, detail, `changes.${r.key}.${key}`, { ask: changeAsk(key, c), ...(detail.length ? { body: detail } : {}) }, keep));
+        // An update the code asks for in part or not at all says so; the provider plans the rest.
+        const unasked: string[] = (c && c.unasked) || [];
+        const asked = attrs.filter((a) => !unasked.includes(a));
+        const says = !unasked.length
+          ? `The plan updates this resource. The apply sends the code's value: ${c ? c.text : key}.`
+          : asked.length
+            ? `The plan updates ${key}. Your code sets ${asked.join(", ")}; the provider plans ${unasked.join(", ")}.`
+            : `The plan updates ${key} (${unasked.join(", ")}). ${G.UNASKED_WORDS[0].toUpperCase()}${G.UNASKED_WORDS.slice(1)}.`;
+        holds.push(tick(key, says, detail, `changes.${r.key}.${key}`, { ask: changeAsk(key, c), ...(detail.length ? { body: detail } : {}) }, keep));
       }
     }
     return holds;
