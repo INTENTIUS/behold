@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -122,6 +122,23 @@ resource "azurerm_linux_virtual_machine_scale_set" "s" {
     // Two ranges on the live object: no one value to offer.
     write({ addressSpace: ["10.7.0.0/16", "10.8.0.0/16"] });
     expect(fromLive(join(d, "net"), report, uses.get("vpc_cidr")!, index, () => ({}))).toEqual([]);
+  });
+
+  // The use shapes the engine's -read-variable and this listing route take, from one description kept in both repositories.
+  it("live: varUses takes the use shapes the shared description gives it, in step with the engine's read-back", () => {
+    const fx = JSON.parse(readFileSync(join(import.meta.dirname, "__fixtures__", "readable-uses.json"), "utf8")) as { cases: { name: string; code: string; engine: boolean; listing: boolean; why?: string }[] };
+    expect(fx.cases.length).toBeGreaterThan(0);
+    for (const c of fx.cases) {
+      // Where the two differ, the description says why.
+      if (c.engine !== c.listing) expect(c.why, c.name).toBeTruthy();
+      const d = repo({ "f/main.tf": `variable "v" {}\n${c.code}` });
+      expect((varUses(join(d, "f")).get("v") ?? []).length > 0, c.name).toBe(c.listing);
+    }
+    // The shapes this read-back is for: both sides take them.
+    for (const name of ["list of the variable alone", "argument in a nested block", "argument two blocks down", "list of the variable alone in a nested block"]) {
+      const c = fx.cases.find((x) => x.name === name)!;
+      expect(c && c.engine && c.listing, name).toBe(true);
+    }
   });
 
   it("log: the plan's echo is read only for an argument that is the variable itself", () => {

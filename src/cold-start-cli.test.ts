@@ -87,7 +87,8 @@ interface Opts {
   /** The saved plan is a zip archive, as terraform writes it: its tfplan member holds every TF_VAR_ value the run had, in clear, and the plan read names them as variables. */
   planArchive?: boolean;
   /** Per folder, a sensitive variable one of its own resources holds: the engine reads it back from that resource once a pairs line names it. */
-  held?: Record<string, { name: string; address: string; value: string }>;
+  /** A variable a folder's own resource holds, as -read-variable reads it back once paired; with error, the engine's refusal in its place. */
+  held?: Record<string, { name: string; address: string; value: string; attribute?: string; error?: string }>;
 }
 
 
@@ -229,7 +230,8 @@ function harness(o: Opts = {}) {
         const asked = /-read-variable=(\S+)/.exec(a)![1]!;
         if (held && held.name === asked) {
           const paired = existsSync(join(opts.cwd, "pairs.jsonl")) && readFileSync(join(opts.cwd, "pairs.jsonl"), "utf8").includes(`"${held.address}"`);
-          return paired ? out(c, JSON.stringify({ variable: asked, address: held.address, attribute: "value", value: held.value })) : out(c, JSON.stringify({ variable: asked, error: `No pair in pairs.jsonl names ${held.address}.value, so there is nothing to read.` }), 1);
+          if (paired && held.error) return out(c, JSON.stringify({ variable: asked, address: held.address, attribute: held.attribute ?? "value", error: held.error }), 1);
+          return paired ? out(c, JSON.stringify({ variable: asked, address: held.address, attribute: held.attribute ?? "value", value: held.value })) : out(c, JSON.stringify({ variable: asked, error: `No pair in pairs.jsonl names ${held.address}.value, so there is nothing to read.` }), 1);
         }
         if (!ownImports(join(opts.cwd, "imports.tf"))) return out(c, JSON.stringify({ variable: VAR, error: `Variable "${VAR}" is not one this can read: it is not declared, it already has a value, or something other than a resource argument set to exactly var.${VAR} reads it.` }), 1);
         return out(c, JSON.stringify({ variable: VAR, address: "aws_ssm_parameter.p", attribute: "value", value: o.secret }));
@@ -3230,6 +3232,69 @@ describe("behold cold-start: values it finds before asking", () => {
     expect(hold.answer).toBe("--var vpc_cidr=10.42.0.0/16");
     const after = await h.json(["--status"], { aws: noCloudRead });
     expect(after.doc.holds.find((x: { code: string }) => x.code === "value.net.vpc_cidr").candidates[0].value).toBe("10.42.0.0/16");
+  });
+  /** The listing holds nothing for net's VPC; the engine reads vpc_cidr back from the live aws_vpc.main once it is paired, or refuses with error. */
+  const readBackRepo = (o: { error?: string; secret?: boolean } = {}) => {
+    const h = harness({ needs: { net: [{ name: "vpc_cidr", ...(o.secret ? { secret: true } : {}) }] }, held: { net: { name: "vpc_cidr", address: "aws_vpc.main", attribute: "address_space", value: "10.42.0.0/16", ...(o.error ? { error: o.error } : {}) } } });
+    heldInList(h, {});
+    return h;
+  };
+  const readPosts = (h: ReturnType<typeof harness>) => h.posts.filter((p) => p.path === "/api/cold-start/read-value" && p.body.variable === "vpc_cidr").length;
+
+  it("a plain value the listing lacks: read back from the matched resource, asked once with it marked, and Enter alone reaches Done", async () => {
+    const h = readBackRepo();
+    const ran: string[] = [];
+    const t = scriptedTerm(Array.from({ length: 12 }, () => "enter"));
+    const r = await h.run(FIRST, { term: t, aws: noCloudRead, ...applies(h, ran) });
+    const screens = t.screens();
+    const show = screens.map((x, i) => `===== ${i}\n${x}`).join("\n");
+    expect(show).not.toContain("net needs a value for vpc_cidr.");
+    expect(text(t)).not.toMatch(/vpc_cidr: /);
+    const asked = screens.map((x, i) => (x.includes("net needs vpc_cidr. Found 10.42.0.0/16 on the live aws_vpc.main, read back.") ? i : -1)).filter((i) => i >= 0);
+    expect(asked, show).toHaveLength(1);
+    expect(screens[asked[0]!], show).toContain("use 10.42.0.0/16 (recommended)");
+    // One engine read for the match, however many passes the wizard makes.
+    expect(readPosts(h), show).toBe(1);
+    expect(ran.map((l) => /cd (\w+)/.exec(l)![1]).sort(), show).toEqual(["app", "net"]);
+    expect(r.code, show).toBe(EXIT.recovered);
+  });
+
+  it("a read-back the engine refuses: the value to type, with the engine's reason under it", async () => {
+    const why = "The code sets aws_vpc.main.address_space to a list holding the variable alone, and the live object holds 2 values there, so no one of them is the variable's.";
+    const h = readBackRepo({ error: why });
+    const t = scriptedTerm(["s", "enter", "enter", "s", "q"]);
+    const r = await h.run(FIRST, { term: t, aws: noCloudRead, ...applies(h, []) });
+    const screens = t.screens();
+    const show = screens.map((x, i) => `===== ${i}\n${x}`).join("\n");
+    const asked = screens.filter((x) => x.includes("net needs a value for vpc_cidr."));
+    expect(asked.length, show).toBeGreaterThan(0);
+    expect(asked[0]!.replace(/\s+/g, " "), show).toContain(why);
+    expect(show).not.toContain("Fix the sign-in");
+    expect(readPosts(h), show).toBe(1);
+    expect(r.code).toBe(EXIT.hold);
+  });
+
+  it("a sensitive value is never read for a candidate: it keeps the secret's own question, and nothing of it is kept", async () => {
+    const h = readBackRepo({ secret: true });
+    const s = await h.json(FIRST, { aws: noCloudRead });
+    const hold = s.doc.holds.find((x: { code: string }) => x.code === "value.net.vpc_cidr");
+    expect(hold.text).toBe("net needs the secret value of vpc_cidr.");
+    expect(hold.candidates ?? []).toEqual([]);
+    expect(JSON.stringify(s.doc)).not.toContain("10.42.0.0/16");
+    expect(readPosts(h)).toBe(0);
+    for (const f of h.cacheFiles()) expect(readFileSync(f).includes("10.42.0.0/16"), f).toBe(false);
+  });
+
+  it("--status --json: the read-back value is the question's candidate, the same after the run, and --status reads nothing again", async () => {
+    const h = readBackRepo();
+    const s = await h.json(FIRST, { aws: noCloudRead });
+    const hold = s.doc.holds.find((x: { code: string }) => x.code === "value.net.vpc_cidr");
+    expect(hold.candidates).toEqual([{ value: "10.42.0.0/16", source: "on the live aws_vpc.main, read back" }]);
+    expect(hold.answer).toBe("--var vpc_cidr=10.42.0.0/16");
+    const reads = readPosts(h);
+    const after = await h.json(["--status"], { aws: noCloudRead });
+    expect(after.doc.holds.find((x: { code: string }) => x.code === "value.net.vpc_cidr").candidates).toEqual(hold.candidates);
+    expect(readPosts(h)).toBe(reads);
   });
 });
 
