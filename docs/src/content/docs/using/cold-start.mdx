@@ -243,7 +243,7 @@ The terminal asks and behold shows. `v` opens behold at the screen's folder. A s
 
 ## With Docker
 
-The image `ghcr.io/intentius/behold` carries behold, its engine, git and the listers for AWS, Azure, Google Cloud and Kubernetes. `latest` is the newest release on Debian. `chainguard` is the newest on Chainguard images. Each release also carries its behold version as tags: `0.34.8` and `0.34.8-chainguard` for behold 0.35.0. A version tag pins it.
+The image `ghcr.io/intentius/behold` carries behold, its engine, git and the listers for AWS, Azure, Google Cloud and Kubernetes. `latest` is the newest release on Debian. `chainguard` is the newest on Chainguard images. Each release also carries its behold version as tags, such as `0.34.8` and `0.34.8-chainguard`. A version tag pins it.
 
 ```sh
 docker run --rm -it --user "$(id -u):$(id -g)" \
@@ -330,5 +330,7 @@ behold Cold Start and terrafound start from the code you already have; Terraform
 | Clouds | AWS, Azure, Google Cloud, Kubernetes | not documented | any provider | AWS, Azure, Google Cloud and more | AWS |
 
 Checked on 2026-12-12 against these pages: [Spacelift Break Glass](https://spacelift.io/break-glass) and its [migration tool](https://docs.spacelift.io/product/migrating-to-spacelift), [Terraform import](https://developer.hashicorp.com/terraform/language/import), [OpenTofu import](https://opentofu.org/docs/language/import/), [Terraformer](https://github.com/GoogleCloudPlatform/terraformer), [terrafound](https://github.com/indent-com/terrafound).
+
+Cold Start owes a debt to two of these projects. Terraformer's public issue history showed what a listing of an account has to cover and why each id is confirmed with a provider read before its import block is written. terrafound showed that the code alone is enough to rebuild a state file, and its handling of generated values and of arguments that live only in state informed how Cold Start reads a first plan.
 
 </details>
