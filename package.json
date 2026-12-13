@@ -50,7 +50,7 @@
     "generate:icons": "tsx src/generate-icons.ts",
     "check:icons": "tsx src/generate-icons.ts --check",
     "check:browser-bundle": "tsx scripts/check-browser-bundle.mts",
-    "build": "tsx src/graph-db/generate-layout.ts && tsx src/generate-icons.ts && esbuild cli=src/cli.ts index=src/graph-package.ts --bundle --platform=node --format=esm --external:hono --external:@hono/node-server --external:@intentius/pinhole --external:@kubernetes/client-node --external:ajv --external:@modelcontextprotocol/sdk --external:@ladybugdb/core --splitting --outdir=dist && esbuild src/graph-db/browser.ts --bundle --platform=browser --format=esm --legal-comments=none --log-level=warning --outfile=dist/graph-db-wasm.js && chmod +x dist/cli.js && node docs/scripts/check-release-placeholder.mjs",
+    "build": "tsx src/graph-db/generate-layout.ts && tsx src/generate-icons.ts && esbuild cli=src/cli.ts index=src/graph-package.ts --bundle --platform=node --format=esm --external:hono --external:@hono/node-server --external:@intentius/pinhole --external:@kubernetes/client-node --external:ajv --external:@modelcontextprotocol/sdk --external:@ladybugdb/core --external:undici --splitting --outdir=dist && esbuild src/graph-db/browser.ts --bundle --platform=browser --format=esm --legal-comments=none --log-level=warning --outfile=dist/graph-db-wasm.js && chmod +x dist/cli.js && node docs/scripts/check-release-placeholder.mjs",
     "build:viewer": "tsx scripts/build-viewer.mts",
     "prepare": "npm run build",
     "prepublishOnly": "npm run build"
