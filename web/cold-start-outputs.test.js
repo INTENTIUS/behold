@@ -65,6 +65,16 @@ describe("a read of another folder, moving to a new backend", () => {
       text: `messaging is tagged. Its plan changes 2 resources in place: ${subs[0]} and ${subs[1]}. The line below applies that plan. You run it yourself.`,
       note: `It shows its plan and asks before it writes. Answer yes only when the plan changes these resources in place and no other: ${subs[0]} and ${subs[1]}. Then run behold cold-start again: behold plans the folder again.`,
     });
+    // The engine's classification of this very plan: updates it proves write nothing are said, never asked.
+    const quietClass = { at: at(1), doc: { plan: { ran: true, quiet_updates: subs.map((address) => ({ address, classes: ["unread_only"], unread_only: ["confirmation_timeout_in_minutes", "endpoint_auto_confirms"] })), writing_updates: [] } } };
+    expect(afterTag(solo({ outputsPlan: { ...inPlace(), at: at(1), endedAt: at(1) }, outputsPlanClass: quietClass }), [solo()], {}, runs)).toMatchObject({
+      status: "apply",
+      writes: [],
+      quiet: subs,
+      text: `messaging is tagged. Its plan updates 2 resources in place: ${subs[0]} and ${subs[1]}. 2 updates write nothing to your account: settings the provider never reads back. The apply records their settings, so the next plan has no change for them. The line below applies that plan. You run it yourself.`,
+    });
+    // A classification of another plan is no word on this one.
+    expect(afterTag(solo({ outputsPlan: { ...inPlace(), at: at(2), endedAt: at(2) }, outputsPlanClass: quietClass }), [solo()], {}, runs).status).toBe("accept");
     // A folder others read is read first, and its apply also publishes what they wait for.
     expect(afterTag(up(), [up(), data], {}, runs).status).toBe("read");
     expect(taggedPlan(up({ outputsPlan: { ...inPlace(), at: at(2) } }), ticked, runs, ["role_arns"], at(1)).status).toBe("accept");

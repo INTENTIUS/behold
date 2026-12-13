@@ -154,7 +154,7 @@ describe("the run table", () => {
       dryrun: ["engine", "live-import", "-no-color", "-ids=pairs.jsonl", "-json"],
       releasedry: ["engine", "live-release", "-json"],
       outputs: ["engine", "output", "-json", "-no-color"],
-      outputsplan: ["engine", "plan", "-input=false", "-no-color", "-lock=false"],
+      outputsplan: ["engine", "plan", "-input=false", "-no-color", "-lock=false", "-out=<cache>/plan.tfplan"],
       relist: ["behold", "index", "aws", "--account", "123456789012", "--regions", "us-east-1,eu-west-1"],
       audit: ["chant", "audit", ".", "--fail-on", "none", "--format", "json"],
       auditreport: ["chant", "audit", ".", "--fail-on", "none", "--format", "html", "-o", "audit.html"],

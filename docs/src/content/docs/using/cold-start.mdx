@@ -171,6 +171,8 @@ An S3 records bucket has versioning on, a lifecycle rule that expires noncurrent
 aws s3api put-bucket-lifecycle-configuration --bucket <bucket> --lifecycle-configuration '{"Rules":[{"ID":"records-recovery-window","Status":"Enabled","Filter":{"Prefix":""},"NoncurrentVersionExpiration":{"NoncurrentDays":30}}]}'
 ```
 
+Once a folder is tagged, the tool plans it. Each update that writes asks accept or keep. An update that writes nothing is said and asked nothing. The wizard then runs that plan on a typed `yes`. Its apply records the settings the provider never reads back, and the next plan has no changes. `s` sets the folder aside while the other folders go on.
+
 </Card>
 </CardGrid>
 

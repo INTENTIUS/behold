@@ -896,8 +896,8 @@ export const COLD_START_RUN_TABLE: Readonly<Record<RunId, Readonly<RunEntry>>> =
     tool: "engine",
     perRoot: true,
     needs: [],
-    argv: (_v, ctx) => ["plan", "-input=false", "-no-color", "-lock=false", ...u(ctx).estate, ...u(ctx).vars],
-    effect: `Plans this folder with the tool that marks your resources. It shows what an apply would change. ${NOTHING}`,
+    argv: (_v, ctx) => ["plan", "-input=false", "-no-color", "-lock=false", ...u(ctx).estate, ...u(ctx).vars, `-out=${u(ctx).planFile}`],
+    effect: `Plans this folder with the tool that marks your resources. It shows what an apply would change, and keeps the plan in behold's cache for the apply. ${NOTHING}`,
     cloud: "read",
     projectFiles: "",
     again: "Running it again plans again.",
@@ -3834,7 +3834,7 @@ export function coldStartRunner(deps: RunnerDeps) {
       }
       // A plan is read resource by resource as soon as it is made: the read is due before the plan shows as ended.
       // The saved plan holds variable values in clear: readable by this user only.
-      if (id === "tfplan" && existsSync(files.planFile)) {
+      if ((id === "tfplan" || id === "outputsplan") && existsSync(files.planFile)) {
         try {
           chmodSync(files.planFile, 0o600);
         } catch {
@@ -3881,7 +3881,7 @@ export function coldStartRunner(deps: RunnerDeps) {
       }
     }
     if (id === "tfplan" || id === "generate" || e.tool === "engine") mkdirSync(unitDir, { recursive: true, mode: 0o700 });
-    if (id === "tfplan") mkdirSync(dirname(files.planFile), { recursive: true, mode: 0o700 });
+    if (id === "tfplan" || id === "outputsplan") mkdirSync(dirname(files.planFile), { recursive: true, mode: 0o700 });
     const tool = resolveTool(e.tool, env()) as Resolved;
     // The engine writes the log's path into each pairs line it reads: given from the folder, the file in the repository carries no local path.
     const argInputs = id === "logpairs" && inputs.log && isAbsolute(inputs.log) ? { ...inputs, log: relative(rootDir, inputs.log) } : inputs;
@@ -4095,6 +4095,11 @@ export function coldStartRunner(deps: RunnerDeps) {
       outputs: outRec && outRec.state === "succeeded" ? { names: publishedOutputs(doc("outputs")), at: outRec.startedAt } : null,
       /** The engine plan that would publish them, read; null before it ran. */
       outputsPlan: opRec && opRec.state === "succeeded" ? { ...enginePlanRead(stdout(project, "outputsplan", root, deployment)), at: opRec.startedAt, endedAt: opRec.endedAt ?? opRec.startedAt } : null,
+      /** The engine's classification of that very plan, when it gave one. */
+      outputsPlanClass: (() => {
+        const c = readPlanClass(unitCacheDir(dirOf(project), root, deployment));
+        return c && opRec?.endedAt && c.at === opRec.endedAt ? { at: c.at, doc: c.plan ? { plan: c.plan } : null, ...(c.error ? { error: c.error } : {}) } : null;
+      })(),
       /** The engine data home behold's runs give this unit: the person's own engine lines need the same. */
       engineHome: engineHome(unitCacheDir(dirOf(project), root, deployment)),
       prepared: enginePrepared(unitCacheDir(dirOf(project), root, deployment)),
@@ -4169,6 +4174,7 @@ export function coldStartRunner(deps: RunnerDeps) {
         release: one.release,
         outputs: one.outputs,
         outputsPlan: one.outputsPlan,
+        outputsPlanClass: one.outputsPlanClass,
         engineHome: one.engineHome,
         planFile: one.planFile,
         planAt: one.planAt,
@@ -4713,7 +4719,8 @@ export function coldStartRunner(deps: RunnerDeps) {
     const deployment = inputs.deployment;
     const unitDir = unitCacheDir(dirOf(project), root, deployment);
     // One answer per plan, kept beside it, so the terminal, the wizard, the panel and the report read the same one.
-    const at = record(project, "tfplan", root, deployment)?.endedAt ?? "";
+    // The saved plan is terraform's (the first ending) or the tool's own plan of a tagged folder (a new backend): the newer.
+    const at = planRunOf(project, root, deployment).at;
     const kept = readPlanClass(unitDir);
     if (at && kept && kept.at === at) return kept.plan ? { ok: true, plan: kept.plan, at } : { ok: false, status: 422, error: kept.error ?? "The engine gave no classification.", at };
     const key = `${unitDir}|${at}`;
@@ -4762,7 +4769,14 @@ export function coldStartRunner(deps: RunnerDeps) {
         child.on("error", () => done({ code: null, out: "", err }));
         child.on("close", (code: number | null) => done({ code, out, err }));
       });
-    let planJson = livePlans.get(livePlanKey(project, root, deployment)) ?? "";
+    const byEngine = planRunOf(project, root, deployment).id === "outputsplan";
+    let planJson = byEngine ? "" : (livePlans.get(livePlanKey(project, root, deployment)) ?? "");
+    if (byEngine) {
+      // The tool's own plan file: the tool reads it, with the data home and sign-in its plan had.
+      const shown = await collect(engine.cmd, [...engine.pre, ...engineArgs(rootDir, ["show", "-json", "-no-color", files.planFile])], { ...unitEnv("engine", env(), unitDir, inputs, pluginCache(project)), ...signInFor("engine", rootDir, inputs).env });
+      planJson = shown.code === 0 ? shown.out : "";
+      if (!jsonOf(planJson)) return { ok: false, status: 422, error: "The tool could not read its saved plan." };
+    }
     if (!jsonOf(planJson)) {
       const tf = resolveTool("terraform", env());
       if (!("cmd" in tf)) return { ok: false, status: 422, error: "terraform is not on this computer." };
@@ -4804,6 +4818,13 @@ export function coldStartRunner(deps: RunnerDeps) {
     }
     if (!classified(res)) return { ok: false, status: 422, error: res.code === 0 ? "The engine gave no classification." : "The engine could not classify the plan: it may be older than this behold." };
     return keptClass(res);
+  }
+
+  /** The run whose saved plan a folder's apply applies: terraform's plan or the tool's own, whichever ended last, and when. */
+  function planRunOf(project: string, root: string, deployment: string): { id: "tfplan" | "outputsplan"; at: string } {
+    const tf = record(project, "tfplan", root, deployment)?.endedAt ?? "";
+    const op = record(project, "outputsplan", root, deployment)?.endedAt ?? "";
+    return op && (!tf || Date.parse(op) > Date.parse(tf)) ? { id: "outputsplan", at: op } : { id: "tfplan", at: tf };
   }
 
   /** Kept of the engine's document: what the plan writes and why, by address and attribute name. Values never. */
