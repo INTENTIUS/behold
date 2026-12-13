@@ -126,6 +126,8 @@ You type any value it cannot find. A secret is read with echo off.
 
 behold pairs each resource in your code with a live one. It lists the candidates of each open pair. A resource you leave out keeps its block, commented out. A refusal is asked by its cause with the fix offered. When the live names contradict a value you typed, it offers the value they carry.
 
+Every match and terraform run of behold shares one provider plugin cache: the folder `TF_PLUGIN_CACHE_DIR` names in your shell, else `plugin-cache` in behold's cache folder. The engine holds a lock on a provider version in that folder while a match runs. A `terraform init` you start by hand in another shell with `TF_PLUGIN_CACHE_DIR` set to the same folder waits until the lock is free. Leave `TF_PLUGIN_CACHE_DIR` unset in that shell and terraform downloads the providers into the folder's own `.terraform` directory, or start the init after the match ends.
+
 </section>
 
 <section class="cs-step">
