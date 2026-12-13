@@ -15,7 +15,7 @@ import { scriptedTerm } from "./cold-start-wizard.ts";
 import { listingUnread, coldStartReportFor, checkRun, finishedListing, listedScopes, listingStoreEnv, parseInputs, unitEnv, type ResolveTool, type SpawnRun } from "./cold-start-run.ts";
 import { estateNouns, reportNouns, listingTokenEnv, ENGINE_AWS_ONLY, estateFamilies, familyListArgv, folderFamilies, folderScopes, lacksIndexScope, mergePairingReports, pairStages } from "./cold-start-providers.ts";
 import { providersOf } from "./cold-start.ts";
-import { candidateFilter, envNeedOf, unreadStop } from "./cold-start-families.ts";
+import { candidateFilter, envNeedOf, unreadStop, untakenFilter } from "./cold-start-families.ts";
 
 const ACCT = "123456789012";
 
@@ -478,6 +478,14 @@ describe("candidates for a match by hand", () => {
     const keep = candidateFilter(own, [own, other]);
     expect(keep({ node: n("qfl-orders", "qfl-orders-db"), owner: "" })).toBe(false);
     expect(keep({ node: n("qfl-orders", "qfl-orders-new"), owner: "" })).toBe(true);
+  });
+
+  it("an engine candidate is free until a folder matches it, by the listing or by a kept line", () => {
+    const q = (x: string) => `aws/123456789012/us-east-2/AWS::SQS::Queue/https://sqs.us-east-2.amazonaws.com/123456789012/${x}`;
+    const free = untakenFilter({ paired: [] }, [{ paired: [{ node: q("notify-email") }] }, { kept: [{ id: "https://sqs.us-east-2.amazonaws.com/123456789012/orders" }] }]);
+    expect(free({ node: q("notify-email"), id: "https://sqs.us-east-2.amazonaws.com/123456789012/notify-email" })).toBe(false);
+    expect(free({ node: q("orders"), id: "https://sqs.us-east-2.amazonaws.com/123456789012/orders" })).toBe(false);
+    expect(free({ node: q("callbacks"), id: "https://sqs.us-east-2.amazonaws.com/123456789012/callbacks" })).toBe(true);
   });
 });
 

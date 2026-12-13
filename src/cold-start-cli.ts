@@ -46,7 +46,7 @@ import { pathToFileURL } from "node:url";
 import { createApp, type ServerOptions } from "./server.ts";
 import { dropCachedPlans, dropHeldPlan, dropHeldPlans, estateFileText, RECORD_DIR, codeEditedAfter, createdIn, planStale as planInputsStale, COLD_START_RUN_TABLE, type RunId, type RunRecord, type RunnerDeps, ACCOUNT, REGION, BUCKET, VAR_NAME, DEPLOYMENT, VAR_FILE, GENERATED_IMPORTS_FILE, openBatch, dropTypedSecrets, ENGINE_VERSION, findEngine, dataDir, pairsReportAt, readPairsReport, personFiles, unitEnv, unitFiles, planAnswers, parseInputs } from "./cold-start-run.ts";
 import { localStatePath, oldBackendHost, outsideResources, sensitiveVariables } from "./cold-start-backend.ts";
-import { unreadStop, familyOfType, READ_PERMISSION, heldFolders, candidateFilter, decideFamilyLists, decideFamilyRelists, estateScopes, familyPairs, familyScopeLines, listedFamilyNames, usesAws, type EnvNeed, type VarNeed } from "./cold-start-families.ts";
+import { unreadStop, familyOfType, READ_PERMISSION, heldFolders, candidateFilter, untakenFilter, decideFamilyLists, decideFamilyRelists, estateScopes, familyPairs, familyScopeLines, listedFamilyNames, usesAws, type EnvNeed, type VarNeed } from "./cold-start-families.ts";
 import { ACCOUNT_SCOPED, estateFamilies, estateNouns, FAMILY_WORDS, namedFamilies, PUBLIC_FAMILIES, providersOfFamily } from "./cold-start-providers.ts";
 import { checksBucket, chosenStore, parseRecordsUrl, recordsUrl, storesHold, type StoreSplit } from "./cold-start-records.ts";
 import { fromScope, type ScopeKind, fromFiles, fromLive as liveFinds, fromLogs, fromNames, fromValidation, listedNames, liveNameCount, merge as mergeFinds, varType, varUses, nameValues, literals, bucketVersioned, listBuckets, listRegions, prefixHolds, type AwsCall, type BucketPick, type CloudRead, type Found, type VarUse } from "./cold-start-finds.ts";
@@ -1877,7 +1877,15 @@ async function decideCheck(s: Session): Promise<Action | undefined> {
     if (!r.checked || (rec && rec.state !== "succeeded") || (changed && !r.ready)) {
       const key = `check@${r.key}`;
       const n = s.tried.get(key) ?? 0;
-      if (n === 0 || (rec && rec.state !== "succeeded") || (older && n === 1)) {
+      // Once per answer: a value given after Match (one a matched resource gave) comes after earlier checks of the folder too.
+      const answered = `check-after@${r.key}@${s.valuesAt}`;
+      const afterAnswer = older && !s.tried.has(answered);
+      if (n === 0 || (rec && rec.state !== "succeeded") || afterAnswer) {
+        // Each answer earns its own check: the earlier tries were of other values.
+        if (afterAnswer) {
+          s.tried.set(answered, 1);
+          s.tried.delete(key);
+        }
         const a = runOrFail(s, "check", r.unit);
         if (a.kind === "run" && n > 0 && !older) continue;
         return a;
@@ -2350,6 +2358,9 @@ async function decidePair(s: Session): Promise<Action | undefined> {
       s.save();
       continue;
     }
+    // A value Match left for later that this folder needs: asked first, with what the matched resources give. An open match's id may render from it, and the folder is matched again with it.
+    const valuesFirst = ((s.F.later || []) as string[]).filter((n) => s.secrets()[n] === undefined).flatMap((n) => needing(s, n).filter((x) => x.key === r.key).map((row) => ({ n, row })));
+    if (valuesFirst.length) return { kind: "hold", holds: valuesFirst.map(({ n, row }) => valueHold(s, row, { name: n, secret: false }, findsFor(s, n, true))) };
     // Parents first: a resource whose import id is built from another open one waits for it.
     const openAddrs = new Set(open.map((raw: Any) => raw.address));
     const holds: Hold[] = [];
@@ -2603,7 +2614,11 @@ export function cannotTellWords(items: readonly { address: string; type?: string
 }
 
 /** One open match, as a question with its candidates, another owner's tag when it carries one, and how to find an id typed by hand. */
-function matchHold(s: Session, r: Any, report: Any, raw: Any): Hold {
+function matchHold(s: Session, r: Any, report: Any, engineRaw: Any): Hold {
+  // The engine's candidates less the ones a folder of the estate already matched: those are taken, so never offered here. All taken leaves the engine's list as it was.
+  const all: Any[] = engineRaw.candidates || [];
+  const open = all.filter(untakenFilter(report, estateReports(s)));
+  const raw = open.length && open.length < all.length ? { ...engineRaw, candidates: open } : engineRaw;
   const code = `match.${r.key}.${raw.address}`;
   const where = r.deployment ? ` (deployment ${r.deployment})` : "";
   const words = G.strangerItem(raw);
