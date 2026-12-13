@@ -44,7 +44,7 @@ import { userIndexDir } from "./graph-db/sources.ts";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { createApp, type ServerOptions } from "./server.ts";
-import { dropCachedPlans, dropHeldPlan, dropHeldPlans, estateFileText, RECORD_DIR, codeEditedAfter, createdIn, planStale as planInputsStale, COLD_START_RUN_TABLE, type RunId, type RunRecord, type RunnerDeps, ACCOUNT, REGION, BUCKET, VAR_NAME, DEPLOYMENT, VAR_FILE, GENERATED_IMPORTS_FILE, openBatch, dropTypedSecrets, ENGINE_VERSION, findEngine, dataDir, pairsReportAt, readPairsReport, personFiles, unitEnv, unitFiles, planAnswers, parseInputs } from "./cold-start-run.ts";
+import { dropCachedPlans, dropHeldPlan, dropHeldPlans, estateFileText, RECORD_DIR, codeEditedAfter, createdIn, planStale as planInputsStale, COLD_START_RUN_TABLE, type RunId, type RunRecord, type RunnerDeps, ACCOUNT, REGION, BUCKET, VAR_NAME, DEPLOYMENT, VAR_FILE, GENERATED_IMPORTS_FILE, openBatch, dropTypedSecrets, ENGINE_VERSION, findEngine, dataDir, pairsReportAt, readPairsReport, personFiles, unitEnv, unitFiles, planAnswers, answerEnv, codePrint, parseInputs } from "./cold-start-run.ts";
 import { localStatePath, oldBackendHost, outsideResources, sensitiveVariables } from "./cold-start-backend.ts";
 import { unreadStop, familyOfType, READ_PERMISSION, heldFolders, candidateFilter, untakenFilter, decideFamilyLists, decideFamilyRelists, estateScopes, familyPairs, familyScopeLines, listedFamilyNames, usesAws, type EnvNeed, type VarNeed } from "./cold-start-families.ts";
 import { ACCOUNT_SCOPED, estateFamilies, estateNouns, FAMILY_WORDS, namedFamilies, PUBLIC_FAMILIES, providersOfFamily } from "./cold-start-providers.ts";
@@ -132,7 +132,7 @@ const helpPlaces = () => orList(namedFamilies().map((f) => `${FAMILY_WORDS[f].pl
 /** The --records schemes, from the families public text names, and a local folder. */
 function helpRecords(): string {
   const schemes = [...namedFamilies().flatMap((f) => PUBLIC_FAMILIES[f].records), "file://<folder>"];
-  const text = `${schemes.slice(0, -1).join(", ")}${schemes.length > 1 ? " or " : ""}${schemes[schemes.length - 1]}. file://<folder> is a folder inside each Terraform folder; folders that read each other's outputs share one of the other stores.${namedFamilies().includes("aws") ? " --bucket is s3:// shorthand." : ""}`;
+  const text = `${schemes.slice(0, -1).join(", ")}${schemes.length > 1 ? " or " : ""}${schemes[schemes.length - 1]}. file://<folder> is a folder inside each Terraform folder; folders that read each other's outputs share one of the other stores.${namedFamilies().includes("aws") ? " --bucket is s3:// shorthand. An s3:// bucket has versioning on, a lifecycle rule that expires noncurrent versions, and the public access block. behold checks it and prints the line for each setting it lacks." : ""}`;
   const out: string[] = [];
   let line = "";
   for (const w of text.split(" ")) {
@@ -236,8 +236,8 @@ One stop of each kind, as it ends:
      Then run:
        behold cold-start . --var 'env=<value>'
   5  Your turn: fix this first.
-     The tool refuses the records bucket <bucket> as it is:
-     <what it needs, and the lines that set it>
+     Set up the records bucket <bucket> for the tool.
+     <each setting it lacks, and the line that sets it>
   1  A run failed.
      <the step> (<the folder>): <what went wrong>
      <what fixes it>
@@ -1029,6 +1029,12 @@ class Session {
   beholdSaid = false;
   /** Units to plan once more before an unchanged screen is shown again ("*" for every unit not applied). */
   readonly forcePlan = new Set<string>();
+  /**
+   * Per unit, a tagging write the wizard ran that the engine answered with
+   * nothing written: its reason, the log, and the print of the code and values
+   * it ran with. The stop stays until one of them changes.
+   */
+  readonly approveRefused = new Map<string, { text: string[]; print: string; at: number }>();
   /** Edits the person said yes to in every folder: each later one is written as it comes up. */
   readonly always = new Set<string>();
   /** The hints shown this run: each once. */
@@ -4501,7 +4507,16 @@ async function decideStateless(s: Session): Promise<Action | undefined> {
   if (!f.bucketDone && checksBucket(s)) {
     const b = s.rec("bucket", null);
     // A check the bucket failed is made again once per pass: the person may have set what it named.
-    if (b && b.state === "succeeded" && f.bucketProblems.length && s.tried.has("bucket")) return { kind: "fix", text: [`The tool refuses the records bucket ${f.bucket} as it is:`, ...f.bucketProblems, "These lines set what it needs. Run the ones it names, then run behold cold-start again:", ...bucketText(f)] };
+    if (b && b.state === "succeeded" && f.bucketProblems.length && s.tried.has("bucket")) {
+      // The engine read the bucket: the screen names each setting it lacks and the line that sets it, to run in another terminal.
+      const lines: string[] = G.bucketFixLines(b, f.bucket, f.bucketRegion);
+      const one = lines.length === 1;
+      return {
+        kind: "fix",
+        text: [`Set up the records bucket ${f.bucket} for the tool.`, ...f.bucketProblems, `${one ? "This line sets it" : "These lines set them"}. Run ${one ? "it" : "them"} in another terminal, then run behold cold-start again.`, ...(lines.some((l) => l.includes("put-bucket-lifecycle-configuration")) ? [f.bucketWindow] : [])],
+        lines,
+      };
+    }
     return runOrFail(s, "bucket", null);
   }
   for (const r of G.inOrder(f.rows, f.order)) {
@@ -4586,6 +4601,14 @@ async function decideStateless(s: Session): Promise<Action | undefined> {
       }
       return { kind: "fix", unit: u, text: [`${r.label}: ${r.dry ? r.dry.line : "not ready yet"}`, ...(r.dry ? [...r.dry.waits, ...r.dry.todo] : [])] };
     }
+    // The wizard ran the tagging write and the engine wrote nothing: its reason is the stop, until the code or a value changes.
+    // The folder's dry run runs once more first, so a reason the dry run also sees is shown as the dry run's.
+    const refused = s.approveRefused.get(r.key);
+    if (refused && refused.print !== approvePrint(s, u)) s.approveRefused.delete(r.key);
+    else if (refused) {
+      if (at(dry && dry.startedAt) < refused.at && !s.tried.has(`dryrun@${r.key}`)) return runOrFail(s, "dryrun", u);
+      return { kind: "fix", unit: u, text: refused.text };
+    }
     // The line was shown before: the engine's release dry run (read-only) looks for the folder's markers, and the account is listed again for step 6.
     const shown = s.kept.shown[r.key];
     if (shown) {
@@ -4604,7 +4627,7 @@ async function decideStateless(s: Session): Promise<Action | undefined> {
     // Before the first write of tags: whether the old backend can still run terraform here.
     const ob = oldBackendHold(s);
     if (ob) return { kind: "hold", holds: [ob] };
-    return { kind: "apply", unit: u, command: r.approveLine, ...(offer ? { offer } : {}), text: [`${r.label}: ${r.dry.line}`, ...needsText(s), f.statement, G.STOCK_TERRAFORM_WARNING, "It exits with status 2 when a resource was denied. Each is named. Fix it and run the line again. Then run behold cold-start again: the engine's release dry run looks for the tags."] };
+    return { kind: "apply", unit: u, command: r.approveLine, ...(offer ? { offer } : {}), text: [`${r.label}: ${r.dry.line}`, ...needsText(s, u), f.statement, G.STOCK_TERRAFORM_WARNING, "It exits with status 2 when a resource was denied. Each is named. Fix it and run the line again. Then run behold cold-start again: the engine's release dry run looks for the tags."] };
   }
   return undefined;
 }
@@ -4644,7 +4667,7 @@ async function decideTagged(s: Session, f: Any, r: Any): Promise<Action | undefi
     s.kept.shown[key] = new Date(s.now()).toISOString();
     s.save();
   }
-  return { kind: "apply", unit: u, command: t.line, text: [t.text, ...needsText(s), t.note] };
+  return { kind: "apply", unit: u, command: t.line, text: [t.text, ...needsText(s, u), t.note] };
 }
 
 /**
@@ -4678,7 +4701,7 @@ async function decideOutputs(s: Session, f: Any, r: Any): Promise<Action | undef
         s.save();
       }
       const offer: Offer | undefined = s.wizard ? { kind: "tags", line: x.publish, effect: `This publishes the outputs of ${upRow.label}. ${x.text}`, unit: up } : undefined;
-      return { kind: "apply", unit: up, command: x.publish, ...(offer ? { offer } : {}), text: [`${r.label}: ${x.text}`, ...needsText(s), x.note || PUBLISH_NOTE] };
+      return { kind: "apply", unit: up, command: x.publish, ...(offer ? { offer } : {}), text: [`${r.label}: ${x.text}`, ...needsText(s, up), x.note || PUBLISH_NOTE] };
     }
     if (x.status === "repoint") {
       const e = x.edit;
@@ -4711,14 +4734,58 @@ async function decideOutputs(s: Session, f: Any, r: Any): Promise<Action | undef
   return undefined;
 }
 
+/** What a tagging write of a unit ran with: its folder's code and the values its pairing reads. */
+function approvePrint(s: Session, u: Unit): string {
+  const dir = join(s.project, u.dir);
+  return `${codePrint(dir, createdIn((s.F.written as Any[]) || [], u.dir))}:${pairReadPrint(s, u)}`;
+}
+
+/** The environment a unit's runs get from its answers, worked out as the runner does (planAnswers), on top of `env`. */
+function offerEnv(s: Session, u: Unit, env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  return answerEnv(env, join(s.project, u.dir), parseInputs(s.inputs(u), s.project).inputs);
+}
+
 /**
- * What the person's engine line needs set beside the data home it carries:
- * the values behold's dry run got, each as TF_VAR_<name>. Names only, never a
- * value.
+ * What the person's line for a unit needs set beside the data home it
+ * carries: each answer the unit's dry run and plan got as TF_VAR_<name>. The
+ * value of a variable the folder declares and does not mark sensitive is
+ * shown as TF_VAR_<name>=<value>; every other answer by name only.
+ * Typed values are named by the line's own variables-file flag.
  */
-export function needsText(s: { secrets(): Record<string, string> }): string[] {
-  const line = G.engineVarsLine(Object.keys(s.secrets()));
+export function needsText(s: Session, u: Unit): string[] {
+  const answers = planAnswers(s.io.coldStartRun?.env ?? s.io.env, join(s.project, u.dir), parseInputs(s.inputs(u), s.project).inputs);
+  const names = Object.keys(answers)
+    .filter((k) => k.startsWith("TF_VAR_"))
+    .map((k) => k.slice("TF_VAR_".length))
+    .sort();
+  // A value is shown only for a variable the folder's code declares and does not mark sensitive; any other by name.
+  const rootDir = join(s.project, u.dir);
+  const declared = new Set(personFiles(rootDir).flatMap((f) => [...readFileSafeCli(join(rootDir, f)).matchAll(/^\s*variable\s+"([^"]+)"/gm)].map((m) => m[1]!)));
+  const secret = s.secretNames();
+  const plain = (n: string) => declared.has(n) && !secret.has(n);
+  const line = G.engineVarsLine(
+    names.filter(plain).map((n) => ({ name: n, value: answers[`TF_VAR_${n}`] })),
+    names.filter((n) => !plain(n)),
+  );
   return line ? [line] : [];
+}
+
+/**
+ * Whether the engine's approve wrote nothing, read from its summary: the
+ * counts line ("N pair(s): R refused, ...") and its "Nothing was written:
+ * <reason>" line. The reason and the counts, or undefined when it wrote.
+ */
+export function approveWroteNothing(lines: readonly string[]): { reason: string; pairs: number; refused: number } | undefined {
+  let counts: RegExpExecArray | null = null;
+  let reason = "";
+  for (const l of lines) {
+    const c = /^(\d+) pair\(s\): (\d+) refused,/.exec(l.trim());
+    if (c) counts = c;
+    const n = /^Nothing was written: (.+)$/.exec(l.trim());
+    if (n) reason = n[1]!;
+  }
+  if (!counts || !reason) return undefined;
+  return { reason, pairs: Number(counts[1]), refused: Number(counts[2]) };
 }
 
 /** Step 6: the second listing, the comparison, and the report. */
@@ -6549,19 +6616,36 @@ async function runOffer(s: Session, offer: Offer, shownHash: string): Promise<{ 
   const secrets = [...s.secretNames()].map((n) => s.memory[n]).filter((v): v is string => !!v && v.length > 3);
   const mask = (l: string) => secrets.reduce((acc, v) => acc.split(v).join("<sensitive>"), l);
   const tail: string[] = [];
+  // The engine's summary lines, kept whole: whether its approve wrote anything is read from them.
+  const summary: string[] = [];
   s.live!.start();
   s.io.stderr(`${label}...\n`);
   const started = s.now();
-  const exit = await (s.io.runLine ?? runLineInShell)(offer.line, s.project, { ...s.io.env }, (l) => {
+  // The line gets the answers the folder's dry run and plan were handed, each as TF_VAR_<name>: an engine approve has no saved plan to carry them.
+  const env = u ? offerEnv(s, u, { ...s.io.env }) : { ...s.io.env };
+  const exit = await (s.io.runLine ?? runLineInShell)(offer.line, s.project, env, (l) => {
     const m = mask(l);
     appendFileSync(log, `${m}\n`);
     tail.push(m);
     if (tail.length > 12) tail.shift();
+    if (/^\s*(\d+ pair\(s\): |Nothing was written: )/.test(m)) summary.push(m);
   });
   s.io.stderr(`${label}: ${exit === 0 ? "done" : `stopped with exit ${exit}`} in ${secs(s.now() - started)}\n`);
   s.live!.pause();
   s.record(code, `ran by the wizard at the person's keypress${offer.planFile ? `, plan sha256:${shownHash}` : ""}, exit ${exit}, log ${log}`, "wizard");
   if (exit !== 0) return { ok: false, lines: [...tail.filter((l) => l.trim()).slice(-8), "", `The whole output: ${log}`] };
+  // Exit 0 with the engine's own "Nothing was written": a stop with the engine's reason, never a success to offer again.
+  const none = offer.kind === "tags" && u ? approveWroteNothing(summary) : undefined;
+  if (none && u) {
+    const refusedWords = none.refused ? ` It refused ${none.refused} of ${none.pairs} pair${none.pairs === 1 ? "" : "s"}.` : "";
+    s.approveRefused.set(u.key, {
+      at: s.now(),
+      print: approvePrint(s, u),
+      text: [`${u.label}: the engine wrote no tags.${refusedWords} Its reason: ${none.reason}`, "Fix that, then check again: behold runs the folder's dry run again before it offers the write.", `The whole output: ${log}`],
+    });
+    await s.refresh(true);
+    return { ok: true };
+  }
   // An applied plan is never applied again, and it holds variable values: it goes now.
   if (offer.planFile) dropHeldPlan(offer.planFile);
   await s.refresh(true);
@@ -6581,6 +6665,8 @@ async function applyScreen(s: Session, t: Term, out: Outcome, same: boolean): Pr
   const steps = old ? [`To switch it off:`, ...old.steps.map((x) => `  - ${x}`), ""] : [];
   const aside = [...steps, ...text.filter((l) => l === G.OLD_STATE_NOTE)];
   const body = text.slice(1).filter((l) => l !== G.OLD_STATE_NOTE);
+  // The values the line needs set, shown with the line itself wherever the line is shown.
+  const needs = out.offer ? body.filter((l) => /^Before it, set /.test(l)) : [];
   const oldLine = old ? ["", old.line] : [];
   const how = old ? { helpLabel: "how" } : {};
   let note = same ? "The state has not changed yet." : "";
@@ -6607,7 +6693,7 @@ async function applyScreen(s: Session, t: Term, out: Outcome, same: boolean): Pr
     if (offer && offer.kind === "imports") {
       const pick = await menu(t, where(s), {
         question: text[0] ?? "Your apply.",
-        body: [offer.effect, ...oldLine, ...(showLine ? ["", ...line, "", "Or run the line in another terminal."] : [])],
+        body: [offer.effect, ...oldLine, ...(showLine ? ["", ...line, ...needs, "", "Or run the line in another terminal."] : [])],
         keys: [{ key: "enter", label: "run the apply", value: "run" }, showLine ? { key: "c", label: "copy the line", value: "copy" } : { key: "s", label: "show the line", value: "show" }, ...(showLine ? [{ key: "f", label: "I ran the line", value: "again" }] : [])],
         help: [...aside, ...body.filter((l) => l !== offer.effect)],
         ...how,
@@ -6630,7 +6716,7 @@ async function applyScreen(s: Session, t: Term, out: Outcome, same: boolean): Pr
       say(t, text[0] ?? "Your apply.", offer.effect, ...oldLine);
       if (showLine) {
         t.write("\n");
-        say(t, ...line, "", "Or run the line in another terminal: type done once the apply has finished.");
+        say(t, ...line, ...needs, "", "Or run the line in another terminal: type done once the apply has finished.");
       }
       if (note) {
         t.write("\n");

@@ -165,6 +165,12 @@ terraform imports every resource into a new state file. You choose where that fi
 
 Your state moves to a new backend that keeps it on the resources themselves. This needs write access to them and a place for records.
 
+An S3 records bucket has versioning on, a lifecycle rule that expires noncurrent versions, and the public access block. The wizard checks the bucket and shows the line for each setting it lacks, such as:
+
+```
+aws s3api put-bucket-lifecycle-configuration --bucket <bucket> --lifecycle-configuration '{"Rules":[{"ID":"records-recovery-window","Status":"Enabled","Filter":{"Prefix":""},"NoncurrentVersionExpiration":{"NoncurrentDays":30}}]}'
+```
+
 </Card>
 </CardGrid>
 

@@ -1834,6 +1834,21 @@ export function planAnswers(env: NodeJS.ProcessEnv, rootDir: string, inputs: Run
 }
 
 /**
+ * The environment of a line run for a folder outside the runner (an apply the
+ * person lets the wizard run): `env` with every answer {@link planAnswers}
+ * says the folder's plan and dry run are handed, each as TF_VAR_<name>. A
+ * typed value goes last: the runner hands it in a variables file, which wins
+ * over the environment.
+ */
+export function answerEnv(env: NodeJS.ProcessEnv, rootDir: string, inputs: RunInputs): NodeJS.ProcessEnv {
+  const out: NodeJS.ProcessEnv = { ...env };
+  const answers = planAnswers(env, rootDir, inputs);
+  for (const [k, v] of Object.entries(answers)) if (k.startsWith("TF_VAR_")) out[k] = v;
+  for (const [k, v] of Object.entries(answers)) if (k.startsWith("typed:")) out[`TF_VAR_${k.slice("typed:".length)}`] = v;
+  return out;
+}
+
+/**
  * Per project and unit, the answers its newest plan in this process was
  * handed. Only a plan sets them: a run of init, show or the generator leaves
  * them as they are. They live as long as {@link ANSWER_KEY} and are never
