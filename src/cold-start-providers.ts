@@ -497,10 +497,10 @@ export const TOKEN_COMMANDS: Readonly<Record<"azure" | "gcp", { tool: string; ar
   gcp: { tool: "gcloud", args: () => ["auth", "print-access-token"], variable: "BEHOLD_GCP_TOKEN" },
 });
 
-/** A tool's path on PATH, or undefined. */
+/** A tool's path on PATH, or undefined. The image's stand-in directory (BEHOLD_AWS_STANDIN) is passed over. */
 export function toolOnPath(name: string, env: NodeJS.ProcessEnv): string | undefined {
   for (const d of (env.PATH ?? "").split(delimiter)) {
-    if (!d) continue;
+    if (!d || d === env.BEHOLD_AWS_STANDIN) continue;
     const p = join(d, name);
     try {
       if (statSync(p).isFile()) return p;

@@ -71,6 +71,8 @@ Usage:
   behold index <aws|azure|gcp|kubernetes> [--account|--subscription|--project|--cluster <id>]
                 [--regions <r,…>] [--types <t,…>] [--tag <k=v>]… [--endpoint <url>] [--store <spec>] [--dir <terraform dir>] [--json]
                 (behold index --help)
+  behold eks-token aws eks get-token --cluster-name <name> [--region <r>] [--profile <p>] [--role-arn <arn>]
+                (the token aws eks get-token prints, made with your AWS credentials)
 
   carve   Render a chant Terraform peelability report — the JSON from
           \`chant carve advise --from <tf-dir> --json\` — as a graph. One card
@@ -456,6 +458,12 @@ export async function run(argv: string[]): Promise<void> {
   if (cmd === "index") {
     // behold#1026: read-only; it starts no server and reaches no action route.
     return exitAfterDrain(await runIndex(rest, { version: beholdVersion() }));
+  }
+
+  if (cmd === "eks-token") {
+    // behold#1276: the ExecCredential `aws eks get-token` prints, made with the AWS SDK. The image's stand-in for aws runs it.
+    const { runEksTokenCli } = await import("./eks-token.ts");
+    return exitAfterDrain(await runEksTokenCli(rest));
   }
 
   if (cmd === "cold-start") {

@@ -6,7 +6,7 @@
  */
 import { EnvHttpProxyAgent, fetch as undiciFetch } from "undici";
 
-export async function proxyFetch(url: string, init: { signal?: AbortSignal } = {}): Promise<Response> {
+export async function proxyFetch(url: string, init: { signal?: AbortSignal; headers?: Record<string, string> } = {}): Promise<Response> {
   const dispatcher = new EnvHttpProxyAgent();
   try {
     return (await undiciFetch(url, { ...init, dispatcher })) as unknown as Response;

@@ -68,6 +68,7 @@ import { homedir } from "node:os";
 import { basename, delimiter, dirname, join, resolve } from "node:path";
 import { parseYAML } from "@intentius/chant/yaml";
 import { runExecPlugin, type ExecRunner, type ExecUser } from "./kube-exec.ts";
+import { describeEksCluster, toolPresent } from "./eks-token.ts";
 import { CHANT_RELEASE } from "./chant-release.ts";
 import { userIndexDir } from "./graph-db/sources.ts";
 import { applyDeclaredDefaults } from "./index-defaults.ts";
@@ -151,22 +152,32 @@ export async function execKubeconfig(text: string, context: string | undefined, 
  * An EKS cluster's kubeconfig, built in memory from a read-only
  * `aws eks describe-cluster` (its address and CA) and an exec user that runs
  * `aws eks get-token`, as the code's kubernetes provider does. Never written.
+ * With no AWS tool on PATH (the behold image), the address comes from the
+ * EKS DescribeCluster call and the token from src/eks-token.ts, both with the
+ * AWS SDK's credential chain.
  */
-export async function eksKubeconfigText(region: string, name: string, env: Env, run: ExecRunner = describeRunner): Promise<string> {
-  const { stdout } = await run("aws", ["eks", "describe-cluster", "--name", name, "--region", region, "--output", "json"], envOf(env), 30_000);
-  let c: { cluster?: { endpoint?: string; certificateAuthority?: { data?: string } } };
-  try {
-    c = JSON.parse(stdout);
-  } catch {
-    throw new Error(`aws eks describe-cluster printed no JSON for ${name}`);
+export async function eksKubeconfigText(region: string, name: string, env: Env, run?: ExecRunner, describe: typeof describeEksCluster = describeEksCluster): Promise<string> {
+  let server: string | undefined;
+  let caData: string | undefined;
+  if (run || toolPresent("aws", env)) {
+    const { stdout } = await (run ?? describeRunner)("aws", ["eks", "describe-cluster", "--name", name, "--region", region, "--output", "json"], envOf(env), 30_000);
+    let c: { cluster?: { endpoint?: string; certificateAuthority?: { data?: string } } };
+    try {
+      c = JSON.parse(stdout);
+    } catch {
+      throw new Error(`aws eks describe-cluster printed no JSON for ${name}`);
+    }
+    server = c.cluster?.endpoint;
+    caData = c.cluster?.certificateAuthority?.data;
+  } else {
+    ({ endpoint: server, caData } = await describe(region, name, env));
   }
-  const server = c.cluster?.endpoint;
   if (!server) throw new Error(`aws eks describe-cluster gave no address for ${name} in ${region}`);
   return JSON.stringify({
     apiVersion: "v1",
     kind: "Config",
     "current-context": name,
-    clusters: [{ name, cluster: { server, ...(c.cluster?.certificateAuthority?.data ? { "certificate-authority-data": c.cluster.certificateAuthority.data } : {}) } }],
+    clusters: [{ name, cluster: { server, ...(caData ? { "certificate-authority-data": caData } : {}) } }],
     contexts: [{ name, context: { cluster: name, user: name } }],
     users: [{ name, user: { exec: { apiVersion: "client.authentication.k8s.io/v1beta1", command: "aws", args: ["eks", "get-token", "--cluster-name", name, "--region", region] } } }],
   });
