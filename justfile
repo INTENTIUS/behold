@@ -376,7 +376,7 @@ image-local inputs set="debian":
     set -euo pipefail
     in="$(cd "{{inputs}}" && pwd)"
     mkdir -p "$in/images"
-    cp images/entrypoint.sh images/terraform.mjs "$in/images/"
+    cp images/entrypoint.sh images/terraform.mjs images/aws-standin.sh "$in/images/"
     behold="$(cd "$in" && ls intentius-behold-*.tgz | head -n1)"
     chant="$(cd "$in" && ls intentius-chant-*.tgz 2>/dev/null | head -n1 || true)"
     file=images/Dockerfile.behold; tag=local

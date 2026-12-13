@@ -254,7 +254,12 @@ docker run --rm -it --user "$(id -u):$(id -g)" \
   ghcr.io/intentius/behold:latest cold-start .
 ```
 
-Your repository mounts at `/work`. The `behold-cache` volume keeps your answers between runs. It also holds providers and terraform. The container's home is `/tmp`. Credentials come in as environment variables or as config mounted there. For Azure or Google Cloud pass `-e BEHOLD_AZURE_TOKEN` or `-e BEHOLD_GCP_TOKEN`.
+Your repository mounts at `/work`. The `behold-cache` volume keeps your answers between runs. It also holds providers and terraform. The container's home is `/tmp`. Credentials come in as environment variables or as config mounted there. Each provider signs in with:
+
+- AWS: your `~/.aws` mounted at `/tmp/.aws` with `-e AWS_PROFILE`, as above, or `-e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY -e AWS_SESSION_TOKEN`. A web identity reads `AWS_WEB_IDENTITY_TOKEN_FILE` and `AWS_ROLE_ARN`.
+- Kubernetes: your kubeconfig mounted at `/tmp/.kube/config`, or at the path in `-e KUBE_CONFIG_PATH`. A kubeconfig or provider block that signs in to EKS with `aws eks get-token` or `aws-iam-authenticator token` uses the AWS credentials above: the image answers both commands with a fresh token from the AWS SDK on each sign-in, honouring their cluster, region, profile and role.
+- Azure: `-e BEHOLD_AZURE_TOKEN`, set on your machine from `az account get-access-token --resource https://management.azure.com --query accessToken -o tsv`.
+- Google Cloud: `-e BEHOLD_GCP_TOKEN`, set on your machine from `gcloud auth print-access-token`.
 
 The first run fetches the newest terraform your `required_version` allows. It checks the download against the published SHA256SUMS and keeps it on the volume. `-e TERRAFORM_VERSION=1.9.8` picks a version.
 

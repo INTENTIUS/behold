@@ -18,9 +18,14 @@
  * `token`, or a `clientCertificateData` and `clientKeyData`. `provideClusterInfo`
  * is honoured through `KUBERNETES_EXEC_INFO`. A relative command with a slash
  * in it resolves against the kubeconfig's directory, as client-go does.
+ *
+ * behold#1276: `aws eks get-token` and `aws-iam-authenticator token`, when
+ * no such program is there to run, are answered here with the AWS SDK's
+ * credential chain (src/eks-token.ts): the same token, made in this process.
  */
 import { execFile } from "node:child_process";
 import { isAbsolute, resolve } from "node:path";
+import { parseEksTokenExec, sdkEksToken, toolPresent, type EksTokenRequest } from "./eks-token.ts";
 
 export interface ExecUser {
   apiVersion?: string;
@@ -66,7 +71,14 @@ const defaultRunner: ExecRunner = (command, args, env, timeoutMs) =>
 export async function runExecPlugin(
   user: ExecUser,
   cluster: ExecCluster,
-  opts: { baseDir?: string; env?: Readonly<Record<string, string | undefined>>; run?: ExecRunner; timeoutMs?: number } = {},
+  opts: {
+    baseDir?: string;
+    env?: Readonly<Record<string, string | undefined>>;
+    run?: ExecRunner;
+    timeoutMs?: number;
+    /** Makes an EKS token in place of an absent AWS tool; tests stand in. */
+    eksToken?: (req: EksTokenRequest, env: Record<string, string>) => Promise<{ token: string }>;
+  } = {},
 ): Promise<ExecCredentialStatus> {
   if (!user.command) throw new ExecPluginError("the exec entry names no command");
   const apiVersion = user.apiVersion ?? "client.authentication.k8s.io/v1";
@@ -84,6 +96,16 @@ export async function runExecPlugin(
         : {}),
     },
   });
+  // An EKS sign-in with no AWS tool to run: the token is made here.
+  const eks = parseEksTokenExec(user.command, user.args ?? []);
+  if (eks && !opts.run && !toolPresent(user.command, env, opts.baseDir)) {
+    try {
+      const { token } = await (opts.eksToken ?? sdkEksToken)(eks, env);
+      return { token };
+    } catch (e) {
+      throw new ExecPluginError(`${user.command} is not installed, and behold could not make the EKS token itself: ${((e as Error).message ?? String(e)).split("\n")[0]}`);
+    }
+  }
   const { stdout } = await (opts.run ?? defaultRunner)(command, user.args ?? [], env, opts.timeoutMs ?? 30_000);
   let doc: { kind?: string; status?: ExecCredentialStatus };
   try {

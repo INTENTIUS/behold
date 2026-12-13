@@ -12,6 +12,11 @@
  *   - The entrypoint is images/entrypoint.sh, which finds or fetches terraform
  *     and runs behold, so `docker run IMAGE cold-start .` works.
  *   - A local build can put an engine it built in place of the release's.
+ *   - images/aws-standin.sh stands in for aws and aws-iam-authenticator, last
+ *     on PATH: it answers the EKS sign-in `aws eks get-token` with
+ *     `behold eks-token`, so a kubeconfig or kubernetes provider that signs
+ *     in that way works in the image (src/eks-token.ts). BEHOLD_AWS_STANDIN
+ *     names its directory, which behold's own look-ups for aws pass over.
  *
  * Versions come from behold itself: the engine from ENGINE_VERSION in
  * src/cold-start-run.ts, the AWS lister from the root package-lock.json.
@@ -50,6 +55,9 @@ export const IMAGE_USER = "65532";
 
 /** Where behold, its modules and the image's scripts live. */
 const PREFIX = "/opt/behold";
+
+/** The stand-in for aws and aws-iam-authenticator: last on PATH. */
+const STANDIN = `${PREFIX}/image/standin`;
 
 /** The cache volume: answers, plans, providers and a fetched terraform. A new named volume copies its modes, so any --user writes it. */
 const CACHE = "/var/cache/behold";
@@ -106,6 +114,8 @@ export function beholdStages(base: ImageBase): CiImageStage[] {
     steps: [
       { run: `mkdir -p ${CACHE}/cache ${CACHE}/data ${CACHE}/plugins && chmod 1777 ${CACHE} ${CACHE}/cache ${CACHE}/data ${CACHE}/plugins` },
       { copy: `--chmod=0755 images/entrypoint.sh images/terraform.mjs ${PREFIX}/image/` },
+      { copy: `--chmod=0755 images/aws-standin.sh ${STANDIN}/aws` },
+      { run: `ln -s aws ${STANDIN}/aws-iam-authenticator` },
     ],
     bundle: {
       prefix: PREFIX,
@@ -129,6 +139,8 @@ export function beholdStages(base: ImageBase): CiImageStage[] {
     // The one switch for a terraform in the image: the entrypoint's own fetch, run at build time.
     { run: `if [ -n "$TERRAFORM_VERSION" ]; then node ${PREFIX}/image/terraform.mjs --install ${PREFIX}/terraform && ln -sf ${PREFIX}/terraform/terraform-$TERRAFORM_VERSION/terraform /usr/local/bin/terraform && terraform version; fi` },
     { env: `CHANT_IMAGE_USER=${IMAGE_USER}` },
+    { env: `BEHOLD_AWS_STANDIN=${STANDIN}` },
+    { env: `PATH=$PATH:${STANDIN}` },
     { expose: "4600" },
     { entrypoint: `["/usr/bin/tini", "-g", "--", "${PREFIX}/image/entrypoint.sh"]` },
     { cmd: '["--help"]' },

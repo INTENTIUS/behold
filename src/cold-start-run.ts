@@ -1002,7 +1002,8 @@ export function missingInputs(id: RunId, v: RunInputs): InputProblem[] {
 /** The first executable named `name` on PATH, or undefined. */
 export function onPath(name: string, env: NodeJS.ProcessEnv = process.env): string | undefined {
   const exts = process.platform === "win32" ? (env.PATHEXT || ".EXE;.CMD;.BAT").split(";") : [""];
-  for (const dir of (env.PATH || "").split(delimiter).filter(Boolean)) {
+  // The image's stand-in for aws (src/eks-token.ts) answers EKS sign-ins only, so it is passed over here.
+  for (const dir of (env.PATH || "").split(delimiter).filter((d) => d && d !== env.BEHOLD_AWS_STANDIN)) {
     for (const ext of exts) {
       const file = join(dir, `${name}${ext}`);
       try {
