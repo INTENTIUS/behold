@@ -13,7 +13,7 @@ import { describe, expect, it } from "vitest";
 import { EXIT, runColdStartCli, type ColdStartCliIO } from "./cold-start-cli.ts";
 import { scriptedTerm } from "./cold-start-wizard.ts";
 import { listingUnread, coldStartReportFor, checkRun, finishedListing, listedScopes, listingStoreEnv, parseInputs, unitEnv, type ResolveTool, type SpawnRun } from "./cold-start-run.ts";
-import { estateNouns, reportNouns, listingTokenEnv, ENGINE_AWS_ONLY, estateFamilies, familyListArgv, folderFamilies, folderScopes, lacksIndexScope, mergePairingReports, pairStages } from "./cold-start-providers.ts";
+import { estateNouns, reportNouns, listingTokenEnv, providerSignInEnv, providerSignInLines, ENGINE_AWS_ONLY, estateFamilies, familyListArgv, folderFamilies, folderScopes, lacksIndexScope, mergePairingReports, pairStages } from "./cold-start-providers.ts";
 import { providersOf } from "./cold-start.ts";
 import { candidateFilter, envNeedOf, unreadStop, untakenFilter } from "./cold-start-families.ts";
 
@@ -516,6 +516,24 @@ describe("a listing's sign-in from the family's own tool", () => {
     const r = listingTokenEnv("azure", "s", { PATH: d }, () => ({ ok: false, out: "", err: "ERROR: Please run 'az login' to setup account." }));
     expect(r.env).toEqual({});
     expect(r.why).toBe("az gave no token: ERROR: Please run 'az login' to setup account. Sign in with az login, then run behold cold-start again.");
+  });
+  it("signs a folder's Google provider in for the engine and terraform from the listing's token source; Azure, AWS and Kubernetes folders get nothing", () => {
+    const d = bin();
+    const read = () => ({ ok: true, out: "tok-9\n", err: "" });
+    const folder = (code: string) => {
+      const f = tmp("cs-sign-");
+      writeFileSync(join(f, "main.tf"), code);
+      return f;
+    };
+    const g = folder('provider "google" {\n  project = "example-project"\n}\nresource "google_pubsub_topic" "t" {}\n');
+    expect(providerSignInEnv(g, { PATH: d }, read)).toEqual({ env: { GOOGLE_OAUTH_ACCESS_TOKEN: "tok-9" } });
+    expect(providerSignInEnv(g, { PATH: d, CHANT_GCP_TOKEN: "given" }, read)).toEqual({ env: { GOOGLE_OAUTH_ACCESS_TOKEN: "given" } });
+    expect(providerSignInEnv(g, { PATH: d, GOOGLE_APPLICATION_CREDENTIALS: "/k.json" }, read)).toEqual({ env: {} });
+    expect(providerSignInLines(g, { PATH: d })).toEqual([{ family: "gcp", variable: "GOOGLE_OAUTH_ACCESS_TOKEN", line: "export GOOGLE_OAUTH_ACCESS_TOKEN=$(gcloud auth print-access-token)" }]);
+    // A provider block that signs in from the code keeps its own sign-in.
+    expect(providerSignInEnv(folder('provider "google" {\n  credentials = file("k.json")\n}\nresource "google_pubsub_topic" "t" {}\n'), { PATH: d }, read)).toEqual({ env: {} });
+    expect(providerSignInEnv(g, { PATH: d }, () => ({ ok: false, out: "", err: "ERROR: no active account" })).why).toBe("gcloud gave no token: ERROR: no active account. Sign in with gcloud auth login, then run behold cold-start again.");
+    for (const code of ['resource "azurerm_resource_group" "r" {}\n', 'resource "aws_vpc" "v" {}\n', 'resource "kubernetes_namespace" "n" {}\n']) expect(providerSignInEnv(folder(code), { PATH: d, BEHOLD_AZURE_TOKEN: "t" }, read)).toEqual({ env: {} });
   });
 });
 

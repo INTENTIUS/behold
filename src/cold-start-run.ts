@@ -99,7 +99,7 @@ import { beholdCacheDir, layoutKey } from "./layout.ts";
 import { proxyFetch } from "./proxy-fetch.ts";
 import { localReadsText, parseRecordsUrl, recordStoreLines, recordsUrl, storeOfEstateFile, storeSplits, type RecordStore } from "./cold-start-records.ts";
 import { KUBE_EXEC_ENV } from "./behold-index.ts";
-import { estateFamilies, reportNouns, listingTokenEnv, TOKEN_COMMANDS, toolOnPath, ENGINE_AWS_ONLY, FAMILIES, FAMILY_TOKENS, FAMILY_WORDS, engineTakesIndexScope, familyListArgv, folderFamilies, isFamily, lacksIndexScope, mergePairingReports, pairStages, providersOfFamily, type Family } from "./cold-start-providers.ts";
+import { estateFamilies, reportNouns, listingTokenEnv, providerSignInEnv, TOKEN_COMMANDS, toolOnPath, ENGINE_AWS_ONLY, FAMILIES, FAMILY_TOKENS, FAMILY_WORDS, engineTakesIndexScope, familyListArgv, folderFamilies, isFamily, lacksIndexScope, mergePairingReports, pairStages, providersOfFamily, type Family } from "./cold-start-providers.ts";
 
 // ---------------------------------------------------------------------------
 // The values a person types. The same patterns as web/cold-start-steps.js;
@@ -3432,6 +3432,18 @@ export function coldStartRunner(deps: RunnerDeps) {
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     return dir;
   };
+  /**
+   * The sign-in a run's child gets beside the person's environment, from one
+   * place (src/cold-start-providers.ts): a listing's token for its family, and
+   * for an engine or terraform run of a folder, each of its families' provider
+   * token. Asked fresh for each run, held for that child only, and masked in
+   * its output; never part of a record, a log line or a plan's answers.
+   */
+  const signInFor = (tool: Tool, rootDir: string | undefined, inputs: RunInputs): { env: NodeJS.ProcessEnv; why?: string } => {
+    if (tool === "behold" && inputs.family) return (deps.listingToken ?? listingTokenEnv)(inputs.family, inputs.scopeId ?? "", env());
+    if ((tool === "engine" || tool === "terraform") && rootDir !== undefined) return providerSignInEnv(rootDir, env());
+    return { env: {} };
+  };
   const file = (project: string, id: RunId, root: string | undefined, ext: string, deployment = "", family = "") => join(dirOf(project), `${fileKey(id, root, deployment, family)}.${ext}`);
   const save = (project: string, r: RunRecord) => {
     mkdirSync(dirOf(project), { recursive: true, mode: 0o700 });
@@ -3591,8 +3603,8 @@ export function coldStartRunner(deps: RunnerDeps) {
     let outBytes = 0;
     // A sensitive value (declared sensitive, typed with echo off, or named by the caller) is masked before any of the run's output reaches disk.
     const maskNames = inputs.masked ? new Set([...inputs.masked, ...sensitiveVariables(rootDir).map((x) => x.name), ...typedSecret]) : null;
-    // A listing of Azure or Google Cloud signs in with a token its own tool gives: asked now, held for this child only, masked in its output.
-    const signIn = e.tool === "behold" && inputs.family ? (deps.listingToken ?? listingTokenEnv)(inputs.family, inputs.scopeId ?? "", env()) : { env: {} as NodeJS.ProcessEnv };
+    // A listing, or a folder's engine or terraform run, signs in with a token the family's own tool gives: asked now, held for this child only, masked in its output.
+    const signIn = signInFor(e.tool, root !== undefined ? rootDir : undefined, inputs);
     const maskValues = [...Object.entries(inputs.secrets ?? {}).filter(([k]) => !maskNames || maskNames.has(k)).map(([, v]) => v), ...Object.values(signIn.env).filter((x): x is string => !!x)];
     if (signIn.why) appendFileSync(logFile, `behold: ${signIn.why}\n`);
     const logMask = secretMasker(maskValues);
@@ -4598,7 +4610,7 @@ export function coldStartRunner(deps: RunnerDeps) {
    * file holds it. The answer goes to the person's browser, which keeps it in
    * memory and passes it to runs as TF_VAR_<name>.
    */
-  async function readValue(project: string, rawRoot: unknown, raw: unknown, variable: unknown): Promise<{ ok: true; variable: string; address: string; value: string } | { ok: false; status: 400 | 409 | 422; error: string }> {
+  async function readValue(project: string, rawRoot: unknown, raw: unknown, variable: unknown): Promise<{ ok: true; variable: string; address: string; value: string } | { ok: false; status: 400 | 409 | 422; error: string; address?: string; reason?: string }> {
     if (typeof variable !== "string" || !VAR_NAME.test(variable)) return { ok: false, status: 400, error: "name the variable to read" };
     const root = typeof rawRoot === "string" ? rawRoot : "";
     if (!rootsFor(project).includes(root)) return { ok: false, status: 400, error: `${root || "that folder"} is not a folder behold found` };
@@ -4614,11 +4626,38 @@ export function coldStartRunner(deps: RunnerDeps) {
     if (busy) return { ok: false, status: 409, error: `${busyText(project, busy)} Wait for it to finish.` };
     const r = resolveTool("engine", env());
     if (!("cmd" in r)) return { ok: false, status: 422, error: "The guide's tool is not on this computer. Install it in step 1." };
-    const argv = COLD_START_RUN_TABLE.imports.argv(inputs, { store: dataDir(env()), unit: files }).map((a) => (a.startsWith("-imports-out=") ? `-read-variable=${variable}` : a));
+    const idsArgv = COLD_START_RUN_TABLE.imports.argv(inputs, { store: dataDir(env()), unit: files });
+    const argv = idsArgv.map((a) => (a.startsWith("-imports-out=") ? `-read-variable=${variable}` : a));
     mkdirSync(unitDir, { recursive: true, mode: 0o700 });
     const lock = snapshotLock(rootDir, unitDir);
-    const childEnv = unitEnv("engine", env(), unitDir, inputs, pluginCache(project));
+    const childEnv = { ...unitEnv("engine", env(), unitDir, inputs, pluginCache(project)), ...signInFor("engine", rootDir, inputs).env };
     for (const k of ["TF_LOG", "TF_LOG_CORE", "TF_LOG_PROVIDER", "TF_LOG_PATH"]) delete childEnv[k];
+    /**
+     * Why the object a pair names could not be read: the engine's reason for
+     * that address in the report of the same -ids run, as a dry run (no
+     * imports file, no -read-variable). Its stdout is the report and stays in
+     * this process; the reason is the engine's sentence, which names no value.
+     */
+    const refusal = (address: string): Promise<string> =>
+      new Promise((said) => {
+        let rep = "";
+        let dry: Spawned;
+        try {
+          dry = spawnRun(r.cmd, [...r.pre, ...engineArgs(rootDir, idsArgv.filter((a) => !a.startsWith("-imports-out=")))], { cwd: rootDir, env: childEnv, detached: false });
+        } catch {
+          said("");
+          return;
+        }
+        dry.stdout?.on("data", (d) => {
+          if (rep.length < 16 * 1024 * 1024) rep += String(d);
+        });
+        dry.on("error", () => said(""));
+        dry.on("close", () => {
+          const hit = importsLeftOut(jsonOf(rep)).find((x) => x.address === address);
+          rep = "";
+          said(hit?.reason ?? "");
+        });
+      });
     return new Promise((done) => {
       let out = "";
       let child: Spawned;
@@ -4637,10 +4676,21 @@ export function coldStartRunner(deps: RunnerDeps) {
       });
       child.on("error", (err) => finish({ ok: false, status: 422, error: err.message }));
       child.on("close", () => {
-        const doc = jsonOf(out) as { address?: unknown; value?: unknown; error?: unknown } | undefined;
+        const doc = jsonOf(out) as { address?: unknown; value?: unknown; error?: unknown; value_present?: unknown } | undefined;
         out = "";
-        if (doc && typeof doc.value === "string" && doc.value !== "") finish({ ok: true, variable, address: typeof doc.address === "string" ? doc.address : "", value: doc.value });
-        else finish({ ok: false, status: 422, error: doc && typeof doc.error === "string" ? doc.error : "The value could not be read back." });
+        if (doc && typeof doc.value === "string" && doc.value !== "") {
+          finish({ ok: true, variable, address: typeof doc.address === "string" ? doc.address : "", value: doc.value });
+          return;
+        }
+        const error = doc && typeof doc.error === "string" ? doc.error : "The value could not be read back.";
+        const address = doc && typeof doc.address === "string" ? doc.address : "";
+        // The engine read no object at all: its reason for the pair is in the dry run's report.
+        const unread = doc && address && doc.value_present === false && /could not be read/.test(error);
+        if (!unread) {
+          finish({ ok: false, status: 422, error, ...(address ? { address } : {}) });
+          return;
+        }
+        void refusal(address).then((reason) => finish({ ok: false, status: 422, error, address, ...(reason ? { reason } : {}) }));
       });
     });
   }
@@ -4716,13 +4766,13 @@ export function coldStartRunner(deps: RunnerDeps) {
     if (!jsonOf(planJson)) {
       const tf = resolveTool("terraform", env());
       if (!("cmd" in tf)) return { ok: false, status: 422, error: "terraform is not on this computer." };
-      const shown = await collect(tf.cmd, [...tf.pre, "show", "-json", "-no-color", files.planFile], unitEnv("terraform", env(), unitDir, inputs, pluginCache(project)));
+      const shown = await collect(tf.cmd, [...tf.pre, "show", "-json", "-no-color", files.planFile], { ...unitEnv("terraform", env(), unitDir, inputs, pluginCache(project)), ...signInFor("terraform", rootDir, inputs).env });
       planJson = shown.code === 0 ? shown.out : "";
       if (!jsonOf(planJson)) return { ok: false, status: 422, error: "terraform could not read the saved plan." };
     }
     mkdirSync(unitDir, { recursive: true, mode: 0o700 });
     const lock = snapshotLock(rootDir, unitDir);
-    const childEnv = unitEnv("engine", env(), unitDir, inputs, pluginCache(project));
+    const childEnv = { ...unitEnv("engine", env(), unitDir, inputs, pluginCache(project)), ...signInFor("engine", rootDir, inputs).env };
     for (const k of ["TF_LOG", "TF_LOG_CORE", "TF_LOG_PROVIDER", "TF_LOG_PATH"]) delete childEnv[k];
     const classified = (r: { out: string }) => {
       const d = jsonOf(r.out) as { format?: unknown; plan?: unknown } | undefined;
@@ -5268,7 +5318,7 @@ export function mountColdStartRuns(app: Hono, runner: ColdStartRunner, deps: Pic
     const b = await jsonBody(c, new Set(["root", "variable", "inputs"]));
     if (!b.ok) return b.res;
     const r = await runner.readValue(deps.projectDir(), b.body.root, b.body.inputs ?? {}, b.body.variable);
-    return r.ok ? c.json({ variable: r.variable, address: r.address, value: r.value }, 200, { "cache-control": "no-store" }) : c.json({ error: r.error, code: "cold-start-read-value" }, r.status);
+    return r.ok ? c.json({ variable: r.variable, address: r.address, value: r.value }, 200, { "cache-control": "no-store" }) : c.json({ error: r.error, code: "cold-start-read-value", ...(r.address ? { address: r.address } : {}), ...(r.reason ? { reason: r.reason } : {}) }, r.status);
   });
 
   // The values a folder needs: shown (no sha) and written (with the sha of what was shown).

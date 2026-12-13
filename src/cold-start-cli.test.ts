@@ -20,7 +20,7 @@ import { copyLine, readStop } from "../web/cold-start-layers.js";
 import { Live, asIs, doing, headerLine, keyRow, menu, realTerm, scriptedTerm, typed, wrapLine } from "./cold-start-wizard.ts";
 import { claim } from "./cold-start-lock.ts";
 import { hostname } from "node:os";
-import { tfvarsValues, wizWords, valueDetail, keepValueHold, staleMatches, kindsCount, matchedListedTypes, importsStale, secretImportHold, stopLine, needsWhat, oldStateIds, defaultScopeValue, codeHolder, withRecommend, EXIT, JSON_VERSION, confirmHold, engineVersionWords, keepFirstCopies, logIds, logIdsAt, leftFilesLine, cannotTellWords, stateSummary, tagOnlyMatches, changeAsk, doneLines, planOffer, USAGE, answerFlag, engineWords, invokedAs, ownerWords, parseOptions, projectPrint, runColdStartCli, stepWords, varFlag, type ColdStartCliIO } from "./cold-start-cli.ts";
+import { tfvarsValues, wizWords, valueDetail, keepValueHold, staleMatches, kindsCount, matchedListedTypes, importsStale, secretImportHold, stopLine, needsWhat, oldStateIds, defaultScopeValue, codeHolder, withRecommend, EXIT, JSON_VERSION, confirmHold, engineVersionWords, keepFirstCopies, logIds, logIdsAt, leftFilesLine, cannotTellWords, stateSummary, tagOnlyMatches, changeAsk, doneLines, planOffer, USAGE, answerFlag, engineWords, invokedAs, ownerWords, parseOptions, projectPrint, runColdStartCli, signInText, stepWords, varFlag, type ColdStartCliIO } from "./cold-start-cli.ts";
 import { findSecrets, zipOf } from "./secret-scan.ts";
 import { heldPlanFile, unitCacheDir, coldStartReportFor, COLD_START_RUN_TABLE, defaultGit, IMPORTS_HEADER, IMPORTS_NOTE, RUN_IDS, headerFirst, TERMINAL_DRIVES, type ReadIdentity, type ResolveTool, type SpawnRun } from "./cold-start-run.ts";
 
@@ -2145,6 +2145,50 @@ describe("behold cold-start: the wizard", () => {
     expect(h.cacheFiles().filter((f) => /applies\/(app|net)\..*\.log$/.test(f))).toHaveLength(2);
   });
 
+  it("stops on a read-back the provider could not sign in for: the engine's reason once, with its fix, and no loop back to the question", async () => {
+    const why = 'Provider provider["registry.opentofu.org/hashicorp/aws"] could not be used, so the object could not be read: cannot configure provider: no valid credential sources found.';
+    const make = () => {
+      const h = harness({ needs: { app: [{ name: "tunnel_secret", secret: true }] } });
+      writeFileSync(join(h.dir, "app", "zone.tf"), 'variable "tunnel_secret" {\n  type      = string\n  sensitive = true\n}\nresource "aws_secretsmanager_secret_version" "tunnel" {\n  secret_string = var.tunnel_secret\n}\n');
+      let reads = 0;
+      const intercept: ColdStartCliIO["intercept"] = (path, init) => {
+        if (!path.startsWith("/api/cold-start/read-value")) return h.io().intercept!(path, init);
+        reads++;
+        return Response.json({ error: "The object its pair names could not be read; the report of the same -ids run without -read-variable says why.", code: "cold-start-read-value", address: "aws_secretsmanager_secret_version.tunnel", reason: why }, { status: 422 });
+      };
+      return { h, intercept, reads: () => reads };
+    };
+    // Answered with a flag: the stop, and its fix.
+    const a = make();
+    const r = await a.h.run([...FIRST, "--answer", "value.app.tunnel_secret=read"], { intercept: a.intercept });
+    expect(r.code, r.out).toBe(EXIT.fix);
+    expect(r.out.split(why).length - 1).toBe(1);
+    expect(r.out).toContain("tunnel_secret could not be read back from aws_secretsmanager_secret_version.tunnel.");
+    expect(r.out).toContain("Fix the sign-in it names in this shell, then check again.");
+    expect(r.out).not.toContain("The answer to value.app.tunnel_secret");
+    // On screens: Enter reads it back, the stop takes the question's place, q stops.
+    const b = make();
+    await b.h.run(FIRST, { intercept: b.intercept });
+    const t = scriptedTerm(["enter", "q"]);
+    await b.h.run([], { term: t, intercept: b.intercept });
+    const out = text(t);
+    expect(b.reads()).toBe(1);
+    expect(out).toContain("could not be read back from aws_secretsmanager_secret_version.tunnel.");
+    expect(out.replace(/\s+/g, " ")).toContain("cannot configure provider: no valid credential sources found.");
+    expect(out).toContain("[Enter] check again");
+  });
+
+  it("says beside a printed line the sign-in a Google Cloud folder's terraform takes, unless the shell signs it in already", () => {
+    const project = mkdtempSync(join(tmpdir(), "behold-cs-signin-"));
+    mkdirSync(join(project, "g"));
+    writeFileSync(join(project, "g", "main.tf"), 'provider "google" {\n  project = "example-project"\n}\nresource "google_pubsub_topic" "t" {}\n');
+    mkdirSync(join(project, "a"));
+    writeFileSync(join(project, "a", "main.tf"), 'resource "aws_vpc" "v" {}\n');
+    expect(signInText({ project, io: { env: {} } }, "g")).toEqual(["terraform and the engine sign in to Google Cloud with a token in GOOGLE_OAUTH_ACCESS_TOKEN. Set it in the shell that runs the line: export GOOGLE_OAUTH_ACCESS_TOKEN=$(gcloud auth print-access-token)"]);
+    expect(signInText({ project, io: { env: { GOOGLE_APPLICATION_CREDENTIALS: "/k.json" } } }, "g")).toEqual([]);
+    expect(signInText({ project, io: { env: {} } }, "a")).toEqual([]);
+  });
+
   it("shows the line on s, and runs nothing until a key says so", async () => {
     const h = harness();
     const ran: string[] = [];
@@ -3562,7 +3606,7 @@ describe("behold cold-start: --help names the families public text names", () =>
     // Every named provider's sign-in says where its scope comes from, and no line is wider than 79 columns.
     expect(USAGE).toContain("EKS cluster the code reads: your AWS credentials.");
     expect(USAGE.replace(/\n +/g, " ")).toContain("Azure: your az login. behold asks az for a token and takes the subscription from az.");
-    expect(USAGE.replace(/\n +/g, " ")).toContain("Google Cloud: your gcloud login. behold asks gcloud for a token and takes the project from gcloud.");
+    expect(USAGE.replace(/\n +/g, " ")).toContain("Google Cloud: your gcloud login. behold asks gcloud for a fresh token for each run and takes the project from gcloud.");
     const signIn = USAGE.slice(USAGE.indexOf("Sign-in:"), USAGE.indexOf("Sign-in:") + 700).split("\n\n")[0]!;
     for (const l of signIn.split("\n")) expect(l.length, l).toBeLessThanOrEqual(79);
     expect(USAGE).toContain("azblob://account/container[/prefix]?resource_group=<group>");

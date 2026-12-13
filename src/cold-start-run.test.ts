@@ -3,7 +3,7 @@
 // child process is a fake; nothing here runs a tool or reads a cloud.
 import { EventEmitter } from "node:events";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
@@ -377,7 +377,7 @@ function fakeChild() {
   return ee;
 }
 
-function harness(over: { identity?: ReadIdentity; s3?: S3Reads } = {}) {
+function harness(over: { identity?: ReadIdentity; s3?: S3Reads; env?: NodeJS.ProcessEnv } = {}) {
   const cache = mkdtempSync(join(tmpdir(), "behold-cs-cache-"));
   const dir = project();
   const calls: { cmd: string; args: string[]; opts: { cwd: string } }[] = [];
@@ -388,7 +388,7 @@ function harness(over: { identity?: ReadIdentity; s3?: S3Reads } = {}) {
     children.push(c);
     return c as unknown as ReturnType<SpawnRun>;
   };
-  const deps = { projectDir: () => dir, env: { PATH: "", XDG_DATA_HOME: join(cache, "data") }, resolve: resolveOk, identity: over.identity ?? idOf("123456789012"), spawn, cacheRoot: () => cache, ...(over.s3 ? { s3: over.s3 } : {}) };
+  const deps = { projectDir: () => dir, env: { PATH: "", XDG_DATA_HOME: join(cache, "data"), ...over.env }, resolve: resolveOk, identity: over.identity ?? idOf("123456789012"), spawn, cacheRoot: () => cache, ...(over.s3 ? { s3: over.s3 } : {}) };
   const runner = coldStartRunner(deps);
   const app = new Hono();
   mountColdStartRuns(app, runner, deps);
@@ -1510,6 +1510,91 @@ describe("walk 2's findings", () => {
     for (const f of [...allFiles(h.cache), ...allFiles(h.dir)]) expect(readFileSync(f, "utf8"), f).not.toContain(SECRET);
     expect(JSON.stringify(await h.get("/api/cold-start/runs"))).not.toContain(SECRET);
     expect((await h.post("/api/cold-start/read-value", { root: "net", variable: "x", inputs: {} })).status).toBe(409);
+  });
+
+  /** A Google Cloud folder (net), and a stand-in gcloud on PATH that counts its calls and prints a token. */
+  const TOKEN = "ya29.PLACEHOLDER-TOKEN-0000";
+  const gcpHarness = (env: NodeJS.ProcessEnv = {}) => {
+    const bin = mkdtempSync(join(tmpdir(), "behold-gcloud-"));
+    writeFileSync(join(bin, "gcloud"), `#!/bin/sh\necho "$*" >> "${join(bin, "calls")}"\necho ${TOKEN}\n`);
+    chmodSync(join(bin, "gcloud"), 0o755);
+    const h = harness({ env: { PATH: bin, ...env } });
+    writeFileSync(join(h.dir, "net", "main.tf"), 'provider "google" {\n  project = "example-project"\n}\nresource "google_pubsub_topic" "t" {\n  name = "t"\n}\n');
+    const calls = () => readFileSafeTest(join(bin, "calls")).split("\n").filter(Boolean);
+    return { ...h, calls: h.calls, gcloudCalls: calls };
+  };
+  const readFileSafeTest = (f: string) => (existsSync(f) ? readFileSync(f, "utf8") : "");
+  const envOf = (h: ReturnType<typeof harness>, i: number) => (h.calls[i]!.opts as unknown as { env: NodeJS.ProcessEnv }).env;
+
+  it("signs a Google Cloud folder's engine and terraform runs in with a fresh gcloud token, held for the child only", async () => {
+    const h = gcpHarness();
+    // The engine: the folder's check.
+    expect((await h.post("/api/cold-start/run", { run: "check", root: "net", inputs: {} })).status).toBe(202);
+    expect(envOf(h, 0).GOOGLE_OAUTH_ACCESS_TOKEN).toBe(TOKEN);
+    h.children[0]!.stdout.write(`{"hosted_service":{"findings":[]},"echo":"${TOKEN}"}`);
+    h.children[0]!.stderr.write(`token ${TOKEN}\n`);
+    h.children[0]!.emit("close", 0, null);
+    await tick();
+    // terraform: the plan.
+    writeFileSync(join(h.dir, "net", "imports.tf"), `${IMPORTS_HEADER} from pairs.jsonl.\nimport {\n  to = google_pubsub_topic.t\n  id = "projects/example-project/topics/t"\n}\n`);
+    const plan = await h.post("/api/cold-start/run", { run: "tfplan", root: "net" });
+    expect(plan.status, JSON.stringify(await plan.clone().json())).toBe(202);
+    expect(h.calls[1]!.args).toContain("plan");
+    expect(envOf(h, 1).GOOGLE_OAUTH_ACCESS_TOKEN).toBe(TOKEN);
+    h.children[1]!.stdout.write(`Plan: 1 to import, 0 to add, 0 to change, 0 to destroy.\n${TOKEN}\n`);
+    h.children[1]!.emit("close", 0, null);
+    await tick();
+    // Asked fresh for each run.
+    expect(h.gcloudCalls()).toEqual(["auth print-access-token", "auth print-access-token"]);
+    // The token is in no record, log, cache file or project file, and the plan's print was made without it.
+    expect(JSON.stringify(await h.get("/api/cold-start/runs"))).not.toContain(TOKEN);
+    expect(JSON.stringify(await h.get("/api/cold-start/log?run=check&root=net"))).not.toContain(TOKEN);
+    for (const f of [...allFiles(h.cache), ...allFiles(h.dir)]) expect(readFileSync(f, "utf8"), f).not.toContain(TOKEN);
+    const rec = (await h.get("/api/cold-start/runs")) as { runs: Record<string, { inputSha?: string }> };
+    expect(rec.runs["tfplan@net"]!.inputSha).toBe(planInputPrint(join(h.dir, "net"), "", {}));
+    expect(Object.values(planAnswers({ PATH: "", GOOGLE_OAUTH_ACCESS_TOKEN: TOKEN }, join(h.dir, "net"), { vars: "" } as Parameters<typeof planAnswers>[2]))).not.toContain(TOKEN);
+    // An AWS folder's run gets none.
+    const n = h.calls.length;
+    await h.post("/api/cold-start/run", { run: "check", root: "app", inputs: {} });
+    expect(envOf(h, n).GOOGLE_OAUTH_ACCESS_TOKEN).toBeUndefined();
+  });
+
+  it("adds nothing when the person signed the provider in themselves, and takes BEHOLD_GCP_TOKEN over gcloud", async () => {
+    for (const own of [{ GOOGLE_OAUTH_ACCESS_TOKEN: "mine" }, { GOOGLE_APPLICATION_CREDENTIALS: "/keys/example.json" }, { GOOGLE_CREDENTIALS: "{}" }]) {
+      const h = gcpHarness(own);
+      await h.post("/api/cold-start/run", { run: "check", root: "net", inputs: {} });
+      const env = envOf(h, 0);
+      expect(env.GOOGLE_OAUTH_ACCESS_TOKEN).toBe((own as NodeJS.ProcessEnv).GOOGLE_OAUTH_ACCESS_TOKEN);
+      expect(h.gcloudCalls()).toEqual([]);
+    }
+    const h = gcpHarness({ BEHOLD_GCP_TOKEN: "given-token" });
+    await h.post("/api/cold-start/run", { run: "check", root: "net", inputs: {} });
+    expect(envOf(h, 0).GOOGLE_OAUTH_ACCESS_TOKEN).toBe("given-token");
+    expect(h.gcloudCalls()).toEqual([]);
+  });
+
+  it("says why a read back failed: the engine's reason for the pair from the same -ids run, signed in as every engine run is", async () => {
+    const h = gcpHarness();
+    writeFileSync(join(h.dir, "net", "pairs.jsonl"), '{"pairs":"v1"}\n{"address":"google_secret_manager_secret_version.v","id":"projects/example-project/secrets/s/versions/1"}\n');
+    const answer = h.post("/api/cold-start/read-value", { root: "net", variable: "api_token", inputs: {} });
+    await tick();
+    await tick();
+    expect(h.calls[0]!.args).toContain("-read-variable=api_token");
+    expect(envOf(h, 0).GOOGLE_OAUTH_ACCESS_TOKEN).toBe(TOKEN);
+    h.children[0]!.stdout.write(JSON.stringify({ variable: "api_token", address: "google_secret_manager_secret_version.v", attribute: "secret_data", error: "The object its pair names could not be read; the report of the same -ids run without -read-variable says why.", value_present: false }));
+    h.children[0]!.emit("close", 1, null);
+    await tick();
+    await tick();
+    // The same run as a dry run: no imports file, no -read-variable.
+    expect(h.calls[1]!.args.some((a) => a.startsWith("-ids="))).toBe(true);
+    expect(h.calls[1]!.args.some((a) => a.startsWith("-imports-out=") || a.startsWith("-read-variable="))).toBe(false);
+    const why = "Provider provider[\"registry.opentofu.org/hashicorp/google\"] could not be used, so the object could not be read: cannot configure provider: no credentials loaded.";
+    h.children[1]!.stdout.write(JSON.stringify({ live_import_ids: "v1", entries: [{ address: "google_secret_manager_secret_version.v", status: "REFUSED", reason: why }] }));
+    h.children[1]!.emit("close", 0, null);
+    const res = await answer;
+    expect(res.status).toBe(422);
+    expect(await res.json()).toMatchObject({ address: "google_secret_manager_secret_version.v", reason: why });
+    expect(existsSync(join(h.dir, "net", "imports.tf"))).toBe(false);
   });
 
   it("classifies the saved plan with the engine on stdin, writes no file, and keeps no secret", async () => {
