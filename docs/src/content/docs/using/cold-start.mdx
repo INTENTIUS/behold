@@ -239,7 +239,7 @@ The terminal asks and behold shows. `v` opens behold at the screen's folder. A s
 
 ## With Docker
 
-The image `ghcr.io/intentius/behold` carries behold, choudoufu 0.36.0, git and the AWS lister. Tagged with the behold version, it runs on Debian. The same tag with `-chainguard` on the end runs on Chainguard images.
+The image `ghcr.io/intentius/behold` carries behold, its engine, git and the AWS lister. `latest` is the newest release on Debian. `chainguard` is the newest on Chainguard images. Each release also carries its behold version as tags: `0.34.8` and `0.34.8-chainguard` for behold 0.35.0. A version tag pins it.
 
 ```sh
 docker run --rm -it --user "$(id -u):$(id -g)" \
@@ -247,7 +247,7 @@ docker run --rm -it --user "$(id -u):$(id -g)" \
   -v behold-cache:/var/cache/behold \
   -v "$HOME/.aws:/tmp/.aws" -e AWS_PROFILE \
   -p 127.0.0.1:4600:4600 \
-  ghcr.io/intentius/behold:<version> cold-start .
+  ghcr.io/intentius/behold:latest cold-start .
 ```
 
 Your repository mounts at `/work`. The `behold-cache` volume keeps your answers and plans between runs. It also holds providers and terraform. The container's home is `/tmp`. Credentials come in as environment variables or as config mounted there. For Azure or Google Cloud pass `-e BEHOLD_AZURE_TOKEN` or `-e BEHOLD_GCP_TOKEN`.
