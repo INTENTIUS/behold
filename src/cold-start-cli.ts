@@ -5788,7 +5788,8 @@ function where(s: Session): Where & { inState: { done: number; total: number } }
     rows = [];
   }
   const done = rows.filter((r) => r.done).length;
-  const v = { steps, folders: { done, total: rows.length }, inState: { done, total: rows.length } };
+  const noun = s.units().some((u: Unit) => u.deployment) ? "deployment" : "folder";
+  const v = { steps, noun, folders: { done, total: rows.length }, inState: { done, total: rows.length } };
   s.whereCache = { at: now, v };
   return v;
 }

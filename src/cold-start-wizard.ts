@@ -60,6 +60,8 @@ export interface MenuOption {
 export interface Where {
   steps: { label: string; done: boolean }[];
   folders: { done: number; total: number };
+  /** What the count counts: "folder" (the default), or "deployment" once a folder is deployed more than once. */
+  noun?: string;
 }
 
 const ESC = "\x1b[";
@@ -76,7 +78,7 @@ export function headerLine(t: Term, w: Where): string {
   // Filled once done, ringed where the recovery stands, hollow after it: in step order.
   const dots = w.steps.map((s, i) => (s.done ? green(t, `● ${s.label}`) : i === current ? bold(t, cyan(t, `◉ ${s.label}`)) : dim(t, `○ ${s.label}`))).join(" ");
   const n = w.folders.total;
-  return `${bold(t, "Cold Start")}  ${dots}   ${n ? `${w.folders.done} of ${n} folder${n === 1 ? "" : "s"}` : ""}`.trimEnd();
+  return `${bold(t, "Cold Start")}  ${dots}   ${n ? `${w.folders.done} of ${n} ${w.noun ?? "folder"}${n === 1 ? "" : "s"}` : ""}`.trimEnd();
 }
 
 /** `■■■■□□□□ 4 of 8 in state` */

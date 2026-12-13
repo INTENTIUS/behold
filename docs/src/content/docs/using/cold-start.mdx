@@ -75,7 +75,7 @@ Run this in the repository that holds your Terraform code:
 npx @intentius/behold cold-start .
 ```
 
-What to list comes from your code and your credentials. If the estate was rebuilt since an earlier run made its matches, behold says so first. The first question is where the new state goes.
+The count at the right of the header names its unit: folders until a folder turns out to be deployed more than once, then deployments. What to list comes from your code and your credentials. If the estate was rebuilt since an earlier run made its matches, behold says so first. The first question is where the new state goes.
 
 ```
 Cold Start  ● Open ◉ List ○ Check ○ Match ○ Choose ○ Done   0 of 7 folders
@@ -107,7 +107,7 @@ Listing only reads.
 It finds the values each folder needs and says where.
 
 ```
-Cold Start  ● Open ● List ◉ Check ○ Match ○ Choose ○ Done   0 of 8 folders
+Cold Start  ● Open ● List ◉ Check ○ Match ○ Choose ○ Done   0 of 8 deployments
 
 Use these values?
   env = prod  (workspace name network-prod, 37 live names match)
@@ -135,7 +135,7 @@ behold pairs each resource in your code with a live one. It lists the candidates
 `a` makes the same edit in every folder.
 
 ```
-Cold Start  ● Open ● List ● Check ● Match ◉ Choose ○ Done   0 of 8 folders
+Cold Start  ● Open ● List ● Check ● Match ◉ Choose ○ Done   0 of 8 deployments
 
 Edit identity/terraform.tf so identity's state goes to a file in the folder?
   -   cloud {
@@ -169,7 +169,7 @@ Your state moves to a new backend that keeps it on the resources themselves. Thi
 Enter runs a plan that only imports. So does a plan whose updates all write nothing. The screen counts them and says why they write nothing. Tags that repeat the provider's default tags are one cause.
 
 ```
-Cold Start  ● Open ● List ● Check ● Match ◉ Choose ○ Done   1 of 8 folders
+Cold Start  ● Open ● List ● Check ● Match ◉ Choose ○ Done   1 of 8 deployments
 
 network: Ready: 20 to import, 0 to add, 0 to change, 0 to destroy.
 This writes the state file. Nothing in your account changes.
@@ -182,7 +182,7 @@ The first apply also names the old backend. `?` lists the steps that switch it o
 A plan that changes live resources runs on a typed `yes`.
 
 ```
-Cold Start  ● Open ● List ● Check ● Match ◉ Choose ○ Done   7 of 8 folders
+Cold Start  ● Open ● List ● Check ● Match ◉ Choose ○ Done   7 of 8 deployments
 
 app: Ready: 24 to import, 0 to add, 2 to change, 0 to destroy.
 This writes the state. It also changes 2 resources in your account: aws_lambda_function.orders_handler,
@@ -197,7 +197,7 @@ A plan that adds or destroys gives you its line to run.
 A generated secret gets its own choice.
 
 ```
-Cold Start  ● Open ● List ● Check ● Match ◉ Choose ○ Done   7 of 8 folders
+Cold Start  ● Open ● List ● Check ● Match ◉ Choose ○ Done   7 of 8 deployments
 
 random_password.webhook_signing holds a generated secret. Its live value is in aws_ssm_parameter.webhook_signing_secret.
 

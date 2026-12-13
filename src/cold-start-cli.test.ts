@@ -17,7 +17,7 @@ import { initialColdStartState } from "../web/cold-start-steps.js";
 import { sharedForm, takeShared } from "../web/cold-start-handoff.js";
 // @ts-expect-error plain browser ESM, shared with the page
 import { copyLine, readStop } from "../web/cold-start-layers.js";
-import { Live, asIs, doing, keyRow, menu, realTerm, scriptedTerm, typed, wrapLine } from "./cold-start-wizard.ts";
+import { Live, asIs, doing, headerLine, keyRow, menu, realTerm, scriptedTerm, typed, wrapLine } from "./cold-start-wizard.ts";
 import { claim } from "./cold-start-lock.ts";
 import { hostname } from "node:os";
 import { tfvarsValues, wizWords, valueDetail, keepValueHold, staleMatches, kindsCount, matchedListedTypes, importsStale, secretImportHold, stopLine, needsWhat, oldStateIds, defaultScopeValue, codeHolder, withRecommend, EXIT, JSON_VERSION, confirmHold, engineVersionWords, keepFirstCopies, logIds, logIdsAt, leftFilesLine, cannotTellWords, stateSummary, tagOnlyMatches, changeAsk, doneLines, planOffer, USAGE, answerFlag, engineWords, invokedAs, ownerWords, parseOptions, projectPrint, runColdStartCli, stepWords, varFlag, type ColdStartCliIO } from "./cold-start-cli.ts";
@@ -2356,6 +2356,12 @@ describe("behold cold-start: the wizard", () => {
     const t = scriptedTerm(["enter"]);
     await menu(t, { steps: [], folders: { done: 0, total: 0 } }, { question: "Q?", keys: [{ key: "enter", label: "Accept it", value: "a" }] });
     expect(t.out.join("")).toContain("[Enter] accept it");
+  });
+
+  it("names what the header counts: folders, or deployments once a folder has several", () => {
+    const t = scriptedTerm([]);
+    expect(headerLine(t, { steps: [], folders: { done: 0, total: 7 } })).toContain("0 of 7 folders");
+    expect(headerLine(t, { steps: [], folders: { done: 0, total: 8 }, noun: "deployment" })).toContain("0 of 8 deployments");
   });
 
   it("offers a run from the plan's counts only: none for an add, a destroy or counts not read", () => {
