@@ -44,7 +44,7 @@ import { userIndexDir } from "./graph-db/sources.ts";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { createApp, type ServerOptions } from "./server.ts";
-import { estateFileText, RECORD_DIR, codeEditedAfter, createdIn, planStale as planInputsStale, COLD_START_RUN_TABLE, type RunId, type RunRecord, type RunnerDeps, ACCOUNT, REGION, BUCKET, VAR_NAME, DEPLOYMENT, VAR_FILE, GENERATED_IMPORTS_FILE, openBatch, dropTypedSecrets, ENGINE_VERSION, findEngine, dataDir, pairsReportAt, readPairsReport, personFiles, unitEnv, unitFiles } from "./cold-start-run.ts";
+import { dropCachedPlans, dropHeldPlan, dropHeldPlans, estateFileText, RECORD_DIR, codeEditedAfter, createdIn, planStale as planInputsStale, COLD_START_RUN_TABLE, type RunId, type RunRecord, type RunnerDeps, ACCOUNT, REGION, BUCKET, VAR_NAME, DEPLOYMENT, VAR_FILE, GENERATED_IMPORTS_FILE, openBatch, dropTypedSecrets, ENGINE_VERSION, findEngine, dataDir, pairsReportAt, readPairsReport, personFiles, unitEnv, unitFiles } from "./cold-start-run.ts";
 import { localStatePath, oldBackendHost, outsideResources, sensitiveVariables } from "./cold-start-backend.ts";
 import { unreadStop, familyOfType, READ_PERMISSION, heldFolders, candidateFilter, decideFamilyLists, decideFamilyRelists, estateScopes, familyPairs, familyScopeLines, listedFamilyNames, usesAws, type EnvNeed, type VarNeed } from "./cold-start-families.ts";
 import { ACCOUNT_SCOPED, estateFamilies, estateNouns, FAMILY_WORDS, namedFamilies, PUBLIC_FAMILIES, providersOfFamily } from "./cold-start-providers.ts";
@@ -228,7 +228,7 @@ One stop of each kind, as it ends:
      in each folder (recommended).
        behold cold-start . --state local
   3  Your turn: run this in your terminal.
-       cd identity && terraform apply .../units/identity/_/plan.tfplan
+       cd identity && terraform apply
   4  A choice is needed.
      identity needs a value for env.
        Answer: --var 'env=<value>'
@@ -3092,10 +3092,16 @@ async function decideState(s: Session): Promise<Action | undefined> {
     const ready = r.plan && (r.plan.status === "ready" || r.plan.status === "accepted");
     // An apply to a bucket leaves no trace here: a ready plan is planned again once per pass.
     const again = ready && i.stateWhere === "s3" && !s.replanned.has(r.key) && !s.o.status;
+    // The wizard applies the saved plan it read: one this process does not hold (an earlier session's, gone at its end) is planned again, once per pass.
+    const gone = s.wizard && !!plan && plan.state === "succeeded" && !!r.plan && r.plan.status !== "applied" && !(u.data && u.data.planFile) && !s.replanned.has(`gone:${r.key}`) && !s.o.status;
     // A plan that failed is run again once per pass: the person fixed something, or a value is filled now.
     const retry = !!plan && plan.state === "failed" && !s.replanned.has(`failed:${r.key}`) && !s.o.status;
-    if (!plan || plan.state === "running" || (plan.state !== "succeeded" && plan.state !== "failed") || at(plan.endedAt) < since || edited || again || retry || forced) {
+    if (!plan || plan.state === "running" || (plan.state !== "succeeded" && plan.state !== "failed") || at(plan.endedAt) < since || edited || again || retry || forced || gone) {
       if (again) s.replanned.add(r.key);
+      if (gone) {
+        s.replanned.add(`gone:${r.key}`);
+        s.tried.delete(`tfplan@${r.key}`);
+      }
       if (retry) s.replanned.add(`failed:${r.key}`);
       const a = runOrFail(s, "tfplan", u);
       if (a.kind !== "failed" || !r.plan) return a;
@@ -3259,7 +3265,15 @@ async function decideState(s: Session): Promise<Action | undefined> {
     if (((p.quiet || []).length || (p.computed || []).length) && !s.o.status) await keepAccepted(s, r, p);
     const read = s.rec("tfshow", u);
     const offer = s.wizard ? planOffer(p, r.applyLine, (u.data && u.data.planFile) || "", at(read && (read.endedAt ?? read.startedAt)), u) : undefined;
-    return { kind: "apply", unit: u, command: r.applyLine, text, ...(offer ? { offer } : {}), ...(old ? { oldBackend: old } : {}) };
+    // The saved plan lives only as long as this session: a printed line, run after it ends, is terraform's own apply, which plans and asks for yes.
+    const command = s.wizard ? r.applyLine : G.applyLine(r.dir, r.unit, "");
+    if (!s.wizard) {
+      text.push(G.APPLY_PLANS_AGAIN);
+      // A value behold read from the cloud lives in its memory only: the wizard's apply has it.
+      const inMemory = [...Object.entries(s.kept.readBack).filter(([, d]) => d === r.dir), ...Object.entries(s.kept.siteRead ?? {}).filter(([, x]) => x.dir === r.dir)].map(([n]) => n);
+      if (inMemory.length) text.push(`This apply also needs ${inMemory.map((n) => `var.${n}`).join(", ")}, which behold read from the cloud and holds in memory. On a terminal, ${againLine(s)} runs the apply at your keypress with it.`);
+    }
+    return { kind: "apply", unit: u, command, text, ...(offer ? { offer } : {}), ...(old ? { oldBackend: old } : {}) };
   }
   return undefined;
 }
@@ -5330,7 +5344,7 @@ function printPerson(s: Session, out: Outcome): void {
     s.io.stdout(`${stepWords(terminalWords(t)).replace(/(?<![\w/@.-])behold cold-start\b/g, `${invoked} cold-start`)}\n`);
     // Said once: the first line with a path under behold's own folder for this repository.
     if (!s.kept.cacheSaid && (t.includes(s.cache) || t.includes(cacheUrl))) {
-      s.io.stdout(`behold keeps its working files for this repository (plan files, logs, the report) in ${s.cache}.\n`);
+      s.io.stdout(`behold keeps its working files for this repository (logs, the report) in ${s.cache}.\n`);
       s.kept.cacheSaid = true;
       s.save();
     }
@@ -5479,9 +5493,12 @@ export async function runColdStartCli(argv: string[], io: ColdStartCliIO = defau
       return EXIT.busy;
     }
   }
+  // A saved plan holds variable values in clear: one an earlier behold left in the cache goes now, and the ones this session holds go with it.
+  dropCachedPlans(s.cache);
   try {
     return await afterClaim(s, o, io, wiz, plainErr);
   } finally {
+    dropHeldPlans();
     if (!reads) release(lockFile, io.lock);
   }
 }
@@ -6508,6 +6525,8 @@ async function runOffer(s: Session, offer: Offer, shownHash: string): Promise<{ 
   s.live!.pause();
   s.record(code, `ran by the wizard at the person's keypress${offer.planFile ? `, plan sha256:${shownHash}` : ""}, exit ${exit}, log ${log}`, "wizard");
   if (exit !== 0) return { ok: false, lines: [...tail.filter((l) => l.trim()).slice(-8), "", `The whole output: ${log}`] };
+  // An applied plan is never applied again, and it holds variable values: it goes now.
+  if (offer.planFile) dropHeldPlan(offer.planFile);
   await s.refresh(true);
   return { ok: true };
 }

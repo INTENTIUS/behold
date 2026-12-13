@@ -112,6 +112,11 @@ import {
   initTurn,
   initFileLock,
   INIT_LOCK_FILE,
+  heldPlanFile,
+  heldPlansDir,
+  dropHeldPlans,
+  dropHeldPlan,
+  dropCachedPlans,
 } from "./cold-start-run.ts";
 import { layoutKey } from "./layout.ts";
 import { ignoreChangesEdit, meetsConstraint, unfinishedOps, valuesEdit, writeFileEdit, planSecrets, outsideResources, setAsideEdit, putBackEdit } from "./cold-start-backend.ts";
@@ -818,7 +823,7 @@ describe("the way back, deployments and the engine's own data", () => {
     expect(files).toEqual({
       pairs: "dev.pairs.jsonl",
       imports: "imports.dev.tf",
-      planFile: "/c/units/net/dev/plan.tfplan",
+      planFile: heldPlanFile("/c/units/net/dev"),
       vars: ["-var-file=dev.tfvars"],
       estate: ["-estate=acme-net-dev"],
       backendConfig: ["-reconfigure", "-backend-config=dev.tfbackend"],
@@ -1510,13 +1515,13 @@ describe("walk 2's findings", () => {
     const h = harness();
     expect((await h.post("/api/cold-start/classify-plan", { root: "app", inputs: {} })).status).toBe(409);
     const unit = unitCacheDir(join(h.cache, "cold-start", layoutKey(h.dir)), "app");
-    mkdirSync(unit, { recursive: true });
-    writeFileSync(join(unit, "plan.tfplan"), "binary plan");
+    mkdirSync(join(heldPlanFile(unit), ".."), { recursive: true });
+    writeFileSync(heldPlanFile(unit), "binary plan");
     const answer = h.post("/api/cold-start/classify-plan", { root: "app", inputs: {} });
     await tick();
     await tick();
     // No plan read held in this process: terraform shows the saved plan first, into memory.
-    expect(h.calls[0]!.args).toEqual(["show", "-json", "-no-color", join(unit, "plan.tfplan")]);
+    expect(h.calls[0]!.args).toEqual(["show", "-json", "-no-color", heldPlanFile(unit)]);
     h.children[0]!.stdout.write(JSON.stringify({ format_version: "1.2", resource_changes: [{ address: "aws_ssm_parameter.k", change: { actions: ["update"], before: { value: SECRET } } }] }));
     h.children[0]!.emit("close", 0, null);
     await tick();
@@ -1537,8 +1542,8 @@ describe("walk 2's findings", () => {
   it("falls back to a 0600 file it empties and removes for an engine that does not read stdin, and answers none when that fails too", async () => {
     const h = harness();
     const unit = unitCacheDir(join(h.cache, "cold-start", layoutKey(h.dir)), "app");
-    mkdirSync(unit, { recursive: true });
-    writeFileSync(join(unit, "plan.tfplan"), "binary plan");
+    mkdirSync(join(heldPlanFile(unit), ".."), { recursive: true });
+    writeFileSync(heldPlanFile(unit), "binary plan");
     const answer = h.post("/api/cold-start/classify-plan", { root: "app", inputs: {} });
     await tick();
     await tick();
@@ -2506,7 +2511,8 @@ describe("a secret in a recovery never reaches behold's cache", () => {
     writeFileSync(join(h.dir, "net", "db.tf"), 'resource "random_password" "orders_db" {\n  length = 15\n}\n\nresource "aws_ssm_parameter" "dsn" {\n  name  = "/orders/dsn"\n  type  = "SecureString"\n  value = "postgres://orders:${urlencode(random_password.orders_db.result)}@db.internal:5432/orders"\n}\n');
     const unitDir = unitCacheDir(join(h.cache, "cold-start", layoutKey(h.dir)), "net");
     mkdirSync(unitDir, { recursive: true });
-    writeFileSync(join(unitDir, "plan.tfplan"), "x");
+    mkdirSync(join(heldPlanFile(unitDir), ".."), { recursive: true });
+    writeFileSync(heldPlanFile(unitDir), "x");
     const live = `postgres://orders:${encodeURIComponent(PWD)}@db.internal:5432/orders`;
     const show = { format_version: "1.2", resource_changes: [{ address: "aws_ssm_parameter.dsn", change: { actions: ["no-op"], importing: { id: "/orders/dsn" }, before: { name: "/orders/dsn", value: live }, after: { name: "/orders/dsn", value: live }, before_sensitive: { value: true }, after_sensitive: { value: true } } }, { address: "random_password.orders_db", change: { actions: ["create"], before: null, after: { length: 15 }, after_sensitive: { result: true } } }] };
     await run(h, "tfshow", {}, JSON.stringify(show));
@@ -2523,7 +2529,8 @@ describe("a secret in a recovery never reaches behold's cache", () => {
     writeFileSync(join(h.dir, "net", "db.tf"), 'resource "random_password" "w" {\n  length = 15\n}\n\nresource "aws_ssm_parameter" "p" {\n  name  = "/w"\n  type  = "SecureString"\n  value = random_password.w.result\n}\n');
     const unitDir = unitCacheDir(join(h.cache, "cold-start", layoutKey(h.dir)), "net");
     mkdirSync(unitDir, { recursive: true });
-    writeFileSync(join(unitDir, "plan.tfplan"), "x");
+    mkdirSync(join(heldPlanFile(unitDir), ".."), { recursive: true });
+    writeFileSync(heldPlanFile(unitDir), "x");
     await run(h, "tfshow", {}, JSON.stringify({ format_version: "1.2", resource_changes: [{ address: "aws_ssm_parameter.p", change: { actions: ["no-op"], before: { value: "(sensitive value)" }, after: { value: "(sensitive value)" } } }] }));
     const site = (await h.get("/api/cold-start/value-site?root=net&address=random_password.w&deployment=")) as { solved?: unknown; sites: unknown[] };
     expect(site.sites).toHaveLength(1);
@@ -2542,7 +2549,8 @@ describe("a secret in a recovery never reaches behold's cache", () => {
     // D20: a sensitive output, printed in clear by output -json.
     await run(h, "outputs", { vars: typed }, JSON.stringify({ api_key: { sensitive: true, type: "string", value: "S3CRET-output" }, name: { sensitive: false, type: "string", value: "plain-out" } }));
     // D22: drift on a secret attribute.
-    writeFileSync(join(unitDir, "plan.tfplan"), "x");
+    mkdirSync(join(heldPlanFile(unitDir), ".."), { recursive: true });
+    writeFileSync(heldPlanFile(unitDir), "x");
     const drift = { format_version: "1.2", resource_drift: [{ address: "aws_db_instance.main", change: { actions: ["update"], before: { password: "S3CRET-drift-old" }, after: { password: "S3CRET-drift" }, before_sensitive: { password: true }, after_sensitive: { password: true } } }], resource_changes: [] };
     await run(h, "tfshow", { vars: typed }, JSON.stringify(drift));
     // The next plan read takes the same file: what this one kept is read now.
@@ -2902,5 +2910,46 @@ describe("whether a person edited a folder's code since a plan", () => {
     expect(codeEditedAfter(d, at, print, new Set(["terraform.tfvars"]))).toBe(true);
     // A plan from before hashes were kept: the person files' times, behold's files left out.
     expect(codeEditedAfter(d, at)).toBe(true);
+  });
+});
+
+describe("saved plans are held outside the cache", () => {
+  it("holds them in a 0700 folder of this process, drops one once applied, drops all at the end, and removes those an earlier behold left in the cache", () => {
+    const cache = mkdtempSync(join(tmpdir(), "behold-cs-held-"));
+    const unit = unitCacheDir(join(cache, "cold-start", "p"), "net");
+    const f = heldPlanFile(unit);
+    expect(f.startsWith(cache)).toBe(false);
+    expect(f.startsWith(heldPlansDir())).toBe(true);
+    expect(statSync(heldPlansDir()).mode & 0o777).toBe(0o700);
+    expect(heldPlanFile(unit)).toBe(f);
+    expect(heldPlanFile(unitCacheDir(join(cache, "cold-start", "p"), "app"))).not.toBe(f);
+    mkdirSync(join(f, ".."), { recursive: true });
+    writeFileSync(f, "plan");
+    // A file outside the folder is never removed by it.
+    const outside = join(cache, "keep.tfplan");
+    writeFileSync(outside, "x");
+    dropHeldPlan(outside);
+    expect(existsSync(outside)).toBe(true);
+    dropHeldPlan(f);
+    expect(existsSync(f)).toBe(false);
+    writeFileSync(f, "plan");
+    const root = heldPlansDir();
+    dropHeldPlans();
+    expect(existsSync(root)).toBe(false);
+    // An earlier behold's plan in the cache goes; the unit's other files stay.
+    mkdirSync(unit, { recursive: true });
+    writeFileSync(join(unit, "plan.tfplan"), "old plan");
+    writeFileSync(join(unit, "typed.tfvars.json"), "{}");
+    expect(dropCachedPlans(join(cache, "cold-start", "p"))).toBe(1);
+    expect(existsSync(join(unit, "plan.tfplan"))).toBe(false);
+    expect(existsSync(join(unit, "typed.tfvars.json"))).toBe(true);
+  });
+
+  it("removes a plan folder whose process is gone when it makes its own", () => {
+    dropHeldPlans();
+    const left = mkdtempSync(join(tmpdir(), "behold-plans-999999-"));
+    writeFileSync(join(left, "plan.tfplan"), "plan");
+    heldPlansDir();
+    expect(existsSync(left)).toBe(false);
   });
 });

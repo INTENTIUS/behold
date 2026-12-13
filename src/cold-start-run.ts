@@ -81,8 +81,8 @@
  */
 import { spawn as nodeSpawn, spawnSync, type ChildProcess } from "node:child_process";
 import { createHash, createHmac, randomBytes } from "node:crypto";
-import { accessSync, appendFileSync, chmodSync, closeSync, constants, copyFileSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
-import { hostname } from "node:os";
+import { accessSync, appendFileSync, chmodSync, closeSync, constants, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { hostname, tmpdir } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { createRequire } from "node:module";
 import type { Context, Hono } from "hono";
@@ -377,7 +377,7 @@ export interface UnitFiles {
   pairs: string;
   /** The import blocks: `imports.tf`, or `imports.<deployment>.tf`. */
   imports: string;
-  /** The saved plan, in behold's cache. */
+  /** The saved plan, held outside behold's cache (heldPlanFile). */
   planFile: string;
   /** `-var-file=` for the deployment's variables, when it has any. */
   vars: string[];
@@ -1464,6 +1464,115 @@ export function unitCacheDir(projectCache: string, root: string, deployment = ""
   return join(projectCache, "units", root === "." || root === "" ? "_root" : root, deployment || "_");
 }
 
+// ---------------------------------------------------------------------------
+// Saved plans. A plan archive keeps the value of every input variable,
+// sensitive ones included, so a saved plan is held outside behold's cache:
+// in one private folder per process (0700, in the temp directory), each plan
+// 0600. The folder goes when the session ends or the process exits, and a
+// plan goes once it is applied. A folder left by a process that is gone (a
+// crash, a kill) is removed by the next process that makes its own. A plan
+// that is gone is planned again from the folder's inputs.
+// ---------------------------------------------------------------------------
+
+const HELD_PREFIX = "behold-plans-";
+let heldRoot: string | undefined;
+let heldHook = false;
+
+/** Remove the plan folders of this user's processes that are gone. */
+function sweepHeldPlans(base: string): void {
+  let names: string[] = [];
+  try {
+    names = readdirSync(base).filter((n) => n.startsWith(HELD_PREFIX));
+  } catch {
+    return;
+  }
+  const uid = typeof process.getuid === "function" ? process.getuid() : undefined;
+  for (const n of names) {
+    const pid = Number(/^behold-plans-(\d+)-/.exec(n)?.[1]);
+    if (!pid || pid === process.pid || pidAlive(pid)) continue;
+    const p = join(base, n);
+    try {
+      if (uid !== undefined && statSync(p).uid !== uid) continue;
+      rmSync(p, { recursive: true, force: true });
+    } catch {
+      // another sweep took it
+    }
+  }
+}
+
+/** This process's private folder of saved plans, made on first use. */
+export function heldPlansDir(): string {
+  if (heldRoot && existsSync(heldRoot)) return heldRoot;
+  const base = tmpdir();
+  sweepHeldPlans(base);
+  heldRoot = mkdtempSync(join(base, `${HELD_PREFIX}${process.pid}-`));
+  chmodSync(heldRoot, 0o700);
+  if (!heldHook) {
+    heldHook = true;
+    process.once("exit", dropHeldPlans);
+  }
+  return heldRoot;
+}
+
+/** Where a unit's saved plan is held: under this process's plan folder, by a hash of the unit's cache directory. */
+export function heldPlanFile(unitDir: string): string {
+  return join(heldPlansDir(), createHash("sha256").update(resolve(unitDir)).digest("hex").slice(0, 24), "plan.tfplan");
+}
+
+/** Remove every plan this process holds, and its folder. */
+export function dropHeldPlans(): void {
+  const root = heldRoot;
+  heldRoot = undefined;
+  if (!root) return;
+  try {
+    rmSync(root, { recursive: true, force: true });
+  } catch {
+    // already gone
+  }
+}
+
+/** Remove one held plan: once applied, it is never applied again. Only a file in this process's plan folder. */
+export function dropHeldPlan(file: string): void {
+  if (!heldRoot || !resolve(file).startsWith(`${heldRoot}/`)) return;
+  try {
+    unlinkSync(file);
+  } catch {
+    // already gone
+  }
+}
+
+/** Remove the saved plans an earlier behold kept in a project's cache (`units/<folder>/<deployment>/plan.tfplan`). Answers how many. */
+export function dropCachedPlans(projectCache: string): number {
+  let n = 0;
+  const units = join(projectCache, "units");
+  let roots: string[] = [];
+  try {
+    roots = readdirSync(units);
+  } catch {
+    return 0;
+  }
+  for (const r of roots) {
+    let deps: string[] = [];
+    try {
+      deps = readdirSync(join(units, r));
+    } catch {
+      continue;
+    }
+    for (const d of deps) {
+      const f = join(units, r, d, "plan.tfplan");
+      try {
+        if (existsSync(f)) {
+          unlinkSync(f);
+          n++;
+        }
+      } catch {
+        // the next session tries again
+      }
+    }
+  }
+  return n;
+}
+
 /**
  * The backend setting a folder's last terraform init chose that differs from
  * one of `backendConfig` (`-backend-config=k=v` flags), as "k = v", or
@@ -1547,7 +1656,7 @@ export function unitFiles(root: string, v: RunInputs, unitDir: string, hasEstate
       backendConfig = ["-reconfigure", `-backend-config=${backendFileOf(d)}`];
     }
   }
-  return { pairs: pairsFileOf(d), imports: importsFileOf(d), planFile: join(unitDir, "plan.tfplan"), vars, estate: d && v.estate && hasEstateFile ? [`-estate=${v.estate}`] : [], backendConfig, ...(backendFile ? { backendFile } : {}) };
+  return { pairs: pairsFileOf(d), imports: importsFileOf(d), planFile: heldPlanFile(unitDir), vars, estate: d && v.estate && hasEstateFile ? [`-estate=${v.estate}`] : [], backendConfig, ...(backendFile ? { backendFile } : {}) };
 }
 
 /**
@@ -3674,6 +3783,14 @@ export function coldStartRunner(deps: RunnerDeps) {
         }
       }
       // A plan is read resource by resource as soon as it is made: the read is due before the plan shows as ended.
+      // The saved plan holds variable values in clear: readable by this user only.
+      if (id === "tfplan" && existsSync(files.planFile)) {
+        try {
+          chmodSync(files.planFile, 0o600);
+        } catch {
+          // its folder is 0700 already
+        }
+      }
       const due = id === "tfplan" && done.state === "succeeded" ? `tfshow-due@${unitKey(root ?? ".", deployment)}` : "";
       if (due) showsDue.set(pkey(project), (showsDue.get(pkey(project)) ?? new Set()).add(due));
       save(project, done);
@@ -3714,6 +3831,7 @@ export function coldStartRunner(deps: RunnerDeps) {
       }
     }
     if (id === "tfplan" || id === "generate" || e.tool === "engine") mkdirSync(unitDir, { recursive: true, mode: 0o700 });
+    if (id === "tfplan") mkdirSync(dirname(files.planFile), { recursive: true, mode: 0o700 });
     const tool = resolveTool(e.tool, env()) as Resolved;
     // The engine writes the log's path into each pairs line it reads: given from the folder, the file in the repository carries no local path.
     const argInputs = id === "logpairs" && inputs.log && isAbsolute(inputs.log) ? { ...inputs, log: relative(rootDir, inputs.log) } : inputs;
@@ -3930,8 +4048,8 @@ export function coldStartRunner(deps: RunnerDeps) {
       /** The engine data home behold's runs give this unit: the person's own engine lines need the same. */
       engineHome: engineHome(unitCacheDir(dirOf(project), root, deployment)),
       prepared: enginePrepared(unitCacheDir(dirOf(project), root, deployment)),
-      /** The saved plan the person may apply, when there is one. */
-      planFile: existsSync(join(unitCacheDir(dirOf(project), root, deployment), "plan.tfplan")) ? join(unitCacheDir(dirOf(project), root, deployment), "plan.tfplan") : "",
+      /** The saved plan the person may apply, when this process holds one. */
+      planFile: ((f) => (existsSync(f) ? f : ""))(heldPlanFile(unitCacheDir(dirOf(project), root, deployment))),
       findings: last("check") ? hostedFindings(jsonOf(stdout(project, "check", root, deployment))) : null,
       /** Resources of providers the listing does not cover, each with its course. */
       outside: outsideOf(dir, listedScopes(listingLines(project)), pairsText ?? "", jsonOf(readPairsReport(dirOf(project), dir, root, deployment))),
@@ -4578,7 +4696,8 @@ export function coldStartRunner(deps: RunnerDeps) {
       return keptClass(res);
     }
     // An engine that does not read the plan from stdin gets it in a 0600 file it reads once, emptied and removed after.
-    const file = join(unitDir, `classify-${randomBytes(6).toString("hex")}.json`);
+    // The file sits beside the held plan, outside the cache: a crash before its removal leaves it where the plan goes too.
+    const file = join(dirname(files.planFile), `classify-${randomBytes(6).toString("hex")}.json`);
     writeFileSync(file, planJson, { mode: 0o600 });
     planJson = "";
     try {
