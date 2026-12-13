@@ -447,6 +447,8 @@ export interface Hold {
   text: string;
   /** More lines: a diff, the candidates, the effect. */
   detail?: string[];
+  /** One line said under the question on its screen too: the engine's reason a value could not be read back. It is in detail as well. */
+  note?: string;
   /** The choices; empty for a free value (then `flag` says how to give it). */
   choices: { value: string; text: string; label?: string; source?: string }[];
   /** How to answer it from the command line. */
@@ -896,6 +898,14 @@ interface Kept {
   backendKept?: string[];
   /** Kinds of edit the person said yes to in every folder: a later run writes them as they come up. */
   always?: string[];
+  /**
+   * Plain variables (no code or check calls them sensitive) read back from the
+   * live resource of their folder that holds them, per variable: the folder,
+   * a hash of its pairs file when read, and the value with its resource or the
+   * engine's reason. Read again once the pairs file changes; --status reads
+   * only this.
+   */
+  plainRead?: Record<string, PlainRead>;
   /** Secrets the person chose to read back from the live text that holds them: the choice, never the value. Each run reads them again. */
   siteRead?: Record<string, { dir: string; address: string; deployment: string }>;
   /** Units whose own <deployment>.tfbackend the person keeps as it is. */
@@ -1129,6 +1139,15 @@ class Session {
           ...(k.readUpstream && typeof k.readUpstream === "object" ? { readUpstream: Object.fromEntries(Object.entries(k.readUpstream).filter(([, v]) => typeof v === "string")) as Record<string, string> } : {}),
           ...(obj(k.pairRead) ? { pairRead: Object.fromEntries(Object.entries(k.pairRead).filter(([, x]) => obj(x) && typeof (x as Any).runId === "string" && typeof (x as Any).print === "string")) as Record<string, { runId: string; print: string }> } : {}),
           ...(Array.isArray(k.envSet) ? { envSet: k.envSet.filter((x) => typeof x === "string") } : {}),
+          ...(obj(k.plainRead)
+            ? {
+                plainRead: Object.fromEntries(
+                  Object.entries(k.plainRead)
+                    .filter(([n, x]) => VAR_NAME.test(n) && obj(x) && typeof (x as Any).dir === "string" && typeof (x as Any).print === "string")
+                    .map(([n, x]) => [n, { dir: (x as Any).dir, print: (x as Any).print, ...(typeof (x as Any).address === "string" ? { address: (x as Any).address } : {}), ...(typeof (x as Any).value === "string" ? { value: (x as Any).value } : {}), ...(typeof (x as Any).note === "string" ? { note: (x as Any).note } : {}) }]),
+                ) as Record<string, PlainRead>,
+              }
+            : {}),
         },
       };
     } catch {
@@ -2324,9 +2343,67 @@ function laterVars(s: Session): string[] {
   return out;
 }
 
-/** One variable Match left for later, as its question: a secret with its read-back once its holder is matched, a plain value with what the matched resources give. */
-function laterHold(s: Session, row: Any, name: string): Hold {
-  return isSecret(s, name) ? valueHold(s, row, { name, secret: true }) : valueHold(s, row, { name, secret: false }, findsFor(s, name, true));
+/** A plain variable's read-back from the live resource that holds it, as kept: the value and its resource, or the engine's reason. */
+interface PlainRead {
+  dir: string;
+  print: string;
+  address?: string;
+  value?: string;
+  note?: string;
+}
+
+/**
+ * A plain variable the listing gave no value for, read back through the
+ * engine (-read-variable) from the live resource of the folder's own code
+ * that holds it, once a pairs line of the folder names that resource. The
+ * read is kept with a hash of the pairs file, so it runs once per match;
+ * --status reads only what a run kept. A sensitive variable never comes
+ * here: its value is never kept or shown.
+ */
+async function readPlain(s: Session, row: Any, name: string): Promise<{ found?: Found; note?: string; stop?: Action }> {
+  if (isSecret(s, name)) return {};
+  // The engine reads the folder's own code: a resource in a module it calls is no holder for it.
+  const holders = (varUses(join(s.project, row.dir)).get(name) ?? []).map((u) => u.address).filter((a) => !a.startsWith("module."));
+  if (!holders.some((a) => holderPaired(s, row, a))) return {};
+  const u = row.unit || row;
+  const print = createHash("sha256").update(readFileSafeCli(join(s.project, row.dir, (u.data && u.data.pairs) || "pairs.jsonl"))).digest("hex");
+  const said = (x: PlainRead) => (x.value !== undefined ? { found: { value: x.value, source: `on the live ${x.address || holders[0]}, read back`, route: "live" as const } } : x.note ? { note: x.note } : {});
+  const had = (s.kept.plainRead ?? {})[name];
+  if (had && had.dir === row.dir && had.print === print) return said(had);
+  if (s.o.status) return {};
+  const res = await s.post("/api/cold-start/read-value", { root: row.dir, variable: name, inputs: s.inputs(u) });
+  let got: PlainRead;
+  if (res.status === 200 && typeof res.body.value === "string") got = { dir: row.dir, print, address: typeof res.body.address === "string" ? res.body.address : "", value: res.body.value };
+  else {
+    const halted = s.halt;
+    const note = readBackFailed(s, row, name, res.body);
+    // A sign-in the engine could not make is the stop built for it, with its fix: read again once it is fixed, so not kept.
+    if (s.halt && s.halt !== halted) {
+      const stop = s.halt;
+      s.halt = halted;
+      return { note, stop };
+    }
+    got = { dir: row.dir, print, note };
+  }
+  s.kept.plainRead = { ...(s.kept.plainRead ?? {}), [name]: got };
+  s.save();
+  return said(got);
+}
+
+/** One variable Match left for later, as its question: a secret with its read-back once its holder is matched, a plain value with what the matched resources give, else read back from the one that holds it. */
+async function laterHold(s: Session, row: Any, name: string): Promise<Hold | Action> {
+  if (isSecret(s, name)) return valueHold(s, row, { name, secret: true });
+  const found = findsFor(s, name, true);
+  if (found.length) return valueHold(s, row, { name, secret: false }, found);
+  const back = await readPlain(s, row, name);
+  if (back.stop) return back.stop;
+  if (back.found) return valueHold(s, row, { name, secret: false }, [{ ...back.found, pick: true }]);
+  const h = valueHold(s, row, { name, secret: false });
+  if (back.note) {
+    h.detail = [...(h.detail ?? []), back.note];
+    h.note = back.note;
+  }
+  return h;
 }
 
 /** After Match: each variable left for it, with what the matched resources give. A secret whose holder is not matched yet waits for its folder's match; the rest go on. */
@@ -2337,7 +2414,9 @@ async function decideLater(s: Session): Promise<Action | undefined> {
   for (const name of names) {
     const row = needing(s, name).find((r) => !secretWaits(s, r, name));
     if (!row) continue;
-    holds.push(laterHold(s, row, name));
+    const h = await laterHold(s, row, name);
+    if ("kind" in h) return h;
+    holds.push(h);
   }
   return holds.length ? { kind: "hold", holds } : undefined;
 }
@@ -2522,7 +2601,15 @@ async function decidePair(s: Session): Promise<Action | undefined> {
     // A value Match left for later that this folder needs: asked first, with what the matched resources give. An open match's id may render from it, and the folder is matched again with it.
     // A secret whose holder is not matched yet can be read back from nothing: it waits for the match, and the open matches come first.
     const valuesFirst = ((s.F.later || []) as string[]).filter((n) => s.secrets()[n] === undefined).flatMap((n) => needing(s, n).filter((x) => x.key === r.key && !(isSecret(s, n) && secretWaits(s, x, n))).map((row) => ({ n, row })));
-    if (valuesFirst.length) return { kind: "hold", holds: valuesFirst.map(({ n, row }) => laterHold(s, row, n)) };
+    if (valuesFirst.length) {
+      const holds: Hold[] = [];
+      for (const { n, row } of valuesFirst) {
+        const h = await laterHold(s, row, n);
+        if ("kind" in h) return h;
+        holds.push(h);
+      }
+      return { kind: "hold", holds };
+    }
     // Parents first: a resource whose import id is built from another open one waits for it.
     const openAddrs = new Set(open.map((raw: Any) => raw.address));
     const holds: Hold[] = [];
@@ -6369,7 +6456,7 @@ async function askValue(s: Session, t: Term, h: Hold, question: string, prefix =
   const what = placeholder(prefix || h.flag) ?? "value";
   // A typed yes is never "q": q alone stops, as on every other screen.
   const yesPrompt = /^type /.test(what);
-  const v = await typed(t, where(s), { question, prompt: h.screen ? "> " : `${name ?? what}: `, secret: !!h.secret, body: [...valueDetail(h).map((l) => `  ${wizWords(l)}`), ...(h.secret ? [dim(t, "It is read with echo off, kept in memory only, and never printed.")] : []), ...(h.screen && h.screen.typeHint ? [dim(t, h.screen.typeHint)] : []), ...(prefix && h.screen ? [dim(t, `${/^type /.test(what) ? what.replace(/^t/, "T") : `Type ${what}`}.`)] : [])] });
+  const v = await typed(t, where(s), { question, prompt: h.screen ? "> " : `${name ?? what}: `, secret: !!h.secret, body: [...valueDetail(h).map((l) => `  ${wizWords(l)}`), ...(h.note ? [`  ${wizWords(h.note)}`] : []), ...(h.secret ? [dim(t, "It is read with echo off, kept in memory only, and never printed.")] : []), ...(h.screen && h.screen.typeHint ? [dim(t, h.screen.typeHint)] : []), ...(prefix && h.screen ? [dim(t, `${/^type /.test(what) ? what.replace(/^t/, "T") : `Type ${what}`}.`)] : [])] });
   // A value typed with echo off is masked in run output from here on.
   if (v !== undefined && h.secret && name && !s.kept.secretNames.includes(name)) s.kept.secretNames.push(name);
   if (v === undefined) return undefined;
