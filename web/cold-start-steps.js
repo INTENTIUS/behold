@@ -78,7 +78,7 @@ export function initialColdStartState() {
   return {
     step: 0,
     choice: "",
-    inputs: { account: "", regions: "", log: "", stateWhere: "s3", stateBucket: "", statePrefix: "", stateRegion: "", bucket: "", bucketRegion: "", stateLayout: "keys" },
+    inputs: { account: "", regions: "", log: "", stateWhere: "s3", stateBucket: "", statePrefix: "", stateRegion: "", bucket: "", bucketRegion: "", records: "", stateLayout: "keys" },
     estates: {},
     leftOut: {},
     cut: { platform: false, role: false },
@@ -264,6 +264,8 @@ export function runInputs(state, files, graph, unit = null) {
     stateRegion: given(i, "stateRegion", REGION) || first,
     bucket: String(i.bucket || "").replace(/^s3:\/\//, ""),
     bucketRegion: given(i, "bucketRegion", REGION) || first,
+    // Where the records go, as --records named it: a run, and the estate file's write, carry it.
+    ...(i.records ? { records: String(i.records) } : {}),
   };
 }
 
@@ -502,6 +504,9 @@ export function undoFacts(written, git) {
 
 /** Said once, before the first apply line of the stock ending. */
 export const OLD_STATE_NOTE = "Keep any old copy of the state file you find. The new state goes in a new place.";
+
+/** Said with a printed apply line: behold's saved plan ends with its session, so the line is terraform's own apply. */
+export const APPLY_PLANS_AGAIN = "terraform plans again and asks for yes before it writes. A sensitive variable takes its value from TF_VAR_<name> in that shell.";
 
 // ---------------------------------------------------------------------------
 // Reads of another folder's state. A folder that reads another's outputs
@@ -1100,6 +1105,32 @@ export function foundGenerated(report) {
   return out;
 }
 
+/** Where a logged id was read from, in plain words, by the `from` prefix. */
+const proofSource = (from) => (/^show-json:/.test(from) ? "the show -json output" : /^state:/.test(from) ? "the state file" : "the log");
+
+/**
+ * The pairs a report took from a log, show -json or a state file with no
+ * check against the type's import format: the engine's `id_proof` is "none"
+ * on a `kept` or `overruled` line. An older engine sends no field, so there
+ * are none. Each: {address, id, line} with the row's own words.
+ */
+export function unprovenLogged(report) {
+  const out = [];
+  for (const x of [...((report && report.kept) || []), ...((report && report.overruled) || [])]) {
+    if (!x || typeof x.address !== "string" || (x.id_proof ?? x.idProof) !== "none") continue;
+    const from = String(x.from || "");
+    out.push({ address: x.address, id: String(x.id || ""), from, line: `${x.address}: the id ${x.id} was read from ${proofSource(from)} (${from}) and taken as the import id with no check against the import format of its type.` });
+  }
+  return out;
+}
+
+/** The count line for those pairs: "" for none, the one row's own line for one, a total for several. */
+export function unprovenLine(list) {
+  if (!list.length) return "";
+  if (list.length === 1) return list[0].line;
+  return `${list.length} ids were read from a log or a file and taken as the import id with no check against the import format of their types:`;
+}
+
 /** What the guide says of resources of providers the listing does not cover. */
 export const OUTSIDE_LINE = "This guide lists AWS. Match each of these by hand, or set it aside until after the import.";
 
@@ -1199,7 +1230,7 @@ export function pairFacts(state, facts) {
     const rematch = hasReport && !waiting.length ? up.rematch : "";
     const ready = ((hasReport && !rematch && outsideOpen === 0 && (open === 0 || leftOut)) || (hasReport && waiting.length > 0)) && !cannotTell.length;
     const account = u.dep && ACCOUNT.test(u.dep.account || "") ? u.dep.account : "";
-    return { key: u.key, dir: u.dir, deployment: u.deployment, label: u.label, unit: u, pairs: u.data.pairs, hasPairs, stale, section, counts, groups, open, unpaired, cannotTell, outside: outsideView(outside), outsideOpen, leftOut, ready, waiting, rematch, account, accountListed: !account || listed.includes(account) };
+    return { key: u.key, dir: u.dir, deployment: u.deployment, label: u.label, unit: u, pairs: u.data.pairs, hasPairs, stale, section, counts, groups, unproven: section && section.report ? unprovenLogged(section.report) : [], open, unpaired, cannotTell, outside: outsideView(outside), outsideOpen, leftOut, ready, waiting, rematch, account, accountListed: !account || listed.includes(account) };
   });
   const out = [];
   for (const r of rows) {
@@ -1350,6 +1381,32 @@ export function engineUpdates(doc, field) {
   return new Map(q.filter((x) => x && typeof x.address === "string").map((x) => [x.address, Array.isArray(x.attributes) ? x.attributes.map(String) : []]));
 }
 
+/**
+ * The engine's writing updates the code did not ask for: address to the changed
+ * attributes its configuration leaves unset (the engine's `unasked`). An update of
+ * class default_fills_null is the provider's default throughout. An older engine
+ * sends neither, and the map is empty.
+ */
+export function engineUnasked(doc) {
+  const q = doc && typeof doc === "object" && doc.plan && Array.isArray(doc.plan.writing_updates) ? doc.plan.writing_updates : [];
+  const out = new Map();
+  for (const x of q) {
+    if (!x || typeof x.address !== "string") continue;
+    const un = Array.isArray(x.unasked) ? x.unasked.map(String) : x.class === "default_fills_null" && Array.isArray(x.attributes) ? x.attributes.map(String) : [];
+    if (un.length) out.set(x.address, un);
+  }
+  return out;
+}
+
+/** What the engine says of a writing update whose every change the configuration leaves unset. */
+export const UNASKED_WORDS = "the provider plans this; your code asks for no change";
+
+/** An update the code asked for in part or not at all: "x: the provider plans this; ... (a, b)", or which attributes the code sets and which the provider plans. */
+export function unaskedText(address, attrs, unasked) {
+  const asked = attrs.filter((a) => !unasked.includes(a));
+  return asked.length ? `${address}: your code sets ${asked.join(", ")}; the provider plans ${unasked.join(", ")}` : `${address}: ${UNASKED_WORDS} (${unasked.join(", ")})`;
+}
+
 /** The top-level attribute a classified path names: "tags.env:tags_all" is tags, "terraform_labels.demo" is terraform_labels. */
 const topOf = (path) => String(path).split(":")[0].split(".")[0];
 
@@ -1445,6 +1502,12 @@ export const OVERWRITE_COURSES = {
   keep: { label: "Keep the live value", cost: "The code ignores the attribute, so terraform leaves the live secret as it is. terraform stops updating it from your code until the ignore comes out." },
   overwrite: { label: "Overwrite it", cost: "The apply writes the code's value. The live secret is gone. Whatever reads it must take the new one." },
   out: { label: "Leave it out of state", cost: "The generated value is not imported. The resource that holds the secret ignores it and keeps the live one." },
+};
+
+/** The two courses for any other update the apply writes: the same keep edit as a secret's, so the next plan shows the update gone. */
+export const UPDATE_COURSES = {
+  accept: { label: "Accept it", cost: "The apply sends the code's value." },
+  keep: { label: "Keep the live value", cost: "The code ignores the setting, so terraform leaves the live value as it is. terraform stops updating it from your code until the ignore comes out." },
 };
 
 /** The secrets the person chose to overwrite in this unit: an answer holds across a re-plan. */
@@ -1546,6 +1609,7 @@ export function planView(plan, opts = {}) {
   const applied = opts.applied && opts.applied.doc ? opts.applied.doc : null;
   const writingOf = applied ? engineUpdates(applied, "writing_updates") : new Map();
   const unknownOf = applied ? engineUpdates(applied, "computed_unknown_updates") : new Map();
+  const unaskedOf = applied ? engineUnasked(applied) : new Map();
   const changeList = updates.filter((u) => !overwritten.has(u.address)).map((u) => {
     const attrs = u.attrs || [];
     const q = quietOf && quietOf.get(u.address);
@@ -1572,6 +1636,9 @@ export function planView(plan, opts = {}) {
       const named = shown.length ? shown.join(", ") : "attributes left unnamed in the plan text";
       const same = sameValue.get(u.address);
       if (same) return { address: u.address, attrs, onlyUnread: false, effect: "", sameValue: true, text: same.text };
+      // The engine names the changed attributes the code leaves unset: the provider plans those.
+      const unasked = (unaskedOf.get(u.address) || []).filter((a) => shown.includes(a));
+      if (unasked.length) return { address: u.address, attrs: shown, onlyUnread: false, effect: "", unasked, unaskedAll: unasked.length === shown.length, text: unaskedText(u.address, shown, unasked), ...(u.values ? { values: u.values } : {}) };
       return { address: u.address, attrs: shown, onlyUnread: false, effect: "", text: `${u.address}: ${named}`, ...(u.values ? { values: u.values } : {}) };
     }
     const unread = (u.unread || []).filter((a) => attrs.includes(a));
@@ -1622,7 +1689,9 @@ function finish(base, { todo, generated, overwrites, open, counts, quiet, comput
   // A secret overwritten in place is never ready by default: only its own choice lets it through.
   const toChoose = overwrites.filter((o) => !o.chosen);
   if (toChoose.length) return { ...base, status: "secret", ready: false, headline: `Held: the apply overwrites ${toChoose.length === 1 ? "a live secret value" : `${toChoose.length} live secret values`}. Choose for each below.` };
-  if (open.length) return { ...base, status: "read-changes", ready: false, headline: `${open.length} ${open.length === 1 ? "item needs" : "items need"} your tick below.` };
+  // An update that writes, its attributes named, is accepted or kept; the other items are ticked.
+  const updatesOnly = open.every((k) => base.real.some((c) => c.address === k && c.attrs.length > 0));
+  if (open.length) return { ...base, status: "read-changes", ready: false, headline: updatesOnly ? `${open.length} update${open.length === 1 ? "" : "s"} to accept or keep below.` : `${open.length} ${open.length === 1 ? "item needs" : "items need"} your tick below.` };
   if (generated.length) return { ...base, status: "accepted", ready: false, headline: `Ready with new values: the apply also makes the ${generated.length === 1 ? "value" : "values"} you accepted (${generated.map((g) => g.address).join(", ")}).` };
   return { ...base, status: "ready", ready: true, headline: `Ready: ${counts.import} to import, 0 to add, ${counts.change} to change, 0 to destroy.${quiet.length ? ` ${quietLine(quiet)}` : ""}${computed.length ? ` ${computedLine(computed)}` : ""}` };
 }

@@ -245,7 +245,11 @@ export function literal(expr: string): string | undefined {
 }
 
 /** What a provider argument holds: a value, a variable with none yet, or an expression only a plan knows. */
-export type ArgValue = { value: string; from: string; defaultOf?: string } | { variable: string } | { expression: string } | undefined;
+/** A variable with no value; `via` names the other folder's output it is read through, and `at` that folder. */
+export type ArgValue = { value: string; from: string; defaultOf?: string } | { variable: string; via?: string; at?: string } | { expression: string } | undefined;
+
+/** Where an argument with no value comes from, in a person's words: `var.x`, or `platform's output x (var.x in platform)`. */
+export const varWords = (v: { variable: string; via?: string; at?: string }): string => (v.via ? `${v.via} (var.${v.variable} in ${v.at})` : `var.${v.variable}`);
 
 /**
  * An argument's value: a literal, or `var.<name>` from the values given (a
@@ -262,7 +266,7 @@ export function argValue(dir: string, expr: string | undefined, vars: Readonly<R
     const up = upstream(dir, r[1]!);
     const out = up ? outputExpression(up.dir, r[2]!) : undefined;
     const got = up && out !== undefined ? argValue(up.dir, out, vars, env, upstream, depth + 1) : undefined;
-    if (got && !("expression" in got)) return "value" in got ? { value: got.value, from: `${up!.label}'s output ${r[2]}` } : got;
+    if (got && !("expression" in got)) return "value" in got ? { value: got.value, from: `${up!.label}'s output ${r[2]}` } : { variable: got.variable, via: `${up!.label}'s output ${r[2]}`, at: got.at ?? up!.label };
   }
   // A local, or another resource's argument in the same folder: followed to its own expression.
   const loc = /^local\.([A-Za-z_][A-Za-z0-9_-]*)$/.exec(expr.trim())?.[1];
@@ -411,11 +415,11 @@ function kubernetesScope(dir: string, label: string, cfg: ProviderConfig | undef
     const awsRegion = folderProviders(dir).find((u) => u.local === "aws")?.configs.find((c) => !c.alias)?.attrs.region;
     const r = argValue(dir, awsRegion, vars, ctx.env, ctx.upstream);
     const region = r && "value" in r ? r.value : ctx.env.AWS_REGION || ctx.env.AWS_DEFAULT_REGION || "";
-    if (n && "variable" in n) return stop("usage", [`${label}: its kubernetes provider reaches EKS cluster data.aws_eks_cluster.${eks}, whose name is var.${n.variable}, which has no value.`], [`--var ${n.variable}=<cluster name>`]);
+    if (n && "variable" in n) return stop("usage", [`${label}: its kubernetes provider reaches EKS cluster data.aws_eks_cluster.${eks}, whose name is ${varWords(n)}, which has no value.`], [`--var ${n.variable}=<cluster name>`]);
     if (!n || !("value" in n) || !region) {
       return stop("fix", [`${label}: its kubernetes provider reaches the EKS cluster data.aws_eks_cluster.${eks}. behold cannot read its ${!region ? "region" : "name"} before the folder is planned.`, !region ? "Set region in the aws provider block, or AWS_REGION. Then run behold cold-start again." : "Set its name to a value, a variable, or another folder's output of one. Then run behold cold-start again."]);
     }
-    return { family: "kubernetes", scopeId: n.value, kubeconfig: eksKubeconfig(region, n.value), context: n.value, words: `Cluster ${n.value} (EKS in ${region}, ${n.from}). behold reads its address with aws eks describe-cluster and a token with aws eks get-token for each listing, in memory.` };
+    return { family: "kubernetes", scopeId: n.value, kubeconfig: eksKubeconfig(region, n.value), context: n.value, words: `Cluster ${n.value} (EKS in ${region}, ${n.from}). behold reads its address and a token from your AWS sign-in for each listing, in memory.` };
   }
   if (attrs.host !== undefined && attrs.config_path === undefined) {
     return stop("fix", [`${label}: its kubernetes provider connects with host and credentials in its code. behold lists a cluster through a kubeconfig context.`, "Add config_path and config_context to the provider block, naming a context that reaches the same cluster. Then run behold cold-start again."]);
@@ -426,13 +430,13 @@ function kubernetesScope(dir: string, label: string, cfg: ProviderConfig | undef
     const like = defaultKubeconfig(ctx.env, home).path;
     return stop("usage", [`${label}: its kubernetes provider names no config_path, and KUBE_CONFIG_PATH is not set. The provider reads no other kubeconfig, so terraform could not reach the cluster.`, "Set KUBE_CONFIG_PATH in this shell to the kubeconfig that reaches it. Then run behold cold-start again."], [`export KUBE_CONFIG_PATH=${like}`]);
   }
-  if (p && "variable" in p) return stop("usage", [`${label}: its kubernetes provider takes its kubeconfig from var.${p.variable}, which has no value.`], [`--var ${p.variable}=<kubeconfig file>`]);
+  if (p && "variable" in p) return stop("usage", [`${label}: its kubernetes provider takes its kubeconfig from ${varWords(p)}, which has no value.`], [`--var ${p.variable}=<kubeconfig file>`]);
   if (p && "expression" in p) return stop("fix", [`${label}: its kubernetes provider takes its kubeconfig from ${p.expression}. behold cannot read that before the folder is planned.`, "Set config_path to a file or a variable. Then run behold cold-start again."]);
   // A path that is only a variable's default can be given another value with --var.
   const pathVar = p && "value" in p ? p.defaultOf : undefined;
   const file = p && "value" in p ? { path: resolve(dir, tilde(p.value, home)), from: p.from === "your code" ? "your code" : p.from } : defaultKubeconfig(ctx.env, home);
   const c = argValue(dir, attrs.config_context, vars, ctx.env, ctx.upstream);
-  if (c && "variable" in c) return stop("usage", [`${label}: its kubernetes provider names its context with var.${c.variable}, which has no value. behold lists no context the code does not name.`], [`--var ${c.variable}=<context>`]);
+  if (c && "variable" in c) return stop("usage", [`${label}: its kubernetes provider names its context with ${varWords(c)}, which has no value. behold lists no context the code does not name.`], [`--var ${c.variable}=<context>`]);
   if (c && "expression" in c) return stop("fix", [`${label}: its kubernetes provider names its context with ${c.expression}. behold cannot read that before the folder is planned, and lists no context the code does not name.`, "Set config_context to a name or a variable. Then run behold cold-start again."]);
   let doc: Rec;
   try {
@@ -471,7 +475,7 @@ function idScope(family: "azure" | "gcp", dir: string, label: string, cfg: Provi
   const envNames = family === "azure" ? ["ARM_SUBSCRIPTION_ID"] : ["GOOGLE_PROJECT", "GOOGLE_CLOUD_PROJECT", "CLOUDSDK_CORE_PROJECT"];
   const what = FAMILY_WORDS[family].scope;
   const v = argValue(dir, cfg?.attrs[arg], vars, ctx.env, ctx.upstream);
-  if (v && "variable" in v) return stop("usage", [`${label}: its ${family === "azure" ? "azurerm" : "google"} provider takes its ${what} from var.${v.variable}, which has no value.`], [`--var ${v.variable}=<${what} id>`]);
+  if (v && "variable" in v) return stop("usage", [`${label}: its ${family === "azure" ? "azurerm" : "google"} provider takes its ${what} from ${varWords(v)}, which has no value.`], [`--var ${v.variable}=<${what} id>`]);
   if (v && "expression" in v) return stop("fix", [`${label}: its provider takes its ${what} from ${v.expression}. behold cannot read that before the folder is planned.`, `Set ${arg} to an id or a variable, or set ${envNames[0]}. Then run behold cold-start again.`]);
   const fromEnv = envNames.find((n) => ctx.env[n]);
   const id = v && "value" in v ? v.value : fromEnv ? ctx.env[fromEnv]! : "";
@@ -497,10 +501,10 @@ export const TOKEN_COMMANDS: Readonly<Record<"azure" | "gcp", { tool: string; ar
   gcp: { tool: "gcloud", args: () => ["auth", "print-access-token"], variable: "BEHOLD_GCP_TOKEN" },
 });
 
-/** A tool's path on PATH, or undefined. */
+/** A tool's path on PATH, or undefined. The image's stand-in directory (BEHOLD_AWS_STANDIN) is passed over. */
 export function toolOnPath(name: string, env: NodeJS.ProcessEnv): string | undefined {
   for (const d of (env.PATH ?? "").split(delimiter)) {
-    if (!d) continue;
+    if (!d || d === env.BEHOLD_AWS_STANDIN) continue;
     const p = join(d, name);
     try {
       if (statSync(p).isFile()) return p;
@@ -560,7 +564,7 @@ function accountScopes(family: Family, dir: string, label: string, providers: re
   const found = new Map<string, string>();
   for (const expr of resourceArgs(dir, providers, how.arg)) {
     const v = argValue(dir, expr, ctx.vars ?? {}, ctx.env, ctx.upstream);
-    if (v && "variable" in v) return [stop("usage", [`${label}: its ${words.name} resources take their ${words.scope} from var.${v.variable}, which has no value.`], [`--var ${v.variable}=<${words.scope} id>`])];
+    if (v && "variable" in v) return [stop("usage", [`${label}: its ${words.name} resources take their ${words.scope} from ${varWords(v)}, which has no value.`], [`--var ${v.variable}=<${words.scope} id>`])];
     if (v && "value" in v) found.set(v.value, v.from);
     else if (v && !fromEnv) return [stop("fix", [`${label}: its ${words.name} resources take their ${words.scope} from ${v.expression}. behold cannot read that before the folder is planned.`, `Set ${how.env[0]}. Then run behold cold-start again.`])];
   }

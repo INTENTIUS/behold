@@ -15,7 +15,7 @@ import { scriptedTerm } from "./cold-start-wizard.ts";
 import { listingUnread, coldStartReportFor, checkRun, finishedListing, listedScopes, listingStoreEnv, parseInputs, unitEnv, type ResolveTool, type SpawnRun } from "./cold-start-run.ts";
 import { estateNouns, reportNouns, listingTokenEnv, ENGINE_AWS_ONLY, estateFamilies, familyListArgv, folderFamilies, folderScopes, lacksIndexScope, mergePairingReports, pairStages } from "./cold-start-providers.ts";
 import { providersOf } from "./cold-start.ts";
-import { candidateFilter, envNeedOf, unreadStop } from "./cold-start-families.ts";
+import { candidateFilter, envNeedOf, unreadStop, untakenFilter } from "./cold-start-families.ts";
 
 const ACCT = "123456789012";
 
@@ -148,6 +148,8 @@ describe("each family's scope", () => {
     expect(without.stops[0]!.text[0]).toMatch(/cannot read that before the folder is planned/);
     const asked = folderScopes(join(base, "orders"), "orders", { env: { KUBE_CONFIG_PATH: kc }, vars: {}, upstream });
     expect(asked.stops[0]).toMatchObject({ kind: "usage", lines: ["--var kube_context=<context>"] });
+    // The stop says where the folder's value comes from: the other folder's output, and the variable there.
+    expect(asked.stops[0]!.text[0]).toBe("orders: its kubernetes provider names its context with platform's output kube_context (var.kube_context in platform), which has no value. behold lists no context the code does not name.");
     const r = folderScopes(join(base, "orders"), "orders", { env: { KUBE_CONFIG_PATH: kc }, vars: { kube_context: "kind-kind-qfl" }, upstream });
     // KUBECONFIG alone: the provider would read no kubeconfig, so the stop names KUBE_CONFIG_PATH.
     const only = folderScopes(join(base, "orders"), "orders", { env: { KUBECONFIG: kc }, vars: { kube_context: "kind-kind-qfl" }, upstream });
@@ -468,6 +470,24 @@ describe("candidates for a match by hand", () => {
     // An AWS node's scope is its region.
     const aws = candidateFilter({ paired: [{ node: "aws/123456789012/us-east-2/AWS::S3::Bucket/a" }] }, []);
     expect(aws({ node: "aws/123456789012/eu-west-1/AWS::S3::Bucket/b" })).toBe(false);
+  });
+
+  it("offers nothing while no scope is matched, and nothing another folder of the estate matched", () => {
+    const blank = candidateFilter({ paired: [] }, [{ paired: [] }]);
+    expect(blank({ node: n("qfl-orders", "x"), owner: "" })).toBe(false);
+    const own = { paired: [{ node: n("qfl-orders", "qfl-orders-api") }] };
+    const other = { paired: [{ node: n("qfl-orders", "qfl-orders-db"), id: "qfl-orders/qfl-orders-db" }] };
+    const keep = candidateFilter(own, [own, other]);
+    expect(keep({ node: n("qfl-orders", "qfl-orders-db"), owner: "" })).toBe(false);
+    expect(keep({ node: n("qfl-orders", "qfl-orders-new"), owner: "" })).toBe(true);
+  });
+
+  it("an engine candidate is free until a folder matches it, by the listing or by a kept line", () => {
+    const q = (x: string) => `aws/123456789012/us-east-2/AWS::SQS::Queue/https://sqs.us-east-2.amazonaws.com/123456789012/${x}`;
+    const free = untakenFilter({ paired: [] }, [{ paired: [{ node: q("notify-email") }] }, { kept: [{ id: "https://sqs.us-east-2.amazonaws.com/123456789012/orders" }] }]);
+    expect(free({ node: q("notify-email"), id: "https://sqs.us-east-2.amazonaws.com/123456789012/notify-email" })).toBe(false);
+    expect(free({ node: q("orders"), id: "https://sqs.us-east-2.amazonaws.com/123456789012/orders" })).toBe(false);
+    expect(free({ node: q("callbacks"), id: "https://sqs.us-east-2.amazonaws.com/123456789012/callbacks" })).toBe(true);
   });
 });
 

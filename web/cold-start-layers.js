@@ -18,6 +18,7 @@ import {
   listRegions,
   openFacts,
   pairFacts,
+  unprovenLine,
   pairWord,
   regionsHint,
   resourceCount,
@@ -172,6 +173,13 @@ export function layerSummary(id, state, facts, counts = countsOf(state, facts)) 
   return "Recovered.";
 }
 
+/** Under a folder's Match line: the pairs taken from a log with no format check, a count line when several and each row marked. */
+function unprovenRows(r) {
+  const list = r.unproven || [];
+  if (!list.length) return [];
+  return list.length === 1 ? [unprovenLine(list)] : [unprovenLine(list), ...list.map((x) => `${x.address}: ${x.id} (${x.from}), no check against the import format`)];
+}
+
 /** A layer's detail once opened: its words per folder. */
 export function layerDetail(id, state, facts) {
   if (id === "open") return openFacts(facts.files).rows.map((r) => `${folderLabel(r.dir, facts)}: ${plural(r.blocks, "resource")}`);
@@ -183,7 +191,7 @@ export function layerDetail(id, state, facts) {
     const f = checkFacts(state, facts);
     return f.folders.map((x) => `${folderLabel(x.dir, facts)}: ${checkWord(f.rows.filter((r) => r.dir === x.dir), x.deployments.open)}`);
   }
-  if (id === "pair") return pairFacts(state, facts).rows.map((r) => `${r.label}: ${pairWord(r)}`);
+  if (id === "pair") return pairFacts(state, facts).rows.flatMap((r) => [`${r.label}: ${pairWord(r)}`, ...unprovenRows(r)]);
   if (id === "choose") {
     if (state.choice === "state") return stateFacts(state, facts).rows.map((r) => `${r.label}: ${stateWord(r)}`);
     if (state.choice === "stateless") return statelessFacts(state, facts).rows.map((r) => `${r.label}: ${statelessWord(r)}`);

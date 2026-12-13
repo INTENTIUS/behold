@@ -75,7 +75,7 @@ export function taggedPlan(row, state, runs, need = [], after = "") {
     if (view.status === "blocked") return out({ status: "changes", view, text: `${label}'s plan would ${stopWords(s)}. Its apply would do that too. Bring it to 0 to add and 0 to destroy first.` });
   }
   const inPlace = view ? view.updates.map((u) => u.address).concat(view.overwrites.map((o) => o.address)) : [];
-  if (view && (view.status === "secret" || view.status === "read-changes")) return out({ status: "accept", view, inPlace, text: `${label}'s plan changes ${plural(inPlace.length, "resource", "resources")} in place: ${joinAnd(inPlace)}. Read each change below and accept it. Then behold hands over the apply.` });
+  if (view && (view.status === "secret" || view.status === "read-changes")) return out({ status: "accept", view, inPlace, text: `${label}'s plan changes ${plural(inPlace.length, "resource", "resources")} in place: ${joinAnd(inPlace)}. Read each change below: accept it, or keep the live value. Then behold hands over the apply.` });
   const unpublishable = need.filter((n) => !(plan.outputs || []).includes(n));
   if (need.length && unpublishable.length) return out({ status: "unpublishable", view, unpublishable, text: `${label} publishes no value for ${joinAnd(unpublishable)}: a sensitive output stays in its folder.` });
   if (!need.length && !inPlace.length) return out({ status: "clean", view, text: "" });

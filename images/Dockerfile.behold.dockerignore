@@ -3,5 +3,6 @@
 *
 !images/entrypoint.sh
 !images/terraform.mjs
+!images/aws-standin.sh
 !intentius-*.tgz
 !engine/

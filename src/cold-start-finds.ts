@@ -396,22 +396,67 @@ export function indexNode(indexDir: string, id: string): { attrs: Record<string,
 export type CloudRead = (listedType: string, nativeId: string, location: string) => Record<string, unknown>;
 
 /**
- * The live route: each use's paired resource and the argument's value on it,
- * from the listing, else from one read of the resource. Every use must give
- * the same value; a use with no paired resource or no value does not count.
+ * The one listed node whose id (its native id, physical id or a cloud id the
+ * listing recorded) is `id`, in the newest version of each listed scope; or
+ * undefined when none is, or more than one.
+ */
+export function indexNodeByCloudId(indexDir: string, id: string): ReturnType<typeof indexNode> {
+  if (!id) return undefined;
+  const found: NonNullable<ReturnType<typeof indexNode>>[] = [];
+  const subdirs = (d: string) => {
+    try {
+      return readdirSync(d).map((x) => join(d, x)).filter((x) => statSync(x).isDirectory());
+    } catch {
+      return [];
+    }
+  };
+  const needle = JSON.stringify(id).slice(1, -1);
+  for (const family of subdirs(join(indexDir, "cloud"))) {
+    for (const scope of subdirs(family).flatMap(subdirs)) {
+      let files: string[] = [];
+      try {
+        files = readdirSync(scope).filter((f) => /^\d{8}T\d{6}Z-[0-9a-f]{12}\.json$/.test(f)).sort();
+      } catch {
+        continue;
+      }
+      const f = files[files.length - 1];
+      if (!f) continue;
+      const text = read(join(scope, f));
+      if (!text.includes(needle)) continue;
+      try {
+        const doc = JSON.parse(text) as { graph?: { nodes?: Array<Record<string, unknown>> } };
+        for (const n of doc.graph?.nodes ?? []) {
+          const ids = [n.nativeId, n.physicalId, ...(((n.facts as { cloudIds?: Array<{ value?: unknown }> } | undefined)?.cloudIds ?? []).map((c) => c && c.value))].map((x) => (typeof x === "string" ? x : ""));
+          if (ids.includes(id)) found.push({ attrs: (n.attrs as Record<string, unknown>) ?? {}, listedType: String(n.listedType ?? n.kind ?? ""), nativeId: String(n.nativeId ?? n.physicalId ?? ""), location: String(n.location ?? "") });
+        }
+      } catch {
+        continue;
+      }
+    }
+  }
+  return found.length === 1 ? found[0] : undefined;
+}
+
+/**
+ * The live route: each use's matched resource and the argument's value on it,
+ * from the listing, else from one read of the resource. A resource matched by
+ * the listing is found by its node; one matched by hand or confirmed (a kept
+ * line) by its id among the listed nodes. Every use must give the same value;
+ * a use with no matched resource or no value does not count.
  */
 export function fromLive(dir: string, reportFile: string, uses: VarUse[], indexDir: string, readCloud: CloudRead): Found[] {
-  let report: { paired?: Array<{ address?: string; node?: string }> } = {};
+  let report: { paired?: Array<{ address?: string; node?: string }>; kept?: Array<{ address?: string; id?: string }> } = {};
   try {
     report = JSON.parse(read(reportFile)) as typeof report;
   } catch {
     return [];
   }
+  const at = (x: { address?: string }, u: VarUse) => x.address === u.address || (x.address ?? "").replace(/\[[^\]]*\]$/, "") === u.address;
   const values: { value: string; address: string }[] = [];
   for (const u of uses) {
-    const p = (report.paired ?? []).find((x) => x.address === u.address || (x.address ?? "").replace(/\[[^\]]*\]$/, "") === u.address);
-    if (!p || !p.node) continue;
-    const n = indexNode(indexDir, p.node);
+    const p = (report.paired ?? []).find((x) => at(x, u));
+    const k = p ? undefined : (report.kept ?? []).find((x) => at(x, u));
+    const n = p && p.node ? indexNode(indexDir, p.node) : k && typeof k.id === "string" ? indexNodeByCloudId(indexDir, k.id) : undefined;
     if (!n) continue;
     const pick = (attrs: Record<string, unknown>) => {
       const k = Object.keys(attrs).find((x) => loose(x) === loose(u.arg));
@@ -464,6 +509,88 @@ export function listedNames(indexDir: string, scopeKeys: string[]): string[] {
     }
   }
   return [...out];
+}
+
+/**
+ * The key/value maps of a folder's code that set one key to exactly
+ * var.<name>, each with the literal entries beside it: `{ "team" = "platform",
+ * "env" = var.env }` gives key env and the literals { team: platform }.
+ */
+export function tagMaps(dir: string, name: string): { key: string; literals: Record<string, string> }[] {
+  const out: { key: string; literals: Record<string, string> }[] = [];
+  const entry = /^\s*"?([A-Za-z0-9][A-Za-z0-9_.\/-]*)"?\s*=\s*(.+?)\s*$/;
+  for (const file of tfFilesIn(dir)) {
+    const ls = lines(read(file));
+    // Each map's entries at its own depth: a key set to the variable, and the literal strings beside it.
+    const stack: { key?: string; literals: Record<string, string> }[] = [];
+    for (const { code, raw } of ls) {
+      const top = stack[stack.length - 1];
+      const e = top && !/[{}]/.test(code) ? entry.exec(raw.replace(/\s+(#|\/\/).*$/, "")) : null;
+      if (top && e) {
+        const v = e[2]!;
+        if (v === `var.${name}`) top.key = e[1]!;
+        else if (/^"[^"$\\]*"$/.test(v)) top.literals[e[1]!] = v.slice(1, -1);
+      }
+      for (const ch of code) {
+        if (ch === "{") stack.push({ literals: {} });
+        else if (ch === "}") {
+          const m = stack.pop();
+          if (m && m.key && Object.keys(m.literals).length) out.push({ key: m.key, literals: m.literals });
+        }
+      }
+    }
+  }
+  return out;
+}
+
+/** The key/value pairs each listed resource carries (tags, labels), from the newest listing of each scope. */
+export function listedTags(indexDir: string, scopeKeys: string[]): Record<string, string>[] {
+  const out: Record<string, string>[] = [];
+  for (const key of scopeKeys) {
+    const dir = join(indexDir, key);
+    let files: string[] = [];
+    try {
+      files = readdirSync(dir).filter((f) => /^\d{8}T\d{6}Z-[0-9a-f]{12}\.json$/.test(f)).sort();
+    } catch {
+      continue;
+    }
+    const f = files[files.length - 1];
+    if (!f) continue;
+    try {
+      const doc = JSON.parse(read(join(dir, f))) as { graph?: { nodes?: Array<Record<string, unknown>> } };
+      for (const n of doc.graph?.nodes ?? []) {
+        const tags = (n.attrs as Record<string, unknown> | undefined)?.Tags ?? n.tags;
+        const t: Record<string, string> = {};
+        if (Array.isArray(tags)) for (const x of tags) if (x && typeof (x as { Key?: unknown }).Key === "string") t[(x as { Key: string }).Key] = scalarOf((x as { Value?: unknown }).Value) ?? "";
+        if (tags && !Array.isArray(tags) && typeof tags === "object") for (const [k, v] of Object.entries(tags as Record<string, unknown>)) if (scalarOf(v) !== undefined) t[k] = scalarOf(v)!;
+        if (Object.keys(t).length) out.push(t);
+      }
+    } catch {
+      continue;
+    }
+  }
+  return out;
+}
+
+/**
+ * The variable's value from the listing's tags: a map in the code that sets
+ * a key to the variable beside literal entries is read on each listed
+ * resource that carries every one of those entries. Answers one value only
+ * when every such resource carries the same one.
+ */
+export function fromTags(dirs: string[], name: string, listed: Record<string, string>[]): Found[] {
+  const values = new Map<string, { key: string; n: number }>();
+  for (const m of dirs.flatMap((d) => tagMaps(d, name))) {
+    for (const t of listed) {
+      const v = t[m.key];
+      if (v === undefined || !VALUE.test(v) || !Object.entries(m.literals).every(([k, x]) => t[k] === x)) continue;
+      const had = values.get(v);
+      values.set(v, { key: had?.key ?? m.key, n: (had?.n ?? 0) + 1 });
+    }
+  }
+  if (values.size !== 1) return [];
+  const [value, { key, n }] = [...values][0]!;
+  return [{ value, source: `from ${key} on ${n} live resource${n === 1 ? "" : "s"}`, route: "live" }];
 }
 
 export const isVarName = (n: string): boolean => VAR.test(n);

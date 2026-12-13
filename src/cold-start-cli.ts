@@ -44,15 +44,16 @@ import { userIndexDir } from "./graph-db/sources.ts";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { createApp, type ServerOptions } from "./server.ts";
-import { estateFileText, RECORD_DIR, codeEditedAfter, createdIn, planStale as planInputsStale, COLD_START_RUN_TABLE, type RunId, type RunRecord, type RunnerDeps, ACCOUNT, REGION, BUCKET, VAR_NAME, DEPLOYMENT, VAR_FILE, GENERATED_IMPORTS_FILE, openBatch, dropTypedSecrets, ENGINE_VERSION, findEngine, dataDir, pairsReportAt, readPairsReport } from "./cold-start-run.ts";
+import { dropCachedPlans, dropHeldPlan, dropHeldPlans, estateFileText, RECORD_DIR, codeEditedAfter, createdIn, planStale as planInputsStale, COLD_START_RUN_TABLE, type RunId, type RunRecord, type RunnerDeps, ACCOUNT, REGION, BUCKET, VAR_NAME, DEPLOYMENT, VAR_FILE, GENERATED_IMPORTS_FILE, openBatch, dropTypedSecrets, ENGINE_VERSION, findEngine, dataDir, pairsReportAt, readPairsReport, personFiles, unitEnv, unitFiles, planAnswers, parseInputs } from "./cold-start-run.ts";
 import { localStatePath, oldBackendHost, outsideResources, sensitiveVariables } from "./cold-start-backend.ts";
-import { unreadStop, familyOfType, READ_PERMISSION, heldFolders, candidateFilter, decideFamilyLists, decideFamilyRelists, estateScopes, familyPairs, familyScopeLines, listedFamilyNames, usesAws, type EnvNeed, type VarNeed } from "./cold-start-families.ts";
-import { estateFamilies, estateNouns, FAMILY_WORDS, namedFamilies, PUBLIC_FAMILIES, providersOfFamily } from "./cold-start-providers.ts";
-import { checksBucket, chosenStore, parseRecordsUrl, recordsUrl, storesHold, type StoreSplit } from "./cold-start-records.ts";
-import { fromScope, type ScopeKind, fromFiles, fromLive as liveFinds, fromLogs, fromNames, fromValidation, listedNames, liveNameCount, merge as mergeFinds, varType, varUses, nameValues, literals, bucketVersioned, listBuckets, listRegions, prefixHolds, type AwsCall, type BucketPick, type CloudRead, type Found, type VarUse } from "./cold-start-finds.ts";
+import { unreadStop, familyOfType, READ_PERMISSION, heldFolders, candidateFilter, untakenFilter, decideFamilyLists, decideFamilyRelists, estateScopes, familyPairs, familyScopeLines, listedFamilyNames, usesAws, type EnvNeed, type VarNeed } from "./cold-start-families.ts";
+import { ACCOUNT_SCOPED, estateFamilies, estateNouns, FAMILY_WORDS, namedFamilies, PUBLIC_FAMILIES, providersOfFamily } from "./cold-start-providers.ts";
+import { checksBucket, chosenStore, localStoreReads, parseRecordsUrl, recordsGiven, recordsUrl, storesHold, type StoreSplit } from "./cold-start-records.ts";
+import { fromScope, type ScopeKind, fromFiles, fromLive as liveFinds, fromLogs, fromNames, fromTags, fromValidation, listedTags, listedNames, liveNameCount, merge as mergeFinds, varType, varUses, nameValues, literals, bucketVersioned, listBuckets, listRegions, prefixHolds, type AwsCall, type BucketPick, type CloudRead, type Found, type VarUse } from "./cold-start-finds.ts";
 import { beholdCacheDir, layoutKey } from "./layout.ts";
 import { secretId, valueImportsFile, valueVariable } from "./cold-start-values.ts";
 import { claim, heldWords, liveHolder, readHolder, release, type LockDeps } from "./cold-start-lock.ts";
+import { dropScratchMadeHere } from "./terraform-member.ts";
 import { runExport } from "./export.ts";
 import { canOpenBrowser, offerPage, openPage, openUrl, type PageOpener } from "./cold-start-open.ts";
 import { ESC_LINE, Live, asIs, say, clear, copyLine, diffLines, dim, firstSentence, headerLine, isDiff, menu, progressRow, realTerm, tickList, typed, visible, type MenuKey, type Term, type Where } from "./cold-start-wizard.ts";
@@ -130,8 +131,8 @@ const helpPlaces = () => orList(namedFamilies().map((f) => `${FAMILY_WORDS[f].pl
 
 /** The --records schemes, from the families public text names, and a local folder. */
 function helpRecords(): string {
-  const schemes = [...namedFamilies().flatMap((f) => PUBLIC_FAMILIES[f].records), "file:///path"];
-  const text = `${schemes.slice(0, -1).join(", ")}${schemes.length > 1 ? " or " : ""}${schemes[schemes.length - 1]}.${namedFamilies().includes("aws") ? " --bucket is s3:// shorthand." : ""}`;
+  const schemes = [...namedFamilies().flatMap((f) => PUBLIC_FAMILIES[f].records), "file://<folder>"];
+  const text = `${schemes.slice(0, -1).join(", ")}${schemes.length > 1 ? " or " : ""}${schemes[schemes.length - 1]}. file://<folder> is a folder inside each Terraform folder; folders that read each other's outputs share one of the other stores.${namedFamilies().includes("aws") ? " --bucket is s3:// shorthand." : ""}`;
   const out: string[] = [];
   let line = "";
   for (const w of text.split(" ")) {
@@ -213,6 +214,8 @@ Exit statuses:
      that writes tags). Then run behold cold-start again.
   4  a choice is needed: --answer <code>=<choice>, or --var for a value. A
      wizard you stop with q at a question exits 4 too: the question is open.
+     At the apply screen, where yes is typed, q then Enter stops with 3: the
+     apply is still yours to run.
   5  something to fix by hand first. Then run behold cold-start again.
   6  --status only: behold has runs to do. Otherwise --status exits with
      the status the next run would stop with.
@@ -226,7 +229,7 @@ One stop of each kind, as it ends:
      in each folder (recommended).
        behold cold-start . --state local
   3  Your turn: run this in your terminal.
-       cd identity && terraform apply .../units/identity/_/plan.tfplan
+       cd identity && terraform apply
   4  A choice is needed.
      identity needs a value for env.
        Answer: --var 'env=<value>'
@@ -644,7 +647,7 @@ export interface ColdStartCliIO {
   /** Put a line on the clipboard; answers whether it went (tests stand in). */
   copy?: (text: string) => boolean;
   /** The engine's path and the version it reports ("" for a local build), or undefined when none is in place (tests stand in). */
-  engineVersion?: (env: NodeJS.ProcessEnv) => { path: string; version: string } | undefined;
+  engineVersion?: (env: NodeJS.ProcessEnv) => { path: string; version: string; from?: "CHOUDOUFU_BIN" | "path" | "installed" } | undefined;
   /** Whether a serve behold started still runs (tests stand in). */
   alive?: (pid: number) => boolean;
   /** What the environment implies for a scope variable: the active project, the default subscription, the account (tests stand in). */
@@ -687,26 +690,29 @@ export function invokedAs(env: NodeJS.ProcessEnv, argv: readonly string[], onPat
  * older one stops before any run. A local build reports no version: it runs,
  * said once.
  */
-export function engineVersionWords(found: string, path: string, want: string): { line?: string; bar?: string } {
+export function engineVersionWords(found: string, path: string, want: string, from?: "CHOUDOUFU_BIN" | "path" | "installed"): { line?: string; bar?: string } {
   const parts = (v: string) => v.replace(/^v/, "").split(/[.-]/).slice(0, 3).map((x) => Number.parseInt(x, 10) || 0);
   if (!found) return { line: `The engine at ${path} reports no version (a local build). This behold expects ${want} or later.` };
   const [a, b] = [parts(found), parts(want)];
   const cmp = a[0]! - b[0]! || a[1]! - b[1]! || a[2]! - b[2]!;
   if (cmp === 0) return {};
   if (cmp > 0) return { line: `The engine at ${path} is ${found}. This behold expects ${want} or later, so it runs.` };
-  return { line: `The engine at ${path} is ${found}. This behold needs ${want} or later.`, bar: `The engine at ${path} is ${found}, older than the ${want} this behold needs. Put ${want} or later in its place, or unset CHOUDOUFU_BIN to use behold's own. Then run behold cold-start again.` };
+  const how = from === "CHOUDOUFU_BIN" ? ` CHOUDOUFU_BIN names it. Put ${want} or later in its place, or unset CHOUDOUFU_BIN to use behold's own.`
+    : from === "path" ? ` It is the first choudoufu on PATH, and behold has none of its own installed. Put ${want} or later on PATH ahead of it, or point CHOUDOUFU_BIN at one.`
+    : from === "installed" ? ` It is the engine behold installed. Install ${want} again.` : ` Put ${want} or later in its place.`;
+  return { line: `The engine at ${path} is ${found}. This behold needs ${want} or later.`, bar: `The engine at ${path} is ${found}, older than the ${want} this behold needs.${how} Then run behold cold-start again.` };
 }
 
 /** The engine in place and the version it reports, from `version -json`. */
-function defaultEngineVersion(env: NodeJS.ProcessEnv): { path: string; version: string } | undefined {
+function defaultEngineVersion(env: NodeJS.ProcessEnv): { path: string; version: string; from?: "CHOUDOUFU_BIN" | "path" | "installed" } | undefined {
   const e = findEngine(env);
   if (!e) return undefined;
   const r = spawnSync(e.path, ["version", "-json"], { encoding: "utf8", env, timeout: 15_000 });
   try {
     const v = JSON.parse(r.stdout || "{}") as { choudoufu_version?: string };
-    return { path: e.path, version: String(v.choudoufu_version ?? "") };
+    return { path: e.path, version: String(v.choudoufu_version ?? ""), from: e.from };
   } catch {
-    return { path: e.path, version: "" };
+    return { path: e.path, version: "", from: e.from };
   }
 }
 
@@ -902,6 +908,10 @@ interface Kept {
   keptIgnores?: Record<string, string>;
   /** Each scope variable's value picked from the signed-in tool's list: a scope id, never a secret. */
   scopes?: Record<string, string>;
+  /** Per unit, the pairing run that last succeeded and the hash of the values it read ({@link pairReadPrint}). Never a value. */
+  pairRead?: Record<string, { runId: string; print: string }>;
+  /** The shell settings this recovery answered (a sign-in's scope, say): names only. */
+  envSet?: string[];
 }
 
 const FOLDER_FILE = /\.(tf|tfvars|tfvars\.json|tfstate)$/;
@@ -946,10 +956,16 @@ function codeStale(s: Session, r: Any, rec: Any): boolean {
   return codeEditedAfter(join(s.project, r.dir), rec.endedAt ?? rec.startedAt, rec.codeSha, createdIn((s.F.written as Any[]) || [], r.dir));
 }
 
-/** Whether a unit's plan is of other inputs than its folder holds now: the person's files and behold's own writes for this deployment. */
-function planInputsChanged(s: Session, r: Any, rec: Any): boolean {
+/**
+ * Whether a unit's plan is of other inputs than a plan would get now: the
+ * person's files, behold's own writes for this deployment, and the answers a
+ * plan run of this session is handed, worked out as the runner does.
+ */
+function planInputsChanged(s: Session, u: Unit, rec: Any): boolean {
   if (!rec) return false;
-  return planInputsStale(join(s.project, r.dir), r.deployment || "", rec, createdIn((s.F.written as Any[]) || [], r.dir));
+  const dir = join(s.project, u.dir);
+  const answers = planAnswers(s.io.coldStartRun?.env ?? s.io.env, dir, parseInputs(s.inputs(u), s.project).inputs);
+  return planInputsStale(dir, u.deployment || "", rec, createdIn((s.F.written as Any[]) || [], u.dir), answers);
 }
 
 /** When a unit's own local state file last changed: an apply of that deployment, never another's. */
@@ -1103,6 +1119,8 @@ class Session {
           ...(obj(k.valueSources) ? { valueSources: Object.fromEntries(Object.entries(k.valueSources).filter(([n, x]) => VAR_NAME.test(n) && typeof x === "string")) as Record<string, string> } : {}),
           ...(k.oldBackendOff === true ? { oldBackendOff: true } : {}),
           ...(k.readUpstream && typeof k.readUpstream === "object" ? { readUpstream: Object.fromEntries(Object.entries(k.readUpstream).filter(([, v]) => typeof v === "string")) as Record<string, string> } : {}),
+          ...(obj(k.pairRead) ? { pairRead: Object.fromEntries(Object.entries(k.pairRead).filter(([, x]) => obj(x) && typeof (x as Any).runId === "string" && typeof (x as Any).print === "string")) as Record<string, { runId: string; print: string }> } : {}),
+          ...(Array.isArray(k.envSet) ? { envSet: k.envSet.filter((x) => typeof x === "string") } : {}),
         },
       };
     } catch {
@@ -1143,6 +1161,7 @@ class Session {
    */
   setForSession(name: string, value: string): void {
     this.io.env[name] = value;
+    if (!(this.kept.envSet ?? []).includes(name)) this.kept.envSet = [...(this.kept.envSet ?? []), name];
     this.io.stderr(`${name} is ${value} for this session. To keep it in your shell: export ${name}=${value}\n`);
   }
 
@@ -1479,7 +1498,7 @@ class Session {
     this.engineSaid = true;
     const found = (this.io.engineVersion ?? defaultEngineVersion)(this.io.env);
     if (!found) return undefined;
-    const v = engineVersionWords(found.version, found.path, ENGINE_VERSION);
+    const v = engineVersionWords(found.version, found.path, ENGINE_VERSION, found.from);
     if (v.line) this.io.stderr(`${v.line}\n`);
     this.engineBar = v.bar;
     return v.bar;
@@ -1503,6 +1522,7 @@ class Session {
     if (after) this.say(this.estimate(run, unit ? [unit] : []));
     this.io.stderr(`${label}...\n`);
     const started = this.now();
+    const readPrint = run === "pair" && unit ? pairReadPrint(this, unit) : "";
     const res = await this.post("/api/cold-start/run", { run, ...(unit ? { root: unit.dir } : {}), inputs: { ...this.inputs(unit), ...extra } });
     if (res.status === 422 && res.body.check) return { check: res.body.check };
     if (res.status !== 202) return { error: res.body.error || `behold refused the run (${res.status})` };
@@ -1521,6 +1541,10 @@ class Session {
       await this.sleep();
     }
     const ms = this.now() - started;
+    if (readPrint && unit && record.state === "succeeded") {
+      this.kept.pairRead = { ...(this.kept.pairRead ?? {}), [unit.key]: { runId: record.runId, print: readPrint } };
+      this.save();
+    }
     if (run !== "check") this.forceRereadIfOutside(run);
     this.done.push({ run, ...(unit ? { unit: unit.key } : {}), state: record.state, ms });
     const word = record.state === "succeeded" ? "done" : record.state === "failed" ? `stopped${record.exit !== undefined && record.exit !== null ? ` with exit ${record.exit}` : ""}` : record.state;
@@ -1854,10 +1878,26 @@ async function decideCheck(s: Session): Promise<Action | undefined> {
     if (!r.checked || (rec && rec.state !== "succeeded") || (changed && !r.ready)) {
       const key = `check@${r.key}`;
       const n = s.tried.get(key) ?? 0;
-      if (n === 0 || (rec && rec.state !== "succeeded") || (older && n === 1)) {
+      // Once per answer: a value given after Match (one a matched resource gave) comes after earlier checks of the folder too.
+      const answered = `check-after@${r.key}@${s.valuesAt}`;
+      const afterAnswer = older && !s.tried.has(answered);
+      if (n === 0 || (rec && rec.state !== "succeeded") || afterAnswer) {
+        // Each answer earns its own check: the earlier tries were of other values.
+        if (afterAnswer) {
+          s.tried.set(answered, 1);
+          s.tried.delete(key);
+        }
         const a = runOrFail(s, "check", r.unit);
         if (a.kind === "run" && n > 0 && !older) continue;
         return a;
+      }
+      // The check ran and the facts still say it did not: they were read before its answer was written. Read them again once, rather than stop on "check it".
+      const again = `reread@${r.key}`;
+      if (!r.checked && n > 0 && !s.tried.has(again)) {
+        s.tried.set(again, 1);
+        s.forceReread = true;
+        await s.refresh(true);
+        return decideCheck(s);
       }
     }
   }
@@ -1942,7 +1982,7 @@ function valueHold(s: Session, r: Any, x: Any, found: (Found & { pick?: boolean 
           return undefined;
         }
         // The value is read from a matched resource: match the folder first, as step 4 would.
-        if (!existsSync(join(s.project, r.dir, r.unit.data.pairs))) {
+        if (!existsSync(join(s.project, r.dir, r.unit.data.pairs)) || pairReadStale(s, r.unit)) {
           const ran = await s.run("pair", r.unit);
           if (!("record" in ran) || ran.record.state !== "succeeded") return `Match ${r.label} first. The value is read from a matched resource.`;
         }
@@ -2028,6 +2068,8 @@ function findsFor(s: Session, name: string, live: boolean): (Found & { pick?: bo
   const names = fromNames(roots, name, roots, listed);
   const type = varType(dirs, name);
   const complex = /^(list|map|object|set|tuple)\b/.test(type);
+  // A map in the code that sets a key to the variable beside literal entries: the value the listed resources carrying those entries hold.
+  const tagged = complex ? [] : fromTags(dirs, name, listedTags(indexDir, ((s.F.graph && s.F.graph.sources) || []).map((x: Any) => String(x.scopeKey || "")).filter(Boolean)));
   const typed = complex ? [] : type === "bool" ? (["true", "false"] as const).map((value) => ({ value, source: "its type is bool", route: "file" as const })) : fromValidation(dirs, name);
   const fromLive = live
     ? usesOf(s, name).flatMap(({ row, uses: u }) => {
@@ -2039,13 +2081,18 @@ function findsFor(s: Session, name: string, live: boolean): (Found & { pick?: bo
   const ownFiles = files.filter((f) => [...own].some((o) => f.source.endsWith(`/${o}`) || f.source === `in ${o}`));
   // A scope variable: what the environment implies (the active project, the default subscription, the account), as a candidate only.
   const scope = complex ? [] : fromScope(dirs, name, (kind) => (s.io.scopeValue ?? defaultScopeValue)(kind, s.io.env));
-  const all = mergeFinds(fromLive, ownFiles, logs, names, files, scope, typed);
+  // A variable a resource gives as its provider's account argument: the account variable the shell already holds, a candidate with its source.
+  const account: Found[] = complex ? [] : Object.values(ACCOUNT_SCOPED).flatMap((how) => {
+    const have = how && uses.some((u) => u.arg === how.arg) ? how.env.find((n) => s.io.env[n]) : undefined;
+    return have ? [{ value: String(s.io.env[have]), source: `the ${have} variable in this shell`, route: "env" as const }] : [];
+  });
+  const all = mergeFinds(fromLive, ownFiles, logs, names, tagged, files, scope, account, typed);
   // Live names that hold the value where the code puts it: the ranking's evidence, said beside the candidate.
   const counted = all.map((f) => {
     const n = complex ? 0 : liveNameCount(roots, name, f.value, listed);
     return n ? { ...f, source: `${f.source}, ${n} live name${n === 1 ? "" : "s"} match`, count: n } : { ...f, count: 0 };
   });
-  const evidence = new Set([...fromLive.length === 1 ? fromLive : [], ...ownFiles, ...logs, ...names].map((f) => f.value));
+  const evidence = new Set([...fromLive.length === 1 ? fromLive : [], ...ownFiles, ...logs, ...names, ...tagged].map((f) => f.value));
   for (const f of counted) if (f.count) evidence.add(f.value);
   counted.sort((p1, p2) => Number(evidence.has(p2.value)) - Number(evidence.has(p1.value)) || p2.count - p1.count);
   const one = evidence.size === 1 ? [...evidence][0] : counted.length === 1 && !typed.length ? counted[0]!.value : undefined;
@@ -2187,6 +2234,42 @@ async function moduleHold(s: Session, r: Any, m: Any): Promise<Hold> {
   };
 }
 
+/**
+ * The values a unit's pairing reads, hashed: the engine's arguments as the
+ * runner builds them from the run's inputs, the variables files and typed
+ * values they name, each TF_VAR_ of a variable the folder's own code declares,
+ * and each shell setting this recovery answered. A pairing that read another
+ * hash was of other values than a run would get now.
+ */
+export function pairReadPrint(s: Session, unit: Unit): string {
+  const inputs = s.inputs(unit);
+  const rootDir = join(s.project, unit.dir);
+  const h = createHash("sha256");
+  for (const a of COLD_START_RUN_TABLE.pair.argv(inputs, { store: dataDir(s.io.env), unit: unitFiles(unit.dir, inputs, "<unit>") })) h.update(a).update("\0");
+  h.update(String(inputs.vars || "")).update("\0");
+  if (inputs.varFile) h.update(readFileSafeCli(join(rootDir, inputs.varFile))).update("\0");
+  const declared = new Set(personFiles(rootDir).flatMap((f) => [...readFileSafeCli(join(rootDir, f)).matchAll(/^\s*variable\s+"([^"]+)"/gm)].map((m) => m[1]!)));
+  const env = unitEnv("engine", s.io.env, "<unit>", inputs);
+  for (const k of Object.keys(env).filter((k) => k.startsWith("TF_VAR_") && declared.has(k.slice(7))).sort()) h.update(`${k}=`).update(String(env[k])).update("\0");
+  for (const n of [...(s.kept.envSet ?? [])].sort()) h.update(`${n}=`).update(String(s.io.env[n] ?? "")).update("\0");
+  return h.digest("hex");
+}
+
+/**
+ * Whether a unit's last pairing read other values than a run would get now: a
+ * variable, a read-back or a sign-in answered since. Until import blocks are
+ * written from it; from then on the plan holds the matches.
+ */
+function pairReadStale(s: Session, unit: Unit): boolean {
+  const was = (s.kept.pairRead ?? {})[unit.key];
+  const rec = s.rec("pair", unit);
+  if (!was || !rec || rec.state !== "succeeded" || rec.runId !== was.runId) return false;
+  const since = at(rec.startedAt);
+  const written = [s.rec("imports", unit), s.rec("pairimports", unit)].some((x) => !!x && x.state === "succeeded" && at(x.startedAt) >= since);
+  if (written) return false;
+  return was.print !== pairReadPrint(s, unit);
+}
+
 /** Match: every unit matched, each open match settled or left out knowingly. */
 async function decidePair(s: Session): Promise<Action | undefined> {
   // A value no live name carries, where another value is in many: asked once, before any matching runs.
@@ -2208,12 +2291,15 @@ async function decidePair(s: Session): Promise<Action | undefined> {
       }
     }
   }
-  if (G.completed(F, "pair", s.state)) return undefined;
+  // A pairing of other values than a run would get now is matched again before any of its matches is shown.
+  const reread = new Set(rows.filter((r: Any) => pairReadStale(s, r.unit)).map((r: Any) => r.key));
+  if (!reread.size && G.completed(F, "pair", s.state)) return undefined;
   const todo: Unit[] = [];
   for (const r of rows) {
     if (!r.accountListed) return { kind: "fix", unit: r.unit, text: [`${r.label}: list its account ${r.account} first. Run behold cold-start with --account ${r.account} and credentials for it.`] };
     const rec = s.rec("pair", r.unit);
-    const want = !r.hasPairs || (r.section && !r.section.report) || r.stale || r.rematch || (rec && rec.state !== "succeeded") || (!r.section && rec && rec.state === "succeeded" && !s.tried.has(`pair@${r.key}`)) || (r.cannotTell.length > 0 && rec && rec.state === "succeeded" && listedSince(s, at(rec.startedAt)) && !s.tried.has(`pair@${r.key}`));
+    if (reread.has(r.key)) s.tried.delete(`pair@${r.key}`);
+    const want = reread.has(r.key) || !r.hasPairs || (r.section && !r.section.report) || r.stale || r.rematch || (rec && rec.state !== "succeeded") || (!r.section && rec && rec.state === "succeeded" && !s.tried.has(`pair@${r.key}`)) || (r.cannotTell.length > 0 && rec && rec.state === "succeeded" && listedSince(s, at(rec.startedAt)) && !s.tried.has(`pair@${r.key}`));
     if (!want) continue;
     // A folder whose upstream state came back: matched again, its earlier tries forgotten.
     if (r.rematch && rec && rec.state === "succeeded") s.tried.delete(`pair@${r.key}`);
@@ -2275,6 +2361,9 @@ async function decidePair(s: Session): Promise<Action | undefined> {
       s.save();
       continue;
     }
+    // A value Match left for later that this folder needs: asked first, with what the matched resources give. An open match's id may render from it, and the folder is matched again with it.
+    const valuesFirst = ((s.F.later || []) as string[]).filter((n) => s.secrets()[n] === undefined).flatMap((n) => needing(s, n).filter((x) => x.key === r.key).map((row) => ({ n, row })));
+    if (valuesFirst.length) return { kind: "hold", holds: valuesFirst.map(({ n, row }) => valueHold(s, row, { name: n, secret: false }, findsFor(s, n, true))) };
     // Parents first: a resource whose import id is built from another open one waits for it.
     const openAddrs = new Set(open.map((raw: Any) => raw.address));
     const holds: Hold[] = [];
@@ -2528,7 +2617,11 @@ export function cannotTellWords(items: readonly { address: string; type?: string
 }
 
 /** One open match, as a question with its candidates, another owner's tag when it carries one, and how to find an id typed by hand. */
-function matchHold(s: Session, r: Any, report: Any, raw: Any): Hold {
+function matchHold(s: Session, r: Any, report: Any, engineRaw: Any): Hold {
+  // The engine's candidates less the ones a folder of the estate already matched: those are taken, so never offered here. All taken leaves the engine's list as it was.
+  const all: Any[] = engineRaw.candidates || [];
+  const open = all.filter(untakenFilter(report, estateReports(s)));
+  const raw = open.length && open.length < all.length ? { ...engineRaw, candidates: open } : engineRaw;
   const code = `match.${r.key}.${raw.address}`;
   const where = r.deployment ? ` (deployment ${r.deployment})` : "";
   const words = G.strangerItem(raw);
@@ -3013,7 +3106,7 @@ async function decideState(s: Session): Promise<Action | undefined> {
     // A person's edit of the code (by content), this deployment's own state written (an apply), or its init or imports since: planned again.
     // behold's own import files, for this deployment or another, never make a finished plan stale.
     const since = Math.max(stateTime(join(s.project, r.dir), r.deployment || ""), at(init.endedAt), at(s.rec("imports", u)?.endedAt), at(s.rec("pairimports", u)?.endedAt));
-    const edited = !!plan && (plan.state === "succeeded" || plan.state === "failed") && planInputsChanged(s, r, plan);
+    const edited = !!plan && (plan.state === "succeeded" || plan.state === "failed") && planInputsChanged(s, u, plan);
     // An unchanged screen came back after check again: plan once more before saying so (read-only, and cheap).
     const forced = s.forcePlan.has(r.key) || (s.forcePlan.has("*") && !(r.plan && r.plan.status === "applied"));
     if (forced) {
@@ -3023,10 +3116,16 @@ async function decideState(s: Session): Promise<Action | undefined> {
     const ready = r.plan && (r.plan.status === "ready" || r.plan.status === "accepted");
     // An apply to a bucket leaves no trace here: a ready plan is planned again once per pass.
     const again = ready && i.stateWhere === "s3" && !s.replanned.has(r.key) && !s.o.status;
+    // The wizard applies the saved plan it read: one this process does not hold (an earlier session's, gone at its end) is planned again, once per pass.
+    const gone = s.wizard && !!plan && plan.state === "succeeded" && !!r.plan && r.plan.status !== "applied" && !(u.data && u.data.planFile) && !s.replanned.has(`gone:${r.key}`) && !s.o.status;
     // A plan that failed is run again once per pass: the person fixed something, or a value is filled now.
     const retry = !!plan && plan.state === "failed" && !s.replanned.has(`failed:${r.key}`) && !s.o.status;
-    if (!plan || plan.state === "running" || (plan.state !== "succeeded" && plan.state !== "failed") || at(plan.endedAt) < since || edited || again || retry || forced) {
+    if (!plan || plan.state === "running" || (plan.state !== "succeeded" && plan.state !== "failed") || at(plan.endedAt) < since || edited || again || retry || forced || gone) {
       if (again) s.replanned.add(r.key);
+      if (gone) {
+        s.replanned.add(`gone:${r.key}`);
+        s.tried.delete(`tfplan@${r.key}`);
+      }
       if (retry) s.replanned.add(`failed:${r.key}`);
       const a = runOrFail(s, "tfplan", u);
       if (a.kind !== "failed" || !r.plan) return a;
@@ -3190,7 +3289,15 @@ async function decideState(s: Session): Promise<Action | undefined> {
     if (((p.quiet || []).length || (p.computed || []).length) && !s.o.status) await keepAccepted(s, r, p);
     const read = s.rec("tfshow", u);
     const offer = s.wizard ? planOffer(p, r.applyLine, (u.data && u.data.planFile) || "", at(read && (read.endedAt ?? read.startedAt)), u) : undefined;
-    return { kind: "apply", unit: u, command: r.applyLine, text, ...(offer ? { offer } : {}), ...(old ? { oldBackend: old } : {}) };
+    // The saved plan lives only as long as this session: a printed line, run after it ends, is terraform's own apply, which plans and asks for yes.
+    const command = s.wizard ? r.applyLine : G.applyLine(r.dir, r.unit, "");
+    if (!s.wizard) {
+      text.push(G.APPLY_PLANS_AGAIN);
+      // A value behold read from the cloud lives in its memory only: the wizard's apply has it.
+      const inMemory = [...Object.entries(s.kept.readBack).filter(([, d]) => d === r.dir), ...Object.entries(s.kept.siteRead ?? {}).filter(([, x]) => x.dir === r.dir)].map(([n]) => n);
+      if (inMemory.length) text.push(`This apply also needs ${inMemory.map((n) => `var.${n}`).join(", ")}, which behold read from the cloud and holds in memory. On a terminal, ${againLine(s)} runs the apply at your keypress with it.`);
+    }
+    return { kind: "apply", unit: u, command, text, ...(offer ? { offer } : {}), ...(old ? { oldBackend: old } : {}) };
   }
   return undefined;
 }
@@ -3586,6 +3693,53 @@ function undoDeadIgnore(s: Session, key: string): string {
   }
 }
 
+/**
+ * Keep for an update: an ignore behold already wrote for it that left the
+ * update in place is dead, so keep is not offered again. Its line for the
+ * hold, the ignore taken out again; undefined when keep can be offered.
+ */
+function deadKeep(s: Session, r: Any, address: string, attrs: string[]): string | undefined {
+  const keyOf = `${r.key}|${address}`;
+  if (!(s.kept.keptIgnores ?? {})[keyOf]) return undefined;
+  const undone = undoDeadIgnore(s, keyOf);
+  return `Ignoring ${attrs.join(", ")} did not remove the update: the provider still sends it.${undone ? ` ${undone}` : ""}`;
+}
+
+/**
+ * Keep the live value: write the ignore_changes edit the hold showed, keep
+ * the file as it was to undo it if the update survives it, and plan again.
+ * A live secret and every other update that writes share it.
+ */
+async function writeKeep(s: Session, r: Any, address: string, attrs: string[], e: Any): Promise<string | undefined> {
+  if (!e || !e.edit) return (e && (e.none || e.error)) || "The ignore edit could not be worked out.";
+  const keyOf = `${r.key}|${address}`;
+  const file = join(s.project, e.edit.file || "");
+  const was = e.edit.file && existsSync(file) ? readFileSync(file, "utf8") : undefined;
+  const w = await s.lifecycleEdit(r.dir, address, attrs, e.edit);
+  if ("error" in w) return w.error;
+  if (was !== undefined) {
+    const at = join(s.cache, "ignore-undo", createHash("sha256").update(keyOf).digest("hex").slice(0, 16));
+    mkdirSync(dirname(at), { recursive: true, mode: 0o700 });
+    writeFileSync(at, JSON.stringify({ file: e.edit.file, before: was, after: readFileSync(file, "utf8") }), { mode: 0o600 });
+    s.kept.keptIgnores = { ...(s.kept.keptIgnores ?? {}), [keyOf]: at };
+    s.save();
+  }
+  // The folder plans again: each update accepted for this plan is answered again for that one.
+  keptAgainst.set(s, new Map([...(keptAgainst.get(s) ?? []), [r.key, r.planAt]]));
+  const ticked: string[] = s.state.ticks[r.key] && s.state.ticks[r.key].at === r.planAt ? s.state.ticks[r.key].keys : [];
+  for (const k of ticked) {
+    const code = k.startsWith("new:") ? `new.${r.key}.${k.slice(4)}` : `changes.${r.key}.${k}`;
+    s.answers.set(code, "accept");
+    s.used.add(code);
+  }
+  s.io.stderr(`Edited ${w.file}: ${address} ignores ${attrs.join(", ")} and keeps its live value. It plans again.\n`);
+  await s.refresh(true);
+  return undefined;
+}
+
+/** Per run, the plan each unit's last keep was written against: an accept given for that plan waits for the plan the keep makes. */
+const keptAgainst = new WeakMap<Session, Map<string, unknown>>();
+
 /** A refusal whose cause is outside the code: the provider could not connect or sign in. */
 export function environmentCause(reason: string): boolean {
   return /could not be used|cannot evaluate the configuration of provider|credential|sign[- ]?in|log ?in|kubeconfig|unauthori[sz]ed|forbidden|access denied|expired|connection refused|no such host|dial tcp|i\/o timeout|context deadline exceeded/i.test(reason);
@@ -3970,14 +4124,10 @@ async function planChoiceHolds(s: Session, r: Any, p: Any): Promise<Hold[]> {
       const outs: string[] = o.from;
       // An ignore behold already wrote for keep that left the update in place is dead: keep is not offered again.
       // An update that writes other attributes too keeps writing after the ignore: keep would leave it, so it is not offered.
-      const keyOf = `${r.key}|${o.address}`;
-      const dead = (s.kept.keptIgnores ?? {})[keyOf];
+      const dead = deadKeep(s, r, o.address, o.attrs);
       // Keep is offered only where ignoring the secret attributes removes the whole update.
-      const keepWorks = o.keepRemoves !== false && !dead;
-      if (dead) {
-        const undone = undoDeadIgnore(s, keyOf);
-        o.detail = [...o.detail, `Ignoring ${o.attrs.join(", ")} did not remove the update: the provider still sends it.${undone ? ` ${undone}` : ""}`];
-      }
+      const keepWorks = o.keepRemoves !== false && dead === undefined;
+      if (dead !== undefined) o.detail = [...o.detail, dead];
       holds.push({
         code: `overwrite.${r.key}.${o.address}`,
         unit: r.key,
@@ -3996,22 +4146,7 @@ async function planChoiceHolds(s: Session, r: Any, p: Any): Promise<Hold[]> {
           }
           if (choice === "keep") {
             if (!keepWorks) return "keep does not remove this update: overwrite or leave it out.";
-            if (!e || !e.edit) return (e && (e.none || e.error)) || "The ignore edit could not be worked out.";
-            // The file as it was before this edit, kept to undo it if the update survives it.
-            const file = join(s.project, e.edit.file || "");
-            const was = e.edit.file && existsSync(file) ? readFileSync(file, "utf8") : undefined;
-            const w = await s.lifecycleEdit(r.dir, o.address, o.attrs, e.edit);
-            if ("error" in w) return w.error;
-            if (was !== undefined) {
-              const at = join(s.cache, "ignore-undo", createHash("sha256").update(keyOf).digest("hex").slice(0, 16));
-              mkdirSync(dirname(at), { recursive: true, mode: 0o700 });
-              writeFileSync(at, JSON.stringify({ file: e.edit.file, before: was, after: readFileSync(file, "utf8") }), { mode: 0o600 });
-              s.kept.keptIgnores = { ...(s.kept.keptIgnores ?? {}), [keyOf]: at };
-              s.save();
-            }
-            s.io.stderr(`Edited ${w.file}: ${o.address} ignores ${o.attrs.join(", ")} and keeps its live value. It plans again.\n`);
-            await s.refresh(true);
-            return undefined;
+            return writeKeep(s, r, o.address, o.attrs, e);
           }
           if (choice === "out" && outs.length) {
             for (const g of outs) {
@@ -4036,16 +4171,24 @@ async function planChoiceHolds(s: Session, r: Any, p: Any): Promise<Hold[]> {
   }
   if (p.status === "read-changes") {
     const holds: Hold[] = [];
-    const tick = (key: string, text: string, detail: string[], codePart: string, screen?: Hold["screen"]): Hold => ({
+    // keep: the ignore edit for an update that writes, shown in the hold and written on keep.
+    const tick = (key: string, text: string, detail: string[], codePart: string, screen?: Hold["screen"], keep?: { attrs: string[]; e: Any }): Hold => ({
       code: `${codePart}`,
       unit: r.key,
       text,
       detail,
       ...(screen ? { screen } : {}),
-      choices: [{ value: "accept", text: "Accept it", label: "accept" }],
-      flag: answerFlag(codePart, "accept"),
+      choices: [{ value: "accept", text: G.UPDATE_COURSES.accept.label, label: "accept" }, ...(keep ? [{ value: "keep", text: G.UPDATE_COURSES.keep.label, label: "keep the live value" }] : [])],
+      ...(keep ? { recommend: "accept" } : {}),
+      flag: answerFlag(codePart, keep ? "accept|keep" : "accept"),
       apply: async (choice) => {
-        if (choice !== "accept") return `${choice} is not a choice here: accept.`;
+        if (choice === "keep" && keep) return writeKeep(s, r, key, keep.attrs, keep.e);
+        if (choice !== "accept") return `${choice} is not a choice here: accept${keep ? " or keep" : ""}.`;
+        // A keep in this run plans the folder again: the accept waits for that plan.
+        if (keptAgainst.get(s)?.get(r.key) === r.planAt) {
+          s.answers.set(codePart, choice);
+          return undefined;
+        }
         const was = s.state.ticks[r.key] && s.state.ticks[r.key].at === r.planAt ? s.state.ticks[r.key].keys : [];
         const keys = new Set<string>([...was, key]);
         s.state.ticks[r.key] = { at: r.planAt, keys: [...keys] };
@@ -4067,8 +4210,22 @@ async function planChoiceHolds(s: Session, r: Any, p: Any): Promise<Hold[]> {
         holds.push(tick(key, g ? g.replaceTick : key, [], `new.${r.key}.${key.slice(4)}`));
       } else {
         const c = p.real.find((x: Any) => x.address === key);
+        // Keep ignores the attributes the update writes, the same edit a secret's keep writes; offered once the edit is worked out.
+        const attrs: string[] = (c && c.attrs) || [];
+        const dead = attrs.length ? deadKeep(s, r, key, attrs) : undefined;
+        const e = attrs.length && dead === undefined ? await s.get(`/api/cold-start/lifecycle-edit?root=${encodeURIComponent(r.dir)}&address=${encodeURIComponent(key)}&attrs=${encodeURIComponent(attrs.join(","))}`).catch(() => null) : null;
+        const keep = e && e.edit ? { attrs, e } : undefined;
+        const detail = [...(dead !== undefined ? [dead] : []), ...(keep ? [`accept: ${G.UPDATE_COURSES.accept.cost}`, `keep: ${G.UPDATE_COURSES.keep.cost}`, "The edit for keep:", ...e.edit.diff] : [])];
         // Only what the plan shows: an attribute it names, never a difference it does not show.
-        holds.push(tick(key, `The plan updates this resource. The apply sends the code's value: ${c ? c.text : key}.`, [], `changes.${r.key}.${key}`, { ask: changeAsk(key, c) }));
+        // An update the code asks for in part or not at all says so; the provider plans the rest.
+        const unasked: string[] = (c && c.unasked) || [];
+        const asked = attrs.filter((a) => !unasked.includes(a));
+        const says = !unasked.length
+          ? `The plan updates this resource. The apply sends the code's value: ${c ? c.text : key}.`
+          : asked.length
+            ? `The plan updates ${key}. Your code sets ${asked.join(", ")}; the provider plans ${unasked.join(", ")}.`
+            : `The plan updates ${key} (${unasked.join(", ")}). ${G.UNASKED_WORDS[0].toUpperCase()}${G.UNASKED_WORDS.slice(1)}.`;
+        holds.push(tick(key, says, detail, `changes.${r.key}.${key}`, { ask: changeAsk(key, c), ...(detail.length ? { body: detail } : {}) }, keep));
       }
     }
     return holds;
@@ -4365,7 +4522,7 @@ async function decideStateless(s: Session): Promise<Action | undefined> {
             code: `estate-file.${r.dir}`,
             unit: r.key,
             text: `behold writes this file as ${r.dir === "." ? "" : `${r.dir}/`}estate.chdf.hcl.`,
-            detail: (r.written || !s.o.records ? String(r.fileText) : estateFileText(r.deployment ? "" : r.name, s.state.inputs.bucket || "", s.state.inputs.bucketRegion || "", chosenStore(s))).split("\n"),
+            detail: (r.written || !recordsGiven(s) ? String(r.fileText) : estateFileText(r.deployment ? "" : r.name, s.state.inputs.bucket || "", s.state.inputs.bucketRegion || "", chosenStore(s))).split("\n"),
             choices: [{ value: "write", text: "Write this file" }],
             flag: answerFlag(`estate-file.${r.dir}`, "write"), recommend: "write",
             apply: async (choice) => {
@@ -4834,6 +4991,9 @@ async function decide(s: Session): Promise<Action> {
 async function decideInner(s: Session): Promise<Action> {
   const back = await putBack(s);
   if (back) return back;
+  // A local store keeps each folder's records inside it: a read between folders needs a store they share, said before any work.
+  const local = localStoreReads(s);
+  if (local) return { kind: "usage", text: [local.text] };
   for (const step of [decideOpen, decideList, decideCheck, decidePair, decideLater]) {
     const a = await step(s);
     if (a) return a;
@@ -5219,7 +5379,7 @@ function printPerson(s: Session, out: Outcome): void {
     s.io.stdout(`${stepWords(terminalWords(t)).replace(/(?<![\w/@.-])behold cold-start\b/g, `${invoked} cold-start`)}\n`);
     // Said once: the first line with a path under behold's own folder for this repository.
     if (!s.kept.cacheSaid && (t.includes(s.cache) || t.includes(cacheUrl))) {
-      s.io.stdout(`behold keeps its working files for this repository (plan files, logs, the report) in ${s.cache}.\n`);
+      s.io.stdout(`behold keeps its working files for this repository (logs, the report) in ${s.cache}.\n`);
       s.kept.cacheSaid = true;
       s.save();
     }
@@ -5368,9 +5528,14 @@ export async function runColdStartCli(argv: string[], io: ColdStartCliIO = defau
       return EXIT.busy;
     }
   }
+  // A saved plan holds variable values in clear: one an earlier behold left in the cache goes now, and the ones this session holds go with it.
+  dropCachedPlans(s.cache);
   try {
     return await afterClaim(s, o, io, wiz, plainErr);
   } finally {
+    dropHeldPlans();
+    // The reader's scratch project in the temp directory, when this run made it, goes the same way.
+    dropScratchMadeHere();
     if (!reads) release(lockFile, io.lock);
   }
 }
@@ -5692,6 +5857,9 @@ async function runPairs(s: Session, units: Unit[]): Promise<void> {
           const c = (rep && rep.counts) || null;
           // The engine's own count of declared resources with a pairs line: paired, and kept from the file.
           if (c && typeof c.declared === "number" && typeof c.paired === "number") s.io.stderr(`matched ${u.label}: ${c.paired + (Number(c.kept) || 0)} of ${c.declared}\n`);
+          // Ids read from a log with no check against the type's import format: said, a count line when several.
+          const loose = G.unprovenLogged(rep);
+          if (loose.length) s.io.stderr(`${[G.unprovenLine(loose), ...(loose.length > 1 ? loose.map((x: Any) => `  ${x.address}: ${x.id} (${x.from})`) : [])].join("\n")}\n`);
         }
         // Refused because another run holds the folder: try it again later in this pass.
         if ("check" in r && (r.check.checks || []).some((c: Any) => c.key === "busy")) {
@@ -5783,7 +5951,8 @@ function where(s: Session): Where & { inState: { done: number; total: number } }
     rows = [];
   }
   const done = rows.filter((r) => r.done).length;
-  const v = { steps, folders: { done, total: rows.length }, inState: { done, total: rows.length } };
+  const noun = s.units().some((u: Unit) => u.deployment) ? "deployment" : "folder";
+  const v = { steps, noun, folders: { done, total: rows.length }, inState: { done, total: rows.length } };
   s.whereCache = { at: now, v };
   return v;
 }
@@ -6310,8 +6479,10 @@ async function textScreen(s: Session, t: Term, out: Outcome, repeat = false): Pr
   const [q, rest] = firstSentence(text[0] ?? "");
   const body = [...(rest ? [rest] : []), ...text.slice(1), ...(out.lines ?? []).map((l) => `  ${l}`), ...(out.tail ?? []).map((l) => dim(t, `  ${l}`))];
   // Back unchanged after check again: behold says what it needs, and stopping is offered beside checking again.
-  const needs = repeat ? ["This came back unchanged. behold goes on once what it names above is done. Until then check again shows this screen."] : [];
-  const keys = [{ key: "enter", label: "check again", value: "again" }, ...(repeat ? [{ key: "s", label: "stop here, keep everything", value: "stop" }] : [])];
+  // A screen that asks for a new plan says Enter plans: the check it runs is terraform plan.
+  const again = /^plan again\b/i.test(text[0] ?? "") ? "plan again" : "check again";
+  const needs = repeat ? [`This came back unchanged. behold goes on once what it names above is done. Until then ${again} shows this screen.`] : [];
+  const keys = [{ key: "enter", label: again, value: "again" }, ...(repeat ? [{ key: "s", label: "stop here, keep everything", value: "stop" }] : [])];
   return menu(t, where(s), { question: q || (out.kind === "failed" ? "A run failed." : "Something to fix first."), body: [...body, ...(needs.length ? ["", ...needs] : [])], keys, ...beholdKey(s, out.unit ?? "") });
 }
 
@@ -6350,7 +6521,7 @@ function runLineInShell(line: string, cwd: string, env: NodeJS.ProcessEnv, onLin
 
 /**
  * Run an offered apply: the saved plan whose counts were shown, refused and
- * planned again when the file changed since. One live line; the full output
+ * planned again when the file or an answer it read changed since. One live line; the full output
  * goes to a log in the working files. Answers "" when it ran, "replanned",
  * or the failure's lines for the screen.
  */
@@ -6358,7 +6529,7 @@ async function runOffer(s: Session, offer: Offer, shownHash: string): Promise<{ 
   const u = offer.unit ?? null;
   if (offer.planFile) {
     const now = fileHash(offer.planFile);
-    const changed = !now || now !== shownHash || (offer.readAt ? statSync(offer.planFile).mtimeMs > offer.readAt + 1000 : false);
+    const changed = !now || now !== shownHash || (offer.readAt ? statSync(offer.planFile).mtimeMs > offer.readAt + 1000 : false) || (!!u && planInputsChanged(s, u, s.rec("tfplan", u)));
     if (changed) {
       s.live!.start();
       s.tried.delete(`tfplan@${u ? u.key : ""}`);
@@ -6391,6 +6562,8 @@ async function runOffer(s: Session, offer: Offer, shownHash: string): Promise<{ 
   s.live!.pause();
   s.record(code, `ran by the wizard at the person's keypress${offer.planFile ? `, plan sha256:${shownHash}` : ""}, exit ${exit}, log ${log}`, "wizard");
   if (exit !== 0) return { ok: false, lines: [...tail.filter((l) => l.trim()).slice(-8), "", `The whole output: ${log}`] };
+  // An applied plan is never applied again, and it holds variable values: it goes now.
+  if (offer.planFile) dropHeldPlan(offer.planFile);
   await s.refresh(true);
   return { ok: true };
 }
@@ -6467,7 +6640,7 @@ async function applyScreen(s: Session, t: Term, out: Outcome, same: boolean): Pr
       // One line of keys: b names what it shows here.
       t.write("\n");
       // One line, never wrapped: the keys of this screen read together.
-      say(t, asIs(dim(t, `Type yes to run the apply. ${showLine ? "c copies the line" : "s shows the line"}. v shows this folder and what changes.${old ? " ? shows how." : ""} q stops.`)));
+      say(t, asIs(dim(t, `Type yes to run the apply. ${showLine ? "c copies the line" : "s shows the line"}. v shows this folder and what changes.${old ? " ? shows how." : ""} q then Enter stops.`)));
       let v: string;
       try {
         v = (await t.line("> ")).trim();
