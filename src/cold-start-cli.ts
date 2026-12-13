@@ -1158,6 +1158,12 @@ class Session {
   /** The folders held back this pass (src/cold-start-families.ts heldFolders): each with why. */
   held: { dir: string; label: string; text: string[] }[] = [];
 
+  /** Folders whose questions the person skipped in the wizard, and that no other folder reads: the rest of the estate goes on without them, then they are asked again. This process only. */
+  aside = new Set<string>();
+
+  /** Folders set aside once in this process: a second skip of their questions is a stop. */
+  asideOnce = new Set<string>();
+
   /** When a value last reached memory in this process: a check older than it is checked again. */
   valuesAt = 0;
 
@@ -1392,8 +1398,8 @@ class Session {
     }
     // A folder behold cannot connect yet, and the folders that read it, wait: the rest of the estate goes on without them.
     this.held = heldFolders(this);
-    if (this.held.length) {
-      const out = new Set(this.held.map((h) => h.dir));
+    if (this.held.length || this.aside.size) {
+      const out = new Set([...this.held.map((h) => h.dir), ...this.aside]);
       if (files && Array.isArray(files.roots)) files.roots = files.roots.filter((r: Any) => !out.has(String(r.dir)));
       if (files && Array.isArray(files.nodes)) files.nodes = files.nodes.filter((n: Any) => !out.has(String(n.root)));
       if (roots && Array.isArray(roots.roots)) roots.roots = roots.roots.filter((r: Any) => !out.has(String(r.dir)));
@@ -1917,7 +1923,7 @@ async function decideCheck(s: Session): Promise<Action | undefined> {
     const v = G.valuesFacts(r, s.state, G.liveValues(r.unit && r.unit.data && r.unit.data.importsRun), Object.fromEntries(Object.keys(s.secrets()).map((k) => [k, true])));
     for (const x of v.vars) {
       if (x.filled) continue;
-      if (!x.secret && (s.F.later || []).includes(x.name)) continue;
+      if ((s.F.later || []).includes(x.name)) continue;
       out.push(valueHold(s, r, x, x.secret ? [] : findsFor(s, x.name, false)));
     }
     for (const m of (r.unit.root.modules || []).filter((m: Any) => m.copies && m.copies.length)) {
@@ -1963,21 +1969,49 @@ export function codeHolder(dir: string, name: string): string {
   return "";
 }
 
+/** Whether a pairs line of the unit names this resource: the engine reads a value back only from a matched resource. */
+function holderPaired(s: Session, r: Any, holder: string): boolean {
+  const u = r.unit || r;
+  return pairsAddressesOf(join(s.project, r.dir, (u.data && u.data.pairs) || "pairs.jsonl")).includes(holder);
+}
+
+/**
+ * Whether a secret of the folder waits for its Match: a resource of the
+ * folder's own code holds it, no pairs line names that resource yet, and the
+ * folder's match may still change (not matched yet, matched again once the
+ * folders it reads are back, or open). Asked then, the read-back works; until
+ * then the folder's other work and the other folders go on.
+ */
+function secretWaits(s: Session, r: Any, name: string): boolean {
+  const holder = codeHolder(join(s.project, r.dir), name);
+  if (!holder || holderPaired(s, r, holder)) return false;
+  const p = (G.pairFacts(s.state, s.F).rows as Any[]).find((x) => x.key === r.key);
+  if (!p) return true;
+  const open = !p.hasPairs || p.stale || !p.section || !p.section.report || p.waiting.length > 0 || !!p.rematch || pairReadStale(s, r.unit);
+  return open || (!p.ready && !p.leftOut);
+}
+
+/** Whether a variable is one a check called sensitive. */
+function isSecret(s: Session, name: string): boolean {
+  return s.secretNames().has(name) || (G.checkFacts(s.state, { ...s.F, later: [] }).rows as Any[]).some((r) => (r.findings || []).some((f: Any) => f.kind === "sensitive_variable" && varName(f) === name));
+}
+
 function valueHold(s: Session, r: Any, x: Any, found: (Found & { pick?: boolean })[] = []): Hold {
   const code = `value.${r.key}.${x.name}`;
   if (x.secret) {
-    // A resource whose argument is exactly this variable holds it: read back is offered once the folder is matched.
+    // A resource whose argument is exactly this variable holds it: read back is offered once a pairs line of the folder names that resource.
     const holder = x.readable ? "" : codeHolder(join(s.project, r.dir), x.name);
-    const read = x.readable || !!holder;
+    const paired = !!holder && holderPaired(s, r, holder);
+    const read = x.readable || paired;
     return {
       code,
       unit: r.key,
       text: `${r.label} needs the secret value of ${x.name}.`,
-      detail: [x.readable ? x.where : holder ? `${holder} holds it. behold can read it back from there once ${r.label} is matched, or set it in this shell. Either way behold keeps it in memory only.` : `Set it in this shell. The wizard asks it with the echo off. Either way behold keeps it in memory only.`],
-      // Read back is offered only where a resource holds the value: else typing it is the one way, and nothing says otherwise.
+      detail: [x.readable ? x.where : paired ? `${holder} holds it, and ${r.label} is matched to it. behold can read it back from there, or set it in this shell. Either way behold keeps it in memory only.` : holder ? `${holder} holds it, and ${r.label} is matched without it, so the value is set in this shell. The wizard asks it with the echo off. behold keeps it in memory only.` : `Set it in this shell. The wizard asks it with the echo off. Either way behold keeps it in memory only.`],
+      // Read back is offered only where a matched resource holds the value: else typing it is the one way, and nothing says otherwise.
       choices: read ? [{ value: "read", text: `Read it back from ${x.readable ? "the resource that holds it" : holder}.` }] : [],
       flag: read ? answerFlag(code, "read") : exportLine(x.name),
-      ...(x.readable ? { recommend: "read" } : holder ? {} : { exportLine: exportLine(x.name) }),
+      ...(read ? { recommend: "read" } : { exportLine: exportLine(x.name) }),
       secret: true,
       free: true,
       apply: async (choice) => {
@@ -2043,7 +2077,7 @@ function valueHold(s: Session, r: Any, x: Any, found: (Found & { pick?: boolean 
 /** The folders' check rows that need a plain value for this variable. */
 function needing(s: Session, name: string): Any[] {
   // Every folder that lacks it, the ones whose question waits for Match too.
-  return (G.checkFacts(s.state, { ...s.F, later: [] }).rows as Any[]).filter((r) => (r.findings || []).some((f: Any) => f.kind === "unset_variable" && varName(f) === name));
+  return (G.checkFacts(s.state, { ...s.F, later: [] }).rows as Any[]).filter((r) => (r.findings || []).some((f: Any) => (f.kind === "unset_variable" || f.kind === "sensitive_variable") && varName(f) === name));
 }
 
 /** The arguments that are exactly this variable, in every folder that needs it. */
@@ -2174,7 +2208,8 @@ function cloudRead(s: Session): CloudRead {
 /**
  * The variables Check lets Match run without: plain, with no value, no find
  * before Match, and an argument that is exactly the variable, so a matched
- * resource can give it.
+ * resource can give it; and a secret a resource of its folder's own code
+ * holds, read back from that resource once it is matched.
  */
 function laterVars(s: Session): string[] {
   const out: string[] = [];
@@ -2192,18 +2227,31 @@ function laterVars(s: Session): string[] {
     if (findsFor(s, name, false).length) continue;
     out.push(name);
   }
+  // A secret a resource of the folder's own code holds: read back from it once the folder is matched, so asked after Match.
+  for (const r of rows) {
+    for (const f of r.findings || []) {
+      const name = f.kind === "sensitive_variable" ? varName(f) : "";
+      if (!name || have[name] !== undefined || out.includes(name)) continue;
+      if (codeHolder(join(s.project, r.dir), name)) out.push(name);
+    }
+  }
   return out;
 }
 
-/** After Match: each variable left for it, with what the matched resources give. */
+/** One variable Match left for later, as its question: a secret with its read-back once its holder is matched, a plain value with what the matched resources give. */
+function laterHold(s: Session, row: Any, name: string): Hold {
+  return isSecret(s, name) ? valueHold(s, row, { name, secret: true }) : valueHold(s, row, { name, secret: false }, findsFor(s, name, true));
+}
+
+/** After Match: each variable left for it, with what the matched resources give. A secret whose holder is not matched yet waits for its folder's match; the rest go on. */
 async function decideLater(s: Session): Promise<Action | undefined> {
   const names: string[] = (s.F.later || []).filter((n: string) => s.secrets()[n] === undefined);
   if (!names.length) return undefined;
   const holds: Hold[] = [];
   for (const name of names) {
-    const row = needing(s, name)[0];
+    const row = needing(s, name).find((r) => !secretWaits(s, r, name));
     if (!row) continue;
-    holds.push(valueHold(s, row, { name, secret: false }, findsFor(s, name, true)));
+    holds.push(laterHold(s, row, name));
   }
   return holds.length ? { kind: "hold", holds } : undefined;
 }
@@ -2258,7 +2306,25 @@ export function pairReadPrint(s: Session, unit: Unit): string {
   const env = unitEnv("engine", s.io.env, "<unit>", inputs);
   for (const k of Object.keys(env).filter((k) => k.startsWith("TF_VAR_") && declared.has(k.slice(7))).sort()) h.update(`${k}=`).update(String(env[k])).update("\0");
   for (const n of [...(s.kept.envSet ?? [])].sort()) h.update(`${n}=`).update(String(s.io.env[n] ?? "")).update("\0");
+  // Each folder this one reads, recovered or not: its recovery changes what the code's names and ids resolve to.
+  for (const [dir, done] of upstreamsDone(s, unit)) h.update(`upstream ${dir}=${done}`).update("\0");
   return h.digest("hex");
+}
+
+/** The folders of this repository a unit reads, each with whether every unit of it is recovered in the ending taken. */
+function upstreamsDone(s: Session, unit: Unit): [string, boolean][] {
+  try {
+    const reads: Any[] = (G.readsFacts(s.F).per[unit.dir] || { reads: [] }).reads || [];
+    const ups = [...new Set(reads.map((x) => x.upstream).filter((d: unknown): d is string => typeof d === "string" && d !== unit.dir))].sort();
+    if (!ups.length) return [];
+    const rows: Any[] = s.state.choice === "state" ? G.stateFacts(s.state, s.F).rows : s.state.choice === "stateless" ? G.statelessFacts(s.state, s.F).rows : [];
+    return ups.map((d) => {
+      const mine = rows.filter((r) => r.dir === d);
+      return [d, mine.length > 0 && mine.every((r) => r.done)];
+    });
+  } catch {
+    return [];
+  }
 }
 
 /**
@@ -2368,8 +2434,9 @@ async function decidePair(s: Session): Promise<Action | undefined> {
       continue;
     }
     // A value Match left for later that this folder needs: asked first, with what the matched resources give. An open match's id may render from it, and the folder is matched again with it.
-    const valuesFirst = ((s.F.later || []) as string[]).filter((n) => s.secrets()[n] === undefined).flatMap((n) => needing(s, n).filter((x) => x.key === r.key).map((row) => ({ n, row })));
-    if (valuesFirst.length) return { kind: "hold", holds: valuesFirst.map(({ n, row }) => valueHold(s, row, { name: n, secret: false }, findsFor(s, n, true))) };
+    // A secret whose holder is not matched yet can be read back from nothing: it waits for the match, and the open matches come first.
+    const valuesFirst = ((s.F.later || []) as string[]).filter((n) => s.secrets()[n] === undefined).flatMap((n) => needing(s, n).filter((x) => x.key === r.key && !(isSecret(s, n) && secretWaits(s, x, n))).map((row) => ({ n, row })));
+    if (valuesFirst.length) return { kind: "hold", holds: valuesFirst.map(({ n, row }) => laterHold(s, row, n)) };
     // Parents first: a resource whose import id is built from another open one waits for it.
     const openAddrs = new Set(open.map((raw: Any) => raw.address));
     const holds: Hold[] = [];
@@ -5050,7 +5117,13 @@ export function withRecommend(h: Hold): Hold {
 }
 
 async function decide(s: Session): Promise<Action> {
-  const a = await decideInner(s);
+  let a = await decideInner(s);
+  // The folders set aside by a skip come back once the rest has nothing more to do: their questions are asked again.
+  if (s.aside.size && (a.kind === "recovered" || a.kind === "fix")) {
+    s.aside.clear();
+    await s.refresh(true);
+    a = await decideInner(s);
+  }
   if (a.kind === "hold") for (const h of a.holds) withRecommend(h);
   return a;
 }
@@ -6244,6 +6317,7 @@ async function wizardHolds(s: Session, holds: Hold[], note?: string[]): Promise<
   const alts = holds.filter((h) => h.alt);
   let moved = false;
   let skipped = 0;
+  const skippedHolds: Hold[] = [];
   const all = new Set<string>();
   const family = (h: Hold) => h.code.split(".")[0]!;
   const given = new Map<string, string>();
@@ -6294,6 +6368,7 @@ async function wizardHolds(s: Session, holds: Hold[], note?: string[]): Promise<
         if (v === "quit") return quit();
         if (v === "skip") {
           skipped++;
+          skippedHolds.push(h);
           break;
         }
         if (v === "all") all.add(family(h));
@@ -6342,9 +6417,42 @@ async function wizardHolds(s: Session, holds: Hold[], note?: string[]): Promise<
     s.stopCause = { key };
   });
   await flushPairs(s);
+  // Skipped questions of folders no other folder reads: those folders wait, and the rest of the estate goes on.
+  if (!moved && skippedHolds.length) {
+    const dirs = asideDirs(s, skippedHolds);
+    if (dirs.length) {
+      for (const d of dirs) {
+        s.aside.add(d);
+        s.asideOnce.add(d);
+      }
+      s.io.stderr(`${listWords(dirs.map((d) => G.folderLabel(d, s.F)))} ${dirs.length === 1 ? "waits" : "wait"} for these answers. behold goes on with the other folders and asks again after them.\n`);
+      await s.refresh(true);
+      return undefined;
+    }
+  }
   if (!moved) return { exit: EXIT.hold, kind: "hold", text: ["Nothing moves on until the questions are answered."], holds: main, skipped: true };
   await s.share();
   return undefined;
+}
+
+/**
+ * The folders a skip can set aside: every skipped question is of a folder no
+ * other folder reads, set aside at most once in this process, and another
+ * folder is left to go on with. Else none.
+ */
+function asideDirs(s: Session, skipped: Hold[]): string[] {
+  const units = s.units() as Any[];
+  const dirs = new Set<string>();
+  for (const h of skipped) {
+    const u = h.unit ? units.find((x) => x.key === h.unit) : undefined;
+    if (!u) return [];
+    dirs.add(String(u.dir));
+  }
+  const per = G.readsFacts(s.F).per || {};
+  const readBy = (dir: string) => Object.entries(per).some(([other, v]: [string, Any]) => other !== dir && ((v && v.reads) || []).some((x: Any) => x.upstream === dir));
+  if ([...dirs].some((d) => s.asideOnce.has(d) || readBy(d))) return [];
+  const rest = units.filter((u) => !dirs.has(String(u.dir)) && !s.aside.has(String(u.dir)));
+  return rest.length ? [...dirs] : [];
 }
 
 /** The first stop's screens: confirm the account and regions read, then where the state goes. Answers "again" or "quit". */
