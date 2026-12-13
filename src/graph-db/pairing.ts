@@ -145,6 +145,8 @@ export interface PairingKept {
   conflict: string;
   /** The line of the pairs file it came from, when the engine says. */
   line?: number;
+  /** How the logged id was proven: "proven", "refused" or "none" (taken as the import id, no format check). Absent from an older engine. */
+  idProof?: string;
 }
 
 /** A declared instance whose expansion (count, for_each, enabled) the engine could not evaluate. */
@@ -180,6 +182,8 @@ export interface PairingReport {
   /** One listed object picked by its tags alone: never paired until a person confirms it. */
   needsConfirmation: PairingConfirm[];
   kept: PairingKept[];
+  /** Log lines the listing's own pairing replaced. Absent from an older engine. */
+  overruled?: PairingKept[];
   /** Already owned by this estate: marked, so they need no pair. */
   owned: PairingPaired[];
   undetermined: PairingUndetermined[];
@@ -269,15 +273,17 @@ export function parseReport(v: unknown): PairingReport | undefined {
         const tags = isRecord(n.tags) ? Object.fromEntries(Object.entries(n.tags).map(([k, x]) => [k, String(x)])) : {};
         return { address: str(n.address), type: str(n.type), reason: str(n.reason), tags, candidate: { id: str(c.id), name: str(c.name), nativeId: str(c.native_id), listedType: str(c.listed_type), line: str(c.line) } };
       }),
-    kept: list(v.kept)
-      .filter(isRecord)
-      .filter((k) => str(k.address))
-      .map((k) => ({ address: str(k.address), id: str(k.id), from: str(k.from), conflict: str(k.conflict), ...(num(k.line) !== undefined ? { line: num(k.line)! } : {}) })),
+    kept: list(v.kept).filter(isRecord).filter((k) => str(k.address)).map(keptOf),
+    ...(list(v.overruled).length ? { overruled: list(v.overruled).filter(isRecord).filter((k) => str(k.address)).map(keptOf) } : {}),
     uncoveredProviders: list(v.uncovered_providers)
       .filter(isRecord)
       .map((p) => ({ provider: str(p.provider), file: str(p.file), ...(num(p.line) !== undefined ? { line: num(p.line)! } : {}), account: str(p.account), region: str(p.region), reason: str(p.reason) })),
     counts,
   };
+}
+
+function keptOf(k: Record<string, unknown>): PairingKept {
+  return { address: str(k.address), id: str(k.id), from: str(k.from), conflict: str(k.conflict), ...(num(k.line) !== undefined ? { line: num(k.line)! } : {}), ...(str(k.id_proof) ? { idProof: str(k.id_proof) } : {}) };
 }
 
 /** One pairs file's place in the pane: what the pairing found, and what became of each pair. */

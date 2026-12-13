@@ -1,6 +1,6 @@
 // behold#1273: the Cold Start column, read only: six layers and the lines to paste in the terminal.
 import { describe, expect, it } from "vitest";
-import { START_LINE, coldColumn, copyLine, layerSummary, questionGroups, questionLine, readStop, runningNow, unitDrill, withoutRerun } from "./cold-start-layers.js";
+import { START_LINE, coldColumn, layerDetail, copyLine, layerSummary, questionGroups, questionLine, readStop, runningNow, unitDrill, withoutRerun } from "./cold-start-layers.js";
 import { applyEffect, stateCountLine, wizardAction } from "./cold-start-steps.js";
 import { coldGraph } from "./cold-start-canvas.js";
 import { initialColdStartState } from "./cold-start-steps.js";
@@ -188,5 +188,33 @@ describe("a unit opened from the canvas", () => {
       ["needs you", 1, ["aws_subnet.a"]],
     ]);
     expect(d.exceptions).toEqual([{ fate: "needs", address: "aws_subnet.a", text: "aws_subnet.a is the question in the terminal now: match it, or leave it out.", question: "aws_subnet.a matches 2 live ones.", line: "behold cold-start . --answer 'match.net.aws_subnet.a=<n>'" }]);
+  });
+});
+
+describe("Match: ids read from a log with no import-format check", () => {
+  const withKept = (kept, overruled) => {
+    const f = facts();
+    f.graph.pairing[0].report = report({ paired: [{ address: "aws_vpc.main" }], ambiguous: [{ address: "aws_subnet.a" }], kept, ...(overruled ? { overruled } : {}) });
+    return f;
+  };
+  const line = (n, over = {}) => ({ address: `google_storage_bucket.b${n}`, id: `acme-logs-${n}`, from: `log:ci.log:${n}`, conflict: "", ...over });
+
+  it("says it once for one pair", () => {
+    const d = layerDetail("pair", st(), withKept([line(7, { id_proof: "none" })]));
+    expect(d).toContain("google_storage_bucket.b7: the id acme-logs-7 was read from the log (log:ci.log:7) and taken as the import id with no check against the import format of its type.");
+  });
+
+  it("gives a count line and marks each row when there are several, overruled lines too", () => {
+    const d = layerDetail("pair", st(), withKept([line(1, { idProof: "none" }), line(2, { id_proof: "proven" })], [line(3, { id_proof: "none", from: "state:old.tfstate" })]));
+    expect(d).toContain("2 ids were read from a log or a file and taken as the import id with no check against the import format of their types:");
+    expect(d).toContain("google_storage_bucket.b1: acme-logs-1 (log:ci.log:1), no check against the import format");
+    expect(d).toContain("google_storage_bucket.b3: acme-logs-3 (state:old.tfstate), no check against the import format");
+    expect(d.join("\n")).not.toContain("b2");
+  });
+
+  it("leaves the lines as they were for proven, refused and older reports", () => {
+    const plain = layerDetail("pair", st(), facts());
+    expect(layerDetail("pair", st(), withKept([line(1), line(2, { id_proof: "proven" }), line(3, { id_proof: "refused" })]))).toEqual(plain);
+    expect(layerDetail("pair", st(), withKept([]))).toEqual(plain);
   });
 });

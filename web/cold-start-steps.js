@@ -1100,6 +1100,32 @@ export function foundGenerated(report) {
   return out;
 }
 
+/** Where a logged id was read from, in plain words, by the `from` prefix. */
+const proofSource = (from) => (/^show-json:/.test(from) ? "the show -json output" : /^state:/.test(from) ? "the state file" : "the log");
+
+/**
+ * The pairs a report took from a log, show -json or a state file with no
+ * check against the type's import format: the engine's `id_proof` is "none"
+ * on a `kept` or `overruled` line. An older engine sends no field, so there
+ * are none. Each: {address, id, line} with the row's own words.
+ */
+export function unprovenLogged(report) {
+  const out = [];
+  for (const x of [...((report && report.kept) || []), ...((report && report.overruled) || [])]) {
+    if (!x || typeof x.address !== "string" || (x.id_proof ?? x.idProof) !== "none") continue;
+    const from = String(x.from || "");
+    out.push({ address: x.address, id: String(x.id || ""), from, line: `${x.address}: the id ${x.id} was read from ${proofSource(from)} (${from}) and taken as the import id with no check against the import format of its type.` });
+  }
+  return out;
+}
+
+/** The count line for those pairs: "" for none, the one row's own line for one, a total for several. */
+export function unprovenLine(list) {
+  if (!list.length) return "";
+  if (list.length === 1) return list[0].line;
+  return `${list.length} ids were read from a log or a file and taken as the import id with no check against the import format of their types:`;
+}
+
 /** What the guide says of resources of providers the listing does not cover. */
 export const OUTSIDE_LINE = "This guide lists AWS. Match each of these by hand, or set it aside until after the import.";
 
@@ -1199,7 +1225,7 @@ export function pairFacts(state, facts) {
     const rematch = hasReport && !waiting.length ? up.rematch : "";
     const ready = ((hasReport && !rematch && outsideOpen === 0 && (open === 0 || leftOut)) || (hasReport && waiting.length > 0)) && !cannotTell.length;
     const account = u.dep && ACCOUNT.test(u.dep.account || "") ? u.dep.account : "";
-    return { key: u.key, dir: u.dir, deployment: u.deployment, label: u.label, unit: u, pairs: u.data.pairs, hasPairs, stale, section, counts, groups, open, unpaired, cannotTell, outside: outsideView(outside), outsideOpen, leftOut, ready, waiting, rematch, account, accountListed: !account || listed.includes(account) };
+    return { key: u.key, dir: u.dir, deployment: u.deployment, label: u.label, unit: u, pairs: u.data.pairs, hasPairs, stale, section, counts, groups, unproven: section && section.report ? unprovenLogged(section.report) : [], open, unpaired, cannotTell, outside: outsideView(outside), outsideOpen, leftOut, ready, waiting, rematch, account, accountListed: !account || listed.includes(account) };
   });
   const out = [];
   for (const r of rows) {
