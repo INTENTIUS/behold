@@ -146,4 +146,10 @@ jobs:
           else
             npx chant release cut "$V" --yes --wait-checks
           fi
+          # The cut makes the tag and the release record here and pushes
+          # neither. Pushing before the publish means a run started again
+          # finds the tag on the remote and does not cut again. Both pushes
+          # leave an up-to-date remote as it is.
+          git push origin "refs/tags/behold-image-v${V}"
+          git push origin chant/lifecycle
           npx chant release publish "$V" --yes
