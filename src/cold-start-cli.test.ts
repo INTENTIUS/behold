@@ -3365,6 +3365,24 @@ describe("behold cold-start: values it finds before asking", () => {
     expect(r.code, show).toBe(EXIT.recovered);
   });
 
+  it("a value an output and module arguments read too: still read back after Match and offered marked", async () => {
+    const h = readBackRepo();
+    // The recovery walk's shape: a list argument of a paired resource holds the value, and an output and module arguments built from it read it as well.
+    mkdirSync(join(h.dir, "modules", "subnet"), { recursive: true });
+    writeFileSync(join(h.dir, "modules", "subnet", "main.tf"), 'variable "cidr" {\n  type = string\n}\nresource "aws_subnet" "s" {\n  cidr_block = var.cidr\n}\n');
+    writeFileSync(
+      join(h.dir, "net", "readers.tf"),
+      'output "vpc_cidr" {\n  value = var.vpc_cidr\n}\nmodule "subnet_a" {\n  source = "../modules/subnet"\n  cidr   = cidrsubnet(var.vpc_cidr, 4, 0)\n}\nmodule "subnet_b" {\n  source = "../modules/subnet"\n  cidr   = cidrsubnet(var.vpc_cidr, 4, 1)\n}\n',
+    );
+    const s = await h.json(FIRST, { aws: noCloudRead });
+    expect(existsSync(join(h.dir, "net", "pairs.jsonl"))).toBe(true);
+    const hold = s.doc.holds.find((x: { code: string }) => x.code === "value.net.vpc_cidr");
+    expect(hold, JSON.stringify(s.doc.holds)).toBeTruthy();
+    expect(hold.candidates).toEqual([{ value: "10.42.0.0/16", source: "on the live aws_vpc.main, read back" }]);
+    expect(hold.answer).toBe("--var vpc_cidr=10.42.0.0/16");
+    expect(readPosts(h)).toBe(1);
+  });
+
   it("a read-back the engine refuses: the value to type, with the engine's reason under it", async () => {
     const why = "The code sets aws_vpc.main.address_space to a list holding the variable alone, and the live object holds 2 values there, so no one of them is the variable's.";
     const h = readBackRepo({ error: why });
