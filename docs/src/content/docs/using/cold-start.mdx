@@ -181,6 +181,8 @@ This writes the state file. Nothing in your account changes.
 
 The first apply also names the old backend. `?` lists the steps that switch it off.
 
+Each update that writes to a live resource asks accept or keep. Keep shows the `ignore_changes` edit it writes, and the next plan leaves that setting at its live value.
+
 A plan that changes live resources runs on a typed `yes`.
 
 ```

@@ -1473,6 +1473,12 @@ export const OVERWRITE_COURSES = {
   out: { label: "Leave it out of state", cost: "The generated value is not imported. The resource that holds the secret ignores it and keeps the live one." },
 };
 
+/** The two courses for any other update the apply writes: the same keep edit as a secret's, so the next plan shows the update gone. */
+export const UPDATE_COURSES = {
+  accept: { label: "Accept it", cost: "The apply sends the code's value." },
+  keep: { label: "Keep the live value", cost: "The code ignores the setting, so terraform leaves the live value as it is. terraform stops updating it from your code until the ignore comes out." },
+};
+
 /** The secrets the person chose to overwrite in this unit: an answer holds across a re-plan. */
 export function overwritesChosen(state, key, planAt) {
   const o = state && state.overwrites && state.overwrites[key];
@@ -1648,7 +1654,9 @@ function finish(base, { todo, generated, overwrites, open, counts, quiet, comput
   // A secret overwritten in place is never ready by default: only its own choice lets it through.
   const toChoose = overwrites.filter((o) => !o.chosen);
   if (toChoose.length) return { ...base, status: "secret", ready: false, headline: `Held: the apply overwrites ${toChoose.length === 1 ? "a live secret value" : `${toChoose.length} live secret values`}. Choose for each below.` };
-  if (open.length) return { ...base, status: "read-changes", ready: false, headline: `${open.length} ${open.length === 1 ? "item needs" : "items need"} your tick below.` };
+  // An update that writes, its attributes named, is accepted or kept; the other items are ticked.
+  const updatesOnly = open.every((k) => base.real.some((c) => c.address === k && c.attrs.length > 0));
+  if (open.length) return { ...base, status: "read-changes", ready: false, headline: updatesOnly ? `${open.length} update${open.length === 1 ? "" : "s"} to accept or keep below.` : `${open.length} ${open.length === 1 ? "item needs" : "items need"} your tick below.` };
   if (generated.length) return { ...base, status: "accepted", ready: false, headline: `Ready with new values: the apply also makes the ${generated.length === 1 ? "value" : "values"} you accepted (${generated.map((g) => g.address).join(", ")}).` };
   return { ...base, status: "ready", ready: true, headline: `Ready: ${counts.import} to import, 0 to add, ${counts.change} to change, 0 to destroy.${quiet.length ? ` ${quietLine(quiet)}` : ""}${computed.length ? ` ${computedLine(computed)}` : ""}` };
 }

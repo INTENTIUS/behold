@@ -35,7 +35,7 @@ describe("a read of another folder, moving to a new backend", () => {
   it("reads each in-place change of the folder's plan, accepted per address, then says what the apply changes", () => {
     const row = up({ outputs: { names: [], at: at(1) }, outputsPlan: { ...inPlace(), at: at(2) } });
     const waiting = outputReads(data, [row, data], runs)[0];
-    expect(waiting).toMatchObject({ status: "accept", text: `identity's plan changes 2 resources in place: ${subs[0]} and ${subs[1]}. Read each change below and accept it. Then behold hands over the apply.` });
+    expect(waiting).toMatchObject({ status: "accept", text: `identity's plan changes 2 resources in place: ${subs[0]} and ${subs[1]}. Read each change below: accept it, or keep the live value. Then behold hands over the apply.` });
     expect(waiting.plan.view.status).toBe("read-changes");
     expect(Object.keys(waiting.plan.view.ticked)).toEqual(subs);
     const state = { ticks: { identity: { at: "s1", keys: subs } } };

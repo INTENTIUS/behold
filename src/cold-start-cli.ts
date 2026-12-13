@@ -3655,6 +3655,53 @@ function undoDeadIgnore(s: Session, key: string): string {
   }
 }
 
+/**
+ * Keep for an update: an ignore behold already wrote for it that left the
+ * update in place is dead, so keep is not offered again. Its line for the
+ * hold, the ignore taken out again; undefined when keep can be offered.
+ */
+function deadKeep(s: Session, r: Any, address: string, attrs: string[]): string | undefined {
+  const keyOf = `${r.key}|${address}`;
+  if (!(s.kept.keptIgnores ?? {})[keyOf]) return undefined;
+  const undone = undoDeadIgnore(s, keyOf);
+  return `Ignoring ${attrs.join(", ")} did not remove the update: the provider still sends it.${undone ? ` ${undone}` : ""}`;
+}
+
+/**
+ * Keep the live value: write the ignore_changes edit the hold showed, keep
+ * the file as it was to undo it if the update survives it, and plan again.
+ * A live secret and every other update that writes share it.
+ */
+async function writeKeep(s: Session, r: Any, address: string, attrs: string[], e: Any): Promise<string | undefined> {
+  if (!e || !e.edit) return (e && (e.none || e.error)) || "The ignore edit could not be worked out.";
+  const keyOf = `${r.key}|${address}`;
+  const file = join(s.project, e.edit.file || "");
+  const was = e.edit.file && existsSync(file) ? readFileSync(file, "utf8") : undefined;
+  const w = await s.lifecycleEdit(r.dir, address, attrs, e.edit);
+  if ("error" in w) return w.error;
+  if (was !== undefined) {
+    const at = join(s.cache, "ignore-undo", createHash("sha256").update(keyOf).digest("hex").slice(0, 16));
+    mkdirSync(dirname(at), { recursive: true, mode: 0o700 });
+    writeFileSync(at, JSON.stringify({ file: e.edit.file, before: was, after: readFileSync(file, "utf8") }), { mode: 0o600 });
+    s.kept.keptIgnores = { ...(s.kept.keptIgnores ?? {}), [keyOf]: at };
+    s.save();
+  }
+  // The folder plans again: each update accepted for this plan is answered again for that one.
+  keptAgainst.set(s, new Map([...(keptAgainst.get(s) ?? []), [r.key, r.planAt]]));
+  const ticked: string[] = s.state.ticks[r.key] && s.state.ticks[r.key].at === r.planAt ? s.state.ticks[r.key].keys : [];
+  for (const k of ticked) {
+    const code = k.startsWith("new:") ? `new.${r.key}.${k.slice(4)}` : `changes.${r.key}.${k}`;
+    s.answers.set(code, "accept");
+    s.used.add(code);
+  }
+  s.io.stderr(`Edited ${w.file}: ${address} ignores ${attrs.join(", ")} and keeps its live value. It plans again.\n`);
+  await s.refresh(true);
+  return undefined;
+}
+
+/** Per run, the plan each unit's last keep was written against: an accept given for that plan waits for the plan the keep makes. */
+const keptAgainst = new WeakMap<Session, Map<string, unknown>>();
+
 /** A refusal whose cause is outside the code: the provider could not connect or sign in. */
 export function environmentCause(reason: string): boolean {
   return /could not be used|cannot evaluate the configuration of provider|credential|sign[- ]?in|log ?in|kubeconfig|unauthori[sz]ed|forbidden|access denied|expired|connection refused|no such host|dial tcp|i\/o timeout|context deadline exceeded/i.test(reason);
@@ -4039,14 +4086,10 @@ async function planChoiceHolds(s: Session, r: Any, p: Any): Promise<Hold[]> {
       const outs: string[] = o.from;
       // An ignore behold already wrote for keep that left the update in place is dead: keep is not offered again.
       // An update that writes other attributes too keeps writing after the ignore: keep would leave it, so it is not offered.
-      const keyOf = `${r.key}|${o.address}`;
-      const dead = (s.kept.keptIgnores ?? {})[keyOf];
+      const dead = deadKeep(s, r, o.address, o.attrs);
       // Keep is offered only where ignoring the secret attributes removes the whole update.
-      const keepWorks = o.keepRemoves !== false && !dead;
-      if (dead) {
-        const undone = undoDeadIgnore(s, keyOf);
-        o.detail = [...o.detail, `Ignoring ${o.attrs.join(", ")} did not remove the update: the provider still sends it.${undone ? ` ${undone}` : ""}`];
-      }
+      const keepWorks = o.keepRemoves !== false && dead === undefined;
+      if (dead !== undefined) o.detail = [...o.detail, dead];
       holds.push({
         code: `overwrite.${r.key}.${o.address}`,
         unit: r.key,
@@ -4065,22 +4108,7 @@ async function planChoiceHolds(s: Session, r: Any, p: Any): Promise<Hold[]> {
           }
           if (choice === "keep") {
             if (!keepWorks) return "keep does not remove this update: overwrite or leave it out.";
-            if (!e || !e.edit) return (e && (e.none || e.error)) || "The ignore edit could not be worked out.";
-            // The file as it was before this edit, kept to undo it if the update survives it.
-            const file = join(s.project, e.edit.file || "");
-            const was = e.edit.file && existsSync(file) ? readFileSync(file, "utf8") : undefined;
-            const w = await s.lifecycleEdit(r.dir, o.address, o.attrs, e.edit);
-            if ("error" in w) return w.error;
-            if (was !== undefined) {
-              const at = join(s.cache, "ignore-undo", createHash("sha256").update(keyOf).digest("hex").slice(0, 16));
-              mkdirSync(dirname(at), { recursive: true, mode: 0o700 });
-              writeFileSync(at, JSON.stringify({ file: e.edit.file, before: was, after: readFileSync(file, "utf8") }), { mode: 0o600 });
-              s.kept.keptIgnores = { ...(s.kept.keptIgnores ?? {}), [keyOf]: at };
-              s.save();
-            }
-            s.io.stderr(`Edited ${w.file}: ${o.address} ignores ${o.attrs.join(", ")} and keeps its live value. It plans again.\n`);
-            await s.refresh(true);
-            return undefined;
+            return writeKeep(s, r, o.address, o.attrs, e);
           }
           if (choice === "out" && outs.length) {
             for (const g of outs) {
@@ -4105,16 +4133,24 @@ async function planChoiceHolds(s: Session, r: Any, p: Any): Promise<Hold[]> {
   }
   if (p.status === "read-changes") {
     const holds: Hold[] = [];
-    const tick = (key: string, text: string, detail: string[], codePart: string, screen?: Hold["screen"]): Hold => ({
+    // keep: the ignore edit for an update that writes, shown in the hold and written on keep.
+    const tick = (key: string, text: string, detail: string[], codePart: string, screen?: Hold["screen"], keep?: { attrs: string[]; e: Any }): Hold => ({
       code: `${codePart}`,
       unit: r.key,
       text,
       detail,
       ...(screen ? { screen } : {}),
-      choices: [{ value: "accept", text: "Accept it", label: "accept" }],
-      flag: answerFlag(codePart, "accept"),
+      choices: [{ value: "accept", text: G.UPDATE_COURSES.accept.label, label: "accept" }, ...(keep ? [{ value: "keep", text: G.UPDATE_COURSES.keep.label, label: "keep the live value" }] : [])],
+      ...(keep ? { recommend: "accept" } : {}),
+      flag: answerFlag(codePart, keep ? "accept|keep" : "accept"),
       apply: async (choice) => {
-        if (choice !== "accept") return `${choice} is not a choice here: accept.`;
+        if (choice === "keep" && keep) return writeKeep(s, r, key, keep.attrs, keep.e);
+        if (choice !== "accept") return `${choice} is not a choice here: accept${keep ? " or keep" : ""}.`;
+        // A keep in this run plans the folder again: the accept waits for that plan.
+        if (keptAgainst.get(s)?.get(r.key) === r.planAt) {
+          s.answers.set(codePart, choice);
+          return undefined;
+        }
         const was = s.state.ticks[r.key] && s.state.ticks[r.key].at === r.planAt ? s.state.ticks[r.key].keys : [];
         const keys = new Set<string>([...was, key]);
         s.state.ticks[r.key] = { at: r.planAt, keys: [...keys] };
@@ -4136,8 +4172,14 @@ async function planChoiceHolds(s: Session, r: Any, p: Any): Promise<Hold[]> {
         holds.push(tick(key, g ? g.replaceTick : key, [], `new.${r.key}.${key.slice(4)}`));
       } else {
         const c = p.real.find((x: Any) => x.address === key);
+        // Keep ignores the attributes the update writes, the same edit a secret's keep writes; offered once the edit is worked out.
+        const attrs: string[] = (c && c.attrs) || [];
+        const dead = attrs.length ? deadKeep(s, r, key, attrs) : undefined;
+        const e = attrs.length && dead === undefined ? await s.get(`/api/cold-start/lifecycle-edit?root=${encodeURIComponent(r.dir)}&address=${encodeURIComponent(key)}&attrs=${encodeURIComponent(attrs.join(","))}`).catch(() => null) : null;
+        const keep = e && e.edit ? { attrs, e } : undefined;
+        const detail = [...(dead !== undefined ? [dead] : []), ...(keep ? [`accept: ${G.UPDATE_COURSES.accept.cost}`, `keep: ${G.UPDATE_COURSES.keep.cost}`, "The edit for keep:", ...e.edit.diff] : [])];
         // Only what the plan shows: an attribute it names, never a difference it does not show.
-        holds.push(tick(key, `The plan updates this resource. The apply sends the code's value: ${c ? c.text : key}.`, [], `changes.${r.key}.${key}`, { ask: changeAsk(key, c) }));
+        holds.push(tick(key, `The plan updates this resource. The apply sends the code's value: ${c ? c.text : key}.`, detail, `changes.${r.key}.${key}`, { ask: changeAsk(key, c), ...(detail.length ? { body: detail } : {}) }, keep));
       }
     }
     return holds;

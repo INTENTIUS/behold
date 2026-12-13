@@ -73,8 +73,8 @@ interface Opts {
   refused?: (root: string, env: NodeJS.ProcessEnv) => { address: string; reason: string }[];
   /** An address whose import the plan finds nothing for, by folder, while imports.tf names it. */
   planGone?: Record<string, string>;
-  /** app's plan updates aws_vpc.main's tags, and the engine's -classify-plan says so: quiet, writing, or no document. */
-  classify?: "quiet" | "writing" | "none";
+  /** app's plan updates aws_vpc.main's tags, and the engine's -classify-plan says so: quiet, writing, or no document. "two": aws_subnet.a's tags too, both writing; each update goes once its block ignores tags. */
+  classify?: "quiet" | "writing" | "none" | "two";
   /** app is deployed twice, prod and stage, each with its variables file, pairs file, imports file and local state. */
   deploy?: boolean;
   /** With secret: the engine reads the secret back from nothing. The plan read holds aws_ssm_parameter.p's live value, so behold reads it back itself. */
@@ -105,6 +105,14 @@ function harness(o: Opts = {}) {
     writeFileSync(join(dir, "modules", "queue", "main.tf"), 'resource "aws_sqs_queue" "q" {}\n');
   }
   if (o.overwrite) writeFileSync(join(dir, "app", "key.tf"), `resource "aws_ssm_parameter" "k" {\n  name  = "/k"\n  type  = "SecureString"\n  value = var.k\n}\n\nvariable "k" {\n  type    = string\n  default = "new"\n}\n`);
+  if (o.classify === "two") writeFileSync(join(dir, "app", "subnet.tf"), 'resource "aws_subnet" "a" {}\n');
+  /** Whether a resource block in app ignores a change: its text up to the next block names ignore_changes. */
+  const ignoresIn = (address: string) => {
+    const [t, n] = address.split(".");
+    const code = readdirSync(join(dir, "app")).filter((f) => f.endsWith(".tf")).map((f) => readFileSync(join(dir, "app", f), "utf8")).join("\n");
+    const block = new RegExp(`resource "${t}" "${n}" \\{[\\s\\S]*?(?=\\nresource |$)`).exec(code);
+    return !!block && block[0].includes("ignore_changes");
+  };
   const keyKept = () => existsSync(join(dir, "app", "key.tf")) && readFileSync(join(dir, "app", "key.tf"), "utf8").includes("ignore_changes");
   if (o.reads) {
     writeFileSync(join(dir, "app", o.reads === "main" ? "main.tf" : "remote.tf"), `${o.reads === "main" ? readFileSync(join(dir, "app", "main.tf"), "utf8") : ""}` + 'data "terraform_remote_state" "net" {\n  backend = "remote"\n\n  config = {\n    organization = "acme"\n    workspaces = {\n      name = "net"\n    }\n  }\n}\n');
@@ -268,8 +276,9 @@ function harness(o: Opts = {}) {
         return out(c, JSON.stringify({ resource_changes: [{ address: "aws_vpc.main", mode: "managed", type: "aws_vpc", provider_name: "registry.terraform.io/hashicorp/aws", change: { actions: ["no-op"], importing: { id: "v" }, before: {}, after: {} } }, { address: "random_password.w", mode: "managed", type: "random_password", provider_name: "registry.terraform.io/hashicorp/random", change: { actions: ["delete", "create"], importing: { id: "(sensitive)" }, before: { special: true }, after: { special: false }, after_unknown: {} } }] }));
       if (args[0] === "show" && o.overwrite && root === "app" && !keyKept() && !existsSync(join(opts.cwd, "terraform.tfstate")))
         return out(c, JSON.stringify({ resource_changes: [{ address: "aws_ssm_parameter.k", mode: "managed", type: "aws_ssm_parameter", provider_name: "registry.terraform.io/hashicorp/aws", change: { actions: ["update"], importing: { id: "/k" }, before: { name: "/k", value: "LIVE-SECRET-1", version: 3 }, after: { name: "/k", value: "NEW-SECRET-2" }, after_unknown: { version: true }, before_sensitive: { value: true }, after_sensitive: { value: true } } }], configuration: { root_module: { resources: [{ address: "aws_ssm_parameter.k", expressions: { value: { references: ["var.k"] } } }] } } }));
-      if (args[0] === "show" && o.classify && root === "app" && !existsSync(join(opts.cwd, "terraform.tfstate")))
-        return out(c, JSON.stringify({ resource_changes: [{ address: "aws_vpc.main", mode: "managed", type: "aws_vpc", provider_name: "registry.terraform.io/hashicorp/aws", change: { actions: ["update"], importing: { id: "vpc-app" }, before: { tags: {}, tags_all: { team: "a" } }, after: { tags: { team: "a" }, tags_all: { team: "a" } }, after_unknown: {} } }] }));
+      const updating = !o.classify ? [] : ["aws_vpc.main", ...(o.classify === "two" ? ["aws_subnet.a"] : [])].filter((x) => !ignoresIn(x));
+      if (args[0] === "show" && o.classify && root === "app" && updating.length && !existsSync(join(opts.cwd, "terraform.tfstate")))
+        return out(c, JSON.stringify({ resource_changes: updating.map((x) => ({ address: x, mode: "managed", type: x.split(".")[0], provider_name: "registry.terraform.io/hashicorp/aws", change: { actions: ["update"], importing: { id: `${x.split(".")[1]}-app` }, before: { tags: {}, tags_all: { team: "a" } }, after: { tags: { team: "a" }, tags_all: { team: "a" } }, after_unknown: {} } })) }));
       if (a.includes("-classify-plan=")) {
         const from = a.split("-classify-plan=")[1]!.split(" ")[0]!;
         if (from === "-") return void c.input.then((t) => answerClassify(c, t));
@@ -284,7 +293,7 @@ function harness(o: Opts = {}) {
   const answerClassify = (c: ReturnType<typeof fakeChild>, text: string) => {
     classified.push(text);
     if (o.classify === "none") return out(c, "flag provided but not defined: -classify-plan\n", 1);
-    const plan = o.classify === "quiet" ? { ran: true, update: 1, quiet_updates: [{ address: "aws_vpc.main", classes: ["merged_view_unchanged"], merged_view_unchanged: ["tags.team:tags_all"], attribute_classes: { "tags.team:tags_all": "merged_view_unchanged" } }], writing_updates: [] } : { ran: true, update: 1, quiet_updates: [], writing_updates: [{ address: "aws_vpc.main", attributes: ["tags"] }] };
+    const plan = o.classify === "quiet" ? { ran: true, update: 1, quiet_updates: [{ address: "aws_vpc.main", classes: ["merged_view_unchanged"], merged_view_unchanged: ["tags.team:tags_all"], attribute_classes: { "tags.team:tags_all": "merged_view_unchanged" } }], writing_updates: [] } : { ran: true, update: 1, quiet_updates: [], writing_updates: ["aws_vpc.main", "aws_subnet.a"].filter((x) => text.includes(`"${x}"`)).map((x) => ({ address: x, attributes: ["tags"] })) };
     return out(c, JSON.stringify({ format: "live-import-classify/v1", plan_file: "p", plan }));
   };
   const sections = () => {
@@ -1020,7 +1029,7 @@ describe("behold cold-start: move to a new backend", () => {
     r = await go();
     expect(r.code).toBe(EXIT.hold);
     // The table wraps a long line at 100 columns.
-    expect(r.out.replace(/\s+/g, " ")).toContain("net's plan changes 1 resource in place: aws_vpc.main. Read each change below and accept it. Then behold hands over the apply.");
+    expect(r.out.replace(/\s+/g, " ")).toContain("net's plan changes 1 resource in place: aws_vpc.main. Read each change below: accept it, or keep the live value. Then behold hands over the apply.");
     for (const l of r.out.split(/\nStep \d/)[0]!.split("\n")) expect(l.length, l).toBeLessThanOrEqual(100);
     expect(r.out).toContain("--answer changes.net.aws_vpc.main=accept");
     r = await go(["--answer", "changes.net.aws_vpc.main=accept"]);
@@ -1127,7 +1136,7 @@ describe("behold cold-start: move to a new backend", () => {
 });
 
 describe("behold cold-start: the engine's classification of the plan it offers", () => {
-  const go = async (kind: "quiet" | "writing" | "none") => {
+  const go = async (kind: "quiet" | "writing" | "none" | "two") => {
     const h = harness({ classify: kind });
     await h.run(FIRST);
     const r = await h.run(["--answer", "backend.app=write"]);
@@ -1154,6 +1163,36 @@ describe("behold cold-start: the engine's classification of the plan it offers",
     const a = await h.run(["--answer", "changes.app.aws_vpc.main=accept"]);
     expect(a.code).toBe(EXIT.apply);
     expect(a.out).toContain("It also writes to 1 resource in your account: aws_vpc.main (tags).");
+  });
+
+  it("offers keep beside accept for an update that writes, with the ignore edit shown first", async () => {
+    const { r } = await go("writing");
+    expect(r.out).toContain("--answer 'changes.app.aws_vpc.main=accept|keep'");
+    expect(r.out).toContain("keep: The code ignores the setting, so terraform leaves the live value as it is.");
+    expect(r.out).toContain("The edit for keep:");
+    expect(r.out).toMatch(/\+\s+ignore_changes = \[tags\]/);
+  });
+
+  it("keeps the live value with the same ignore edit as a secret's: the next plan has no update and stays import-only", async () => {
+    const { h } = await go("writing");
+    const k = await h.run(["--answer", "changes.app.aws_vpc.main=keep"]);
+    expect(k.err).toContain("Edited app/main.tf: aws_vpc.main ignores tags and keeps its live value. It plans again.");
+    expect(readFileSync(join(h.dir, "app", "main.tf"), "utf8")).toMatch(/resource "aws_vpc" "main" \{[\s\S]*ignore_changes = \[tags\]/);
+    expect(k.code).toBe(EXIT.apply);
+    expect(k.out).not.toContain("changes.app.aws_vpc.main=");
+    expect(k.out).toContain("This line writes the state. The plan changes nothing in your account.");
+  });
+
+  it("takes accept and keep per update in one plan: the kept one goes, the accepted one is written", async () => {
+    const { h, r } = await go("two");
+    expect(r.code).toBe(EXIT.hold);
+    expect(r.out).toContain("--answer 'changes.app.aws_vpc.main=accept|keep'");
+    expect(r.out).toContain("--answer 'changes.app.aws_subnet.a=accept|keep'");
+    const a = await h.run(["--answer", "changes.app.aws_vpc.main=keep", "--answer", "changes.app.aws_subnet.a=accept"]);
+    expect(readFileSync(join(h.dir, "app", "main.tf"), "utf8")).toContain("ignore_changes = [tags]");
+    expect(readFileSync(join(h.dir, "app", "subnet.tf"), "utf8")).not.toContain("ignore_changes");
+    expect(a.code).toBe(EXIT.apply);
+    expect(a.out).toContain("It also writes to 1 resource in your account: aws_subnet.a (tags).");
   });
 
   it("keeps today's behaviour when the engine gives no classification", async () => {

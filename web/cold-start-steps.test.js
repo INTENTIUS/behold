@@ -38,6 +38,7 @@ import {
   folderOrder,
   generatedView,
   unreadEffect,
+  UPDATE_COURSES,
   valuesFacts,
   strangerItem,
   liveValues,
@@ -1094,9 +1095,21 @@ describe("the plan, split for a stranger", () => {
     expect(v.unread.map((u) => u.text)).toEqual(["aws_lambda_function.f: the code or file is uploaded again.", "aws_sns_topic_subscription.s: endpoint_auto_confirms is set to the code's value."]);
     expect(v.real.map((u) => u.address)).toEqual(["aws_sqs_queue.q"]);
     expect(v).toMatchObject({ status: "read-changes", headline: "2 items need your tick below." });
-    expect(planView(base, { read: r, ticked: new Set(["unread"]) }).headline).toBe("1 item needs your tick below.");
+    // What is left is an update that writes: accepted or kept, never a bare tick.
+    expect(planView(base, { read: r, ticked: new Set(["unread"]) }).headline).toBe("1 update to accept or keep below.");
     expect(planView(base, { read: r, ticked: new Set(["unread", "aws_sqs_queue.q"]) })).toMatchObject({ status: "ready", ready: true });
     expect(unreadEffect(["password"])).toBe("the secret is set again from the code");
+  });
+
+  it("asks accept or keep for each update that writes, and a plan with every update kept is import-only", () => {
+    const r = read({ updates: [{ address: "aws_sqs_queue.q", attrs: ["visibility_timeout_seconds"] }, { address: "aws_sns_topic.t", attrs: ["policy"] }] });
+    const v = planView(base, { read: r });
+    expect(v).toMatchObject({ status: "read-changes", headline: "2 updates to accept or keep below." });
+    expect(UPDATE_COURSES.keep.label).toBe("Keep the live value");
+    // Both kept: the plan after the ignore edits has no update, and its apply writes the state and nothing else.
+    const kept = planView(base, { read: read() });
+    expect(kept).toMatchObject({ status: "ready", ready: true });
+    expect(applyEffect(kept)).toBe("This line writes the state. The plan changes nothing in your account.");
   });
 
   it("holds an import the plan would make again, and says the two ways out", () => {
