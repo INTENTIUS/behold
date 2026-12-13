@@ -47,7 +47,7 @@ import { createApp, type ServerOptions } from "./server.ts";
 import { dropCachedPlans, dropHeldPlan, dropHeldPlans, estateFileText, RECORD_DIR, codeEditedAfter, createdIn, planStale as planInputsStale, COLD_START_RUN_TABLE, type RunId, type RunRecord, type RunnerDeps, ACCOUNT, REGION, BUCKET, VAR_NAME, DEPLOYMENT, VAR_FILE, GENERATED_IMPORTS_FILE, openBatch, dropTypedSecrets, ENGINE_VERSION, findEngine, dataDir, pairsReportAt, readPairsReport, personFiles, unitEnv, unitFiles, planAnswers, parseInputs } from "./cold-start-run.ts";
 import { localStatePath, oldBackendHost, outsideResources, sensitiveVariables } from "./cold-start-backend.ts";
 import { unreadStop, familyOfType, READ_PERMISSION, heldFolders, candidateFilter, untakenFilter, decideFamilyLists, decideFamilyRelists, estateScopes, familyPairs, familyScopeLines, listedFamilyNames, usesAws, type EnvNeed, type VarNeed } from "./cold-start-families.ts";
-import { ACCOUNT_SCOPED, estateFamilies, estateNouns, FAMILY_WORDS, namedFamilies, PUBLIC_FAMILIES, providersOfFamily } from "./cold-start-providers.ts";
+import { ACCOUNT_SCOPED, estateFamilies, estateNouns, FAMILY_WORDS, folderFamilies, namedFamilies, PUBLIC_FAMILIES, providerSignInLines, providersOfFamily } from "./cold-start-providers.ts";
 import { checksBucket, chosenStore, localStoreReads, parseRecordsUrl, recordsGiven, recordsUrl, storesHold, type StoreSplit } from "./cold-start-records.ts";
 import { fromScope, type ScopeKind, fromFiles, fromLive as liveFinds, fromLogs, fromNames, fromTags, fromValidation, listedTags, listedNames, liveNameCount, merge as mergeFinds, varType, varUses, nameValues, literals, bucketVersioned, listBuckets, listRegions, prefixHolds, type AwsCall, type BucketPick, type CloudRead, type Found, type VarUse } from "./cold-start-finds.ts";
 import { beholdCacheDir, layoutKey } from "./layout.ts";
@@ -1060,6 +1060,8 @@ class Session {
   readonly dirty = new Map<string, Unit>();
   /** The last wait on another command's run said on stderr: each once. */
   waitSaid = "";
+  /** A hold's answer that cannot go on from the question: the stop said in its place, with its fix. Taken once. */
+  halt: Action | undefined;
   /** Units planned again by this process (an apply may have happened since the last plan). */
   readonly replanned = new Set<string>();
 
@@ -1987,7 +1989,7 @@ function valueHold(s: Session, r: Any, x: Any, found: (Found & { pick?: boolean 
           if (!("record" in ran) || ran.record.state !== "succeeded") return `Match ${r.label} first. The value is read from a matched resource.`;
         }
         const res = await s.post("/api/cold-start/read-value", { root: r.dir, variable: x.name, inputs: s.inputs(r.unit) });
-        if (res.status !== 200 || typeof res.body.value !== "string") return res.body.error || "The value could not be read back.";
+        if (res.status !== 200 || typeof res.body.value !== "string") return readBackFailed(s, r, x.name, res.body);
         s.give(x.name, res.body.value);
         s.kept.readBack[x.name] = r.dir;
         s.save();
@@ -2034,6 +2036,24 @@ function valueHold(s: Session, r: Any, x: Any, found: (Found & { pick?: boolean 
   };
 }
 
+/**
+ * A read back that failed, in the engine's words: its reason for the object
+ * the pair names, from the dry run's report. A cause in the environment (a
+ * provider that could not be configured or signed in) is a stop with its fix,
+ * said once; any other cause is said under the question, where typing the
+ * value is the other way.
+ */
+export function readBackFailed(s: { project: string; halt: Action | undefined }, r: Any, name: string, body: Any): string {
+  const reason = typeof body.reason === "string" ? body.reason : "";
+  const holder = typeof body.address === "string" && body.address ? body.address : "the resource that holds it";
+  const said = reason ? `The engine could not read ${holder}: ${reason.replace(/\s+/g, " ").trim()}` : body.error || "The value could not be read back.";
+  if (reason && environmentCause(reason)) {
+    const signIn = folderFamilies(join(s.project, r.dir)).map((f) => PUBLIC_FAMILIES[f.family].signIn);
+    s.halt = { kind: "fix", unit: r.unit, text: [`${r.label}: ${name} could not be read back from ${holder}.`, said, `Fix the sign-in it names in this shell, then check again.${signIn.length ? ` Sign-in: ${signIn.join(" ")}` : ""}`] };
+  }
+  return said;
+}
+
 /** The folders' check rows that need a plain value for this variable. */
 function needing(s: Session, name: string): Any[] {
   // Every folder that lacks it, the ones whose question waits for Match too.
@@ -2069,7 +2089,7 @@ function findsFor(s: Session, name: string, live: boolean): (Found & { pick?: bo
   const type = varType(dirs, name);
   const complex = /^(list|map|object|set|tuple)\b/.test(type);
   // A map in the code that sets a key to the variable beside literal entries: the value the listed resources carrying those entries hold.
-  const tagged = complex ? [] : fromTags(dirs, name, listedTags(indexDir, ((s.F.graph && s.F.graph.sources) || []).map((x: Any) => String(x.scopeKey || "")).filter(Boolean)));
+  const tagged = complex ? [] : fromTags(dirs, name, listedTags(indexDir, ((s.F.graph && s.F.graph.sources) || []).map((x: Any) => String(x.scopeKey || "")).filter(Boolean)), roots);
   const typed = complex ? [] : type === "bool" ? (["true", "false"] as const).map((value) => ({ value, source: "its type is bool", route: "file" as const })) : fromValidation(dirs, name);
   const fromLive = live
     ? usesOf(s, name).flatMap(({ row, uses: u }) => {
@@ -3091,7 +3111,7 @@ async function decideState(s: Session): Promise<Action | undefined> {
           kind: "fix",
           unit: u,
           text: [
-            `behold could not read the value of ${addr} back${row.foundIn ? ` from ${row.foundIn}` : ""}. The tool said: ${res.body.error || "no value came back."}`,
+            `behold could not read the value of ${addr} back${row.foundIn ? ` from ${row.foundIn}` : ""}. The tool said: ${typeof res.body.reason === "string" && res.body.reason ? res.body.reason.replace(/\s+/g, " ").trim() : res.body.error || "no value came back."}`,
             `Run behold cold-start again without --answer generated.${r.key}.${addr}=import: it asks how to keep ${addr} once more. Leave it out of the state (--answer generated.${r.key}.${addr}=out), or give its value with ${varFlag(name)}.`,
           ],
         };
@@ -3292,7 +3312,7 @@ async function decideState(s: Session): Promise<Action | undefined> {
     // The saved plan lives only as long as this session: a printed line, run after it ends, is terraform's own apply, which plans and asks for yes.
     const command = s.wizard ? r.applyLine : G.applyLine(r.dir, r.unit, "");
     if (!s.wizard) {
-      text.push(G.APPLY_PLANS_AGAIN);
+      text.push(G.APPLY_PLANS_AGAIN, ...signInText(s, r.dir));
       // A value behold read from the cloud lives in its memory only: the wizard's apply has it.
       const inMemory = [...Object.entries(s.kept.readBack).filter(([, d]) => d === r.dir), ...Object.entries(s.kept.siteRead ?? {}).filter(([, x]) => x.dir === r.dir)].map(([n]) => n);
       if (inMemory.length) text.push(`This apply also needs ${inMemory.map((n) => `var.${n}`).join(", ")}, which behold read from the cloud and holds in memory. On a terminal, ${againLine(s)} runs the apply at your keypress with it.`);
@@ -4604,7 +4624,7 @@ async function decideStateless(s: Session): Promise<Action | undefined> {
     // Before the first write of tags: whether the old backend can still run terraform here.
     const ob = oldBackendHold(s);
     if (ob) return { kind: "hold", holds: [ob] };
-    return { kind: "apply", unit: u, command: r.approveLine, ...(offer ? { offer } : {}), text: [`${r.label}: ${r.dry.line}`, ...needsText(s), f.statement, G.STOCK_TERRAFORM_WARNING, "It exits with status 2 when a resource was denied. Each is named. Fix it and run the line again. Then run behold cold-start again: the engine's release dry run looks for the tags."] };
+    return { kind: "apply", unit: u, command: r.approveLine, ...(offer ? { offer } : {}), text: [`${r.label}: ${r.dry.line}`, ...needsText(s), ...(s.wizard ? [] : signInText(s, r.dir)), f.statement, G.STOCK_TERRAFORM_WARNING, "It exits with status 2 when a resource was denied. Each is named. Fix it and run the line again. Then run behold cold-start again: the engine's release dry run looks for the tags."] };
   }
   return undefined;
 }
@@ -4644,7 +4664,7 @@ async function decideTagged(s: Session, f: Any, r: Any): Promise<Action | undefi
     s.kept.shown[key] = new Date(s.now()).toISOString();
     s.save();
   }
-  return { kind: "apply", unit: u, command: t.line, text: [t.text, ...needsText(s), t.note] };
+  return { kind: "apply", unit: u, command: t.line, text: [t.text, ...needsText(s), ...(s.wizard ? [] : signInText(s, r.dir)), t.note] };
 }
 
 /**
@@ -4678,7 +4698,7 @@ async function decideOutputs(s: Session, f: Any, r: Any): Promise<Action | undef
         s.save();
       }
       const offer: Offer | undefined = s.wizard ? { kind: "tags", line: x.publish, effect: `This publishes the outputs of ${upRow.label}. ${x.text}`, unit: up } : undefined;
-      return { kind: "apply", unit: up, command: x.publish, ...(offer ? { offer } : {}), text: [`${r.label}: ${x.text}`, ...needsText(s), x.note || PUBLISH_NOTE] };
+      return { kind: "apply", unit: up, command: x.publish, ...(offer ? { offer } : {}), text: [`${r.label}: ${x.text}`, ...needsText(s), ...(s.wizard ? [] : signInText(s, up.dir)), x.note || PUBLISH_NOTE] };
     }
     if (x.status === "repoint") {
       const e = x.edit;
@@ -4716,6 +4736,15 @@ async function decideOutputs(s: Session, f: Any, r: Any): Promise<Action | undef
  * the values behold's dry run got, each as TF_VAR_<name>. Names only, never a
  * value.
  */
+/**
+ * For a line the person runs in their own shell: the sign-in its folder's
+ * providers take beyond the person's own login, one sentence per family,
+ * with the line that sets it.
+ */
+export function signInText(s: { project: string; io: { env: NodeJS.ProcessEnv } }, dir: string): string[] {
+  return providerSignInLines(join(s.project, dir), s.io.env).map((x) => `terraform and the engine sign in to ${FAMILY_WORDS[x.family].name} with a token in ${x.variable}. Set it in the shell that runs the line: ${x.line}`);
+}
+
 export function needsText(s: { secrets(): Record<string, string> }): string[] {
   const line = G.engineVarsLine(Object.keys(s.secrets()));
   return line ? [line] : [];
@@ -5909,6 +5938,12 @@ async function answerHolds(s: Session, holds: Hold[], note?: string[]): Promise<
     s.answers.delete(h.code);
     const err = h.apply ? await h.apply(choice) : undefined;
     s.record(h.code, choice === "read" || !(h.secret || m) ? choice : "<value>", "flag");
+    if (err && s.halt) {
+      const a = s.halt;
+      s.halt = undefined;
+      await flushPairs(s);
+      return toOutcome(a, false);
+    }
     if (err) {
       await flushPairs(s);
       return { exit: EXIT.hold, kind: "hold", text: [`The answer to ${h.code}: ${err}`], holds: [h], ...(h.unit ? { unit: h.unit } : {}) };
@@ -6236,6 +6271,13 @@ async function wizardHolds(s: Session, holds: Hold[], note?: string[]): Promise<
         }
         const err = await apply(h, v === "all" || v === "always" ? h.recommend ?? h.choices[0]!.value : v);
         if (!err) break;
+        // An answer that cannot go on from here: its stop, with the fix, in place of the question.
+        if (s.halt) {
+          const a = s.halt;
+          s.halt = undefined;
+          await flushPairs(s);
+          return toOutcome(a, false);
+        }
         ctx.note = err;
       }
     }

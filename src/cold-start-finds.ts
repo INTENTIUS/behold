@@ -272,9 +272,12 @@ export function fromNames(dirs: string[], name: string, repoDirs: string[], list
       if (v) hits.push({ value: v, text: l, workspace: false, live: true });
     }
   }
-  const values = [...new Set(hits.map((h) => h.value))];
+  // Live names that agree on one value: a literal of the code that no live resource carries (a label, a second name) does not cancel it. A workspace name still does.
+  const liveValues = new Set(hits.filter((h) => h.live).map((h) => h.value));
+  const counted = liveValues.size === 1 ? hits.filter((h) => h.live || h.workspace) : hits;
+  const values = [...new Set(counted.map((h) => h.value))];
   if (values.length !== 1) return [];
-  const best = hits.find((h) => h.workspace) ?? hits.find((h) => h.live) ?? hits[0]!;
+  const best = counted.find((h) => h.workspace) ?? counted.find((h) => h.live) ?? counted[0]!;
   return [{ value: values[0]!, source: best.workspace ? `from the workspace name ${best.text}` : best.live ? `from the live name ${best.text}` : `from the name ${best.text} in the code`, route: "name" }];
 }
 
@@ -575,18 +578,36 @@ export function listedTags(indexDir: string, scopeKeys: string[]): Record<string
 /**
  * The variable's value from the listing's tags: a map in the code that sets
  * a key to the variable beside literal entries is read on each listed
- * resource that carries every one of those entries. Answers one value only
- * when every such resource carries the same one.
+ * resource that carries every one of those entries. Where no listed resource
+ * carries them all (a folder whose own resources carry no labels), the
+ * entries every folder's map of that key carries alike, across `estateDirs`,
+ * name the estate: the value is read on the resources that carry those.
+ * Answers one value only when every such resource carries the same one.
  */
-export function fromTags(dirs: string[], name: string, listed: Record<string, string>[]): Found[] {
-  const values = new Map<string, { key: string; n: number }>();
-  for (const m of dirs.flatMap((d) => tagMaps(d, name))) {
-    for (const t of listed) {
-      const v = t[m.key];
-      if (v === undefined || !VALUE.test(v) || !Object.entries(m.literals).every(([k, x]) => t[k] === x)) continue;
-      const had = values.get(v);
-      values.set(v, { key: had?.key ?? m.key, n: (had?.n ?? 0) + 1 });
+export function fromTags(dirs: string[], name: string, listed: Record<string, string>[], estateDirs: string[] = dirs): Found[] {
+  const read = (maps: { key: string; literals: Record<string, string> }[]) => {
+    const values = new Map<string, { key: string; n: number }>();
+    for (const m of maps) {
+      if (!Object.keys(m.literals).length) continue;
+      for (const t of listed) {
+        const v = t[m.key];
+        if (v === undefined || !VALUE.test(v) || !Object.entries(m.literals).every(([k, x]) => t[k] === x)) continue;
+        const had = values.get(v);
+        values.set(v, { key: had?.key ?? m.key, n: (had?.n ?? 0) + 1 });
+      }
     }
+    return values;
+  };
+  const own = dirs.flatMap((d) => tagMaps(d, name));
+  let values = read(own);
+  if (!values.size && own.length) {
+    // The entries shared by every map of the key in the estate: what each folder's map says alike.
+    const all = [...new Set([...estateDirs, ...dirs])].flatMap((d) => tagMaps(d, name));
+    const shared = (key: string) => {
+      const same = all.filter((m) => m.key === key);
+      return Object.fromEntries(Object.entries(same[0]?.literals ?? {}).filter(([k, x]) => same.every((m) => m.literals[k] === x)));
+    };
+    values = read([...new Set(own.map((m) => m.key))].map((key) => ({ key, literals: shared(key) })));
   }
   if (values.size !== 1) return [];
   const [value, { key, n }] = [...values][0]!;

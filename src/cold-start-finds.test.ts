@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { fromScope, scopeKindsOf, fromFiles, fromLive, fromLogs, fromNames, fromValidation, listBuckets, liveNameCount, prefixHolds, varType, varUses, type AwsCall } from "./cold-start-finds.ts";
+import { fromScope, scopeKindsOf, fromFiles, fromLive, fromLogs, fromNames, fromTags, fromValidation, listBuckets, liveNameCount, prefixHolds, varType, varUses, type AwsCall } from "./cold-start-finds.ts";
 
 function repo(files: Record<string, string>): string {
   const dir = mkdtempSync(join(tmpdir(), "behold-finds-"));
@@ -106,6 +106,33 @@ describe("where a variable's value is", () => {
     // A name that runs on past the separator says nothing.
     expect(fromNames(dirs, "env", dirs, ["network-prod-public-a"])).toEqual([{ value: "prod", source: "from the workspace name network-prod", route: "name" }]);
     expect(liveNameCount(dirs, "env", "prod", ["network-prod-a", "network-prod-b", "x"])).toBe(2);
+  });
+
+  it("name: live names that agree on one value outweigh a literal of the code no live resource carries", () => {
+    // The template "acme-${var.env}" also fits the label "acme-demo" and the name "acme-public": neither is a live name.
+    const d = repo({
+      "ids/main.tf": 'locals {\n  name = "acme-${var.env}"\n}\nprovider "google" {\n  default_labels = {\n    env  = var.env\n    demo = "acme-demo"\n  }\n}\nresource "google_compute_network" "n" {\n  name = "acme-public"\n}\n',
+    });
+    const dirs = [join(d, "ids")];
+    expect(fromNames(dirs, "env", dirs, ["acme-prod", "example-project"])).toEqual([{ value: "prod", source: "from the live name acme-prod", route: "name" }]);
+    // Without a live name, the literals alone disagree: nothing.
+    expect(fromNames(dirs, "env", dirs, [])).toEqual([]);
+    // Live names that disagree: nothing.
+    expect(fromNames(dirs, "env", dirs, ["acme-prod", "acme-stage"])).toEqual([]);
+  });
+
+  it("tags: a folder whose resources carry no labels reads the value on the labels every folder's map shares", () => {
+    const map = (team: string) => `provider "google" {\n  default_labels = {\n    team = "${team}"\n    env  = var.env\n    demo = "acme-demo"\n  }\n}\n`;
+    const d = repo({ "ids/main.tf": map("security"), "net/main.tf": map("platform") });
+    const listed: Record<string, string>[] = [{ team: "platform", env: "prod", demo: "acme-demo" }, { team: "platform", env: "prod", demo: "acme-demo" }, { env: "stage", demo: "other" }];
+    // The folder's own map: no listed resource carries team security.
+    expect(fromTags([join(d, "ids")], "env", listed)).toEqual([]);
+    // demo = "acme-demo" is in every folder's map: the resources that carry it say prod.
+    expect(fromTags([join(d, "ids")], "env", listed, [join(d, "ids"), join(d, "net")])).toEqual([{ value: "prod", source: "from env on 2 live resources", route: "live" }]);
+    // Two values under the shared labels: nothing.
+    expect(fromTags([join(d, "ids")], "env", [...listed, { team: "platform", env: "stage", demo: "acme-demo" }], [join(d, "ids"), join(d, "net")])).toEqual([]);
+    // A folder whose own resources carry its map: read there, as before.
+    expect(fromTags([join(d, "net")], "env", listed, [join(d, "ids"), join(d, "net")])).toEqual([{ value: "prod", source: "from env on 2 live resources", route: "live" }]);
   });
 
   it("validation and type: the literals a validation allows, and the declared type", () => {
