@@ -2683,6 +2683,133 @@ async function setAsideHold(s: Session, r: { key: string; dir: string; label: st
   };
 }
 
+/**
+ * "Leave it for me": the folder is set aside, as a skip sets it aside, and
+ * the other folders go on. A folder that cannot be set aside (another folder
+ * reads it, it was set aside once, or it is the last one) stops with `stop`.
+ */
+async function leaveForMe(s: Session, r: Any, code: string, stop: string[]): Promise<string | undefined> {
+  const dirs = asideDirs(s, [{ code, unit: r.key, text: "", choices: [], flag: "" }]);
+  if (dirs.length) {
+    for (const d of dirs) {
+      s.aside.add(d);
+      s.asideOnce.add(d);
+    }
+    s.io.stderr(`${G.folderLabel(dirs[0]!, s.F)} waits for you. behold goes on with the other folders and asks again after them.\n`);
+    await s.refresh(true);
+    return undefined;
+  }
+  s.halt = { kind: "fix", unit: r.unit, text: stop };
+  return "Left for you.";
+}
+
+/** The sentence a replace question says when nothing shows which value is the live one. */
+export const IMPORT_READ_NOTE = "An import may fill an argument the cloud does not return with the provider's default, so the value it read may differ from the live one.";
+
+/**
+ * Evidence that the value an import read for each argument forcing a replace
+ * is one the provider did not read from the cloud: the plan names the
+ * arguments that force it, and the engine's classification of the plan puts
+ * every one of them under unread_only for that resource (its two reads: the
+ * second hands the planned value back). Then ignoring them keeps the live
+ * object as it is.
+ */
+export function replaceNotReadBack(quiet: Map<string, { unreadOnly: string[] }> | null, x: { address: string; attrs: string[]; forced?: boolean }): boolean {
+  const q = quiet && quiet.get(x.address);
+  if (!q || !x.forced || !x.attrs.length) return false;
+  const tops = new Set(q.unreadOnly.map((a) => a.split(/[.[]/)[0]));
+  return x.attrs.every((a) => tops.has(a));
+}
+
+/**
+ * A replace of an import whose code sets an argument otherwise than the
+ * import read it: one question, never a dead end. Ignore it in the code
+ * (the lifecycle edit), set the code to what the import read (a plain value
+ * only, never a sensitive one), or leave it for the person. "Ignore" is
+ * recommended only on evidence (`notRead`); without it no choice is marked.
+ */
+async function importReplaceHold(s: Session, r: Any, x: Any, line: string, notRead: boolean, stop: string[]): Promise<Hold> {
+  const code = `ignore.${r.key}.${x.address}`;
+  const attrs: string[] = x.attrs;
+  const what = attrs.join(", ");
+  const e = await s.get(`/api/cold-start/lifecycle-edit?root=${encodeURIComponent(r.dir)}&address=${encodeURIComponent(x.address)}&attrs=${encodeURIComponent(attrs.join(","))}`).catch(() => null);
+  const ignore = e && e.edit ? e.edit : null;
+  // One plain argument the import read, marked sensitive nowhere: its edit writes that value into the code.
+  const attr = attrs.length === 1 && !x.sensitive && x.read && Object.prototype.hasOwnProperty.call(x.read, attrs[0]) ? attrs[0]! : "";
+  const setQ = attr ? `root=${encodeURIComponent(r.dir)}&address=${encodeURIComponent(x.address)}&attr=${encodeURIComponent(attr)}&value=${encodeURIComponent(JSON.stringify(x.read[attr]))}` : "";
+  const g = setQ ? await s.get(`/api/cold-start/argument-edit?${setQ}`).catch(() => null) : null;
+  const set = g && g.edit ? g.edit : null;
+  const recommend = notRead && ignore ? "ignore" : undefined;
+  const choices: Hold["choices"] = [
+    ...(ignore ? [{ value: "ignore", text: `Ignore ${what} in the code: ${G.IGNORE_COST}`, label: "ignore it in the code" }] : []),
+    ...(set ? [{ value: "set", text: `Set the code to what the import read: ${attr} = ${JSON.stringify(x.read[attr])}`, label: "set the code to what the import read" }] : []),
+    { value: "leave", text: "Leave it for me: the folder waits, and the other folders go on", label: "leave it for me" },
+  ];
+  const note = recommend ? "The engine shows the provider does not read this value back from the cloud: ignoring it keeps the live resource as it is." : IMPORT_READ_NOTE;
+  const body = [note, ...(ignore ? ["Ignore it in the code:", ...ignore.diff] : []), ...(set ? ["Set the code to what the import read:", ...set.diff] : [])];
+  return {
+    code,
+    unit: r.key,
+    text: line,
+    detail: body,
+    screen: { ask: `terraform would make ${x.address} again: ${what} in the code differs from what the import read.`, body, ...(recommend ? {} : { noDefault: true }) },
+    choices,
+    flag: answerFlag(code, choices.map((c) => c.value).join("|")),
+    ...(recommend ? { recommend } : {}),
+    apply: async (choice: string) => {
+      if (choice === "leave") return leaveForMe(s, r, code, stop);
+      if ((choice === "ignore" || choice === "write") && ignore) {
+        const w = await s.lifecycleEdit(r.dir, x.address, attrs, ignore);
+        if ("error" in w) return w.error;
+        s.io.stderr(`Edited ${w.file}: ${x.address} ignores ${what}. It plans again.\n`);
+      } else if (choice === "set" && set) {
+        const now = await s.get(`/api/cold-start/argument-edit?${setQ}`).catch(() => null);
+        if (!now || !now.edit) return (now && (now.none || now.error)) || "There is no edit to write.";
+        const stale = s.editGuard(set, now.edit);
+        if (stale) return stale;
+        const w = await s.post("/api/cold-start/argument-edit", { root: r.dir, address: x.address, attr, value: x.read[attr], sha: now.edit.sha });
+        if (w.status !== 200) return w.body.error || "The edit was refused.";
+        s.noteEdit(w.body.file || now.edit.file);
+        s.io.stderr(`Edited ${w.body.file || now.edit.file}: ${x.address} sets ${attr} to what the import read. It plans again.\n`);
+      } else return `${choice} is not a choice here: ${choices.map((c) => c.value).join(", ")}.`;
+      s.replanned.delete(`failed:${r.key}`);
+      await s.refresh(true);
+      return undefined;
+    },
+  };
+}
+
+/**
+ * A resource left out at Match that the plan would therefore make, while a
+ * change of another resource refers to it: back to its Match question, or
+ * left for the person. Making it is never offered.
+ */
+function leftOutAddHold(s: Session, r: Any, address: string, readers: string[], stop: string[]): Hold {
+  const code = `left-out.${r.key}.${address}`;
+  return {
+    code,
+    unit: r.key,
+    text: `${address} was left out at Match, so this plan would make it new. ${listWords(readers)} ${readers.length === 1 ? "refers" : "refer"} to it in the code.`,
+    screen: { ask: `${address} was left out at Match, so this plan would make it new.`, body: [`${listWords(readers)} ${readers.length === 1 ? "refers" : "refer"} to it in the code. Match it to the live one, or leave it for you.`], noDefault: true },
+    choices: [
+      { value: "match", text: "Match it now: back to its Match question, to type its import id or leave it out", label: "match it now" },
+      { value: "leave", text: "Leave it for me: the folder waits, and the other folders go on", label: "leave it for me" },
+    ],
+    flag: answerFlag(code, "match|leave"),
+    apply: async (choice: string) => {
+      if (choice === "leave") return leaveForMe(s, r, code, stop);
+      if (choice !== "match") return `${choice} is not a choice here: match or leave.`;
+      // Every other resource left out stays out; this one is open at Match again.
+      const out = leftOutOf(s, r.key);
+      s.kept.matchOut[r.key] = [...new Set([...(s.kept.matchOut[r.key] || []), ...out])].filter((a) => a !== address);
+      if (s.state.leftOut) delete s.state.leftOut[r.key];
+      s.save();
+      await s.refresh(true);
+      return undefined;
+    },
+  };
+}
+
 /** The set-aside edits of a unit's left-out resources whose blocks are still in its code: asked with the folder's first edits. */
 async function leftOutAsides(s: Session, r: Any): Promise<Hold[]> {
   const out: Hold[] = [];
@@ -3394,7 +3521,11 @@ async function decideState(s: Session): Promise<Action | undefined> {
       // An add for a resource left out of the match: it leaves the plan by a set-aside. An add for anything else still blocks.
       const adds: string[] = p.adds || [];
       const out = leftOutOf(s, r.key);
-      if (adds.length && p.todo.length === 1) {
+      // The resources being updated or replaced whose code refers to each add.
+      const readersOf: Record<string, string[]> = (u.data && u.data.planRead && u.data.planRead.addReaders) || {};
+      // The stop as it stands: what "leave it for me" comes back to.
+      const stop = [p.headline, ...p.todo];
+      const addHolds = async (): Promise<Hold[]> => {
         const holds: Hold[] = [];
         // An instance (for_each, count) is set aside by its block, when every instance the pairs file holds is left out too.
         const pairs = pairsAddressesOf(join(s.project, r.dir, (u.data && u.data.pairs) || "pairs.jsonl"));
@@ -3418,8 +3549,18 @@ async function decideState(s: Session): Promise<Action | undefined> {
             holds.push(h);
             continue;
           }
+          // Left out at Match while another resource's change refers to it: back to Match, or left to the person.
+          const readers = [...new Set(adds.filter((x) => blockOf(x) === a).flatMap((x) => readersOf[x] || []))];
+          if (readers.length) {
+            holds.push(leftOutAddHold(s, r, a, readers, stop));
+            continue;
+          }
           holds.push(await setAsideHold(s, r, a, `${a} is left out of the match, so this plan would make it new.${nothingListed(s, r.key, a) ? " The listing holds nothing it could be: it may be gone from the cloud." : ""}`));
         }
+        return holds;
+      };
+      if (adds.length && p.todo.length === 1) {
+        const holds = await addHolds();
         if (holds.every((h) => h.choices.length)) return { kind: "hold", holds };
         return { kind: "fix", unit: u, text: [p.headline, ...holds.map((h) => h.text)] };
       }
@@ -3430,14 +3571,22 @@ async function decideState(s: Session): Promise<Action | undefined> {
       const firsts = replaces.filter((x) => !x.knockOn);
       const waiting = firsts.length ? replaces.filter((x) => x.knockOn) : [];
       if (!firsts.length && replaces.length) return { kind: "fix", unit: u, text: [p.headline, ...replaces.map((x) => `${x.address} would be made again because ${x.attrs.join(", ")} ${x.attrs.length === 1 ? "is" : "are"} known only after the apply. Something it depends on is made again first: fix that, then plan again.`)] };
+      // The engine's classification of this plan: evidence for which way to recommend.
+      const quiet = G.planQuiet({ ...u.data, planClass: G.classOf(s.state, u) });
       for (const x of firsts) {
         if (!x.attrs.length) continue;
+        const line = p.todo.find((t: string) => t.startsWith(`${x.address} `)) || `${x.address} would be made again.`;
+        // An argument of the code that differs from what the import read: ignore it, set it, or leave it.
+        if (!x.generated) {
+          holds.push(await importReplaceHold(s, r, x, line, replaceNotReadBack(quiet, x), stop));
+          continue;
+        }
         const e = await s.get(`/api/cold-start/lifecycle-edit?root=${encodeURIComponent(r.dir)}&address=${encodeURIComponent(x.address)}&attrs=${encodeURIComponent(x.attrs.join(","))}`).catch(() => null);
         if (!e || !e.edit) continue;
         holds.push({
           code: `ignore.${r.key}.${x.address}`,
           unit: r.key,
-          text: p.todo.find((t: string) => t.startsWith(`${x.address} `)) || `${x.address} would be made again.`,
+          text: line,
           detail: [`"Ignore these in the code": ${G.IGNORE_COST}`, ...e.edit.diff],
           screen: { ask: `terraform would replace ${x.address} unless the code ignores ${x.attrs.length === 1 ? "1 setting" : `${x.attrs.length} settings`} the import cannot carry.`, body: e.edit.diff },
           choices: [{ value: "write", text: "Write the edit" }],
@@ -3453,12 +3602,15 @@ async function decideState(s: Session): Promise<Action | undefined> {
           },
         });
       }
-      const otherTodo = p.todo.filter((t: string) => !replaces.some((x) => t.startsWith(`${x.address} `)));
-      if (holds.length && holds.length === firsts.length && !otherTodo.length) {
+      // The add line of a resource left out at Match is asked beside the replaces, when each add has a question.
+      const addLine = adds.length ? p.todo.find((t: string) => /^\d+ to add\b/.test(t)) : undefined;
+      const forAdds = addLine ? await addHolds() : [];
+      const otherTodo = p.todo.filter((t: string) => t !== addLine && !replaces.some((x) => t.startsWith(`${x.address} `)));
+      if (holds.length && holds.length === firsts.length && !otherTodo.length && forAdds.every((h) => h.choices.length)) {
         if (waiting.length) holds[0]!.detail = [...(holds[0]!.detail ?? []), `Then it plans again. ${waiting.map((x) => x.address).join(", ")} would be made again only because of this replace: asked after, if still so.`];
-        return { kind: "hold", holds };
+        return { kind: "hold", holds: [...forAdds, ...holds] };
       }
-      return { kind: "fix", unit: u, text: [p.headline, ...p.todo] };
+      return { kind: "fix", unit: u, text: stop };
     }
     if (p.status === "hold") {
       return {

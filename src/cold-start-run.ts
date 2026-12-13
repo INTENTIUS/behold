@@ -89,7 +89,7 @@ import type { Context, Hono } from "hono";
 import { hostedFindings, rootsOf } from "./cold-start.ts";
 import { KEPT_MARK, keptValueEdits, generatedBlocks, maskSecretImportIds, addValueImport, retireValueImports, valueSites, solveTemplate, siteWords, secretId, valueImportsFile } from "./cold-start-values.ts";
 import { valueProvider } from "./cold-start-backend.ts";
-import { applyBackendEdit, applyRemoteStateEdit, backendEdit, editSha, findBackendBlock, hostedJsonFile, lineDiff, ignoreChangesEdit, ignoredNow, removeIgnoreEdit, unfinishedOps, commonStem, oldServiceHits, outputNames, outsideResources, setAsideEdit, putBackEdit, SET_ASIDE_MARK, sensitiveVariables, tfvarsSetting, planSecrets, type OldServiceHit, moduleCopyTargets, moduleSubdir, moduleSourceEdit, registryName, remoteModules, valuesEdit, versionNotes, writeFileEdit, type FileEdit, cloudWorkspaceName, deploymentHint, findCloudBlock, localStatePath, planSummary, readPlanJson, remoteReads, sensitiveChanged, SENSITIVE_CHANGED, SENSITIVE_MASK, remoteStateEdit, stateKey, supportsLockfile, updatesFromText, upstreamCandidates, type StatePlace, type PlanValues } from "./cold-start-backend.ts";
+import { applyBackendEdit, applyRemoteStateEdit, backendEdit, editSha, findBackendBlock, hostedJsonFile, lineDiff, ignoreChangesEdit, argumentValueEdit, ignoredNow, removeIgnoreEdit, unfinishedOps, commonStem, oldServiceHits, outputNames, outsideResources, setAsideEdit, putBackEdit, SET_ASIDE_MARK, sensitiveVariables, tfvarsSetting, planSecrets, type OldServiceHit, moduleCopyTargets, moduleSubdir, moduleSourceEdit, registryName, remoteModules, valuesEdit, versionNotes, writeFileEdit, type FileEdit, cloudWorkspaceName, deploymentHint, findCloudBlock, localStatePath, planSummary, readPlanJson, remoteReads, sensitiveChanged, SENSITIVE_CHANGED, SENSITIVE_MASK, remoteStateEdit, stateKey, supportsLockfile, updatesFromText, upstreamCandidates, type StatePlace, type PlanValues } from "./cold-start-backend.ts";
 // @ts-expect-error plain browser ESM: the old backend's follow-ups, the same words the guide says
 import { oldBackendSteps, ownershipOf } from "../web/cold-start-steps.js";
 import { applyEstateOutputsEdit, enginePlanRead, estateOutputsEdit, publishedOutputs } from "./cold-start-outputs.ts";
@@ -4591,6 +4591,17 @@ export function coldStartRunner(deps: RunnerDeps) {
     return "none" in e ? { ok: true as const, none: e.none } : { ok: true as const, edit: e };
   }
 
+  /** The edit that sets one argument of a resource to the plain value an import read: `value` a string, number or bool. */
+  function argumentEditFor(project: string, rawRoot: unknown, rawAddress: unknown, rawAttr: unknown, value: unknown) {
+    const root = rootOf(rawRoot, rootsFor(project));
+    if (root === undefined) return { ok: false as const, status: 400 as const, error: `${JSON.stringify(rawRoot ?? null)} is not a folder behold found in this repository` };
+    if (typeof rawAddress !== "string" || !rawAddress) return { ok: false as const, status: 400 as const, error: "name the resource" };
+    if (typeof rawAttr !== "string" || !rawAttr) return { ok: false as const, status: 400 as const, error: "name the argument" };
+    if (!(typeof value === "string" || typeof value === "number" || typeof value === "boolean") || String(value).length > 4096) return { ok: false as const, status: 400 as const, error: "send the value as a text, number or bool of up to 4096 characters" };
+    const e = argumentValueEdit(resolve(project), root, rawAddress, rawAttr, value);
+    return "none" in e ? { ok: true as const, none: e.none } : { ok: true as const, edit: e };
+  }
+
   function moduleEditFor(project: string, rawRoot: unknown, rawName: unknown) {
     const roots = rootsFor(project);
     const root = rootOf(rawRoot, roots);
@@ -4992,7 +5003,7 @@ export function coldStartRunner(deps: RunnerDeps) {
   }
 
   const facts = (project: string) => readColdStartFacts(project, { ...env(), ...(deps.cacheRoot ? { BEHOLD_CACHE_DIR: deps.cacheRoot() } : {}) });
-  return { keepValue, facts, unclaimedFor, generatedImportsEditFor, generatedCodeFor, writeGeneratedCode, readValue, classifyPlan, valueSite, valueImport, noteWrite: (project: string, w: Written) => noteWrites(project, [w]), guide, setGuide, writeEdit, valuesEditFor, lifecycleEditFor, unignoreEditFor, setAsideEditFor, applyOutOfState, moduleEditFor, record, runs, stdout, activeKey, activeKeys, check, start, cancel, log, rootsState, writeEstateFile, addPairLine, backendEditFor, writeBackendEdit, backendFileFor, writeBackendFile, learnRegion, stateTargetFor, remoteEditFor, writeRemoteEdit, outputsEditFor, writeOutputsEdit, git, written, roots: rootsFor };
+  return { keepValue, facts, unclaimedFor, generatedImportsEditFor, generatedCodeFor, writeGeneratedCode, readValue, classifyPlan, valueSite, valueImport, noteWrite: (project: string, w: Written) => noteWrites(project, [w]), guide, setGuide, writeEdit, valuesEditFor, lifecycleEditFor, argumentEditFor, unignoreEditFor, setAsideEditFor, applyOutOfState, moduleEditFor, record, runs, stdout, activeKey, activeKeys, check, start, cancel, log, rootsState, writeEstateFile, addPairLine, backendEditFor, writeBackendEdit, backendFileFor, writeBackendFile, learnRegion, stateTargetFor, remoteEditFor, writeRemoteEdit, outputsEditFor, writeOutputsEdit, git, written, roots: rootsFor };
 }
 
 export type ColdStartRunner = ReturnType<typeof coldStartRunner>;
@@ -5029,6 +5040,8 @@ export const COLD_START_RUN_ROUTES = [
   { method: "POST", path: "/api/cold-start/set-aside", desc: "write that edit once confirmed: {root, address, sha, back?}" },
   { method: "GET", path: "/api/cold-start/lifecycle-edit", desc: "behold#1273: the edit that adds arguments to a resource's lifecycle ignore_changes: ?root=&address=&attrs=a,b; answers {edit} or {none}" },
   { method: "POST", path: "/api/cold-start/lifecycle-edit", desc: "behold#1273: write that edit once confirmed: {root, address, attrs, sha}" },
+  { method: "GET", path: "/api/cold-start/argument-edit", desc: "the edit that sets one argument of a resource, given as a literal in its block, to the value an import read: ?root=&address=&attr=&value=<JSON text, number or bool>; answers {edit} or {none}" },
+  { method: "POST", path: "/api/cold-start/argument-edit", desc: "write that edit once confirmed: {root, address, attr, value, sha}; refused 409 when the file or the edit changed since it was shown" },
   { method: "GET", path: "/api/cold-start/module-edit", desc: "behold#1273: the edit that points a module call whose source is outside the repository at its copy in it: ?root=&name=; answers {edit, copy, others} or {none}" },
   { method: "POST", path: "/api/cold-start/module-edit", desc: "behold#1273: write that edit once confirmed: {root, name, sha}" },
   { method: "GET", path: "/api/cold-start/git", desc: "behold#1273: the repository's git state before the guide writes in it: {repo, branch, changes: [{status, file}], why?}; reads only" },
@@ -5068,6 +5081,7 @@ const REMOTE_KEYS = new Set(["root", "name", "upstream", "inputs", "sha"]);
 const EDIT_KEYS = new Set(["root", "inputs", "sha", "replace"]);
 const VALUES_KEYS = new Set(["root", "file", "values", "secret", "sha"]);
 const LIFECYCLE_KEYS = new Set(["root", "address", "attrs", "sha", "remove"]);
+const ARGUMENT_KEYS = new Set(["root", "address", "attr", "value", "sha"]);
 const SET_ASIDE_KEYS = new Set(["root", "address", "sha", "back"]);
 const MODULE_KEYS = new Set(["root", "name", "sha"]);
 
@@ -5382,6 +5396,33 @@ export function mountColdStartRuns(app: Hono, runner: ColdStartRunner, deps: Pic
     }
     const w = runner.writeEdit(project, r.edit, b.body.sha, `leaving changes to ${String(b.body.address)} out`, { kind: "ignore_changes", address: String(b.body.address), attributes: (Array.isArray(b.body.attrs) ? b.body.attrs : String(b.body.attrs ?? "").split(",")).map(String).filter(Boolean) });
     return w.ok ? c.json(w) : c.json({ error: w.error, code: "cold-start-lifecycle-edit" }, w.status);
+  });
+
+  app.get("/api/cold-start/argument-edit", (c) => {
+    const no = refused(c);
+    if (no) return no;
+    let value: unknown;
+    try {
+      value = JSON.parse(c.req.query("value") ?? "");
+    } catch {
+      return c.json({ error: "send the value as JSON", code: "cold-start-argument-edit" }, 400);
+    }
+    const r = runner.argumentEditFor(deps.projectDir(), rootQ(c), c.req.query("address"), c.req.query("attr"), value);
+    if (!r.ok) return c.json({ error: r.error, code: "cold-start-argument-edit" }, r.status);
+    return "none" in r ? c.json({ none: r.none }, 200, { "cache-control": "no-store" }) : c.json({ edit: { root: r.edit.root, file: r.edit.file, sha: r.edit.sha, diff: r.edit.diff } }, 200, { "cache-control": "no-store" });
+  });
+
+  app.post("/api/cold-start/argument-edit", async (c) => {
+    const no = refused(c);
+    if (no) return no;
+    const b = await jsonBody(c, ARGUMENT_KEYS);
+    if (!b.ok) return b.res;
+    const project = deps.projectDir();
+    const r = runner.argumentEditFor(project, b.body.root, b.body.address, b.body.attr, b.body.value);
+    if (!r.ok) return c.json({ error: r.error, code: "cold-start-argument-edit" }, r.status);
+    if ("none" in r) return c.json({ error: r.none, code: "cold-start-argument-edit" }, 409);
+    const w = runner.writeEdit(project, r.edit, b.body.sha, `setting ${String(b.body.address)}'s ${String(b.body.attr)} to the value the import read`, { kind: "other", address: String(b.body.address), attributes: [String(b.body.attr)] });
+    return w.ok ? c.json(w) : c.json({ error: w.error, code: "cold-start-argument-edit" }, w.status);
   });
 
   app.get("/api/cold-start/module-edit", (c) => {

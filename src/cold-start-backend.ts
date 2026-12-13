@@ -872,6 +872,21 @@ export interface GeneratedValue {
   consumers: { address: string; action: string; attrs: string[]; id?: string }[];
 }
 
+/** A replace of an object the plan also imports: the arguments that force it, and what the import read of each plain one. */
+export interface ImportReplace {
+  address: string;
+  type: string;
+  attrs: string[];
+  generated: boolean;
+  knockOn?: boolean;
+  /** The plan names the arguments that force the replace (its replace_paths): attrs are those. */
+  forced?: boolean;
+  /** A forcing argument that is a top-level string, number or bool, marked sensitive nowhere: the value the import read. */
+  read?: Record<string, string | number | boolean>;
+  /** A forcing argument is marked sensitive: no value of it is shown or written. */
+  sensitive?: boolean;
+}
+
 export interface PlanRead {
   changes: PlanChange[];
   creates: string[];
@@ -879,7 +894,9 @@ export interface PlanRead {
   deletes: string[];
   replaces: string[];
   /** Replaces of an object the plan also imports: the import set these arguments otherwise than the code. */
-  importReplaces: { address: string; type: string; attrs: string[]; generated: boolean; knockOn?: boolean }[];
+  importReplaces: ImportReplace[];
+  /** Each resource the plan adds, with the resources being updated or replaced whose code refers to it. Absent when none refers to any. */
+  addReaders?: Record<string, string[]>;
   imports: number;
   generated: GeneratedValue[];
   /** Generated values (a random_password and its kind) this plan imports: an import carries whatever id it was given. */
@@ -996,6 +1013,9 @@ export function readPlanJson(doc: unknown): PlanRead | undefined {
   const forcing = new Map<string, string[]>();
   // A replace forced only by values known after the apply follows another resource's replace: a knock-on.
   const knockOn = new Set<string>();
+  // Per replace, what the import read of each forcing argument that is a plain top-level value, and whether a forcing argument is sensitive.
+  const readOf = new Map<string, Record<string, string | number | boolean>>();
+  const secretForcing = new Set<string>();
   for (const rc of doc.resource_changes) {
     if (!isRec(rc) || typeof rc.address !== "string" || rc.mode === "data") continue;
     const ch = isRec(rc.change) ? rc.change : {};
@@ -1007,6 +1027,17 @@ export function readPlanJson(doc: unknown): PlanRead | undefined {
       if (tops.length) forcing.set(rc.address, tops);
       const unknown = isRec(ch.after_unknown) ? ch.after_unknown : {};
       if (tops.length && tops.every((t) => marked(unknown[t]))) knockOn.add(rc.address);
+      const before = isRec(ch.before) ? ch.before : {};
+      const bs = isRec(ch.before_sensitive) ? ch.before_sensitive : {};
+      const as = isRec(ch.after_sensitive) ? ch.after_sensitive : {};
+      if (tops.some((t) => marked(bs[t]) || marked(as[t]) || before[t] === SENSITIVE_MASK)) secretForcing.add(rc.address);
+      const read: Record<string, string | number | boolean> = {};
+      for (const p of ch.replace_paths) {
+        const t = Array.isArray(p) && p.length === 1 && typeof p[0] === "string" ? p[0] : "";
+        const v = t ? before[t] : undefined;
+        if (t && !secretForcing.has(rc.address) && !marked(unknown[t]) && (typeof v === "string" || typeof v === "number" || typeof v === "boolean")) read[t] = v;
+      }
+      if (Object.keys(read).length) readOf.set(rc.address, read);
     }
     const attrs = action === "update" || action === "replace" ? changedAttrs(ch.before, ch.after, ch.after_unknown) : [];
     const before = isRec(ch.before) ? ch.before : {};
@@ -1057,6 +1088,17 @@ export function readPlanJson(doc: unknown): PlanRead | undefined {
     const hint = vp.hints?.[c.type];
     generated.push({ address: c.address, type: c.type, provider: vp.source, importId: vp.imports[c.type] ?? "", ...(hint ? { importHint: hint } : {}), consumers });
   }
+  // Who refers to each add: an update or a replace in the same module whose code names it.
+  const addReaders: Record<string, string[]> = {};
+  for (const c of changes) {
+    if (c.action !== "create") continue;
+    const target = configAddress(c.address);
+    const local = target.replace(/^(module\.[^.]+\.)*/, "");
+    const modPrefix = target.slice(0, target.length - local.length);
+    const users = new Set(configs.filter((x) => x.address !== target && x.address.startsWith(modPrefix) && !x.address.slice(modPrefix.length).includes("module.") && refersTo(x.expressions, local)).map((x) => x.address));
+    const readers = changes.filter((x) => (x.action === "update" || x.action === "replace") && users.has(configAddress(x.address))).map((x) => x.address);
+    if (readers.length) addReaders[c.address] = readers;
+  }
   return {
     changes,
     creates: changes.filter((c) => c.action === "create").map((c) => c.address),
@@ -1064,7 +1106,8 @@ export function readPlanJson(doc: unknown): PlanRead | undefined {
     deletes: changes.filter((c) => c.action === "delete").map((c) => c.address),
     replaces: changes.filter((c) => c.action === "replace" && !c.importing).map((c) => c.address),
     // The attributes that force the replace (the plan's replace_paths), not every attribute the plan shows changing.
-    importReplaces: changes.filter((c) => c.action === "replace" && c.importing).map((c) => ({ address: c.address, type: c.type, attrs: forcing.get(c.address) ?? c.attrs, generated: !!valueProvider(c.type, providerOf.get(c.address)), ...(knockOn.has(c.address) ? { knockOn: true } : {}) })),
+    importReplaces: changes.filter((c) => c.action === "replace" && c.importing).map((c) => ({ address: c.address, type: c.type, attrs: forcing.get(c.address) ?? c.attrs, generated: !!valueProvider(c.type, providerOf.get(c.address)), ...(knockOn.has(c.address) ? { knockOn: true } : {}), ...(forcing.has(c.address) ? { forced: true } : {}), ...(readOf.has(c.address) ? { read: readOf.get(c.address) } : {}), ...(secretForcing.has(c.address) ? { sensitive: true } : {}) })),
+    ...(Object.keys(addReaders).length ? { addReaders } : {}),
     imports: changes.filter((c) => c.importing).length,
     generated,
     importedValues: changes.filter((c) => c.importing && !!valueProvider(c.type, providerOf.get(c.address))).map((c) => c.address),
@@ -1286,6 +1329,32 @@ export function ignoreChangesEdit(projectDir: string, root: string, address: str
     }
   }
   return fileEditOf(root, b.file, src, after);
+}
+
+/**
+ * The edit that sets one argument of a resource to `value`, the value an
+ * import read: the argument's literal in the resource's block (a quoted text
+ * with no template, a number, true or false) becomes that value. An argument
+ * the block gives by an expression, or does not set, gets no edit and says
+ * why; so does a resource in a module.
+ */
+export function argumentValueEdit(projectDir: string, root: string, address: string, attr: string, value: string | number | boolean): FileEdit | { none: string } {
+  if (address.startsWith("module.")) return { none: `${address} is declared in a module. An edit there changes every use of the module, so the guide leaves it to you.` };
+  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(attr)) return { none: "No argument to set." };
+  if (typeof value === "number" && !Number.isFinite(value)) return { none: `The value of ${attr} is not a plain number.` };
+  const dir = join(projectDir, root);
+  const b = resourceBlock(dir, address);
+  if (!b) return { none: `behold did not find the block of ${address} in ${root}.` };
+  const src = b.src;
+  const arg = childrenOf(codeMask(src), b.open, b.close).find((c) => !c.block && c.name === attr);
+  if (!arg) return { none: `${address} leaves ${attr} to the provider in the code. Set it there yourself.` };
+  const from = arg.at + /^\s*/.exec(src.slice(arg.at))![0].length;
+  const now = src.slice(from, arg.end).trim();
+  const literal = /^"(?:[^"\\$%]|\\.|[$%](?!\{))*"$/.test(now) || /^-?\d+(\.\d+)?([eE][+-]?\d+)?$/.test(now) || now === "true" || now === "false";
+  if (!literal) return { none: `${address} sets ${attr} from an expression in the code. Change it there yourself.` };
+  const put = typeof value === "string" ? hclString(value) : String(value);
+  if (put === now) return { none: `${address} sets ${attr} to ${put} already.` };
+  return fileEditOf(root, b.file, src, src.slice(0, from) + put + src.slice(from + now.length));
 }
 
 /** A module call in the folder's own files: its block, its source and version. */
