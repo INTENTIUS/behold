@@ -80,7 +80,7 @@
  *   POST /api/cold-start/pair-line                {root, line}: add one hand line to the root's pairs.jsonl
  */
 import { spawn as nodeSpawn, spawnSync, type ChildProcess } from "node:child_process";
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, createHmac, randomBytes } from "node:crypto";
 import { accessSync, appendFileSync, chmodSync, closeSync, constants, copyFileSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { hostname } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve } from "node:path";
@@ -1673,10 +1673,28 @@ export function planInputFiles(dir: string, deployment = ""): string[] {
   }
 }
 
-/** The content of what one deployment's plan reads, hashed. A plan is of other inputs once this differs from the hash it kept. */
-export function planInputPrint(dir: string, deployment = ""): string {
+/** Held for this process only: never written, logged or reported. A print made with answers in it matches no other process's. */
+const ANSWER_KEY = randomBytes(32);
+
+/** The answers handed to a plan beyond its files: every TF_VAR_ the run's environment holds, and each typed value, by name. */
+export function answersHandedTo(env: NodeJS.ProcessEnv, typed = ""): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(env)) if (k.startsWith("TF_VAR_") && typeof v === "string") out[k] = v;
+  const t = parseVars(typed);
+  if ("vars" in t) for (const [k, v] of Object.entries(t.vars)) out[`typed:${k}`] = v;
+  return out;
+}
+
+/**
+ * The content of what one deployment's plan reads, hashed: its files, and each
+ * answer handed to it as a keyed digest (HMAC-SHA256 under a key of this
+ * process), never the answer or an unkeyed hash of it. A plan is of other
+ * inputs once this differs from the hash it kept.
+ */
+export function planInputPrint(dir: string, deployment = "", answers: Readonly<Record<string, string>> = {}): string {
   const h = createHash("sha256");
   for (const f of planInputFiles(dir, deployment)) h.update(f).update("\0").update(readFileSafe(join(dir, f))).update("\0");
+  for (const k of Object.keys(answers).sort()) h.update("answer\0").update(createHmac("sha256", ANSWER_KEY).update(k).update("\0").update(answers[k]!).digest("hex")).update("\0");
   return h.digest("hex");
 }
 
@@ -1684,8 +1702,8 @@ export function planInputPrint(dir: string, deployment = ""): string {
  * Whether a plan is of other inputs than the folder holds now: by the hash of
  * its inputs when it kept one, else by the person's edits as before.
  */
-export function planStale(dir: string, deployment: string, rec: { inputSha?: string; codeSha?: string; endedAt?: string; startedAt?: string }, created: ReadonlySet<string> = new Set()): boolean {
-  if (rec.inputSha) return planInputPrint(dir, deployment) !== rec.inputSha;
+export function planStale(dir: string, deployment: string, rec: { inputSha?: string; codeSha?: string; endedAt?: string; startedAt?: string }, created: ReadonlySet<string> = new Set(), answers: Readonly<Record<string, string>> = {}): boolean {
+  if (rec.inputSha) return planInputPrint(dir, deployment, answers) !== rec.inputSha;
   return codeEditedAfter(dir, rec.endedAt ?? rec.startedAt, rec.codeSha, created);
 }
 
@@ -3252,6 +3270,8 @@ export function coldStartRunner(deps: RunnerDeps) {
     renameSync(tmp, to);
   };
   const pkey = (project: string) => resolve(project);
+  /** Per unit: the answers the newest terraform run was handed. In memory only; a plan's print is compared against these. */
+  const heldAnswers = new Map<string, Record<string, string>>();
   const ledgerFile = (project: string) => join(dirOf(project), "_written.json");
 
   /** What the guide wrote in this project, read from behold's cache. */
@@ -3385,9 +3405,12 @@ export function coldStartRunner(deps: RunnerDeps) {
     }
     const unitDir = unitCacheDir(dirOf(project), root ?? ".", deployment);
     const files = unitFiles(root ?? ".", inputs, unitDir, existsSync(join(rootDir, ESTATE_FILE)));
+    // The answers this process hands terraform stand as the unit's current ones: a plan of other answers reads as stale.
+    const answers = e.tool === "terraform" ? answersHandedTo(unitEnv("terraform", env(), unitDir, inputs), inputs.vars) : {};
+    if (e.tool === "terraform" && root !== undefined) heldAnswers.set(`${pkey(project)}\0${unitKey(root, deployment)}`, answers);
     // terraform's generator refuses a file that is there: each run gets a fresh one in behold's cache.
     if (id === "generate") files.generatedOut = join(unitDir, `generated-${now().getTime().toString(36)}-${randomBytes(3).toString("hex")}.tf`);
-    const r: RunRecord = { run: id, ...(root !== undefined ? { root } : {}), ...(deployment ? { deployment } : {}), ...(family ? { family, ...(inputs.scopeId ? { scopeId: inputs.scopeId } : {}) } : {}), runId: `${now().getTime().toString(36)}-${randomBytes(3).toString("hex")}`, line: c.line, cwd: rootDir, startedAt: now().toISOString(), state: "running", bytes: 0, owner: me, beat: now().toISOString(), ...(root !== undefined ? { codeSha: codePrint(rootDir, createdIn(written(project), root)) } : {}), ...(id === "tfplan" && root !== undefined ? { inputSha: planInputPrint(rootDir, deployment) } : {}) };
+    const r: RunRecord = { run: id, ...(root !== undefined ? { root } : {}), ...(deployment ? { deployment } : {}), ...(family ? { family, ...(inputs.scopeId ? { scopeId: inputs.scopeId } : {}) } : {}), runId: `${now().getTime().toString(36)}-${randomBytes(3).toString("hex")}`, line: c.line, cwd: rootDir, startedAt: now().toISOString(), state: "running", bytes: 0, owner: me, beat: now().toISOString(), ...(root !== undefined ? { codeSha: codePrint(rootDir, createdIn(written(project), root)) } : {}), ...(id === "tfplan" && root !== undefined ? { inputSha: planInputPrint(rootDir, deployment, answers) } : {}) };
     mkdirSync(dirOf(project), { recursive: true, mode: 0o700 });
     const logFile = file(project, id, root, "log", deployment, family);
     const outFile = file(project, id, root, "out", deployment, family);
@@ -3596,7 +3619,7 @@ export function coldStartRunner(deps: RunnerDeps) {
             ]);
             append(`behold: took the import blocks that read a variable out of ${gone.join(", ")}. A copy is in ${RECORD_DIR}.\n`);
             // behold's own clean-up after the plan: the plan stays of what the folder now holds.
-            done.inputSha = planInputPrint(rootDir, deployment);
+            done.inputSha = planInputPrint(rootDir, deployment, answers);
           }
         } catch (err) {
           append(`behold: the import blocks that read a variable could not be taken out: ${(err as Error).message}\n`);
@@ -3620,7 +3643,7 @@ export function coldStartRunner(deps: RunnerDeps) {
             mkdirSync(dirOf(project), { recursive: true, mode: 0o700 });
             writeFileSync(ledgerFile(project), JSON.stringify(noteRemoved(written(project), [rel(root, files.imports)], "the plan that said no changes"), null, 2), { mode: 0o600 });
             append(`behold: removed ${files.imports}; the ${deployment} deployment has its state back\n`);
-            done.inputSha = planInputPrint(rootDir, deployment);
+            done.inputSha = planInputPrint(rootDir, deployment, answers);
             done.tail = tailLines(text);
           }
         } catch (err) {
@@ -3845,7 +3868,7 @@ export function coldStartRunner(deps: RunnerDeps) {
     const doc = (id: RunId) => (last(id) ? jsonOf(stdout(project, id, root, deployment)) : undefined);
     // A plan older than an edit of the folder's code is of other code: no plan, and no Done, until it plans again.
     const planRec0 = last("tfplan");
-    const planRec = planRec0 && planStale(dir, deployment, planRec0, createdIn(written(project), root)) ? undefined : planRec0;
+    const planRec = planRec0 && planStale(dir, deployment, planRec0, createdIn(written(project), root), heldAnswers.get(`${pkey(project)}\0${unitKey(root, deployment)}`)) ? undefined : planRec0;
     const planText = planRec && (planRec.state === "succeeded" || planRec.state === "failed") ? stdout(project, "tfplan", root, deployment) : "";
     const show = last("tfshow");
     // A saved plan read is used only when it is of the newest plan.

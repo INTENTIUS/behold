@@ -96,6 +96,7 @@ import {
   codePrint,
   noteValueSources,
   planInputPrint,
+  answersHandedTo,
   planStale,
   resourceName,
   objectName,
@@ -2789,6 +2790,71 @@ describe("whether a plan is of the inputs its folder holds now", () => {
     expect(planStale(d, "", one)).toBe(true);
     // A record without the hash falls back to the person's edits.
     expect(planStale(d, "prod", { codeSha: codePrint(d) })).toBe(false);
+  });
+});
+
+describe("answers held in memory as part of a plan's inputs", () => {
+  const SECRET = "s3cr3t-VALUE-never-written-9f2c";
+  const unkeyed = (v: string) => [createHash("sha256").update(v).digest("hex"), createHash("sha256").update(`TF_VAR_db_password\0${v}`).digest("hex"), createHash("md5").update(v).digest("hex")];
+  const allFiles = (dir: string): string[] => readdirSync(dir, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? allFiles(join(dir, e.name)) : [join(dir, e.name)]));
+  const plan = async (h: ReturnType<typeof harness>, n: number, secrets: Record<string, string>) => {
+    const main = join(h.dir, "net", "main.tf");
+    writeFileSync(main, readFileSync(main, "utf8").replace(/\n\s*cloud\s*\{[\s\S]*?\n  \}\n/, "\n"));
+    writeFileSync(join(h.dir, "net", "imports.tf"), `${IMPORTS_HEADER} from pairs.jsonl.\nimport {\n  to = aws_vpc.main\n  id = "vpc-1"\n}\n`);
+    const res = await h.post("/api/cold-start/run", { run: "tfplan", root: "net", inputs: { secrets } });
+    expect(res.status, JSON.stringify(await res.clone().json())).toBe(202);
+    h.children[n]!.stdout.write("Plan: 1 to add, 0 to change, 0 to destroy.\n");
+    h.children[n]!.emit("close", 0, null);
+    await tick();
+    await tick();
+  };
+  const planAt = async (h: ReturnType<typeof harness>) => ((await h.get("/api/cold-start/roots")) as { roots: { dir: string; planAt: string | null }[] }).roots.find((r) => r.dir === "net")!.planAt;
+
+  it("covers what is handed to terraform: each TF_VAR_ and typed value, by name", () => {
+    expect(answersHandedTo({ PATH: "/bin", TF_VAR_a: "1", TF_VAR_b: "2" }, "size = 2")).toEqual({ TF_VAR_a: "1", TF_VAR_b: "2", "typed:size": "2" });
+  });
+
+  it("reads a plan as stale once an answer it read changes, and as fresh while the answers stay", async () => {
+    const h = harness();
+    await plan(h, 0, { db_password: SECRET });
+    expect(await planAt(h)).not.toBeNull();
+    // The same answers again: fresh.
+    await h.post("/api/cold-start/run", { run: "tfinit", root: "net", inputs: { secrets: { db_password: SECRET } } });
+    h.children[h.children.length - 1]!.emit("close", 0, null);
+    await tick();
+    expect(await planAt(h)).not.toBeNull();
+    // Another terraform run is handed a different answer: the plan is of other inputs.
+    const next = await h.post("/api/cold-start/run", { run: "tfinit", root: "net", inputs: { secrets: { db_password: `${SECRET}-changed` } } });
+    expect(next.status, JSON.stringify(await next.clone().json())).toBe(202);
+    expect(await planAt(h)).toBeNull();
+  });
+
+  it("holds the print and every file free of the answer and of its unkeyed hash", async () => {
+    const h = harness();
+    await plan(h, 0, { db_password: SECRET });
+    const recs = JSON.stringify(await h.get("/api/cold-start/runs"));
+    expect(recs).toContain("inputSha");
+    expect(recs).not.toContain(SECRET);
+    for (const u of unkeyed(SECRET)) expect(recs).not.toContain(u);
+    for (const f of [...allFiles(h.cache), ...allFiles(h.dir)]) {
+      const t = readFileSync(f, "utf8");
+      expect(t, f).not.toContain(SECRET);
+      for (const u of unkeyed(SECRET)) expect(t, f).not.toContain(u);
+    }
+  });
+
+  it("gives a print that answers took part in to this process only: a later process reads the plan as stale", () => {
+    const d = mkdtempSync(join(tmpdir(), "behold-answers-"));
+    writeFileSync(join(d, "main.tf"), 'resource "aws_vpc" "main" {}\n');
+    const a = { TF_VAR_db_password: SECRET };
+    const sha = planInputPrint(d, "", a);
+    expect(sha).not.toBe(planInputPrint(d, ""));
+    expect(planStale(d, "", { inputSha: sha }, new Set(), a)).toBe(false);
+    expect(planStale(d, "", { inputSha: sha }, new Set(), { TF_VAR_db_password: "other" })).toBe(true);
+    // A restarted process has a key of its own and holds no answers yet: the plan is planned again.
+    expect(planStale(d, "", { inputSha: sha })).toBe(true);
+    // A plan that no answer took part in is unchanged by that.
+    expect(planStale(d, "", { inputSha: planInputPrint(d, "") })).toBe(false);
   });
 });
 
