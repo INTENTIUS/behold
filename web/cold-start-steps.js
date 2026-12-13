@@ -78,7 +78,7 @@ export function initialColdStartState() {
   return {
     step: 0,
     choice: "",
-    inputs: { account: "", regions: "", log: "", stateWhere: "s3", stateBucket: "", statePrefix: "", stateRegion: "", bucket: "", bucketRegion: "", stateLayout: "keys" },
+    inputs: { account: "", regions: "", log: "", stateWhere: "s3", stateBucket: "", statePrefix: "", stateRegion: "", bucket: "", bucketRegion: "", records: "", stateLayout: "keys" },
     estates: {},
     leftOut: {},
     cut: { platform: false, role: false },
@@ -264,6 +264,8 @@ export function runInputs(state, files, graph, unit = null) {
     stateRegion: given(i, "stateRegion", REGION) || first,
     bucket: String(i.bucket || "").replace(/^s3:\/\//, ""),
     bucketRegion: given(i, "bucketRegion", REGION) || first,
+    // Where the records go, as --records named it: a run, and the estate file's write, carry it.
+    ...(i.records ? { records: String(i.records) } : {}),
   };
 }
 

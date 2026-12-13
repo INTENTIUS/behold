@@ -275,7 +275,7 @@ Say where the new state goes. --state local keeps a terraform.tfstate in each fo
   behold cold-start . --state local
 ```
 
-`--ending stateless --records s3://<bucket> --bucket-region <region>` moves to a new backend. `--records file:///<path>` keeps the records in a folder. `--log <file>` reads ids and values from an old CI log. `--from <old.tfstate>` reads matches from an old state file. `--var <name=value>` gives a value. Set a secret as `TF_VAR_<name>`. `--answer generate.<folder>=<id,...>` writes code for live resources that have none. `--no-bell` turns the bell off.
+`--ending stateless --records s3://<bucket> --bucket-region <region>` moves to a new backend. `--records file://.tofu-records` keeps each folder's records in a folder of that name inside it. Folders that read each other's outputs share one store: `s3://`, `gs://` or `azblob://`. `--log <file>` reads ids and values from an old CI log. `--from <old.tfstate>` reads matches from an old state file. `--var <name=value>` gives a value. Set a secret as `TF_VAR_<name>`. `--answer generate.<folder>=<id,...>` writes code for live resources that have none. `--no-bell` turns the bell off.
 
 This path never runs an apply. At a ready plan it prints your apply and exits 3:
 

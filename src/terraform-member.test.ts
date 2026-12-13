@@ -9,6 +9,7 @@ import {
   HCL_PARSER_PKG,
   TERRAFORM_LEXICON_PKG,
   discoverTerraformRoots,
+  dropScratchMadeHere,
   hasTerraformRoots,
   readTerraformMember,
   terraformReaderState,
@@ -293,5 +294,24 @@ describe("the one-member scratch workspace (#925)", () => {
     expect(() => writeTerraformScratchWorkspace(ESTATE, "Terraform_Estate", "/nowhere", tmp)).toThrow(/member name/);
     expect(existsSync(terraformScratchDir(ESTATE, tmp, "tfws"))).toBe(false);
     expect(terraformScratchDeclaration("a")).toBe(terraformScratchDeclaration("a"));
+  });
+});
+
+describe("the scratch project at a command's exit", () => {
+  it("goes when this process made it, links removed as links, and stays when it was there before", () => {
+    const base = mkdtempSync(join(tmpdir(), "behold-scratch-exit-"));
+    made.push(base);
+    const before = memberSourceStamp(ESTATE);
+    const project = writeTerraformScratchProject(ESTATE, discoverTerraformRoots(ESTATE), base);
+    expect(existsSync(join(project, "chant.config.json"))).toBe(true);
+    dropScratchMadeHere();
+    expect(existsSync(project)).toBe(false);
+    // The estate the link pointed at is untouched.
+    expect(memberSourceStamp(ESTATE)).toBe(before);
+    // Another process's directory: written into, never removed.
+    mkdirSync(project, { recursive: true });
+    writeTerraformScratchProject(ESTATE, discoverTerraformRoots(ESTATE), base);
+    dropScratchMadeHere();
+    expect(existsSync(join(project, "chant.config.json"))).toBe(true);
   });
 });

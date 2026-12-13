@@ -6,7 +6,7 @@
  *   s3://bucket[/prefix]                                       record_store "s3"
  *   gs://bucket[/prefix]                                       record_store "gcs"
  *   azblob://account/container[/prefix]?resource_group=<rg>    record_store "azurerm"
- *   file:///path                                               record_store "local"
+ *   file://<folder>                                            record_store "local"
  *
  * A prefix becomes each estate's `key_prefix` (`<prefix>/<estate>`), so two
  * folders under one prefix keep apart. The engine's azurerm store reads the
@@ -16,8 +16,16 @@
  * Two folders joined by a read must keep their records in one store (a read
  * reads the other folder's published outputs from it): {@link storeSplits}
  * names each pair that would not, before anything is written.
+ *
+ * A local store is a folder inside each module directory: the tool takes a
+ * relative `path` that stays inside the module and refuses any other
+ * (choudoufu internal/configs/live.go, validateRecordStorePath). So
+ * `file://<folder>` names that folder in every Terraform folder, each folder
+ * keeps its own records, and a read of another folder's outputs, which the
+ * tool answers from the reader's own store, needs a shared store instead:
+ * {@link localStoreReads} names such a read at the flag.
  */
-import { isAbsolute } from "node:path";
+import { posix } from "node:path";
 
 export type RecordStore =
   | { kind: "s3"; bucket: string; region?: string; prefix?: string }
@@ -34,7 +42,26 @@ const PREFIX = /^[A-Za-z0-9!_.*'()-]+(\/[A-Za-z0-9!_.*'()-]+)*$/;
 /** The engine keeps these first segments for its own namespaces; a key_prefix may not start with one. */
 const RESERVED = ["tofu-records", "tofu-receipts", "tofu-hints", "tofu-located", "tofu-residue", "tofu-outputs", "tofu-provisioned"];
 
-export const RECORDS_USAGE = "--records takes s3://bucket[/prefix], gs://bucket[/prefix], azblob://account/container[/prefix]?resource_group=<group> or file:///path.";
+/** The stores several folders can share, as --records takes them. */
+export const SHARED_STORES = "s3://bucket[/prefix], gs://bucket[/prefix] or azblob://account/container[/prefix]?resource_group=<group>";
+
+export const RECORDS_USAGE = `--records takes ${SHARED_STORES.replace(" or ", ", ")} or file://<folder>.`;
+
+/**
+ * Why the tool would refuse `path` in a record_store "local" block, or "":
+ * the same lexical rules it applies, so the flag says so before any work.
+ */
+export function localPathProblem(path: string): string {
+  if (path.startsWith("/") || /^[A-Za-z]:/.test(path)) return "file://<folder> names a folder inside each Terraform folder, such as file://.tofu-records.";
+  if (/["\\\n]/.test(path)) return "the folder name has a character the estate file cannot hold.";
+  const clean = posix.normalize(path).replace(/\/+$/, "");
+  if (clean === ".." || clean.startsWith("../")) return "the folder stays inside each Terraform folder, such as file://.tofu-records.";
+  if (clean === "." || clean === "") return "name a folder inside each Terraform folder, such as file://.tofu-records.";
+  const base = posix.basename(clean).toLowerCase();
+  if (base.startsWith("terraform.tfstate") || base.endsWith(".tfstate")) return "the records folder takes a name of its own, such as .tofu-records.";
+  if (clean.split("/")[0] === ".terraform") return "the records folder sits beside .terraform, such as file://.tofu-records.";
+  return "";
+}
 
 function prefixOf(rest: string): { prefix?: string } | { error: string } {
   const p = rest.replace(/^\/+|\/+$/g, "");
@@ -74,9 +101,10 @@ export function parseRecordsUrl(raw: string): { store: RecordStore } | { error: 
     }
     case "file": {
       const path = decodeURIComponent(rest.replace(/^localhost(?=\/)/, ""));
-      if (!isAbsolute(path) || /["\\\n]/.test(path)) return bad("give an absolute path: file:///path/to/records.");
+      const problem = localPathProblem(path);
+      if (problem) return bad(problem);
       if (query) return bad("it takes no settings after ?.");
-      return { store: { kind: "local", path: path.replace(/\/+$/, "") || "/" } };
+      return { store: { kind: "local", path: posix.normalize(path).replace(/\/+$/, "") } };
     }
     default:
       return { error: RECORDS_USAGE };
@@ -97,7 +125,7 @@ export function recordsUrl(s: RecordStore): string {
   }
 }
 
-/** Where two stores are the same place: the same kind and bucket, container or path (a prefix splits keys, not the store). */
+/** Where two stores are the same declaration: the same kind and bucket, container or path (a prefix splits keys, not the store). Two folders' local stores are two folders all the same: {@link localStoreReads} names a read between them. */
 export function sameStore(a: RecordStore, b: RecordStore): boolean {
   if (a.kind !== b.kind) return false;
   switch (a.kind) {
@@ -183,13 +211,19 @@ export function storeSplits(reads: readonly { reader: string; upstream: string }
 /** What the command needs of its session for the store check: the names src/cold-start-cli.ts's Session has. */
 export interface RecordsSession {
   o: { records?: string; bucket?: string; bucketRegion?: string };
+  /** The guide's kept state: --records given on an earlier run stays in its inputs. */
+  state?: { inputs?: { records?: string } };
   F: { roots?: { roots?: { dir: string; estateFile?: { text?: string } | null; reads?: { upstream?: string }[] }[] } };
 }
 
+/** The --records URL of this run, else the one an earlier run kept. */
+export const recordsGiven = (s: RecordsSession): string => s.o.records || s.state?.inputs?.records || "";
+
 /** The store the move writes into every folder: --records, else --bucket as S3. */
 export function chosenStore(s: RecordsSession): RecordStore | undefined {
-  if (s.o.records) {
-    const p = parseRecordsUrl(s.o.records);
+  const records = recordsGiven(s);
+  if (records) {
+    const p = parseRecordsUrl(records);
     return "store" in p ? p.store : undefined;
   }
   return s.o.bucket ? { kind: "s3", bucket: s.o.bucket, ...(s.o.bucketRegion ? { region: s.o.bucketRegion } : {}) } : undefined;
@@ -222,4 +256,23 @@ export function storesHold(s: RecordsSession): { code: string; text: string; det
     flag: `--records ${first.upstreamStore}`,
     stores: splits,
   };
+}
+
+/** The sentence for a read between folders under a local store: the stores they can share. */
+export const localReadsText = (reader: string, upstream: string): string =>
+  `${reader} reads ${upstream}'s outputs, and a file:// store keeps each folder's records inside that folder, so give the two a store they share: --records ${SHARED_STORES}.`;
+
+/**
+ * At the flag, before any work: the first read between two folders when
+ * --records names a local store. The tool answers a read of another folder's
+ * outputs from the reader's own store, and a local store is the reader's own
+ * folder.
+ */
+export function localStoreReads(s: RecordsSession): { reader: string; upstream: string; text: string } | undefined {
+  if (chosenStore(s)?.kind !== "local") return undefined;
+  for (const r of s.F.roots?.roots ?? []) {
+    const up = (r.reads ?? []).map((x) => x.upstream ?? "").find((u) => u && u !== r.dir);
+    if (up) return { reader: r.dir, upstream: up, text: localReadsText(r.dir, up) };
+  }
+  return undefined;
 }

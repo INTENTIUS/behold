@@ -96,7 +96,7 @@
  */
 import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
-import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
@@ -566,6 +566,31 @@ export function terraformScratchConfig(scan: TerraformRootScan, estateLink: stri
   )}\n`;
 }
 
+/** The scratch directories this process made (absent before its first write), for {@link dropScratchMadeHere}. */
+const madeHere = new Set<string>();
+
+function makeScratch(dir: string): void {
+  if (!existsSync(dir)) madeHere.add(dir);
+  mkdirSync(dir, { recursive: true });
+}
+
+/**
+ * Remove the scratch directories this process made, and only those: a
+ * command that exits (behold cold-start) leaves the temp directory as it
+ * found it. A directory another process made stays. The links inside are
+ * removed as links; the estate and behold's node_modules they point at stay.
+ */
+export function dropScratchMadeHere(): void {
+  for (const dir of madeHere) {
+    try {
+      rmSync(dir, { recursive: true, force: true });
+    } catch {
+      // already gone
+    }
+  }
+  madeHere.clear();
+}
+
 /** The symlink name the estate is reached through inside the scratch project. */
 export const ESTATE_LINK = "estate";
 
@@ -596,7 +621,7 @@ export function writeTerraformScratchProject(
 ): string {
   const target = resolve(estate);
   const dir = terraformScratchDir(target, tmp, flavour);
-  mkdirSync(dir, { recursive: true });
+  makeScratch(dir);
   relink(join(dir, ESTATE_LINK), target);
   const modules = beholdNodeModules();
   if (modules) relink(join(dir, "node_modules"), modules);
@@ -722,7 +747,7 @@ export function terraformScratchDeclaration(member: string): string {
 export function writeTerraformScratchWorkspace(estate: string, member: string, project: string, tmp = tmpdir()): string {
   if (!WORKSPACE_NAME.test(member)) throw new Error(`${JSON.stringify(member)} is not a workspace member name chant accepts (${WORKSPACE_NAME.source})`);
   const dir = terraformScratchDir(resolve(estate), tmp, "tfws");
-  mkdirSync(dir, { recursive: true });
+  makeScratch(dir);
   const modules = beholdNodeModules();
   if (modules) relink(join(dir, "node_modules"), modules);
   relink(join(dir, member), resolve(project));
