@@ -66,7 +66,7 @@ interface Opts {
   /** A folder's match report, worked out from the hand lines its pairs file has: the open matches go once a hand line names them. */
   /** app calls module queue from a registry, and a copy of it is in modules/queue; "two" calls it twice in one file. */
   module?: boolean | "two";
-  report?: Record<string, (hand: { address: string; id: string }[]) => { ambiguous?: unknown[]; unmatched?: unknown[]; unclaimed?: unknown[]; estate?: string; cannot_tell?: unknown[]; unobserved_kinds?: unknown[] }>;
+  report?: Record<string, (hand: { address: string; id: string }[], env: NodeJS.ProcessEnv) => { ambiguous?: unknown[]; unmatched?: unknown[]; unclaimed?: unknown[]; estate?: string; cannot_tell?: unknown[]; unobserved_kinds?: unknown[]; pairs?: { address: string; id: string }[] }>;
   /** More folders beside net and app, each one resource. */
   more?: string[];
   /** Entries the imports run refuses, by folder, given the run's environment. */
@@ -177,12 +177,13 @@ function harness(o: Opts = {}) {
         const custom = o.report?.[root];
         if (custom) {
           const handPairs = hand.map((l) => JSON.parse(l) as { address: string; id: string });
-          const rep = custom(handPairs);
+          const rep = custom(handPairs, opts.env);
           const open = [...((rep.ambiguous as { address: string }[]) || []), ...((rep.unmatched as { address: string }[]) || [])].filter((x) => !handPairs.some((h) => h.address === x.address));
           const amb = ((rep.ambiguous as { address: string }[]) || []).filter((x) => open.includes(x));
           const unm = ((rep.unmatched as { address: string }[]) || []).filter((x) => open.includes(x));
-          writeFileSync(file, [JSON.stringify({ address: "aws_vpc.main", id: `vpc-${root}`, from: "index:v1" }), ...hand].map((l) => `${l}\n`).join(""));
-          const report = { estate: rep.estate ?? root, counts: { declared: 1 + handPairs.length + open.length, paired: 1, ambiguous: amb.length, unmatched: unm.length }, paired: [{ address: "aws_vpc.main", id: `vpc-${root}`, on: "tags Name", node: `aws/${ACCT}/us-east-1/AWS::EC2::VPC/vpc-${root}` }], ambiguous: amb, unmatched: unm, unclaimed: rep.unclaimed ?? [], ...(rep.cannot_tell ? { cannot_tell: rep.cannot_tell, unobserved_kinds: rep.unobserved_kinds ?? [] } : {}) };
+          const more = rep.pairs ?? [];
+          writeFileSync(file, [JSON.stringify({ address: "aws_vpc.main", id: `vpc-${root}`, from: "index:v1" }), ...more.map((x) => JSON.stringify({ ...x, from: "index:v1" })), ...hand].map((l) => `${l}\n`).join(""));
+          const report = { estate: rep.estate ?? root, counts: { declared: 1 + more.length + handPairs.length + open.length, paired: 1 + more.length, ambiguous: amb.length, unmatched: unm.length }, paired: [{ address: "aws_vpc.main", id: `vpc-${root}`, on: "tags Name", node: `aws/${ACCT}/us-east-1/AWS::EC2::VPC/vpc-${root}` }, ...more.map((x) => ({ ...x, on: "tags Name", node: `aws/${ACCT}/us-east-1/listed/${x.id}` }))], ambiguous: amb, unmatched: unm, unclaimed: rep.unclaimed ?? [], ...(rep.cannot_tell ? { cannot_tell: rep.cannot_tell, unobserved_kinds: rep.unobserved_kinds ?? [] } : {}) };
           writeFileSync(`${file}.report.json`, JSON.stringify(report));
           return out(c, JSON.stringify(report));
         }
@@ -707,6 +708,41 @@ describe("behold cold-start: a generated secret", () => {
     expect(readFileSync(join(h.dir, "app", "imports.tf"), "utf8")).not.toContain("random_password.w");
     expect(readFileSync(join(h.dir, "app", "secret.tf"), "utf8")).toMatch(/resource "aws_ssm_parameter" "p" \{[\s\S]*ignore_changes = \[value\]/);
     expect(h.calls.some((c) => c.args.some((x) => x.startsWith("-read-variable")))).toBe(false);
+  });
+});
+
+describe("behold cold-start: a pairing of other values", () => {
+  /** app reads a zone by name, and a resource holds a secret read back once app is matched: its zone records match only once the zone's name is given. */
+  const walk = async (secretFirst: boolean) => {
+    const h = harness({
+      needs: { app: [{ name: "zone_name" }, { name: "tunnel_secret", secret: true }] },
+      report: {
+        app: (_hand, env) =>
+          env.TF_VAR_zone_name
+            ? { pairs: [{ address: "aws_route53_record.api", id: "Z1_api.example.com_A" }] }
+            : { unmatched: [{ address: "aws_route53_record.api", type: "aws_route53_record", reason: "No listed record has name api." }], unclaimed: [{ node: `aws/${ACCT}/us-east-1/listed/Z9_other`, type: "aws_route53_record", id: "Z9_other", name: "other", tags: {} }] },
+      },
+    });
+    writeFileSync(join(h.dir, "app", "zone.tf"), 'variable "zone_name" {\n  type = string\n}\nvariable "tunnel_secret" {\n  type      = string\n  sensitive = true\n}\nresource "aws_route53_record" "api" {\n  name = "api.${var.zone_name}"\n}\nresource "aws_secretsmanager_secret_version" "tunnel" {\n  secret_string = var.tunnel_secret\n}\n');
+    const read: ColdStartCliIO["intercept"] = (path, init) => (path.startsWith("/api/cold-start/read-value") ? Response.json({ variable: "tunnel_secret", address: "aws_secretsmanager_secret_version.tunnel", value: "TUNNEL-SEKRET" }) : h.io().intercept!(path, init));
+    const secret = ["--answer", "value.app.tunnel_secret=read"];
+    const zone = ["--var", "zone_name=example.com"];
+    const first = await h.run([...FIRST, ...(secretFirst ? secret : zone)], { intercept: read });
+    expect(first.code).toBe(EXIT.hold);
+    const second = await h.run(secretFirst ? zone : secret, { intercept: read });
+    const pairs = readFileSync(join(h.dir, "app", "pairs.jsonl"), "utf8");
+    return { h, out: first.out + second.out, pairs };
+  };
+
+  it("matches again once a later answer changes a value the match read, and ends with the pairs of the other order", async () => {
+    const late = await walk(true);
+    const early = await walk(false);
+    expect(late.pairs).toContain('"aws_route53_record.api"');
+    expect(late.pairs).toBe(early.pairs);
+    // The stale match's open record is never asked about, and the listed record no code took is never offered.
+    expect(late.out).not.toContain("match.app.aws_route53_record.api");
+    expect(late.out).not.toContain("Z9_other");
+    expect(late.h.calls.filter((c) => c.cwd.endsWith("/app") && c.args.some((a) => a.startsWith("-pair-out="))).length).toBeGreaterThan(1);
   });
 });
 

@@ -282,8 +282,8 @@ export function familyPairs<U extends { dir: string; label: string }>(s: Pick<Fa
   };
 }
 
-type Listed = { node?: unknown; owner?: unknown };
-type PairReport = { paired?: Listed[] } | null | undefined;
+type Listed = { node?: unknown; owner?: unknown; id?: unknown; native_id?: unknown };
+type PairReport = { paired?: Listed[]; kept?: Listed[] } | null | undefined;
 
 /** The scope a listed node sits in: an AWS region, a Kubernetes namespace ("cluster" for cluster-wide), a resource group. */
 export const scopeOfNode = (node: unknown): string => String(node ?? "").split("/")[2] ?? "";
@@ -293,11 +293,14 @@ export const scopeOfNode = (node: unknown): string => String(node ?? "").split("
  * engine marks as another owner's, and only those in a scope where this
  * folder's code already matched something (else where the estate's did). A
  * resource in a scope the code never reaches (a system namespace, a region
- * the code does not use) is no candidate.
+ * the code does not use) is no candidate, and with no scope matched yet none
+ * is. An object any folder of the estate matched is taken.
  */
 export function candidateFilter(own: PairReport, estate: readonly PairReport[]): (c: Listed) => boolean {
   const scopesOf = (rs: readonly PairReport[]) => new Set(rs.flatMap((r) => (r?.paired ?? []).map((p) => scopeOfNode(p.node))).filter(Boolean));
   const mine = scopesOf([own]);
   const scopes = mine.size ? mine : scopesOf(estate);
-  return (c) => !String(c.owner ?? "") && (!scopes.size || scopes.has(scopeOfNode(c.node)));
+  const keys = (x: Listed) => [x.node, x.id, x.native_id].filter((k) => k !== undefined && k !== null && k !== "").map(String);
+  const taken = new Set([own, ...estate].flatMap((r) => [...(r?.paired ?? []), ...(r?.kept ?? [])]).flatMap(keys));
+  return (c) => !String(c.owner ?? "") && scopes.has(scopeOfNode(c.node)) && !keys(c).some((k) => taken.has(k));
 }
