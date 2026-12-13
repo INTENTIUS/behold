@@ -83,6 +83,53 @@ describe("where a variable's value is", () => {
     expect(reads).toEqual(["AWS::EC2::VPC vpc-1"]);
   });
 
+  it("live: a list of the variable alone and an argument in a nested block are uses; a map, a meta block or a longer list is not", () => {
+    const code = `resource "azurerm_virtual_network" "main" {
+  address_space = [var.vpc_cidr]
+  tags = {
+    range = var.vpc_cidr
+  }
+  lifecycle {
+    note = var.vpc_cidr
+  }
+}
+resource "google_compute_firewall" "f" {
+  source_ranges = [var.vpc_cidr, "10.0.0.0/8"]
+}
+resource "azurerm_linux_virtual_machine_scale_set" "s" {
+  admin_ssh_key {
+    username   = "ops"
+    public_key = var.key
+  }
+}
+`;
+    const d = repo({ "net/main.tf": code });
+    const uses = varUses(join(d, "net"));
+    expect(uses.get("vpc_cidr")).toEqual([{ address: "azurerm_virtual_network.main", arg: "address_space", list: true }]);
+    expect(uses.get("key")).toEqual([{ address: "azurerm_linux_virtual_machine_scale_set.s", arg: "public_key", blocks: ["admin_ssh_key"] }]);
+    // Live: the one element of the list, at the top of the read or in its properties bag, through an object of one key; a nested block read as a list of one.
+    const report = join(d, "net", "pairs.jsonl.report.json");
+    writeFileSync(report, JSON.stringify({ paired: [{ address: "azurerm_virtual_network.main", node: "azure/1/eastus2/vnet/v-1" }, { address: "azurerm_linux_virtual_machine_scale_set.s", node: "azure/1/eastus2/vmss/s-1" }] }));
+    const index = join(d, "index");
+    mkdirSync(join(index, "cloud", "azure", "1", "k"), { recursive: true });
+    const node = (id: string, attrs: Record<string, unknown>) => ({ id, kind: id.split("/")[3], attrs, listedType: id.split("/")[3], nativeId: id.split("/").pop(), location: "eastus2" });
+    const write = (vnet: Record<string, unknown>) => writeFileSync(join(index, "cloud", "azure", "1", "k", "20261212T000000Z-000000000000.json"), JSON.stringify({ graph: { nodes: [node("azure/1/eastus2/vnet/v-1", vnet), node("azure/1/eastus2/vmss/s-1", { adminSshKey: [{ username: "ops", publicKey: "ssh-ed25519 AAAA0000" }] })] } }));
+    write({ properties: { addressSpace: { addressPrefixes: ["10.42.0.0/16"] } } });
+    expect(fromLive(join(d, "net"), report, uses.get("vpc_cidr")!, index, () => ({}))).toEqual([{ value: "10.42.0.0/16", source: "on the live azurerm_virtual_network.main", route: "live" }]);
+    expect(fromLive(join(d, "net"), report, uses.get("key")!, index, () => ({})).map((f) => f.value)).toEqual(["ssh-ed25519 AAAA0000"]);
+    write({ addressSpace: ["10.7.0.0/16"] });
+    expect(fromLive(join(d, "net"), report, uses.get("vpc_cidr")!, index, () => ({})).map((f) => f.value)).toEqual(["10.7.0.0/16"]);
+    // Two ranges on the live object: no one value to offer.
+    write({ addressSpace: ["10.7.0.0/16", "10.8.0.0/16"] });
+    expect(fromLive(join(d, "net"), report, uses.get("vpc_cidr")!, index, () => ({}))).toEqual([]);
+  });
+
+  it("log: the plan's echo is read only for an argument that is the variable itself", () => {
+    const log = join(repo({ "ci.log": '  # aws_vpc.main will be created\n  + resource "aws_vpc" "main" {\n      + address_space = "10.9.0.0/16"\n    }\n' }), "ci.log");
+    expect(fromLogs([log], "vpc_cidr", [{ address: "aws_vpc.main", arg: "address_space", list: true }])).toEqual([]);
+    expect(fromLogs([log], "vpc_cidr", [{ address: "aws_vpc.main", arg: "address_space" }]).map((f) => f.value)).toEqual(["10.9.0.0/16"]);
+  });
+
   it("file: every variables file in the folder that sets it, .tfvars and .tfvars.json", () => {
     const d = repo({ "n/main.tf": NET, "n/prod.tfvars": 'env = "prod" # live\nvpc_cidr = "10.42.0.0/16"\n', "n/stage.tfvars.json": '{"env": "stage"}', "n/other.tfvars": "count = 3\n" });
     expect(fromFiles(d, join(d, "n"), "env")).toEqual([
