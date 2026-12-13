@@ -47,7 +47,7 @@ import { createApp, type ServerOptions } from "./server.ts";
 import { estateFileText, RECORD_DIR, codeEditedAfter, createdIn, planStale as planInputsStale, COLD_START_RUN_TABLE, type RunId, type RunRecord, type RunnerDeps, ACCOUNT, REGION, BUCKET, VAR_NAME, DEPLOYMENT, VAR_FILE, GENERATED_IMPORTS_FILE, openBatch, dropTypedSecrets, ENGINE_VERSION, findEngine, dataDir, pairsReportAt, readPairsReport } from "./cold-start-run.ts";
 import { localStatePath, oldBackendHost, outsideResources, sensitiveVariables } from "./cold-start-backend.ts";
 import { unreadStop, familyOfType, READ_PERMISSION, heldFolders, candidateFilter, decideFamilyLists, decideFamilyRelists, estateScopes, familyPairs, familyScopeLines, listedFamilyNames, usesAws, type EnvNeed, type VarNeed } from "./cold-start-families.ts";
-import { estateFamilies, estateNouns, FAMILY_WORDS, namedFamilies, PUBLIC_FAMILIES, providersOfFamily } from "./cold-start-providers.ts";
+import { ACCOUNT_SCOPED, estateFamilies, estateNouns, FAMILY_WORDS, namedFamilies, PUBLIC_FAMILIES, providersOfFamily } from "./cold-start-providers.ts";
 import { checksBucket, chosenStore, parseRecordsUrl, recordsUrl, storesHold, type StoreSplit } from "./cold-start-records.ts";
 import { fromScope, type ScopeKind, fromFiles, fromLive as liveFinds, fromLogs, fromNames, fromValidation, listedNames, liveNameCount, merge as mergeFinds, varType, varUses, nameValues, literals, bucketVersioned, listBuckets, listRegions, prefixHolds, type AwsCall, type BucketPick, type CloudRead, type Found, type VarUse } from "./cold-start-finds.ts";
 import { beholdCacheDir, layoutKey } from "./layout.ts";
@@ -2052,7 +2052,12 @@ function findsFor(s: Session, name: string, live: boolean): (Found & { pick?: bo
   const ownFiles = files.filter((f) => [...own].some((o) => f.source.endsWith(`/${o}`) || f.source === `in ${o}`));
   // A scope variable: what the environment implies (the active project, the default subscription, the account), as a candidate only.
   const scope = complex ? [] : fromScope(dirs, name, (kind) => (s.io.scopeValue ?? defaultScopeValue)(kind, s.io.env));
-  const all = mergeFinds(fromLive, ownFiles, logs, names, files, scope, typed);
+  // A variable a resource gives as its provider's account argument: the account variable the shell already holds, a candidate with its source.
+  const account: Found[] = complex ? [] : Object.values(ACCOUNT_SCOPED).flatMap((how) => {
+    const have = how && uses.some((u) => u.arg === how.arg) ? how.env.find((n) => s.io.env[n]) : undefined;
+    return have ? [{ value: String(s.io.env[have]), source: `the ${have} variable in this shell`, route: "env" as const }] : [];
+  });
+  const all = mergeFinds(fromLive, ownFiles, logs, names, files, scope, account, typed);
   // Live names that hold the value where the code puts it: the ranking's evidence, said beside the candidate.
   const counted = all.map((f) => {
     const n = complex ? 0 : liveNameCount(roots, name, f.value, listed);

@@ -2488,6 +2488,15 @@ describe("behold cold-start: values it finds before asking", () => {
     expect(hold.candidates[1]).toEqual({ value: "stage", source: "in net/stage.tfvars, allowed by its validation" });
   });
 
+  it("offers the account variable the shell holds for a variable a resource gives as its account argument", async () => {
+    const h = harness({ needs: { net: [{ name: "account_id" }] } });
+    writeFileSync(join(h.dir, "net", "vars.tf"), 'variable "account_id" {\n  type = string\n}\nresource "cloudflare_record" "r" {\n  account_id = var.account_id\n}\n');
+    const r = await h.run(FIRST, { env: { PATH: "", XDG_DATA_HOME: join(h.base, "data"), CLOUDFLARE_ACCOUNT_ID: "0000000000000000000000000000000a" } });
+    expect(r.code).toBe(EXIT.hold);
+    expect(r.out).toContain("--var account_id=0000000000000000000000000000000a");
+    expect(r.out).toContain("Found: 0000000000000000000000000000000a (the CLOUDFLARE_ACCOUNT_ID variable in this shell).");
+  });
+
   it("the wizard's env picker: each candidate with where, prod preselected, type another value last; the report keeps the source", async () => {
     const h = harness({ needs: { net: [{ name: "env" }] } });
     envRepo(h);
