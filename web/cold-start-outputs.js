@@ -10,7 +10,7 @@
 // secret it overwrites has its own stop. Then the guide hands over the line
 // and says what the apply changes. src/cold-start-outputs.ts makes the edit.
 
-import { engineApplyLine, engineCommand, engineEnv, engineQuiet, notRunOf, planView, quietLine, readVariables, shellWord } from "./cold-start-steps.js";
+import { engineApplyLine, engineCommand, engineEnv, engineGenerated, engineQuiet, notRunOf, planView, quietLine, readVariables, shellWord } from "./cold-start-steps.js";
 
 const joinAnd = (xs) => (xs.length <= 1 ? xs.join("") : `${xs.slice(0, -1).join(", ")} and ${xs[xs.length - 1]}`);
 const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
@@ -25,10 +25,12 @@ export function publishLine(root, runs, unit = null, estate = "") {
 /**
  * The line that applies a tagged folder's saved plan with the tool: the plan
  * the guide read and the engine classified, with the data home behold's runs
- * used. The plan carries its estate and variables.
+ * used. The plan carries its estate and the variables it was made with; the
+ * folder's answers also come in the environment. It takes no input: a value
+ * it lacks is an error that names it, never a prompt.
  */
 export function savedPlanLine(root, runs, unit, planFile) {
-  const line = `${engineEnv(unit)}${engineCommand(runs)} apply ${shellWord(planFile)}`;
+  const line = `${engineEnv(unit)}${engineCommand(runs)} apply -input=false ${shellWord(planFile)}`;
   return root === "." || !root ? line : `cd ${shellWord(root)} && ${line}`;
 }
 
@@ -97,11 +99,18 @@ export function taggedPlan(row, state, runs, need = [], after = "") {
     const c = chosen(state, row.key, planAt);
     // The engine's word on each update of this very plan: an update it proves writes nothing is said, never asked.
     const cls = taggedPlanClass(row, state, plan);
-    view = planView(s, { updates: plan.updates || [], ticked: c.ticked, overwrite: c.overwrite, ...(cls ? { quiet: engineQuiet(cls.doc), applied: cls, notRun: notRunOf(cls) } : {}) });
+    // A generated value the person chose to take anew is an add the plan may make: the engine's dry run named it, and the choice is kept per unit.
+    const choices = (state && state.generated && state.generated[row.key]) || {};
+    const engine = Object.values(choices).includes("accept") ? engineGenerated(data.dryRun) : [];
+    view = planView(s, { updates: plan.updates || [], ticked: c.ticked, overwrite: c.overwrite, choices, engine, ...(cls ? { quiet: engineQuiet(cls.doc), applied: cls, notRun: notRunOf(cls) } : {}) });
     if (view.status === "blocked") return out({ status: "changes", view, text: `${label}'s plan would ${stopWords(s)}. Its apply would do that too. Bring it to 0 to add and 0 to destroy first.` });
   }
-  const inPlace = view ? view.updates.map((u) => u.address).concat(view.overwrites.map((o) => o.address)) : [];
+  // The values taken anew are writes too: the apply makes them, and rewrites what reads them.
+  const fresh = view ? (view.generated || []).filter((g) => g.choice === "accept").map((g) => g.address) : [];
+  const inPlace = view ? view.updates.map((u) => u.address).concat(view.overwrites.map((o) => o.address), fresh) : [];
   if (view && (view.status === "secret" || view.status === "read-changes")) return out({ status: "accept", view, inPlace, text: `${label}'s plan changes ${plural(inPlace.length, "resource", "resources")} in place: ${joinAnd(inPlace)}. Read each change below: accept it, or keep the live value. Then behold hands over the apply.` });
+  // A plan with nothing to publish, made after the last read of what the folder published: the outputs were published since, so they are read again.
+  if (need.length && s && s.noChanges && after && Date.parse(after) < Date.parse(plan.at)) return { status: "read", text: `${label} is tagged. behold reads the outputs it has published.` };
   const unpublishable = need.filter((n) => !(plan.outputs || []).includes(n));
   if (need.length && unpublishable.length) return out({ status: "unpublishable", view, unpublishable, text: `${label} publishes no value for ${joinAnd(unpublishable)}: a sensitive output stays in its folder.` });
   if (!need.length && !inPlace.length) return out({ status: "clean", view, text: "" });

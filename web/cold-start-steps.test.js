@@ -1184,7 +1184,7 @@ describe("reading the plan", () => {
     const pet = generatedView({ address: "random_pet.s", type: "random_pet", importId: "", consumers: [{ address: "aws_s3_bucket.logs", action: "replace", attrs: ["bucket"] }] });
     expect(pet.text).toMatch(/That replaces aws_s3_bucket\.logs\./);
     expect(pet.importText).toMatch(/takes no import/);
-    expect(engineGenerated({ generated_values: [{ address: "random_id.x", type: "random_id", consumers: ["aws_s3_bucket.a"] }] })).toEqual([{ address: "random_id.x", type: "random_id", provider: "", importId: "", fromEngine: true, consumers: [{ address: "aws_s3_bucket.a", action: "", attrs: [] }] }]);
+    expect(engineGenerated({ generated_values: [{ address: "random_id.x", type: "random_id", consumers: ["aws_s3_bucket.a"] }] })).toEqual([{ address: "random_id.x", type: "random_id", provider: "", importId: "", noImport: false, fromEngine: true, consumers: [{ address: "aws_s3_bucket.a", action: "", attrs: [] }] }]);
     // The engine's own field: plan.generated, with attributes and importable when known.
     const doc = { plan: { generated: [{ address: "random_password.db", type: "random_password", provider: "registry.terraform.io/hashicorp/random", importable: true, consumers: [{ address: "aws_db_instance.main", action: "update", attributes: ["password"] }, { address: "aws_s3_bucket.b", action: "none", attributes: [] }] }] } };
     const [pw] = engineGenerated(doc);

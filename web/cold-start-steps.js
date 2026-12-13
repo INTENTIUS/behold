@@ -1189,7 +1189,7 @@ export function unpairedAddresses(report) {
   const out = [];
   // An engine at 0.36.0 or later lists every unpaired address once, with its group: read that.
   if (Array.isArray(report.unpaired)) {
-    for (const u of report.unpaired) if (u && (u.status === "not_listed" || u.status === "needs_confirmation") && u.address && !have.has(u.address) && !out.includes(u.address) && !(u.status === "not_listed" && GENERATED_TYPE.test(u.address.replace(/^(module\.[^.]+\.)*/, "")))) out.push(u.address);
+    for (const u of report.unpaired) if (u && (u.status === "not_listed" || u.status === "needs_confirmation") && u.address && !have.has(u.address) && !out.includes(u.address) && !(u.status === "not_listed" && (GENERATED_TYPE.test(u.address.replace(/^(module\.[^.]+\.)*/, "")) || engineSaysGenerated(u)))) out.push(u.address);
     return out;
   }
   // A generated value has no cloud object to list: the plan asks about it instead.
@@ -1287,7 +1287,9 @@ function upstreamWaits(state, facts) {
     const ups = (reads.waits[u.dir] || []).filter((d) => d !== u.dir && units.some((x) => x.dir === d));
     if (!ups.length) return { waiting: [], rematch: "" };
     const h = holds[u.key];
-    if (h && (h.kind === "upstream" || h.kind === "repoint")) return { waiting: h.on.length ? h.on : ups, rematch: "" };
+    // Moving to a new backend, a reader's Match waits until each folder it reads is tagged, its plan handled, its outputs
+    // published, and the read moved onto them (the "outputs" hold): only then do its import ids render.
+    if (h && (h.kind === "upstream" || h.kind === "repoint" || h.kind === "outputs")) return { waiting: h.on.length ? h.on : ups, rematch: "" };
     const matched = Date.parse((runs[`pair@${u.key}`] || {}).endedAt || "") || 0;
     const back = ups.find((d) => units.some((x) => x.dir === d && x.data && x.data.planAt && Date.parse(x.data.planAt) > matched));
     return { waiting: [], rematch: back || "" };
@@ -1313,6 +1315,8 @@ export function engineGenerated(doc) {
       provider: typeof g.provider === "string" ? g.provider : "",
       // `importable` is there only when the engine knows; then the import id is the value itself.
       importId: g.importable === true ? "the value itself" : "",
+      // The engine says its provider imports no such value: keeping the old one is no course, so a new value or leaving it out are.
+      noImport: g.importable === false,
       fromEngine: true,
       consumers: (Array.isArray(g.consumers) ? g.consumers : []).map((c) => (typeof c === "string" ? { address: c, action: "", attrs: [] } : { address: String((c && c.address) || ""), action: String((c && c.action) || ""), attrs: c ? attrsOf(c) : [] })),
     }));
@@ -1501,6 +1505,7 @@ export function generatedView(g, choice = "", stateless = false) {
     address: g.address,
     type: g.type,
     choice,
+    noImport: !!g.noImport,
     consumers: g.consumers.map((c) => ({ ...c, text: `${c.address} ${actionWords(c)}` })),
     text: `${g.address} held a value that existed only in the lost state. The plan makes a new value.${g.consumers.length ? ` It is used by at least ${users}.` : ""}${replaced.length ? ` That replaces ${replaced.map(replacedWords).join(", ")}.` : ""}`,
     keptText: stateless
@@ -1752,6 +1757,16 @@ export function computedLine(computed) {
 
 /** A value terraform generated: no cloud object holds it, so it counts apart from the cloud resources. */
 export const GENERATED_TYPE = /^(random_[a-z_]+|tls_private_key|time_[a-z_]+)\./;
+
+/**
+ * A resource the engine's pairing says is a value terraform generated, held
+ * by no cloud object: no listing has it, so Match asks nothing about it and
+ * the dry run's list of generated values does. Read from its reason, the only
+ * place the engine says so, for any type.
+ */
+export function engineSaysGenerated(u) {
+  return !!u && u.status === "not_listed" && /\bis a value terraform generated\b/.test(String(u.reason || ""));
+}
 
 /**
  * A unit's resources as its match report holds them, one address per
@@ -2116,10 +2131,12 @@ export function stateFacts(state, facts) {
 }
 
 /** A dry run's document, read: ready when its bar holds and its plan has no create, destroy or replace. A plan waiting on another folder's state is a wait, not a failure. */
-export function dryRunView(doc, reads = [], stateless = true) {
+export function dryRunView(doc, reads = [], stateless = true, choices = {}) {
   if (!doc || typeof doc !== "object") return null;
   const plan = doc.plan || {};
-  const creates = plan.creates || [];
+  // A generated value the person chose to take anew is an add they accepted: the tagged folder's plan makes it, shown as a write.
+  const accepted = new Set(Object.entries(choices || {}).filter(([, c]) => c === "accept").map(([a]) => a));
+  const creates = (plan.creates || []).filter((a) => !accepted.has(a));
   const deletes = plan.deletes || [];
   const replaces = plan.replaces || [];
   const blocked = blockedReads(doc);
@@ -2128,19 +2145,26 @@ export function dryRunView(doc, reads = [], stateless = true) {
   for (const e of doc.entries || []) {
     if (e.status === "MISSING") todo.push(`${e.address}: the id ${e.id} matches no live resource. Find the right one and match it again.`);
     else if (e.status === "REFUSED") todo.push(`${e.address}: refused. ${e.reason || ""}`.trim());
+    else if (e.status === "UNADMITTED_TYPE") todo.push(`${e.address}: the tool cannot mark its type. ${e.reason || ""}`.trim());
   }
-  for (const a of creates) todo.push(`${a}: the plan would create it. behold cold-start offers to set its block aside when it is new.`);
+  // A resource of a type the tool's markers do not reach: the engine's reason, kept for the folder's own stop.
+  const unadmitted = (doc.entries || []).filter((e) => e && e.status === "UNADMITTED_TYPE" && typeof e.address === "string").map((e) => ({ address: e.address, reason: String(e.reason || "") }));
+  // A generated value's add is said once, as the lost value below.
+  const lostAddr = new Set(engineGenerated(doc).map((g) => g.address));
+  for (const a of creates) if (!lostAddr.has(a)) todo.push(`${a}: the plan would create it. behold cold-start offers to set its block aside when it is new.`);
   for (const a of replaces) todo.push(`${a}: the plan would replace it. Change the code to match the live resource.`);
   for (const a of deletes) todo.push(`${a}: the plan would destroy it. Find out why before going on.`);
   const waits = blocked.map((b) => blockedText(b, reads, stateless));
   if (plan.error && !blocked.length) todo.push(`The folder could not be planned: ${plan.error}`);
   // A lost value the person matched by hand carries its old value: approving records it.
   const matched = new Set((doc.entries || []).map((e) => e.address));
-  const lost = engineGenerated(doc).filter((g) => !matched.has(g.address)).map((g) => generatedView(g, "", true));
+  const lost = engineGenerated(doc).filter((g) => !matched.has(g.address) && !accepted.has(g.address)).map((g) => generatedView(g, "", true));
   for (const g of lost) todo.push(`${g.text} ${g.keptText}`);
   const would = (doc.counts && doc.counts.would_write) || 0;
   const carriers = carriersOf(doc);
-  return { creates, ready: ready && !lost.length, waiting: blocked.length > 0, reason: doc.bar_reason || "", wouldWrite: would, carriers, counts: dryRunCounts(doc), todo, waits, generated: lost, line: ready && !lost.length ? `ready with 0 to add and 0 to destroy: ${dryRunCounts(doc)}` : blocked.length ? "waiting for another folder" : "not ready yet" };
+  // Where the engine read a generated value back from the resource that holds it: offered for that value's match.
+  const recovered = recoveredValues(doc).filter((v) => v.foundIn && !v.error && (v.importId || v.variable));
+  return { creates, ready: ready && !lost.length && !unadmitted.length, unadmitted, recovered, waiting: blocked.length > 0, reason: doc.bar_reason || "", wouldWrite: would, carriers, counts: dryRunCounts(doc), todo, waits, generated: lost, line: ready && !lost.length ? `ready with 0 to add and 0 to destroy: ${dryRunCounts(doc)}` : blocked.length ? "waiting for another folder" : "not ready yet" };
 }
 
 /** What carries each resource's ownership in a dry run, in the engine's carriers: tags, the configuration, or a record. */
@@ -2354,7 +2378,7 @@ export function statelessFacts(state, facts) {
     const name = estateForUnit(state, u);
     const shared = name && (names.get(name) || []).length > 1;
     const myReads = (reads.per[u.dir] || { reads: [] }).reads;
-    const dry = dryRunView(d.dryRun, myReads, true);
+    const dry = dryRunView(d.dryRun, myReads, true, (state.generated && state.generated[u.key]) || {});
     // Tagged: the second listing shows its tofu-estate tag, or the engine's release dry run finds its markers (a listing does not read every type's tags).
     const found = markersFound(runs, u, d.release);
     const listed = name && marked[name] ? marked[name].length : 0;
