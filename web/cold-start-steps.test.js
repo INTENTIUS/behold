@@ -115,6 +115,7 @@ import {
   ownershipLine,
   appliedClass,
   COMPUTED_WORDS,
+  UNASKED_WORDS,
   diffRequests,
   mergeDiffs,
   restoreColdStart,
@@ -1720,6 +1721,32 @@ describe("the engine's classification of the plan being applied (live-import -cl
     const p = view([{ address: "aws_sns_topic.digest", attrs: ["tags", "display_name"] }], { update: 1, quiet_updates: [{ address: "aws_sns_topic.digest", classes: ["merged_view_unchanged"], merged_view_unchanged: ["tags.owner:tags_all"] }], writing_updates: [{ address: "aws_sns_topic.digest", attributes: ["display_name"] }] });
     expect(p.quiet).toEqual([]);
     expect(p.real[0].text).toBe("aws_sns_topic.digest: display_name");
+  });
+
+  it("an update the code did not ask for is the provider's: said so, still accept or keep", () => {
+    const p = view([{ address: "example_app.a", attrs: ["policies"] }], { update: 1, quiet_updates: [], writing_updates: [{ address: "example_app.a", attributes: ["policies"], unasked: ["policies"] }] });
+    expect(p.status).toBe("read-changes");
+    expect(p.headline).toBe("1 update to accept or keep below.");
+    expect(p.real[0]).toMatchObject({ unasked: ["policies"], unaskedAll: true, text: "example_app.a: the provider plans this; your code asks for no change (policies)" });
+    expect(UNASKED_WORDS).toBe("the provider plans this; your code asks for no change");
+  });
+
+  it("a schema default filling a null is worded the same way and stays an update that writes", () => {
+    const p = view([{ address: "example_token.ci", attrs: ["secret", "secret_version"] }], { update: 1, quiet_updates: [], writing_updates: [{ address: "example_token.ci", attributes: ["secret", "secret_version"], class: "default_fills_null", default_filled: ["secret_version"], unknown_after: ["secret"] }] });
+    expect(p.real[0].text).toBe("example_token.ci: the provider plans this; your code asks for no change (secret, secret_version)");
+    expect(p.allQuiet).toBe(false);
+    expect(p.status).toBe("read-changes");
+  });
+
+  it("a partly unasked update names the attributes the code sets and those the provider plans", () => {
+    const p = view([{ address: "example_app.a", attrs: ["name", "policies"] }], { update: 1, quiet_updates: [], writing_updates: [{ address: "example_app.a", attributes: ["name", "policies"], unasked: ["policies"] }] });
+    expect(p.real[0]).toMatchObject({ unaskedAll: false, text: "example_app.a: your code sets name; the provider plans policies" });
+  });
+
+  it("an engine that sends no unasked list words the update as before", () => {
+    const p = view([{ address: "example_app.a", attrs: ["policies"] }], { update: 1, quiet_updates: [], writing_updates: [{ address: "example_app.a", attributes: ["policies"] }] });
+    expect(p.real[0].text).toBe("example_app.a: policies");
+    expect(p.real[0].unasked).toBeUndefined();
   });
 
   it("computed-only updates are said, never quiet, never Enter, and not counted against a clean plan", () => {
