@@ -503,6 +503,9 @@ export function undoFacts(written, git) {
 /** Said once, before the first apply line of the stock ending. */
 export const OLD_STATE_NOTE = "Keep any old copy of the state file you find. The new state goes in a new place.";
 
+/** Said with a printed apply line: behold's saved plan ends with its session, so the line is terraform's own apply. */
+export const APPLY_PLANS_AGAIN = "terraform plans again and asks for yes before it writes. A sensitive variable takes its value from TF_VAR_<name> in that shell.";
+
 // ---------------------------------------------------------------------------
 // Reads of another folder's state. A folder that reads another's outputs
 // waits for that folder: the order puts each folder after the ones it reads.

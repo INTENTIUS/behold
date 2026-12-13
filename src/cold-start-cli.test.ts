@@ -21,7 +21,8 @@ import { Live, asIs, doing, keyRow, menu, realTerm, scriptedTerm, typed, wrapLin
 import { claim } from "./cold-start-lock.ts";
 import { hostname } from "node:os";
 import { tfvarsValues, wizWords, valueDetail, keepValueHold, staleMatches, kindsCount, matchedListedTypes, importsStale, secretImportHold, stopLine, needsWhat, oldStateIds, defaultScopeValue, codeHolder, withRecommend, EXIT, JSON_VERSION, confirmHold, engineVersionWords, keepFirstCopies, logIds, logIdsAt, leftFilesLine, cannotTellWords, stateSummary, tagOnlyMatches, changeAsk, doneLines, planOffer, USAGE, answerFlag, engineWords, invokedAs, ownerWords, parseOptions, projectPrint, runColdStartCli, stepWords, varFlag, type ColdStartCliIO } from "./cold-start-cli.ts";
-import { coldStartReportFor, COLD_START_RUN_TABLE, defaultGit, IMPORTS_HEADER, IMPORTS_NOTE, RUN_IDS, headerFirst, TERMINAL_DRIVES, type ReadIdentity, type ResolveTool, type SpawnRun } from "./cold-start-run.ts";
+import { findSecrets, zipOf } from "./secret-scan.ts";
+import { heldPlanFile, unitCacheDir, coldStartReportFor, COLD_START_RUN_TABLE, defaultGit, IMPORTS_HEADER, IMPORTS_NOTE, RUN_IDS, headerFirst, TERMINAL_DRIVES, type ReadIdentity, type ResolveTool, type SpawnRun } from "./cold-start-run.ts";
 
 const ACCT = "123456789012";
 const resolveOk: ResolveTool = (tool) => (tool === "behold" ? { cmd: "/usr/bin/node", pre: ["/behold/cli.js"], from: "this behold" } : tool === "terraform" ? { cmd: "/usr/local/bin/terraform", pre: [], from: "/usr/local/bin/terraform" } : { cmd: "/usr/local/bin/choudoufu", pre: [], from: "/usr/local/bin/choudoufu" });
@@ -81,7 +82,10 @@ interface Opts {
   lostSecret?: boolean;
   /** Folders whose plan succeeds with text behold cannot read as a plan. */
   planUnread?: string[];
+  /** The saved plan is a zip archive, as terraform writes it: its tfplan member holds every TF_VAR_ value the run had, in clear, and the plan read names them as variables. */
+  planArchive?: boolean;
 }
+
 
 /** A project of two folders, net and app, each one resource behind a cloud block, and the stand-ins around the app. */
 function harness(o: Opts = {}) {
@@ -234,7 +238,8 @@ function harness(o: Opts = {}) {
       if (args[0] === "plan") {
         const planOut = args.find((x) => x.startsWith("-out="))!.slice(5);
         mkdirSync(join(planOut, ".."), { recursive: true });
-        writeFileSync(planOut, "plan");
+        const tfVars = Object.entries(opts.env).filter(([k]) => k.startsWith("TF_VAR_"));
+        writeFileSync(planOut, o.planArchive ? zipOf({ tfplan: `variables ${tfVars.map(([k, v]) => `${k.slice(7)}=${v}`).join(" ")}`, tfstate: "{}", "tfconfig/main.tf": "" }) : "plan");
         if (o.planUnread?.includes(root)) return out(c, "aws_vpc.main: Refreshing state... [id=v]\n");
         const gone = o.planGone?.[root];
         if (gone && readFileSync(join(opts.cwd, "imports.tf"), "utf8").includes(gone)) {
@@ -273,6 +278,10 @@ function harness(o: Opts = {}) {
         const from = a.split("-classify-plan=")[1]!.split(" ")[0]!;
         if (from === "-") return void c.input.then((t) => answerClassify(c, t));
         return answerClassify(c, readFileSync(from, "utf8"));
+      }
+      if (args[0] === "show" && o.planArchive) {
+        const vars = Object.entries(opts.env).filter(([k]) => k.startsWith("TF_VAR_"));
+        return out(c, JSON.stringify({ variables: Object.fromEntries(vars.map(([k, v]) => [k.slice(7), { value: v }])), configuration: { root_module: { variables: Object.fromEntries(vars.map(([k]) => [k.slice(7), { sensitive: true }])) } }, resource_changes: [{ address: "aws_vpc.main", mode: "managed", type: "aws_vpc", provider_name: "registry.terraform.io/hashicorp/aws", change: { actions: ["no-op"], importing: { id: `vpc-${root}` }, before: {}, after: {} } }] }));
       }
       if (args[0] === "show") return out(c, "{}");
       return out(c, "", 0);
@@ -485,7 +494,7 @@ describe("behold cold-start: the walk", () => {
     r = await h.run(["--answer", "backend.app=write"]);
     expect(readFileSync(join(h.dir, "app", "main.tf"), "utf8")).toContain('backend "local" {}');
     expect(r.code).toBe(EXIT.apply);
-    expect(r.out).toMatch(/cd app && terraform apply \S+plan\.tfplan/);
+    expect(r.out).toContain("cd app && terraform apply\n");
     expect(r.out).toContain("1 to import, 0 to add, 0 to change, 0 to destroy");
     // Running it again before the apply says the same, and plans nothing new.
     const plans = h.calls.filter((c) => c.args[0] === "plan").length;
@@ -726,7 +735,7 @@ describe("behold cold-start: --json", () => {
     expect(doc.next.face).toBe("plain");
     expect(doc.face).toBe("plain");
     expect(doc.next).toMatchObject({ kind: "apply", by: "person", unit: "app" });
-    expect(doc.next.command).toMatch(/^cd app && terraform apply /);
+    expect(doc.next.command).toBe("cd app && terraform apply");
     const st = await h.json(["--status"]);
     expect(st.doc.next).toEqual(doc.next);
     expect(Object.keys(st.doc)).toEqual(["version", "dir", "ending", "step", "steps", "status", "exit", "folders", "holds", "next", "face"]);
@@ -1495,10 +1504,10 @@ describe("behold cold-start: a folder deployed twice, through Done", () => {
       expect(r.out, r.out).not.toMatch(/terraform plan of .* stopped/);
       if (r.code === EXIT.recovered) break;
       if (r.code === EXIT.apply) {
-        const m = /cd (\w+) && \S*terraform apply \S*?(?:units\/\w+\/(\w+)\/)?plan\.tfplan/.exec(r.out)!;
+        const m = /cd (\w+) && \S*terraform apply(?: -var-file=(\w+)\.tfvars)?$/m.exec(r.out)!;
         expect(m, r.out).toBeTruthy();
         // The person's apply: the deployment's own local state appears.
-        h.apply(m[1]!, m[2] && m[2] !== "_" ? m[2] : "");
+        h.apply(m[1]!, m[2] ?? "");
         applied++;
         argv = [];
         continue;
@@ -1528,12 +1537,12 @@ describe("behold cold-start: the walk's prod loop", () => {
     let r = await h.run(FIRST);
     for (let k = 0; k < 4 && r.code !== EXIT.apply; k++) r = await h.run(pasted(r.out));
     expect(r.code, r.out).toBe(EXIT.apply);
-    expect(r.out).toContain("units/app/prod/plan.tfplan");
+    expect(r.out).toContain("cd app && terraform apply -var-file=prod.tfvars");
     h.apply("app", "prod");
     // The pass after the apply: prod's no-changes plan takes imports.prod.tf back, stage's imports are written and stage is planned.
     r = await h.run([]);
     expect(r.code, r.out).toBe(EXIT.apply);
-    expect(r.out).toContain("units/app/stage/plan.tfplan");
+    expect(r.out).toContain("cd app && terraform apply -var-file=stage.tfvars");
     expect(existsSync(join(h.dir, "app", "imports.stage.tf"))).toBe(true);
     expect(existsSync(join(h.dir, "app", "imports.prod.tf"))).toBe(false);
     const plans = (d: string) => h.calls.filter((c) => c.args[0] === "plan" && c.args.includes(`-var-file=${d}.tfvars`)).length;
@@ -1542,7 +1551,7 @@ describe("behold cold-start: the walk's prod loop", () => {
     for (let k = 0; k < 2; k++) {
       r = await h.run([]);
       expect(r.code, r.out).toBe(EXIT.apply);
-      expect(r.out).toContain("units/app/stage/plan.tfplan");
+      expect(r.out).toContain("cd app && terraform apply -var-file=stage.tfvars");
       expect(r.out).not.toContain("is still in app");
       expect(r.out).not.toMatch(/terraform plan of .* stopped/);
     }
@@ -1636,7 +1645,7 @@ describe("behold cold-start: a one-folder repository with nothing to decide", ()
     // 3. The one line: the edit written, planned, the apply line.
     r = await h.run(pasted(r.out));
     expect(r.code).toBe(EXIT.apply);
-    expect(r.out).toMatch(/terraform apply \S+plan\.tfplan/);
+    expect(r.out).toMatch(/^\s+terraform apply$/m);
   });
 
   it("still takes the older answer form for the repository root", async () => {
@@ -1885,11 +1894,20 @@ describe("behold cold-start: the second reader's audit", () => {
   it("says once where behold keeps its working files", async () => {
     const h = harness();
     await h.run(FIRST);
+    const said = /behold keeps its working files for this repository \(logs, the report\) in /g;
+    let all = "";
     let r = await h.run(["--answer", "backend.app=write", ...OLD]);
     expect(r.code).toBe(EXIT.apply);
-    expect(r.out.match(/behold keeps its working files for this repository \(plan files, logs, the report\) in /g)).toHaveLength(1);
-    r = await h.run([]);
-    expect(r.out).not.toContain("behold keeps its working files");
+    all += r.out;
+    h.apply("app");
+    for (let k = 0; k < 4; k++) {
+      r = await h.run(r.code === EXIT.apply ? [] : ["--answer", "backend.net=write"]);
+      all += r.out;
+      if (r.code === EXIT.apply) h.apply(r.out.includes("cd net") ? "net" : "app");
+    }
+    // The first line that names a file in behold's folder says where it is, once; no line names a plan file there.
+    expect(all.match(said)).toHaveLength(1);
+    expect(all).not.toContain("plan.tfplan");
   });
 
   it("honours XDG_CACHE_HOME on macOS, and keeps an older cache of this repository in use", () => {
@@ -2018,13 +2036,50 @@ describe("behold cold-start: the wizard", () => {
     let plans = 0;
     const touch = () => {
       plans = h.calls.filter((c) => c.args[0] === "plan").length;
-      writeFileSync(h.cacheFiles().find((f) => f.endsWith(join("units", "app", "_", "plan.tfplan")))!, "another plan");
+      writeFileSync(heldPlanFile(unitCacheDir(join(h.cache, "cold-start", layoutKey(h.dir)), "app")), "another plan");
     };
     const t = scriptedTerm(["enter", "enter", touch, "enter", "q"]);
     await h.run([], { term: t, ...runner(h, ran) });
     expect(ran).toEqual([]);
     expect(h.calls.filter((c) => c.args[0] === "plan").length).toBe(plans + 1);
     expect(text(t).match(/This writes the state file/g)!.length).toBe(2);
+  });
+
+  it("keeps a sensitive variable's value out of every file it leaves: the saved plan is held outside the cache and goes when the session ends", async () => {
+    const SECRET = "pw-0000-planted-secret";
+    const h = harness({ planArchive: true, needs: { app: [{ name: "db_password", secret: true }] } });
+    writeFileSync(join(h.dir, "app", "vars.tf"), 'variable "db_password" {\n  type      = string\n  sensitive = true\n}\n');
+    // An earlier behold kept its saved plan in the cache: the session removes it.
+    const old = join(unitCacheDir(join(h.cache, "cold-start", layoutKey(h.dir)), "net"), "plan.tfplan");
+    mkdirSync(join(old, ".."), { recursive: true });
+    writeFileSync(old, zipOf({ tfplan: `variables db_password=${SECRET}` }));
+    expect(findSecrets(h.cache, [SECRET]).map((x) => x.member)).toEqual(["tfplan"]);
+    const env = { ...h.io().env, TF_VAR_db_password: SECRET };
+    let held = "";
+    let during: { cache: number; held: string[]; modes: number[] } = { cache: -1, held: [], modes: [] };
+    const look = () => {
+      held = heldPlanFile(unitCacheDir(join(h.cache, "cold-start", layoutKey(h.dir)), "app"));
+      during = { cache: findSecrets(h.cache, [SECRET]).length, held: findSecrets(join(held, "..", ".."), [SECRET]).map((x) => x.member ?? ""), modes: [statSync(held).mode & 0o777, statSync(join(held, "..", "..")).mode & 0o777] };
+    };
+    const ran: string[] = [];
+    const t = scriptedTerm(["enter", "enter", look, "q"]);
+    await h.run([], { term: t, env, ...runner(h, ran) });
+    // At the apply screen: the plan is held, 0600 in a 0700 folder outside the cache, and its archive holds the value; the cache holds none.
+    expect(text(t)).toContain("[Enter] run the apply");
+    expect(during).toEqual({ cache: 0, held: ["tfplan"], modes: [0o600, 0o700] });
+    expect(held.startsWith(h.cache)).toBe(false);
+    // The session ended: the held plan and its folder are gone, and no file under the cache or in the repository holds the value, archives opened.
+    expect(existsSync(held)).toBe(false);
+    expect(existsSync(join(held, "..", ".."))).toBe(false);
+    expect(findSecrets(h.cache, [SECRET])).toEqual([]);
+    expect(findSecrets(h.dir, [SECRET])).toEqual([]);
+    // Printed, the apply is terraform's own: no line names a plan file, and the next run's files hold no value either.
+    const r = await h.run([], { env });
+    expect(r.code, r.out).toBe(EXIT.apply);
+    expect(r.out).not.toContain("plan.tfplan");
+    expect(r.out).toContain("terraform plans again and asks for yes before it writes.");
+    expect(findSecrets(h.cache, [SECRET])).toEqual([]);
+    expect(r.out + r.err).not.toContain(SECRET);
   });
 
   it("a plan that changes a resource in place runs only on the typed word yes", async () => {

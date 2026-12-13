@@ -9,7 +9,7 @@ Cold Start is for people who have lost access to their state file. It's a recove
 
 behold reads your code and lists the live resources. It writes `imports.tf` and `pairs.jsonl` in each folder. Every other edit shows its diff and waits for your yes. An apply runs only when you say so.
 
-On a terminal one command runs the whole recovery, one question per screen. `q` stops and prints the line that goes on. behold keeps your answers. A secret stays off disk.
+On a terminal one command runs the whole recovery, one question per screen. `q` stops and prints the line that goes on. behold keeps your answers. A secret stays out of every file behold leaves behind. The saved plan carries variable values, so behold keeps it in a private temporary file while the session runs and removes it after the apply and when the session ends.
 
 <CardGrid>
 <Card title="You need" icon="setting">
@@ -250,7 +250,7 @@ docker run --rm -it --user "$(id -u):$(id -g)" \
   ghcr.io/intentius/behold:latest cold-start .
 ```
 
-Your repository mounts at `/work`. The `behold-cache` volume keeps your answers and plans between runs. It also holds providers and terraform. The container's home is `/tmp`. Credentials come in as environment variables or as config mounted there. For Azure or Google Cloud pass `-e BEHOLD_AZURE_TOKEN` or `-e BEHOLD_GCP_TOKEN`.
+Your repository mounts at `/work`. The `behold-cache` volume keeps your answers between runs. It also holds providers and terraform. The container's home is `/tmp`. Credentials come in as environment variables or as config mounted there. For Azure or Google Cloud pass `-e BEHOLD_AZURE_TOKEN` or `-e BEHOLD_GCP_TOKEN`.
 
 The first run fetches the newest terraform your `required_version` allows. It checks the download against the published SHA256SUMS and keeps it on the volume. `-e TERRAFORM_VERSION=1.9.8` picks a version.
 
@@ -270,13 +270,14 @@ This path never runs an apply. At a ready plan it prints your apply and exits 3:
 
 ```
 Your turn: run this in your terminal.
-  terraform apply .../units/_root/_/plan.tfplan
+  terraform apply
 small-estate: Ready: 10 to import, 0 to add, 0 to change, 0 to destroy.
 Keep any old copy of the state file you find. The new state goes in a new place.
 platform.example.com (organisation quillfield) may still hold a state for these folders. Switch it off there before you change anything with this state.
 To switch it off: Lock or delete these folders' workspaces on platform.example.com (organisation quillfield); Remove its webhook from this repository; Remove the cloud role or keys it used; Stop CI from planning or applying through it.
 This line writes the state. The plan changes nothing in your account.
 Run it yourself in your terminal. Then run behold cold-start again: it plans again until the plan says no changes.
+terraform plans again and asks for yes before it writes. A sensitive variable takes its value from TF_VAR_<name> in that shell.
 ```
 
 | Exit | Meaning |
