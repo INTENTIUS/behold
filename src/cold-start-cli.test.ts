@@ -883,6 +883,22 @@ describe("behold cold-start: a secret whose holder is left out", () => {
     expect(r.out).toContain(`set-aside.app.${HOLDER}=write`);
   });
 
+  it("the holder's would-create question says the secret in the present: the holder is left out, so the runs pass it empty and nothing reads it", async () => {
+    const h = harness({
+      needs: { app: [{ name: "token", secret: true }] },
+      planAdds: { app: [HOLDER] },
+      report: { app: () => ({ unmatched: [{ address: HOLDER, type: "aws_secretsmanager_secret_version", reason: "No listed secret version has this name.", candidates: [] }] }) },
+    });
+    // An output reads the holder's computed id, so its block stays and the plan makes it.
+    writeFileSync(join(h.dir, "app", "secret.tf"), `${CODE}output "v" {\n  value = ${HOLDER}.id\n}\n`);
+    await h.run(FIRST);
+    let r = await h.run(["--answer", `match.app.${HOLDER}=out`, "--answer", "backend.app=write", ...OLD]);
+    for (let i = 0; i < 3 && !r.out.includes(`add.app.${HOLDER}`); i++) r = await h.run(["--answer", "backend.app=write", ...OLD]);
+    expect(r.out).toContain(`--answer 'add.app.${HOLDER}=match|leave'`);
+    expect(r.out).toContain(`It holds the secret token. ${HOLDER} is left out, so app's runs pass token empty and nothing reads it.`);
+    expect(r.out).not.toContain("read an empty value");
+  });
+
   it("something that stays reads it: the question is asked, and s sets the folder aside with its readers, honoured", async () => {
     const h = setup();
     writeFileSync(join(h.dir, "app", "reader.tf"), 'resource "aws_ssm_parameter" "copy" {\n  value = var.token\n}\n');
@@ -2212,7 +2228,7 @@ describe("behold cold-start: a one-folder repository with nothing to decide", ()
     expect(r.out).toMatch(/^\s+terraform apply$/m);
   });
 
-  it("one folder: leave it for me at a would-create question whose block stays ends the walk on the person's word, never a check-again loop", async () => {
+  it("one folder: leave it for me at a would-create question whose block stays sets the folder aside and ends at Done with its matched resource and the reason, never a check-again loop or a bare stop", async () => {
     const h = harness({ rootOnly: true, planAdds: { small: ["aws_sqs_queue.x"] } });
     writeFileSync(join(h.dir, "q.tf"), 'resource "aws_sqs_queue" "x" {\n  name = "x"\n}\n\noutput "q" {\n  value = aws_sqs_queue.x.arn\n}\n');
     await h.run(FIRST);
@@ -2220,14 +2236,16 @@ describe("behold cold-start: a one-folder repository with nothing to decide", ()
     for (let i = 0; i < 3 && !r.out.includes("add.root.aws_sqs_queue.x"); i++) r = await h.run(["--answer", "backend.root=write", ...OLD]);
     expect(r.out, r.out).toContain("--answer 'add.root.aws_sqs_queue.x=match|leave'");
     const t = scriptedTerm(["enter", "enter", "enter"]);
-    const w = await h.run([], { term: t });
+    await h.run([], { term: t });
     const out = t.out.join("");
     expect(out).toContain("leave it for me (recommended)");
-    expect(out).toContain("Stopped: you chose to stop here.");
+    // The last folder: the screen says its matched resource waits with it, and leaving it ends at Done, which names it and why.
+    expect(out.replace(/\s+/g, " ")).toContain("terraform plans small as one configuration, so its 1 matched resource imports together with aws_sqs_queue.x. Leaving it for you sets small aside with it, and Done names it with the reason.");
+    expect(out).not.toContain("Stopped: you chose to stop here.");
     expect(out).not.toContain("check again");
-    expect(out.match(/The plan would make aws_sqs_queue\.x/g)).toHaveLength(1);
-    expect(w.code).toBe(EXIT.hold);
-    expect(t.left()).toBe(2);
+    expect(out).not.toContain("is set aside, and the rest of the estate has nothing more to do");
+    expect(out.replace(/\s+/g, " ")).toContain("small: its 1 matched resource is outside the state. The plan would make aws_sqs_queue.x. Match aws_sqs_queue.x by hand, then pick small again.");
+    expect(out.match(/The plan would make aws_sqs_queue\.x\.(?!\s+Match)/g)).toHaveLength(1);
   });
 
   it("still takes the older answer form for the repository root", async () => {
@@ -5787,8 +5805,22 @@ describe("behold cold-start: a resource the plan would make", () => {
     const q = await statusHold(h, "add.app.aws_sqs_queue.x");
     expect(q.choices.map((c: Any) => c.value)).toEqual(["match", "order", "out", "later", "leave"]);
     expect(q.choices.filter((c: Any) => /recommended/.test(c.text)).map((c: Any) => c.value)).toEqual(["order"]);
+    // The marked course's diff is the edit it writes: the reader keeps its block, only its depends_on line goes.
+    const shown: string = q.detail.join("\n");
+    const course = shown.slice(shown.indexOf("Keep its reader, drop the depends_on entry:"), shown.indexOf("Leave it out with its readers:"));
+    expect(course).toContain("aws_sns_topic.t (app/q.tf):\n  -   depends_on = [aws_sqs_queue.x]");
+    expect(course).not.toContain('# resource "aws_sns_topic" "t"');
+    expect(course).toContain('aws_sqs_queue.x (app/q.tf):\n  - resource "aws_sqs_queue" "x" {');
+    expect(shown.slice(shown.indexOf("Leave it out with its readers:"))).toContain('# resource "aws_sns_topic" "t"');
+    const before = readFileSync(join(h.dir, "app", "q.tf"), "utf8");
     r = await h.run(["--answer", "add.app.aws_sqs_queue.x=order"]);
     const code = readFileSync(join(h.dir, "app", "q.tf"), "utf8");
+    // Byte for byte: each - line shown left the file, each + line shown is in it.
+    for (const l of course.split("\n").filter((x: string) => /^ {2}[-+] /.test(x))) {
+      const text = l.slice(4);
+      if (l.startsWith("  +")) expect(code).toContain(text);
+      else if (text.trim()) expect(before).toContain(text);
+    }
     expect(code).toContain("# Set aside by the cold-start guide until after the import: aws_sqs_queue.x");
     expect(code).toContain('resource "aws_sns_topic" "t" {\n  name       = "t"\n}\n');
     expect(code).not.toContain("depends_on");
@@ -5922,6 +5954,58 @@ describe("behold cold-start: a resource the plan would make", () => {
     expect(r.out).not.toContain('add.app.aws_sqs_queue.q["a"]');
     await h.run(["--answer", "add.app.aws_sqs_queue.q=out"]);
     expect(readFileSync(join(h.dir, "app", "q.tf"), "utf8")).toContain("# Set aside by the cold-start guide until after the import: aws_sqs_queue.q\n");
+  });
+
+  // The Azure walk's app: two secrets a function's settings read by their computed id, an output reading the function, and a for_each role grant both secrets order after.
+  const APP = [
+    'resource "aws_iam_role" "r" {\n  for_each = {\n    "a" = "x"\n    "b" = "y"\n  }\n  name = each.key\n}\n',
+    'resource "aws_ssm_parameter" "tok" {\n  name  = "tok"\n  value = "v"\n\n  depends_on = [aws_iam_role.r]\n}\n',
+    'resource "aws_ssm_parameter" "sig" {\n  name  = "sig"\n  value = "w"\n\n  depends_on = [\n    aws_vpc.main,\n    aws_iam_role.r,\n  ]\n}\n',
+    'resource "aws_lambda_function" "fn" {\n  function_name = "fn"\n  environment {\n    variables = {\n      TOK = aws_ssm_parameter.tok.arn\n      SIG = aws_ssm_parameter.sig.arn\n    }\n  }\n}\n',
+    'output "fn" {\n  value = aws_lambda_function.fn.arn\n}\n',
+  ].join("\n");
+
+  it("readers that only order after a for_each grant whose other readers chain to an output: dropping the depends_on entries is offered and marked", async () => {
+    const h = harness({ planAdds: { app: ["aws_iam_role.r"] } });
+    writeFileSync(join(h.dir, "app", "q.tf"), APP);
+    await toPlan(h);
+    const q = await statusHold(h, "add.app.aws_iam_role.r");
+    expect(q, JSON.stringify((await h.json(["--status"])).doc.holds.map((x: Any) => x.code))).toBeDefined();
+    expect(q.choices.map((c: Any) => c.value)).toEqual(["match", "order", "leave"]);
+    expect(q.choices.filter((c: Any) => /recommended/.test(c.text)).map((c: Any) => c.value)).toEqual(["order"]);
+    expect(q.text).toContain("aws_ssm_parameter.tok and aws_ssm_parameter.sig only order after it, through depends_on. Dropping that entry keeps them in app.");
+    expect(q.text).not.toContain("stays in the code");
+    await h.run(["--answer", "add.app.aws_iam_role.r=order"]);
+    const code = readFileSync(join(h.dir, "app", "q.tf"), "utf8");
+    expect(code).toContain("# Set aside by the cold-start guide until after the import: aws_iam_role.r\n");
+    expect(code).toContain('resource "aws_ssm_parameter" "tok" {\n  name  = "tok"\n  value = "v"\n\n}\n');
+    expect(code).toContain("  depends_on = [\n    aws_vpc.main,\n  ]\n");
+  });
+
+  it("an add a matched resource reads by a computed value, itself read by an output: the screen says why no leave-out is written, and leave it for me on the last folder ends at Done naming the folder's matched resources and the reason", async () => {
+    const report = { app: () => ({ pairs: [{ address: "aws_lambda_function.fn", id: "fn" }, { address: "aws_vpc.main", id: "vpc-1" }] }) };
+    const h = harness({ report, planAdds: { app: ["aws_ssm_parameter.tok"] } });
+    writeFileSync(join(h.dir, "app", "q.tf"), APP);
+    // net is recovered first, so app is the last folder with work.
+    const ran: string[] = [];
+    const runner = { runLine: async (line: string, _c: string, _e: NodeJS.ProcessEnv, on: (l: string) => void) => (ran.push(line), on("Apply complete! Resources: 1 imported, 0 added, 0 changed, 0 destroyed."), h.apply(/cd (\w+)/.exec(line)![1]!), 0), openUrl: () => undefined, copy: () => true };
+    await toPlan(h);
+    const q = await statusHold(h, "add.app.aws_ssm_parameter.tok");
+    expect(q.choices.map((c: Any) => c.value)).toEqual(["match", "leave"]);
+    const said = q.text.replace(/\s+/g, " ");
+    expect(said).toContain("aws_lambda_function.fn reads a value of aws_ssm_parameter.tok that the live object gives, so it leaves with aws_ssm_parameter.tok. q.tf:37 reads aws_lambda_function.fn.arn: a value the live object gives");
+    expect(said).not.toContain("leaves with it, 1 of them matched");
+    expect(said).toMatch(/terraform plans app as one configuration, so its (\d+) matched resources import together with aws_ssm_parameter\.tok\. Leaving it for you sets app aside with them/);
+    const n = /its (\d+) matched resources import/.exec(said)![1];
+    const t = autoTerm(60, (x) => (/The plan would make aws_ssm_parameter\.tok/.test(x) ? "enter" : undefined));
+    const w = await h.run(FIRST.slice(0, 0), { term: t as never, ...runner }).catch((e) => ({ code: -1, out: String(e), err: "" }));
+    const all = t.screens().join("\n=====\n");
+    expect(all, all).toContain("leave it for me (recommended)");
+    expect(all).not.toContain("Stopped: you chose to stop here.");
+    const flat = all.replace(/\s+/g, " ");
+    expect(flat).toContain("Set aside by you, 1 waits: app.");
+    expect(flat).toContain(`app: its ${n} matched resources are outside the state. The plan would make aws_ssm_parameter.tok, which aws_lambda_function.fn reads by a value the live object gives. Match aws_ssm_parameter.tok by hand, then pick app again.`);
+    expect(w.code).not.toBe(EXIT.hold);
   });
 });
 

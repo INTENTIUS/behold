@@ -1013,6 +1013,8 @@ interface Kept {
   asideDone?: Record<string, string>;
   /** The units the person set aside (not skipped questions): they stay aside until picked again or their own inputs change. */
   asideHeld?: string[];
+  /** Per unit set aside at a question whose folder waits whole, the sentence Done says for it: its matched resources and why they wait. */
+  asideWhy?: Record<string, string>;
   /** Per variable answered at a question, the units it was asked for: a deployment of a folder deployed more than once takes it only when it is one of them. A --var answers every unit. */
   valueUnits?: Record<string, string[]>;
   /** Per deployment of a folder deployed more than once, the plain values answered for it alone. */
@@ -1268,6 +1270,7 @@ class Session {
           ...(obj(k.valueUnits) ? { valueUnits: Object.fromEntries(Object.entries(k.valueUnits).filter(([n, x]) => VAR_NAME.test(n) && Array.isArray(x)).map(([n, x]) => [n, (x as unknown[]).filter((a): a is string => typeof a === "string")])) } : {}),
           ...(obj(k.unitValues) ? { unitValues: Object.fromEntries(Object.entries(k.unitValues).filter(([, x]) => obj(x)).map(([u, x]) => [u, Object.fromEntries(Object.entries(x as Record<string, unknown>).filter(([n, v]) => VAR_NAME.test(n) && typeof v === "string")) as Record<string, string>])) } : {}),
           ...(Array.isArray(k.asideHeld) ? { asideHeld: k.asideHeld.filter((x): x is string => typeof x === "string") } : {}),
+          ...(obj(k.asideWhy) ? { asideWhy: Object.fromEntries(Object.entries(k.asideWhy).filter(([key, x]) => typeof x === "string" && x.length < 4000 && /^[^\0]{1,300}$/.test(key))) as Record<string, string> } : {}),
           ...(obj(k.asideDone) ? { asideDone: Object.fromEntries(Object.entries(k.asideDone).filter(([key, x]) => typeof x === "string" && /^[^\0]{1,300}$/.test(key))) as Record<string, string> } : {}),
           ...(obj(k.aside) ? { aside: Object.fromEntries(Object.entries(k.aside).filter(([key, x]) => typeof x === "string" && /^[^\0]{1,300}$/.test(key))) as Record<string, string> } : {}),
           ...(Array.isArray(k.always) ? { always: k.always.filter((x) => typeof x === "string" && /^[a-z][a-z0-9-]*$/i.test(x)) } : {}),
@@ -1396,6 +1399,7 @@ class Session {
     if (this.o.status) return;
     if (this.kept.aside) delete this.kept.aside[key];
     if (this.kept.asideDone) delete this.kept.asideDone[key];
+    if (this.kept.asideWhy) delete this.kept.asideWhy[key];
     if (this.kept.asideHeld) this.kept.asideHeld = this.kept.asideHeld.filter((k) => k !== key);
     this.save();
   }
@@ -1713,6 +1717,7 @@ class Session {
       this.aside.delete(k);
       delete this.kept.aside![k];
       if (this.kept.asideDone) delete this.kept.asideDone[k];
+      if (this.kept.asideWhy) delete this.kept.asideWhy[k];
       if (this.kept.asideHeld) this.kept.asideHeld = this.kept.asideHeld.filter((x) => x !== k);
       this.save();
     }
@@ -2129,6 +2134,8 @@ function secondListing(s: Session, since: number, once: boolean): Action | undef
 
 function decideOpen(s: Session): Action | undefined {
   const open = G.openFacts(s.F.files);
+  // Every folder set aside by the person: the walk ends at Done, which names each one and why.
+  if (!open.roots && s.aside.size && s.waitingUnits.length && [...s.aside].every((k) => s.asideHeld(k))) return { kind: "recovered", text: [`Not finished. ${s.waitingUnits.length === 1 ? "The one folder is" : `All ${s.waitingUnits.length} folders are`} set aside, so nothing in this repository is in a state yet.`] };
   if (!open.roots) return { kind: "fix", text: [open.line, ...open.open] };
   // The old service's cut-off is one checklist, asked once before the first apply.
   return undefined;
@@ -3308,10 +3315,25 @@ async function newOrLeaveHold(s: Session, r: Any, g: Any): Promise<Hold> {
  * the other folders go on. A folder that cannot be set aside (another folder
  * reads it, it was set aside once, or it is the last one) stops with `stop`.
  */
-async function leaveForMe(s: Session, r: Any, code: string, stop: string[]): Promise<string | undefined> {
+async function leaveForMe(s: Session, r: Any, code: string, stop: string[], why?: string): Promise<string | undefined> {
   // The person leaves it: it is set aside until they pick it again, and the folders that read it wait with it.
   const d = asideFolder(s, r.key, true);
+  // The last folder with work, left whole for a reason Done can say: it is set aside and kept so, and the walk ends at Done, which names it.
+  const last = !d && why ? asideFolder(s, r.key, true, true) : "";
+  if (last) {
+    s.setAside(last, true);
+    s.kept.asideWhy = { ...(s.kept.asideWhy ?? {}), [last]: why! };
+    s.kept.asideDone = { ...(s.kept.asideDone ?? {}), [last]: s.asidePrint(last) };
+    s.save();
+    s.io.stderr(`${asideLabel(s, last)} is set aside. ${why}\n`);
+    await s.refresh(true);
+    return undefined;
+  }
   if (d) {
+    if (why) {
+      s.kept.asideWhy = { ...(s.kept.asideWhy ?? {}), [d]: why };
+      s.save();
+    }
     const waits = [...readersOf(s, d.includes("#") ? [] : [d]).keys()];
     s.setAside(d, true);
     s.io.stderr(`${asideLabel(s, d)} is set aside.${waits.length ? ` ${listWords(waits.map((x) => G.folderLabel(x, s.F)))} ${waits.length === 1 ? "reads" : "read"} it and ${waits.length === 1 ? "waits" : "wait"} with it.` : ""} behold goes on with the other folders. It stays set aside until you pick it again at the end, or its code, variables file or answers change.\n`);
@@ -3448,16 +3470,36 @@ async function leavePlan(s: Session, r: Any, address: string): Promise<LeavePlan
   const seen = [address];
   const edits = new Map<string, Any>();
   let firstOrderOnly: string[] = [];
+  let firstReaders: string[] = [];
+  // The block each reader leaves with: the chain a refusal further down is said along.
+  const via = new Map<string, string>();
+  // Per block asked, its readers that only order after it.
+  const ordersOnly = new Map<string, string[]>();
   for (let i = 0; i < seen.length && i < 60; i++) {
     const a = seen[i]!;
     const q = new URLSearchParams({ root: r.dir, address: a });
     for (const x of seen) q.append("along", x);
     const res = await s.request(`/api/cold-start/set-aside?${q}`).then((x) => x.json()).catch(() => null);
     if (res && res.wide && a === address) return { order: [], edits, wide: String(res.expr || "") };
-    if (!res || !res.edit) return { order: [], edits, error: (res && (res.error || res.none)) || "behold could not ask its own server for the edit.", ...(a === address && res && Array.isArray(res.readers) ? { readers: res.readers } : {}) };
+    if (a === address && res && Array.isArray(res.orderOnly)) firstOrderOnly = res.orderOnly.filter((x: unknown): x is string => typeof x === "string");
+    if (res && Array.isArray(res.orderOnly)) ordersOnly.set(a, res.orderOnly.filter((x: unknown): x is string => typeof x === "string"));
+    if (a === address && res && Array.isArray(res.readers)) firstReaders = res.readers.filter((x: unknown): x is string => typeof x === "string");
+    if (!res || !res.edit) {
+      const why = (res && (res.error || res.none)) || "behold could not ask its own server for the edit.";
+      // A refusal on a reader: each step of the chain from the asked block to it said first, then the refusal.
+      const chain: string[] = [];
+      for (let x = a; via.has(x); x = via.get(x)!) {
+        const up = via.get(x)!;
+        chain.unshift((ordersOnly.get(up) ?? []).includes(x) ? `${x} orders after ${up} through depends_on, so it leaves with ${up}.` : `${x} reads a value of ${up} that the live object gives, so it leaves with ${up}.`);
+      }
+      return { order: [], edits, error: [...chain, why].join(" "), readers: firstReaders, orderOnly: firstOrderOnly };
+    }
     edits.set(a, res.edit);
-    if (a === address && Array.isArray(res.orderOnly)) firstOrderOnly = res.orderOnly.filter((x: unknown): x is string => typeof x === "string");
-    for (const y of (res.readers || []) as string[]) if (!seen.includes(y)) seen.push(y);
+    for (const y of (res.readers || []) as string[]) {
+      if (seen.includes(y)) continue;
+      seen.push(y);
+      via.set(y, a);
+    }
   }
   const order = [...seen].reverse();
   // The readers that stay: each reference to an argument a leaving block sets, put back as that block's own expression.
@@ -3556,7 +3598,8 @@ async function addHold(s: Session, r: Any, address: string, report: Any, stop: s
   // One instance whose for_each reads something an edit cannot narrow: only its whole block can leave.
   const whole = own.wide !== undefined ? await leavePlan(s, r, block) : undefined;
   const plan = whole ?? own;
-  const readers = plan.order.filter((x) => x !== target && x !== block);
+  // A leave-out refused further down the chain still names the asked block's own readers: the depends_on course needs only those.
+  const readers = plan.error && !whole ? (own.readers ?? []).filter((x) => x !== target && x !== block) : plan.order.filter((x) => x !== target && x !== block);
   const paired = pairsAddressesOf(join(s.project, r.dir, (r.unit && r.unit.data && r.unit.data.pairs) || "pairs.jsonl"));
   const known = [...new Set([...paired, ...reportAddresses(report), ...adds])];
   const siblings = whole ? known.filter((x) => x.startsWith(`${block}[`) && x !== address && !(inModule && x.startsWith(`${target}.`))) : [];
@@ -3566,7 +3609,8 @@ async function addHold(s: Session, r: Any, address: string, report: Any, stop: s
   const takenMatched = takes.filter((x) => paired.includes(x));
   const writable = !plan.error && plan.order.length > 0;
   // Every reader only orders after it: dropping each one's depends_on entry, then leaving it out alone, is the narrower edit.
-  const depsOnly = writable && !whole && !inModule && readers.length > 0 && readers.every((x) => (own.orderOnly ?? []).includes(x)) ? readers : undefined;
+  // The full leave-out need not be writable: once those entries go, the block leaves alone.
+  const depsOnly = (writable || !!plan.error) && !whole && !inModule && readers.length > 0 && readers.every((x) => (own.orderOnly ?? []).includes(x)) ? readers : undefined;
   // A Match question answered "leave it out" again after "match it now": the match is declined, and not offered once more.
   const declined = ((s.kept.matchDeclined ?? {})[r.key] ?? []).includes(address);
   // Recovery brings back what exists: with no candidate from the engine's pairing, leaving it out is marked.
@@ -3576,23 +3620,49 @@ async function addHold(s: Session, r: Any, address: string, report: Any, stop: s
   // One course is always marked: the narrower edit when every reader only orders after it, and leaving it for the person when nothing else can be.
   // A live resource the dry run stops on: setting its block aside (with its readers) is marked, whatever the pairing offered.
   const preferred = o.unmarked ? (writable && whole ? "block" : writable ? "out" : "leave") : o.prefer === "later" ? (writable && !whole && !inModule ? "later" : writable && whole ? "block" : writable ? "out" : "leave") : undefined;
-  const recommend = preferred ?? (depsOnly && recommend0 === "out" ? "order" : (recommend0 ?? "leave"));
+  const recommend = preferred ?? (depsOnly && (recommend0 === "out" || (plan.error && noCandidate)) ? "order" : (recommend0 ?? "leave"));
   const rec = (v: string) => (recommend === v ? " (recommended)" : "");
+  // terraform plans the folder whole: with no leave-out written, every matched resource of it imports in the same apply as this one.
+  const waitsWhole = !writable && !depsOnly && !whole;
+  const matchedHere = paired.filter((x) => x !== address && !x.startsWith(`${address}[`));
+  const lastHere = waitsWhole && !asideFolder(s, r.key, true);
+  const stranded = waitsWhole && matchedHere.length
+    ? `terraform plans ${r.label} as one configuration, so its ${matchedHere.length === 1 ? "1 matched resource imports" : `${matchedHere.length} matched resources import`} together with ${address}. Leaving it for you sets ${r.label} aside with ${matchedHere.length === 1 ? "it" : "them"}${lastHere ? ", and Done names it with the reason" : ", and the other folders go on"}.`
+    : "";
+  const directReaders = (own.readers ?? []).filter((x) => !(own.orderOnly ?? []).includes(x));
+  const whyAside = waitsWhole && matchedHere.length
+    ? `its ${matchedHere.length === 1 ? "1 matched resource is" : `${matchedHere.length} matched resources are`} outside the state. The plan would make ${address}${directReaders.length ? `, which ${listWords(directReaders)} ${directReaders.length === 1 ? "reads" : "read"} by a value the live object gives` : ""}. Match ${address} by hand, then pick ${r.label} again.`
+    : undefined;
   const ask = o.ask ?? `The plan would make ${address}${left ? ", which was left out at Match" : ""}.`;
   const notes = [
     ...(o.lead ?? []),
     ...(o.follows && o.follows.length ? [`${o.follows.length} more follow${o.follows.length === 1 ? "s" : ""} from this: the dry run would replace ${listWords(o.follows)}, ${o.follows.length === 1 ? "which reads" : "which read"} it.`] : []),
     ...(inModule ? [`${address} is made by ${target}. Leaving it out takes ${takes.length === 1 ? "this resource" : `all ${takes.length} of its resources`} with it: ${listWords(takes)}.${takenMatched.length ? ` ${listWords(takenMatched)} ${takenMatched.length === 1 ? "is" : "are"} matched and leave${takenMatched.length === 1 ? "s" : ""} the match too.` : ""}`] : []),
-    ...(readers.length ? [readerWords(readers, paired)] : []),
+    ...(readers.length && !plan.error ? [readerWords(readers, paired)] : []),
     ...(depsOnly ? [`${depsOnly.length === 1 ? `${depsOnly[0]} only orders` : `${listWords(depsOnly)} only order`} after it, through depends_on. Dropping that entry keeps ${depsOnly.length === 1 ? "it" : "them"} in ${r.label}.`] : []),
     ...(whole ? [`${target} is one instance of ${block}, whose for_each is ${own.wide}. The edit that takes it out covers the whole block${siblings.length ? `, with ${listWords(siblings)}` : ""}.`] : []),
-    ...(plan.error ? [plan.error] : []),
+    // The wider leave-out's refusal is said only when no narrower edit is offered.
+    ...(plan.error && !depsOnly ? [plan.error] : []),
+    // No leave-out to write and no narrower edit: the folder's matched resources wait with it, said with what leaving it does.
+    ...(stranded ? [stranded] : []),
     // A secret only this resource holds was left out with it: the plan read an empty value for it.
     ...Object.entries(s.unneeded[r.key] ?? {})
       .filter(([, holders]) => holders.includes(address) || holders.includes(target))
-      .map(([name]) => `It holds the secret ${name}, which is left out with it: its plan read an empty value for ${name}. Leaving it out keeps that value out of your ${G.nouns().scope}.`),
+      .map(([name]) => `It holds the secret ${name}. ${address} is left out, so ${r.label}'s runs pass ${name} empty and nothing reads it.`),
   ];
-  const body = [...notes, ...leaveDiffs(plan)];
+  // Each course's edits under its own name, exactly as its answer writes them: the depends_on entries dropped, then the block alone.
+  const orderDiffs: string[] = [];
+  if (depsOnly) {
+    for (const reader of depsOnly) {
+      const q = new URLSearchParams({ root: r.dir, address: reader, drop: target });
+      const e = await s.request(`/api/cold-start/set-aside?${q}`).then((x) => x.json()).catch(() => null);
+      if (e && e.edit) orderDiffs.push(`${reader} (${e.edit.file}):`, ...(e.edit.diff as string[]).map((l) => `  ${l}`));
+    }
+    const mine = own.edits.get(target);
+    if (mine) orderDiffs.push(`${target} (${mine.file}):`, ...(mine.diff as string[]).map((l) => `  ${l}`));
+  }
+  const wideDiffs = leaveDiffs(plan);
+  const body = [...notes, ...(orderDiffs.length ? [`Keep ${depsOnly!.length === 1 ? "its reader" : "its readers"}, drop the depends_on entry:`, ...orderDiffs, ...(wideDiffs.length ? ["Leave it out with its readers:", ...wideDiffs] : [])] : wideDiffs)];
   const keptN = plan.keeps ? plan.keeps.subs.length : 0;
   const outText = `behold comments out ${listWords(plan.order)}${keptN ? `, puts each kept reader's value in place of ${keptN === 1 ? "its reference" : `its ${keptN} references`}` : ""}, then plans ${r.label} again`;
   const choices: Hold["choices"] = [
@@ -3608,7 +3678,7 @@ async function addHold(s: Session, r: Any, address: string, report: Any, stop: s
             : { value: "later", text: "It is new: keep it for later. Its block is set aside in the code, for you to put back after the recovery", label: "it is new: keep it for later" },
         ]
       : []),
-    { value: "leave", text: `Leave it for me: the folder waits, and the other folders go on${rec("leave")}`, label: `leave it for me${rec("leave")}` },
+    { value: "leave", text: `Leave it for me: the folder waits, ${lastHere ? "and Done names it" : "and the other folders go on"}${rec("leave")}`, label: `leave it for me${rec("leave")}` },
   ];
   return {
     code,
@@ -3621,7 +3691,7 @@ async function addHold(s: Session, r: Any, address: string, report: Any, stop: s
     flag: answerFlag(code, choices.map((c) => c.value).join("|")),
     ...(recommend ? { recommend } : {}),
     apply: async (choice: string) => {
-      if (choice === "leave") return leaveForMe(s, r, code, stop);
+      if (choice === "leave") return leaveForMe(s, r, code, stop, whyAside);
       if (choice === "match") {
         // Back to Match: every other resource left out stays out; this one is open again, and asked as a match until a pairs line names it or it is left out.
         const out = leftOutOf(s, r.key);
@@ -6922,7 +6992,8 @@ function asideDoneLines(s: Session): string[] {
   if (!keys.length) return [];
   const labels = keys.map((k) => asideLabel(s, k));
   const waits = [...s.asideWaiting.entries()].map(([d, up]) => `${G.folderLabel(d, s.F)} (reads ${G.folderLabel(up, s.F)})`);
-  return [`Set aside by you, ${keys.length === 1 ? "1 waits" : `${keys.length} wait`}: ${labels.join(", ")}.${waits.length ? ` Waiting with ${keys.length === 1 ? "it" : "them"}: ${waits.join(", ")}.` : ""} To pick ${keys.length === 1 ? "it" : "one"} again: ${againLine(s)} ${answerFlag(`aside.${keys[0]}`, "again")}`];
+  const why = keys.filter((k) => (s.kept.asideWhy ?? {})[k]).map((k) => `${asideLabel(s, k)}: ${(s.kept.asideWhy ?? {})[k]}`);
+  return [`Set aside by you, ${keys.length === 1 ? "1 waits" : `${keys.length} wait`}: ${labels.join(", ")}.${waits.length ? ` Waiting with ${keys.length === 1 ? "it" : "them"}: ${waits.join(", ")}.` : ""} To pick ${keys.length === 1 ? "it" : "one"} again: ${againLine(s)} ${answerFlag(`aside.${keys[0]}`, "again")}`, ...why];
 }
 
 async function decideInner(s: Session): Promise<Action> {
@@ -8300,14 +8371,14 @@ function asideDirs(s: Session, skipped: Hold[]): string[] {
 }
 
 /** The folder of a unit, when it may be set aside now by the same rule as a skip ([asideDirs]); "" when it may not. */
-function asideFolder(s: Session, unitKey: string, again = false): string {
+function asideFolder(s: Session, unitKey: string, again = false, evenLast = false): string {
   const units = s.units() as Any[];
   const u = units.find((x) => x.key === unitKey);
   if (!u) return "";
   // A deployment of a folder deployed more than once waits on its own: the folder's other deployments go on.
   const key = u.deployment ? String(u.key) : String(u.dir);
   // The person sets it aside: the folders that read it wait with it.
-  return asideOf(s, units, new Set([key]), again, true)[0] ?? "";
+  return asideOf(s, units, new Set([key]), again, true, evenLast)[0] ?? "";
 }
 
 /** The folders that read one of `dirs`, at any depth, each with the folder it waits on. */
@@ -8334,7 +8405,7 @@ function readersOf(s: Session, dirs: Iterable<string>): Map<string, string> {
  * `again` (a stop the person cannot answer here), and only while another
  * unit is left to go on with.
  */
-function asideOf(s: Session, units: Any[], keys: Set<string>, again = false, readers = false): string[] {
+function asideOf(s: Session, units: Any[], keys: Set<string>, again = false, readers = false, evenLast = false): string[] {
   const per = G.readsFacts(s.F).per || {};
   const readBy = (dir: string) => Object.entries(per).some(([other, v]: [string, Any]) => other !== dir && ((v && v.reads) || []).some((x: Any) => x.upstream === dir));
   const dirOf = (k: string) => k.split("#")[0]!;
@@ -8345,7 +8416,7 @@ function asideOf(s: Session, units: Any[], keys: Set<string>, again = false, rea
   const waits = readersOf(s, whole);
   const out = (u: Any) => keys.has(String(u.key)) || keys.has(String(u.dir)) || s.aside.has(String(u.key)) || s.aside.has(String(u.dir)) || waits.has(String(u.dir));
   const rest = units.filter((u) => !out(u));
-  return rest.length ? [...keys] : [];
+  return rest.length || evenLast ? [...keys] : [];
 }
 
 /** The first stop's screens: confirm the account and regions read, then where the state goes. Answers "again" or "quit". */
