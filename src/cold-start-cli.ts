@@ -3441,7 +3441,7 @@ function engineCandidates(report: Any, address: string): boolean {
 }
 
 /** A leave-out as the server answers it: the blocks that go, readers first, each with its edit; or why it cannot be written; or, for one instance, what its for_each reads. */
-type LeavePlan = { order: string[]; edits: Map<string, Any>; error?: string; wide?: string; orderOnly?: string[]; readers?: string[] };
+type LeavePlan = { order: string[]; edits: Map<string, Any>; error?: string; wide?: string; orderOnly?: string[]; readers?: string[]; keeps?: { subs: Any[]; edits: Any[] } };
 
 /** What leaving a resource out takes: its block, and every block that reads it, found reader by reader. */
 async function leavePlan(s: Session, r: Any, address: string): Promise<LeavePlan> {
@@ -3459,11 +3459,35 @@ async function leavePlan(s: Session, r: Any, address: string): Promise<LeavePlan
     if (a === address && Array.isArray(res.orderOnly)) firstOrderOnly = res.orderOnly.filter((x: unknown): x is string => typeof x === "string");
     for (const y of (res.readers || []) as string[]) if (!seen.includes(y)) seen.push(y);
   }
-  return { order: [...seen].reverse(), edits, orderOnly: firstOrderOnly };
+  const order = [...seen].reverse();
+  // The readers that stay: each reference to an argument a leaving block sets, put back as that block's own expression.
+  const keeps = await keepReaders(s, r, order);
+  return { order, edits, orderOnly: firstOrderOnly, ...(keeps && keeps.subs.length ? { keeps } : {}) };
+}
+
+/** The edits that keep a leave-out's readers, as the server answers them for the blocks in `order`. */
+async function keepReaders(s: Session, r: Any, order: string[]): Promise<{ subs: Any[]; edits: Any[] } | undefined> {
+  const res = order.length ? await keepReadersQuery(s, r, order) : null;
+  return res && Array.isArray(res.subs) && Array.isArray(res.edits) ? { subs: res.subs, edits: res.edits } : undefined;
+}
+
+function keepReadersQuery(s: Session, r: Any, order: string[]): Promise<Any> {
+  const q = new URLSearchParams({ root: r.dir });
+  for (const x of order) q.append("along", x);
+  return s.request(`/api/cold-start/keep-readers?${q}`).then((x) => x.json()).catch(() => null);
 }
 
 /** Write a leave-out: each block commented out, readers first, the server checking that every reader leaves with it. */
 async function writeLeave(s: Session, r: Any, order: string[], why: string): Promise<string | undefined> {
+  // The readers that stay first: once they read their own copy of each value, the blocks can go.
+  const kept = await keepReadersQuery(s, r, order);
+  for (const e of (kept && Array.isArray(kept.edits) ? kept.edits : []) as Any[]) {
+    const w = await s.post("/api/cold-start/keep-readers", { root: r.dir, along: order, file: e.file, sha: e.sha });
+    if (w.status !== 200) return w.body.error || "The edit was refused.";
+    s.noteEdit(w.body.file || e.file);
+    const n = ((kept.subs || []) as Any[]).filter((x) => x.file === e.file).length;
+    s.io.stderr(`Edited ${w.body.file || e.file}: ${n} reference${n === 1 ? "" : "s"} to ${listWords([...new Set(((kept.subs || []) as Any[]).filter((x) => x.file === e.file).map((x) => String(x.target)))])} now ${n === 1 ? "reads its" : "read their"} own value.\n`);
+  }
   for (const a of order) {
     const q = new URLSearchParams({ root: r.dir, address: a });
     for (const x of order) q.append("along", x);
@@ -3477,12 +3501,23 @@ async function writeLeave(s: Session, r: Any, order: string[], why: string): Pro
   return undefined;
 }
 
-/** The words for a leave-out's edits: each block, its file, and its diff. */
+/** The words for a leave-out's edits: each reader kept and the expression put in its reference's place, then each block, its file, and its diff. */
 function leaveDiffs(p: LeavePlan): string[] {
-  return p.order.flatMap((a) => {
-    const e = p.edits.get(a);
-    return e ? [`${a} (${e.file}):`, ...(e.diff as string[]).map((l) => `  ${l}`)] : [];
-  });
+  const k = p.keeps;
+  const kept = k && k.subs.length
+    ? [
+        `${k.subs.length === 1 ? "1 reference stays: it reads an argument the block sets in its own code, and that expression takes its place" : `${k.subs.length} references stay: each reads an argument the block sets in its own code, and that expression takes its place`}, so terraform computes the same value.`,
+        ...k.subs.map((x: Any) => `  ${x.file}:${x.line}${String(x.place).includes(":") ? "" : ` (${x.place})`}: ${x.ref} becomes ${x.expr}`),
+        ...k.edits.flatMap((e: Any) => [`${e.file}:`, ...(e.diff as string[]).map((l) => `  ${l}`)]),
+      ]
+    : [];
+  return [
+    ...kept,
+    ...p.order.flatMap((a) => {
+      const e = p.edits.get(a);
+      return e ? [`${a} (${e.file}):`, ...(e.diff as string[]).map((l) => `  ${l}`)] : [];
+    }),
+  ];
 }
 
 /** The blocks a leave-out takes with it, counted, each with whether it is matched: a matched one leaves the recovery too. */
@@ -3507,7 +3542,7 @@ export function readerWords(readers: readonly string[], paired: readonly string[
  * already), and the course to mark (set it aside, for a live resource the
  * move keeps for later).
  */
-type AddAsk = { code?: string; ask?: string; lead?: string[]; follows?: string[]; noMatch?: boolean; prefer?: "later" };
+type AddAsk = { code?: string; ask?: string; lead?: string[]; follows?: string[]; noMatch?: boolean; prefer?: "later"; unmarked?: boolean };
 
 async function addHold(s: Session, r: Any, address: string, report: Any, stop: string[], adds: string[], o: AddAsk = {}): Promise<Hold> {
   const code = o.code ?? `add.${r.key}.${address}`;
@@ -3540,7 +3575,7 @@ async function addHold(s: Session, r: Any, address: string, report: Any, stop: s
   const recommend0 = inModule ? (noCandidate && writable && !takenMatched.length && !(whole && siblings.some((x) => paired.includes(x))) ? (whole ? "block" : "out") : "leave") : !plan.error && !whole && noCandidate ? "out" : undefined;
   // One course is always marked: the narrower edit when every reader only orders after it, and leaving it for the person when nothing else can be.
   // A live resource the dry run stops on: setting its block aside (with its readers) is marked, whatever the pairing offered.
-  const preferred = o.prefer === "later" ? (writable && !whole && !inModule ? "later" : writable && whole ? "block" : writable ? "out" : "leave") : undefined;
+  const preferred = o.unmarked ? (writable && whole ? "block" : writable ? "out" : "leave") : o.prefer === "later" ? (writable && !whole && !inModule ? "later" : writable && whole ? "block" : writable ? "out" : "leave") : undefined;
   const recommend = preferred ?? (depsOnly && recommend0 === "out" ? "order" : (recommend0 ?? "leave"));
   const rec = (v: string) => (recommend === v ? " (recommended)" : "");
   const ask = o.ask ?? `The plan would make ${address}${left ? ", which was left out at Match" : ""}.`;
@@ -3558,14 +3593,15 @@ async function addHold(s: Session, r: Any, address: string, report: Any, stop: s
       .map(([name]) => `It holds the secret ${name}, which is left out with it: its plan read an empty value for ${name}. Leaving it out keeps that value out of your ${G.nouns().scope}.`),
   ];
   const body = [...notes, ...leaveDiffs(plan)];
-  const outText = `behold comments out ${listWords(plan.order)}, then plans ${r.label} again`;
+  const keptN = plan.keeps ? plan.keeps.subs.length : 0;
+  const outText = `behold comments out ${listWords(plan.order)}${keptN ? `, puts each kept reader's value in place of ${keptN === 1 ? "its reference" : `its ${keptN} references`}` : ""}, then plans ${r.label} again`;
   const choices: Hold["choices"] = [
     // A module's resource already left out at Match: its Match question has nothing more to write, so it is not offered again.
     ...((inModule && left) || declined || o.noMatch ? [] : [{ value: "match", text: "Match it now: back to its Match question, to type its import id or leave it out", label: "match it now" }]),
     ...(depsOnly ? [{ value: "order", text: `Keep ${listWords(depsOnly)}: drop ${depsOnly.length === 1 ? "its" : "their"} depends_on entry for ${address}, then leave ${address} out alone${rec("order")}`, label: `keep ${depsOnly.length === 1 ? "its reader" : "its readers"}, drop the depends_on entry${rec("order")}` }] : []),
-    ...(writable && !whole ? [{ value: "out", text: `${inModule ? `Leave ${target} out` : "Leave it out"}: ${outText}${rec("out")}`, label: `${inModule ? `leave ${target} out` : "leave it out"}${readers.length ? " with its readers" : ""}${rec("out")}` }] : []),
+    ...(writable && !whole ? [{ value: "out", text: `${inModule ? `Leave ${target} out` : o.unmarked ? "Leave it out for now" : "Leave it out"}: ${outText}${rec("out")}`, label: `${inModule ? `leave ${target} out` : o.unmarked ? "leave it out for now" : "leave it out"}${readers.length ? " with its readers" : ""}${rec("out")}` }] : []),
     ...(writable && whole ? [{ value: "block", text: `Leave the whole block out: ${outText}${rec("block")}`, label: `leave the whole block ${block} out${rec("block")}` }] : []),
-    ...(writable && !whole && !inModule
+    ...(writable && !whole && !inModule && !o.unmarked
       ? [
           o.prefer === "later"
             ? { value: "later", text: `Set it aside: ${outText}. Its ${readers.length ? "blocks are" : "block is"} marked in the code, for you to put back after the move${rec("later")}`, label: `set it aside${readers.length ? " with its readers" : ""}${rec("later")}` }
@@ -3709,7 +3745,7 @@ async function dryRunHolds(s: Session, r: Any): Promise<Hold[] | undefined> {
     const l = proofs && proofs.get(a);
     if (l && l.length && l.every((p) => p.proven)) {
       const x = { address: a, attrs: [...new Set(l.map((p) => p.path))], forced: true, forcingPaths: l.map((p) => p.key) };
-      holds.push(await importReplaceHold(s, r, { ...x, refs: ignoreRefs(proofs, x) }, `The dry run would replace ${a}: the provider does not read ${x.attrs.join(", ")} from the cloud.`, true, stop));
+      holds.push(await importReplaceHold(s, r, { ...x, refs: ignoreRefs(proofs, x) }, `The dry run would replace ${a}: the provider does not read ${x.attrs.join(", ")} from the ${G.nouns().scope === "cluster" ? "cluster" : "cloud"}.`, true, stop));
       continue;
     }
     holds.push(
@@ -3784,12 +3820,14 @@ async function leftOutBatchHold(s: Session, r: Any): Promise<Hold | undefined> {
     for (const a of p.order) if (!order.includes(a)) order.push(a);
     for (const [a, e] of p.edits) if (!edits.has(a)) edits.set(a, e);
   }
-  const merged: LeavePlan = { order, edits };
+  const keeps = await keepReaders(s, r, order);
+  const merged: LeavePlan = { order, edits, ...(keeps && keeps.subs.length ? { keeps } : {}) };
   const code = `left-out.${r.key}`;
   const readers = order.filter((a) => !out.includes(a) && !out.some((x) => x.replace(/\[[^\]]*\]$/, "") === a || moduleInstanceOf(x) === a || moduleInstanceOf(x)?.replace(/\[[^\]]*\]$/, "") === a));
-  const ask = `${r.label} left ${out.length === 1 ? `${out[0]} out` : `${out.length} resources out`} at Match. This edit comments ${order.length === 1 ? "its block" : "the blocks below"} out, ${out.length === 1 ? "so the plan does not make it" : "so the plan makes none of them"}.`;
+  const ask = `${r.label} left ${out.length === 1 ? `${out[0]} out` : `${out.length} resources out`} at Match. This edit comments ${order.length === 1 ? "its block" : "the blocks below"} out, ${out.length === 1 ? (G.noImportWords(out[0]) ? "so the plan does not apply it" : "so the plan does not make it") : "so the plan makes none of them"}.`;
   const them = out.length === 1 ? "it" : "them";
-  const body = [...(readers.length ? [`${listWords(readers)} ${readers.length === 1 ? "reads" : "read"} ${them}, so ${readers.length === 1 ? "it leaves" : "they leave"} with ${them}.`] : []), ...notes, ...leaveDiffs(merged)];
+  const patches = out.filter((a) => G.noImportWords(a)).map((a) => (out.length === 1 ? G.noImportWords(a) : `${a}: ${G.noImportWords(a)}`));
+  const body = [...(readers.length ? [`${listWords(readers)} ${readers.length === 1 ? "reads" : "read"} ${them}, so ${readers.length === 1 ? "it leaves" : "they leave"} with ${them}.`] : []), ...patches, ...notes, ...leaveDiffs(merged)];
   return {
     code,
     unit: r.key,
@@ -4063,6 +4101,9 @@ function matchHold(s: Session, r: Any, report: Any, engineRaw: Any): Hold {
     if (parents.length) {
       detail.push(`Its import id is built from ${parents.join(" and ")}, and the tool cannot render it. Type it.`, ...parentIds(s, r, parents).map((x) => `  ${x}`));
     } else if (said && said.text === String(raw.reason).trim()) detail.push(said.text);
+    // A kind that patches an object something else made: what its apply does, as behold knows it.
+    const patch = G.noImportWords(raw.address);
+    if (patch) detail.push(patch);
     if (help && !gone) detail.push(`Its import id has the form ${help.form}. This read-only line shows the parts:`, `  ${help.line.replace("{region}", region)}`);
   }
   // A match by hand, from the listed resources of its type no other block took: each with its name and tags.
@@ -6029,13 +6070,17 @@ async function decideStateless(s: Session): Promise<Action | undefined> {
       const unadmitted: Any[] = (r.dry && r.dry.unadmitted) || [];
       if (unadmitted.length) {
         const holds: Hold[] = [];
+        const report = (G.pairFacts(s.state, s.F).rows as Any[]).find((x) => x.key === r.key)?.section?.report || {};
+        const stop = [`${r.label}: ${r.dry.line}`, ...r.dry.todo];
         for (const x of unadmitted) {
-          const h = await setAsideHold(s, r, x.address, `${x.address} is of a type the tool cannot mark. The engine says: ${x.reason || "its type is outside the marker subset."}`);
-          h.code = `unmarked.${r.key}.${x.address}`;
-          h.flag = answerFlag(h.code, "write");
-          h.detail = [...UNMARKED_COURSES, ...(h.detail || [])];
-          h.choices = h.choices.map((c) => (c.value === "write" ? { ...c, text: "Leave it out for now: its block is commented out, and the rest of the folder goes on", label: "leave it out for now" } : c));
-          if (h.screen) h.screen = { ...h.screen, ask: `${x.address} is of a type the tool cannot mark. Leave it out for now?`, body: [`The engine says: ${x.reason || "its type is outside the marker subset."}`, ...UNMARKED_COURSES, ...(h.screen.body || [])] };
+          // Leaving it out for now is marked: readers that read an argument it sets keep that value in place of the reference; the rest leave with it.
+          const h = await addHold(s, r, x.address, report, stop, (r.dry && r.dry.creates) || [], {
+            code: `unmarked.${r.key}.${x.address}`,
+            ask: `${x.address} is of a type the tool cannot mark. Leave it out for now?`,
+            lead: [`The engine says: ${x.reason || "its type is outside the marker subset."}`, ...UNMARKED_COURSES],
+            noMatch: true,
+            unmarked: true,
+          });
           holds.push(h);
         }
         return { kind: "hold", holds };
@@ -6688,7 +6733,8 @@ function initMade(s: Session): string[] {
  * longer set aside.
  */
 export function leftOutLines(s: Session, facts?: Any): string[] {
-  if (s.state.choice === "stateless") return [];
+  // Moving to a new backend, the left-out list names the kinds that take no import, each with what its apply does: the rest are said by the tag count.
+  if (s.state.choice === "stateless") return patchLeftOut(s);
   const asideIn = new Map<string, string>();
   for (const c of (s.F.guide && s.F.guide.codeEdits) || []) if (c.kind === "set_aside" && c.address) asideIn.set(`${c.file}\u0000${c.address}`, c.removed ? "" : c.file);
   const runUnits: Any[] = (facts && facts.units) || [];
@@ -6726,6 +6772,24 @@ export function leftOutLines(s: Session, facts?: Any): string[] {
     ...(finds.length ? [`${finds.length === 1 ? "This line finds it" : "These lines find each one"}:`, ...finds] : []),
     ...(backs.length === 1 ? [`To put it back and match it: ${backLine(backs[0]!)}`] : backs.length ? ["To put one back and match it, its line:", ...backs.map((b) => `  ${b.u.label} ${b.a}: ${backLine(b)}`)] : []),
   ];
+}
+
+/** Moving to a new backend: each resource of a kind that takes no import, left out, with where its block is and what its apply does. */
+function patchLeftOut(s: Session): string[] {
+  const asideIn = new Map<string, string>();
+  for (const c of (s.F.guide && s.F.guide.codeEdits) || []) if (c.kind === "set_aside" && c.address) asideIn.set(String(c.address), c.removed ? "" : String(c.file));
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const u of s.units()) {
+    for (const a of leftOutOf(s, u.key)) {
+      const words = G.noImportWords(a);
+      if (!words || seen.has(`${u.dir}\u0000${a}`)) continue;
+      seen.add(`${u.dir}\u0000${a}`);
+      const file = asideIn.get(a.replace(/\[[^\]]*\]$/, ""));
+      out.push(`  ${u.label} ${a}${file ? ` (set aside in ${file})` : ""}: ${words.charAt(0).toLowerCase()}${words.slice(1)}`);
+    }
+  }
+  return out.length ? [`Left out, ${out.length === 1 ? "a kind" : "kinds"} that ${out.length === 1 ? "takes" : "take"} no import:`, ...out] : [];
 }
 
 /** A value given on an earlier run and not on this one: behold kept its name only, so it asks again before a run needs it. */

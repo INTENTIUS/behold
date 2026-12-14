@@ -280,6 +280,30 @@ export function tagChangesOf(diff: IndexDiff, fromDoc: DiffDocument, toDoc: Diff
   return out.sort((x, y) => (x.key < y.key ? -1 : 1));
 }
 
+/**
+ * The owners of each changed node, and of their owners in turn, from the
+ * later read's ownerReferences edges: a controller's copy of its owner's
+ * marker is said as the owner's.
+ */
+export function ownersOf(diff: IndexDiff, toDoc: DiffDocument): Record<string, string[]> {
+  const by = new Map<string, string[]>();
+  for (const e of toDoc.graph.edges ?? []) {
+    const rule = String((e as { rule?: string }).rule ?? "");
+    if (!/ownerReferences/.test(rule)) continue;
+    by.set(e.from, [...(by.get(e.from) ?? []), e.to]);
+  }
+  const out: Record<string, string[]> = {};
+  const want = [...diff.nodes.changed.map((n) => n.key)];
+  for (let i = 0; i < want.length && i < 10_000; i++) {
+    const k = want[i]!;
+    const o = by.get(k);
+    if (!o || out[k]) continue;
+    out[k] = o;
+    for (const x of o) if (!(x in out)) want.push(x);
+  }
+  return out;
+}
+
 /** A changed property path that is the tags themselves: `tags.<key>`, or an `attrs` path through a `Tags`/`tags` segment. */
 const TAG_PATH = /(^|\.)(tags|Tags)(\.|\[|$)/;
 
@@ -360,6 +384,8 @@ export interface DiffAnswer {
   draw: OverlayDraw;
   /** behold#1271: each changed node's tag changes, by tag. */
   tagChanges: TagChange[];
+  /** Each changed node's owners in the later read (a cluster object's ownerReferences), by node key. */
+  owners?: Record<string, string[]>;
   stores: { from: IndexStoreName; to: IndexStoreName };
   /** behold#1034: set when a version was read through chant's store: its kind (`s3`, `local`, `git-ref`, ...) and where it is. */
   chantStore?: { kind: string; where: string };
@@ -424,6 +450,7 @@ export async function diffFromStores(q: { scope?: string; from?: string; to?: st
       diff,
       draw: overlayFor(diff, fromDoc, toDoc, tagChanges),
       tagChanges,
+      owners: ownersOf(diff, toDoc),
       stores: { from: "chant-store", to: "chant-store" },
       chantStore: { kind: chant.store.kind, where: storeWhere(chant) },
     };
@@ -446,7 +473,7 @@ export async function diffFromStores(q: { scope?: string; from?: string; to?: st
     throw diffRefusal(e) ?? e;
   }
   const tagChanges = tagChangesOf(diff, fromDoc, toDoc);
-  return { diff, draw: overlayFor(diff, fromDoc, toDoc, tagChanges), tagChanges, stores: { from: fromRef.store, to: toRef.store }, ...mixed };
+  return { diff, draw: overlayFor(diff, fromDoc, toDoc, tagChanges), tagChanges, owners: ownersOf(diff, toDoc), stores: { from: fromRef.store, to: toRef.store }, ...mixed };
 }
 
 export const INDEX_DIFF_ROUTES = [

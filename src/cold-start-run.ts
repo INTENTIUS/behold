@@ -89,7 +89,7 @@ import type { Context, Hono } from "hono";
 import { hostedFindings, rootsOf } from "./cold-start.ts";
 import { KEPT_MARK, keptValueEdits, generatedBlocks, maskSecretImportIds, addValueImport, retireValueImports, valueSites, solveTemplate, siteWords, secretId, valueImportsFile } from "./cold-start-values.ts";
 import { valueProvider } from "./cold-start-backend.ts";
-import { applyBackendEdit, applyRemoteStateEdit, backendEdit, editSha, findBackendBlock, hostedJsonFile, lineDiff, ignoreChangesEdit, argumentValueEdit, ignoredNow, removeIgnoreEdit, unfinishedOps, commonStem, oldServiceHits, outputNames, outsideResources, moduleCalls, setAsideEdit, instanceAsideEdit, instanceReaders, readsOnlyForOrder, dropDependsOnEdit, putBackEdit, SET_ASIDE_MARK, sensitiveVariables, tfvarsSetting, planSecrets, type OldServiceHit, moduleCopyTargets, moduleSubdir, moduleSourceEdit, registryName, remoteModules, valuesEdit, versionNotes, writeFileEdit, type FileEdit, cloudWorkspaceName, deploymentHint, findCloudBlock, localStatePath, planSummary, readPlanJson, remoteReads, sensitiveChanged, SENSITIVE_CHANGED, SENSITIVE_MASK, remoteStateEdit, stateKey, supportsLockfile, updatesFromText, upstreamCandidates, type StatePlace, type PlanValues } from "./cold-start-backend.ts";
+import { applyBackendEdit, applyRemoteStateEdit, backendEdit, editSha, findBackendBlock, hostedJsonFile, lineDiff, ignoreChangesEdit, argumentValueEdit, ignoredNow, removeIgnoreEdit, unfinishedOps, commonStem, oldServiceHits, outputNames, outsideResources, moduleCalls, setAsideEdit, keepReadersPlan, instanceAsideEdit, instanceReaders, readsOnlyForOrder, dropDependsOnEdit, putBackEdit, SET_ASIDE_MARK, sensitiveVariables, tfvarsSetting, planSecrets, type OldServiceHit, moduleCopyTargets, moduleSubdir, moduleSourceEdit, registryName, remoteModules, valuesEdit, versionNotes, writeFileEdit, type FileEdit, cloudWorkspaceName, deploymentHint, findCloudBlock, localStatePath, planSummary, readPlanJson, remoteReads, sensitiveChanged, SENSITIVE_CHANGED, SENSITIVE_MASK, remoteStateEdit, stateKey, supportsLockfile, updatesFromText, upstreamCandidates, type StatePlace, type PlanValues } from "./cold-start-backend.ts";
 // @ts-expect-error plain browser ESM: the old backend's follow-ups, the same words the guide says
 import { oldBackendSteps, ownershipOf } from "../web/cold-start-steps.js";
 import { applyEstateOutputsEdit, enginePlanRead, estateOutputsEdit, publishedOutputs, publishedValues } from "./cold-start-outputs.ts";
@@ -4665,15 +4665,21 @@ export function coldStartRunner(deps: RunnerDeps) {
         if ("none" in e) return { ok: true as const, none: e.none, readers, ...(e.wide ? { wide: true, expr: e.expr } : {}) };
         return { ok: true as const, edit: e, readers };
       }
-      const readers = o.referencedBy.filter((x) => !x.includes(":"));
-      const others = o.referencedBy.filter((x) => x.includes(":"));
+      // A reader that reads an argument the block sets in its own code stays: that expression takes the reference's place. The rest leave with it.
+      const kp = keepReadersPlan(resolve(project), root, [...new Set([...along, rawAddress])].filter((x) => !x.startsWith("module.")));
+      // The readers already leaving (named in along) count too: the caller checks each leaves with it.
+      const readers = block.startsWith("module.") ? o.referencedBy.filter((x) => !x.includes(":")) : o.referencedBy.filter((x) => !x.includes(":") && (along.has(x) || (kp.readers[rawAddress] ?? []).includes(x))).concat((kp.readers[rawAddress] ?? []).filter((x) => !o.referencedBy.includes(x)));
+      const others = block.startsWith("module.") ? o.referencedBy.filter((x) => x.includes(":")) : [];
+      const stuck = kp.stuck.filter((x) => x.target === rawAddress);
       if (others.length) return { ok: false as const, status: 409 as const, error: `${others.join(", ")} read${others.length === 1 ? "s" : ""} ${rawAddress}, so its block stays. Match it by hand instead.`, readers };
+      if (stuck.length) return { ok: false as const, status: 409 as const, error: `${stuck.map((x) => `${x.place} reads ${x.ref}`).join("; ")}: a value the live object gives, which no argument in ${rawAddress}'s block sets. ${stuck.length === 1 ? "That reader stays" : "Those readers stay"}, so ${rawAddress} stays in the code.`, readers };
+      const keeps = kp.subs.filter((x) => x.target === rawAddress);
       const missing = readers.filter((x) => !along.has(x));
       // The readers that only order after it (depends_on): each may keep its block with that one entry dropped.
       const orderOnly = readers.filter((x) => readsOnlyForOrder(dir, x, rawAddress));
       const e = setAsideEdit(resolve(project), root, rawAddress);
-      if ("none" in e) return { ok: true as const, none: e.none, readers, orderOnly };
-      return { ok: true as const, edit: e, readers, orderOnly, ...(missing.length ? { waits: missing } : {}) };
+      if ("none" in e) return { ok: true as const, none: e.none, readers, orderOnly, keeps };
+      return { ok: true as const, edit: e, readers, orderOnly, keeps, ...(missing.length ? { waits: missing } : {}) };
     }
     if (!putBack) {
       // A resource of a provider outside the listing, or one no pairs file matches (left out of the match): either may be set aside.
@@ -4692,6 +4698,15 @@ export function coldStartRunner(deps: RunnerDeps) {
     }
     const e = putBack ? putBackEdit(resolve(project), root, rawAddress) : setAsideEdit(resolve(project), root, rawAddress);
     return "none" in e ? { ok: true as const, none: e.none } : { ok: true as const, edit: e };
+  }
+
+  /** The edits that keep a leave-out's readers: each reference to a leaving block's argument put back as the block's own expression. `along` names every block that leaves. */
+  function keepReadersFor(project: string, rawRoot: unknown, rawAlong: unknown) {
+    const root = rootOf(rawRoot, rootsFor(project));
+    if (root === undefined) return { ok: false as const, status: 400 as const, error: `${JSON.stringify(rawRoot ?? null)} is not a folder behold found in this repository` };
+    if (!Array.isArray(rawAlong) || !rawAlong.length || rawAlong.some((x) => typeof x !== "string")) return { ok: false as const, status: 400 as const, error: "along names the resources that leave" };
+    const kp = keepReadersPlan(resolve(project), root, rawAlong as string[]);
+    return { ok: true as const, plan: kp };
   }
 
   /** The edit that takes arguments back out of a resource's ignore_changes. */
@@ -5161,7 +5176,7 @@ export function coldStartRunner(deps: RunnerDeps) {
   }
 
   const facts = (project: string) => readColdStartFacts(project, { ...env(), ...(deps.cacheRoot ? { BEHOLD_CACHE_DIR: deps.cacheRoot() } : {}) });
-  return { keepValue, facts, unclaimedFor, generatedImportsEditFor, generatedCodeFor, writeGeneratedCode, readValue, classifyPlan, valueSite, valueImport, noteWrite: (project: string, w: Written) => noteWrites(project, [w]), guide, setGuide, writeEdit, valuesEditFor, lifecycleEditFor, argumentEditFor, unignoreEditFor, setAsideEditFor, applyOutOfState, moduleEditFor, record, runs, stdout, activeKey, activeKeys, check, start, cancel, log, rootsState, writeEstateFile, addPairLine, backendEditFor, writeBackendEdit, backendFileFor, writeBackendFile, learnRegion, stateTargetFor, remoteEditFor, writeRemoteEdit, outputsEditFor, writeOutputsEdit, git, written, roots: rootsFor };
+  return { keepValue, facts, unclaimedFor, generatedImportsEditFor, generatedCodeFor, writeGeneratedCode, readValue, classifyPlan, valueSite, valueImport, noteWrite: (project: string, w: Written) => noteWrites(project, [w]), guide, setGuide, writeEdit, valuesEditFor, lifecycleEditFor, argumentEditFor, unignoreEditFor, setAsideEditFor, keepReadersFor, applyOutOfState, moduleEditFor, record, runs, stdout, activeKey, activeKeys, check, start, cancel, log, rootsState, writeEstateFile, addPairLine, backendEditFor, writeBackendEdit, backendFileFor, writeBackendFile, learnRegion, stateTargetFor, remoteEditFor, writeRemoteEdit, outputsEditFor, writeOutputsEdit, git, written, roots: rootsFor };
 }
 
 export type ColdStartRunner = ReturnType<typeof coldStartRunner>;
@@ -5196,6 +5211,8 @@ export const COLD_START_RUN_ROUTES = [
   { method: "POST", path: "/api/cold-start/values-edit", desc: "behold#1273: the values a folder needs, as an edit of a .tfvars file in it: {root, file, values: {name: value}, secret?}; without sha answers {edit: {file, sha, created, diff}}, with the sha shown writes it; a secret goes only to a file git ignores, and its diff is masked" },
   { method: "GET", path: "/api/cold-start/set-aside", desc: "the edit that comments out a resource of a provider outside the listing, undoably: ?root=&address=; &back=1 for the edit that puts it back; &along= (repeated) for a leave-out with the blocks that read it, answered with their names and the ones that only order after it (orderOnly); &drop=<resource> with address=<reader> for the edit that takes that resource out of the reader's depends_on" },
   { method: "POST", path: "/api/cold-start/set-aside", desc: "write that edit once confirmed: {root, address, sha, back?, along?, drop?}" },
+  { method: "GET", path: "/api/cold-start/keep-readers", desc: "a leave-out's readers that stay: ?root=&along= (repeated, every block that leaves); answers {subs: [{place, file, line, ref, expr, target}], stuck, leave, edits: [{file, sha, diff}]}, each reference to an argument a leaving block sets put back as that block's own expression" },
+  { method: "POST", path: "/api/cold-start/keep-readers", desc: "write one file's edit of those once confirmed: {root, along, file, sha}; refused 409 when the file changed since it was shown" },
   { method: "GET", path: "/api/cold-start/lifecycle-edit", desc: "behold#1273: the edit that adds arguments to a resource's lifecycle ignore_changes: ?root=&address=&attrs=a,b; answers {edit} or {none}" },
   { method: "POST", path: "/api/cold-start/lifecycle-edit", desc: "behold#1273: write that edit once confirmed: {root, address, attrs, sha}" },
   { method: "GET", path: "/api/cold-start/argument-edit", desc: "the edit that sets one argument of a resource, given as a literal in its block, to the value an import read: ?root=&address=&attr=&value=<JSON text, number or bool>; answers {edit} or {none}" },
@@ -5233,6 +5250,7 @@ async function jsonBody(c: Context, keys: ReadonlySet<string>): Promise<{ ok: tr
 }
 
 const RUN_KEYS = new Set(["run", "root", "inputs"]);
+const KEEP_KEYS = new Set(["root", "along", "file", "sha"]);
 const FILE_KEYS = new Set(["root", "inputs"]);
 const LINE_KEYS = new Set(["root", "line", "deployment"]);
 const REMOTE_KEYS = new Set(["root", "name", "upstream", "inputs", "sha"]);
@@ -5515,9 +5533,32 @@ export function mountColdStartRuns(app: Hono, runner: ColdStartRunner, deps: Pic
     // `along` (repeated): a leave-out, with the resources that leave with this one. Its answer names the blocks that read it.
     const along = c.req.queries("along");
     const r = runner.setAsideEditFor(deps.projectDir(), rootQ(c), c.req.query("address"), c.req.query("back") === "1", along ? along.filter(Boolean) : undefined, c.req.query("drop"));
-    const more = (x: object) => ({ ...("readers" in x ? { readers: x.readers } : {}), ...("orderOnly" in x ? { orderOnly: x.orderOnly } : {}), ...("wide" in x ? { wide: x.wide, expr: (x as { expr?: string }).expr } : {}), ...("waits" in x ? { waits: x.waits } : {}) });
+    const more = (x: object) => ({ ...("readers" in x ? { readers: x.readers } : {}), ...("orderOnly" in x ? { orderOnly: x.orderOnly } : {}), ...("wide" in x ? { wide: x.wide, expr: (x as { expr?: string }).expr } : {}), ...("waits" in x ? { waits: x.waits } : {}), ...("keeps" in x ? { keeps: x.keeps } : {}) });
     if (!r.ok) return c.json({ error: r.error, code: "cold-start-set-aside", ...more(r) }, r.status);
     return "none" in r ? c.json({ none: r.none, ...more(r) }, 200, { "cache-control": "no-store" }) : c.json({ edit: { root: r.edit.root, file: r.edit.file, sha: r.edit.sha, diff: r.edit.diff }, ...more(r) }, 200, { "cache-control": "no-store" });
+  });
+
+  app.get("/api/cold-start/keep-readers", (c) => {
+    const no = refused(c);
+    if (no) return no;
+    const r = runner.keepReadersFor(deps.projectDir(), rootQ(c), (c.req.queries("along") ?? []).filter(Boolean));
+    if (!r.ok) return c.json({ error: r.error, code: "cold-start-keep-readers" }, r.status);
+    const p = r.plan;
+    return c.json({ subs: p.subs, stuck: p.stuck, leave: p.leave, edits: p.edits.map((e) => ({ root: e.root, file: e.file, sha: e.sha, diff: e.diff })) }, 200, { "cache-control": "no-store" });
+  });
+
+  app.post("/api/cold-start/keep-readers", async (c) => {
+    const no = refused(c);
+    if (no) return no;
+    const b = await jsonBody(c, KEEP_KEYS);
+    if (!b.ok) return b.res;
+    const project = deps.projectDir();
+    const r = runner.keepReadersFor(project, b.body.root, b.body.along);
+    if (!r.ok) return c.json({ error: r.error, code: "cold-start-keep-readers" }, r.status);
+    const e = r.plan.edits.find((x) => x.file === b.body.file);
+    if (!e) return c.json({ error: `${String(b.body.file)} holds no reference to put back now. Look at the leave-out again.`, code: "cold-start-keep-readers" }, 409);
+    const w = runner.writeEdit(project, e, b.body.sha, `keeping the readers of ${(b.body.along as string[]).join(", ")}`);
+    return w.ok ? c.json(w) : c.json({ error: w.error, code: "cold-start-keep-readers" }, w.status);
   });
 
   app.post("/api/cold-start/set-aside", async (c) => {
@@ -5530,7 +5571,8 @@ export function mountColdStartRuns(app: Hono, runner: ColdStartRunner, deps: Pic
     const r = runner.setAsideEditFor(project, b.body.root, b.body.address, back, back || b.body.drop !== undefined ? undefined : b.body.along, b.body.drop);
     if (!r.ok) return c.json({ error: r.error, code: "cold-start-set-aside" }, r.status);
     if ("none" in r) return c.json({ error: r.none, code: "cold-start-set-aside" }, 409);
-    // A leave-out writes a block only once every block that reads it leaves with it.
+    // A leave-out writes a block only once every block that reads it leaves with it, and every reader that stays reads its own copy of the value.
+    if (!back && b.body.drop === undefined && "keeps" in r && r.keeps && r.keeps.length) return c.json({ error: `${r.keeps.map((x) => `${x.file}:${x.line}`).join(", ")} still read${r.keeps.length === 1 ? "s" : ""} ${String(b.body.address)}. Write the edit that keeps ${r.keeps.length === 1 ? "that reader" : "those readers"} first.`, code: "cold-start-set-aside" }, 409);
     if ("waits" in r && r.waits && r.waits.length) return c.json({ error: `${r.waits.join(", ")} read${r.waits.length === 1 ? "s" : ""} ${String(b.body.address)}. Leave ${r.waits.length === 1 ? "it" : "them"} out with it.`, code: "cold-start-set-aside" }, 409);
     const w = runner.writeEdit(project, r.edit, b.body.sha, b.body.drop !== undefined ? `taking ${String(b.body.drop)} out of ${String(b.body.address)}'s depends_on` : back ? `putting ${String(b.body.address)} back` : `setting ${String(b.body.address)} aside`, { kind: "set_aside", address: String(b.body.address), ...(back ? { removed: true } : {}) });
     return w.ok ? c.json(w) : c.json({ error: w.error, code: "cold-start-set-aside" }, w.status);

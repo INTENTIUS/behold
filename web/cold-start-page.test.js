@@ -287,6 +287,17 @@ describe("the cold-start report deck", () => {
     expect(text(html)).not.toMatch(/(wrote|writes?) nothing|changed nothing/);
   });
 
+  it("on a cluster, the same sentences in the cluster's nouns: its objects and a new resource version, never the cloud's modification time", () => {
+    const f = stateFacts();
+    f.run.nouns = { scope: "cluster", place: "namespace" };
+    f.graph.pairing[0].report.paired.push({ address: "aws_thing.net_1", nativeId: "q-1", node: key("q-1") });
+    f.run.units[0] = unit("net", 3, { acceptedChanges: [{ address: "aws_thing.net_1", attributes: ["tags"], kind: "quiet", quietKind: "novalue", why: "tags.owner repeats the provider's default tags" }] });
+    f.diff = { diff: { nodes: { added: [], removed: [], changed: [] } }, tagChanges: [] };
+    const all = text(coldStartPage(f, WHEN));
+    expect(all).toContain("1 update kept every value your live cluster objects report; the provider still ran its update, so the cluster may have recorded a new resource version.");
+    expect(all).not.toMatch(/cloud may (have )?record|modification time/);
+  });
+
   it("one source for change counts: page 1, Account changes and Changes in this recovery agree", () => {
     const f = stateFacts();
     f.graph.pairing[0].report.paired.push({ address: "aws_thing.net_1", nativeId: "q-1", node: key("q-1") });

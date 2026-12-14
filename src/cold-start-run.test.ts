@@ -432,6 +432,8 @@ describe("the routes", () => {
       "POST /api/cold-start/values-edit",
       "GET /api/cold-start/set-aside",
       "POST /api/cold-start/set-aside",
+      "GET /api/cold-start/keep-readers",
+      "POST /api/cold-start/keep-readers",
       "GET /api/cold-start/lifecycle-edit",
       "POST /api/cold-start/lifecycle-edit",
       "GET /api/cold-start/argument-edit",

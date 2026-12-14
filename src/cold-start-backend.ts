@@ -1977,6 +1977,209 @@ export function dropDependsOnEdit(projectDir: string, root: string, reader: stri
   return fileEditOf(root, b.file, b.src, after);
 }
 
+/** A reference to a resource that leaves, put back as the expression its own block gives the argument: terraform computes the same value. */
+export interface KeptRef {
+  /** The reader: a resource's address, or `file:line` for an output, a local, a data source, a module call or a provider. */
+  place: string;
+  /** Project-relative file and 1-based line of the reference. */
+  file: string;
+  line: number;
+  /** The reference as the code writes it, and the expression put in its place. */
+  ref: string;
+  expr: string;
+  /** The leaving resource it reads. */
+  target: string;
+}
+
+/** What a leave-out keeps by substitution, what leaves with it, and what reads a value only the live object gives. */
+export interface KeepPlan {
+  /** Every reference a reader that stays makes to a leaving resource, each with its substitute. */
+  subs: KeptRef[];
+  /** The resource blocks that leave, the asked ones first: each reads a leaving resource's computed value. */
+  leave: string[];
+  /** Per leaving resource, the resource blocks that read it and leave with it. */
+  readers: Record<string, string[]>;
+  /** Places other than resource blocks that read a value no argument gives: the leave-out cannot keep them. */
+  stuck: Array<{ place: string; ref: string; target: string }>;
+  /** One edit per file that holds a substitution. */
+  edits: FileEdit[];
+}
+
+const RES_ADDR = /^([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]+)$/;
+
+/** The reference text after an address: `.name`, `[0]`, `.0`, as segments; undefined for a splat or a key a value names. */
+function refSegments(tail: string): Array<{ name: string } | { idx: number }> | undefined {
+  const out: Array<{ name: string } | { idx: number }> = [];
+  const re = /\.([A-Za-z_][A-Za-z0-9_-]*)|\[(\d+)\]|\.(\d+)/gy;
+  let m: RegExpExecArray | null;
+  let at = 0;
+  while ((m = re.exec(tail))) {
+    out.push(m[1] !== undefined ? { name: m[1] } : { idx: Number(m[2] ?? m[3]) });
+    at = re.lastIndex;
+  }
+  return at === tail.length ? out : undefined;
+}
+
+/** Every reference in `src` between `a` and `b` (code and templates, never comments) to one of `targets`, with its attribute path. */
+function refsIn(src: string, k: string, a: number, b: number, targets: ReadonlySet<string>): Array<{ at: number; end: number; target: string; tail: string }> {
+  const out: Array<{ at: number; end: number; target: string; tail: string }> = [];
+  const re = /(?<![A-Za-z0-9_.-])([A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)((?:\.[A-Za-z_][A-Za-z0-9_-]*|\[[^\]\n]*\]|\.\d+|\.\*)*)/g;
+  re.lastIndex = a;
+  for (let m = re.exec(src); m && m.index < b; m = re.exec(src)) {
+    if (!targets.has(m[1]!) || k[m.index] === "@") continue;
+    out.push({ at: m.index, end: Math.min(b, m.index + m[0].length), target: m[1]!, tail: m[2] ?? "" });
+  }
+  return out;
+}
+
+/** Whether a substitute reads as one value where it stands: a literal or a plain reference; anything else goes in parentheses. */
+const BARE_EXPR = /^(?:"[^"$%\\\n]*"|-?\d+(?:\.\d+)?|true|false|null|[A-Za-z_][A-Za-z0-9_-]*(?:\.[A-Za-z_][A-Za-z0-9_-]*|\[\d+\])+)$/;
+
+/**
+ * The expression a resource's own block gives `target`'s argument at
+ * `tail` (`.namespace`, `.metadata[0].name`), with any reference in it to
+ * another leaving resource put back the same way; undefined where it does not
+ * resolve: a computed attribute, an instance of a count or for_each, an
+ * argument read through a map, a heredoc, or self, count and each.
+ */
+function argumentExpr(dir: string, target: string, tail: string, leaving: ReadonlySet<string>, depth = 0): string | undefined {
+  if (depth > 8) return undefined;
+  const segs = refSegments(tail);
+  if (!segs || !segs.length || !RES_ADDR.test(target)) return undefined;
+  const b = resourceBlock(dir, target);
+  if (!b) return undefined;
+  const k = codeMask(b.src);
+  const top = childrenOf(k, b.open, b.close);
+  if (top.some((c) => !c.block && (c.name === "count" || c.name === "for_each"))) return undefined;
+  let kids = top;
+  let inBlock = false;
+  for (let i = 0; i < segs.length; i++) {
+    const g = segs[i]!;
+    if ("idx" in g) {
+      // A nested block is a list of one: its first element is the block.
+      if (inBlock && g.idx === 0) continue;
+      return undefined;
+    }
+    const arg = kids.find((c) => !c.block && c.name === g.name);
+    if (arg) {
+      if (i !== segs.length - 1) return undefined;
+      const raw = b.src.slice(arg.at, arg.end).trim();
+      if (!raw || /<<-?[A-Za-z_]/.test(raw)) return undefined;
+      return resolvedExpr(dir, raw, leaving, depth);
+    }
+    const blk = kids.filter((c) => c.block && c.name === g.name);
+    if (blk.length !== 1) return undefined;
+    kids = childrenOf(k, blk[0]!.at, blk[0]!.end - 1);
+    inBlock = true;
+  }
+  return undefined;
+}
+
+/** An argument's expression with each reference to a leaving resource put back as its own argument; undefined when one does not resolve. */
+function resolvedExpr(dir: string, raw: string, leaving: ReadonlySet<string>, depth: number): string | undefined {
+  const k = codeMask(raw);
+  if (/(?<![A-Za-z0-9_.-])(self|count|each)\./.test(raw.split("").map((c, i) => (k[i] === "@" ? " " : c)).join(""))) return undefined;
+  let out = raw;
+  for (const r of refsIn(raw, k, 0, raw.length, leaving).reverse()) {
+    const e = argumentExpr(dir, r.target, r.tail, leaving, depth + 1);
+    if (e === undefined) return undefined;
+    out = out.slice(0, r.at) + e + out.slice(r.end);
+  }
+  const t = out.trim();
+  return BARE_EXPR.test(t) ? t : `(${t})`;
+}
+
+/** The top-level blocks of a file: kind, labels, the line of the head, and the offsets of its braces. */
+function topBlocks(src: string): Array<{ kind: string; labels: string[]; line: number; open: number; close: number }> {
+  const k = codeMask(src);
+  const out: Array<{ kind: string; labels: string[]; line: number; open: number; close: number }> = [];
+  const head = /^[ \t]*([A-Za-z_][A-Za-z0-9_-]*)((?:[ \t]+"[^"\n]*")*)[ \t]*\{/gm;
+  let from = 0;
+  for (let m = head.exec(k); m; m = head.exec(k)) {
+    if (m.index < from) continue;
+    const open = m.index + m[0].length - 1;
+    const close = braceIn(k, open);
+    if (close < 0) break;
+    const labels = [...src.slice(m.index, open).matchAll(/"([^"\n]*)"/g)].map((x) => x[1]!);
+    out.push({ kind: m[1]!, labels, line: src.slice(0, m.index).split("\n").length, open, close });
+    from = close + 1;
+    head.lastIndex = close + 1;
+  }
+  return out;
+}
+
+/**
+ * A leave-out that keeps its readers where it can. `leaving` names the
+ * resource blocks asked to leave. Each place that stays (an output, a local,
+ * a data source, a module call, a provider, another resource) and reads an
+ * argument a leaving block sets in its own code gets that expression in place
+ * of the reference: terraform computes the same value, so no reader changes.
+ * A resource that reads a computed value of one leaves with it, and is a
+ * leaving block in turn; any other place that does is stuck.
+ */
+export function keepReadersPlan(projectDir: string, root: string, leaving: readonly string[]): KeepPlan {
+  const dir = join(projectDir, root);
+  const L = new Set(leaving.filter((a) => RES_ADDR.test(a)));
+  const order = [...L];
+  const files = tfFiles(dir).map((path) => ({ path, src: readOr(path) ?? "" }));
+  type Hit = { place: string; resource: boolean; file: string; src: string; at: number; end: number; target: string; tail: string };
+  let hits: Hit[] = [];
+  for (let round = 0; round < 60; round++) {
+    hits = [];
+    for (const f of files) {
+      const k = codeMask(f.src);
+      for (const b of topBlocks(f.src)) {
+        const addr = b.kind === "resource" && b.labels.length >= 2 ? `${b.labels[0]}.${b.labels[1]}` : "";
+        if (addr && L.has(addr)) continue;
+        if (["variable", "terraform", "moved", "removed", "import"].includes(b.kind)) continue;
+        for (const r of refsIn(f.src, k, b.open + 1, b.close, L)) {
+          const line = f.src.slice(0, r.at).split("\n").length;
+          hits.push({ place: addr || `${relative(dir, f.path)}:${line}`, resource: !!addr, file: f.path, src: f.src, ...r });
+        }
+      }
+    }
+    const more = new Set<string>();
+    for (const h of hits) if (h.resource && argumentExpr(dir, h.target, h.tail, L) === undefined) more.add(h.place);
+    if (!more.size) break;
+    for (const m of more) {
+      L.add(m);
+      order.push(m);
+    }
+  }
+  const subs: KeptRef[] = [];
+  const stuck: KeepPlan["stuck"] = [];
+  const readers: Record<string, string[]> = {};
+  const byFile = new Map<string, { src: string; reps: Array<{ at: number; end: number; expr: string }> }>();
+  for (const h of hits) {
+    const expr = argumentExpr(dir, h.target, h.tail, L);
+    const ref = `${h.target}${h.tail}`;
+    if (expr === undefined) {
+      stuck.push({ place: h.place, ref, target: h.target });
+      continue;
+    }
+    subs.push({ place: h.place, file: relOf(root, relative(dir, h.file)), line: h.src.slice(0, h.at).split("\n").length, ref, expr, target: h.target });
+    const e = byFile.get(h.file) ?? { src: h.src, reps: [] };
+    e.reps.push({ at: h.at, end: h.end, expr });
+    byFile.set(h.file, e);
+  }
+  // The resource blocks that leave because they read a computed value of a leaving one, by the one they read.
+  for (const f of files) {
+    const k = codeMask(f.src);
+    for (const b of topBlocks(f.src)) {
+      const addr = b.kind === "resource" && b.labels.length >= 2 ? `${b.labels[0]}.${b.labels[1]}` : "";
+      if (!addr || !L.has(addr) || leaving.includes(addr)) continue;
+      for (const r of refsIn(f.src, k, b.open + 1, b.close, L)) if (r.target !== addr && argumentExpr(dir, r.target, r.tail, L) === undefined) (readers[r.target] ??= []).includes(addr) || readers[r.target]!.push(addr);
+    }
+  }
+  const edits: FileEdit[] = [];
+  for (const [path, e] of byFile) {
+    let after = e.src;
+    for (const r of e.reps.sort((x, y) => y.at - x.at)) after = after.slice(0, r.at) + r.expr + after.slice(r.end);
+    edits.push(fileEditOf(root, relative(dir, path), e.src, after));
+  }
+  return { subs, leave: order, readers, stuck, edits };
+}
+
 /** The marker the guide writes above a resource it set aside, so the edit can be undone. */
 export const SET_ASIDE_MARK = "# Set aside by the cold-start guide until after the import: ";
 
