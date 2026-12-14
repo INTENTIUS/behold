@@ -4648,7 +4648,7 @@ describe("behold cold-start: an import the code would make again, and an add lef
     for (let i = 0; i < 3 && !r.out.includes(`add.app.${OIDC}`); i++) r = await h.run(["--answer", "backend.app=write", ...OLD]);
     expect(r.code).toBe(EXIT.hold);
     // Two questions, never a lone "check again": the add left out at Match, and the replace.
-    expect(r.out).toContain(`The plan would make ${OIDC}, which was left out at Match. If it exists, match it. If it is new, take it out and set its block aside. aws_iam_role.tracker reads it, so it leaves with it.`);
+    expect(r.out).toContain(`The plan would make ${OIDC}, which was left out at Match. If it exists, match it. If it is new, take it out and set its block aside. 1 block reads it and leaves with it, 1 of them matched: aws_iam_role.tracker (paired: will be left out too).`);
     expect(r.out).toContain(`--answer 'add.app.${OIDC}=match|out|later|leave'`);
     expect(r.out).toContain("--answer 'ignore.app.aws_eks_cluster.main=ignore|leave'");
     expect(r.out).not.toMatch(/check again|create it/i);
@@ -5369,8 +5369,8 @@ describe("behold cold-start: a resource the plan would make", () => {
     const h = harness({ report, planAdds: { app: ["aws_sqs_queue.x"] } });
     writeFileSync(join(h.dir, "app", "q.tf"), Q);
     let r = await toPlan(h);
-    expect(r.code).toBe(EXIT.hold);
-    expect(r.out).toContain("The plan would make aws_sqs_queue.x. If it exists, match it. If it is new, take it out and set its block aside. aws_sns_topic_subscription.s reads it, so it leaves with it.");
+    expect(r.code, r.out + r.err).toBe(EXIT.hold);
+    expect(r.out).toContain("The plan would make aws_sqs_queue.x. If it exists, match it. If it is new, take it out and set its block aside. 1 block reads it and leaves with it, 1 of them matched: aws_sns_topic_subscription.s (paired: will be left out too).");
     expect(r.out).toContain("--answer 'add.app.aws_sqs_queue.x=match|out|later|leave'");
     expect(r.out).not.toMatch(/check again|create it/i);
     // --status --json carries the question.
@@ -5458,8 +5458,9 @@ describe("behold cold-start: a resource the plan would make", () => {
     expect(r.out).toContain("The plan would make aws_sqs_queue.x, which was left out at Match.");
     const q = await statusHold(h, "add.app.aws_sqs_queue.x");
     expect(q.choices.map((c: Any) => c.value)).toEqual(["match", "out", "later", "leave"]);
-    expect(q.choices.some((c: Any) => /recommended/.test(c.text))).toBe(false);
-    expect(r.out).not.toContain("(recommended)");
+    // One course is always marked: with a candidate from the engine, leaving it for the person.
+    expect(q.choices.filter((c: Any) => /recommended/.test(c.text)).map((c: Any) => c.value)).toEqual(["leave"]);
+    expect(r.out).toContain("the other folders go on (recommended)");
   });
 
   it("match it now goes back to the Match question, and its import id ends the question", async () => {
@@ -5526,7 +5527,8 @@ describe("behold cold-start: a resource the plan would make", () => {
     const code = 'add.app.aws_sqs_queue.q["a"]';
     const q = await statusHold(h, code);
     expect(q.choices.map((c: Any) => c.value)).toEqual(["match", "block", "leave"]);
-    expect(q.choices.some((c: Any) => /recommended/.test(c.text))).toBe(false);
+    // One course is always marked: with a candidate from the engine, leaving it for the person.
+    expect(q.choices.filter((c: Any) => /recommended/.test(c.text)).map((c: Any) => c.value)).toEqual(["leave"]);
     expect(q.text).toContain('aws_sqs_queue.q["a"] is one instance of aws_sqs_queue.q, whose for_each is toset(var.names). The edit that takes it out covers the whole block, with aws_sqs_queue.q["b"].');
     // Never the whole block without the answer.
     expect(readFileSync(join(h.dir, "app", "q.tf"), "utf8")).toContain("for_each = toset(var.names)");

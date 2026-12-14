@@ -45,7 +45,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve } from "node:pat
 import { pathToFileURL } from "node:url";
 import { createApp, type ServerOptions } from "./server.ts";
 import { dropCachedPlans, dropHeldPlan, dropHeldPlans, estateFileText, RECORD_DIR, codeEditedAfter, createdIn, planStale as planInputsStale, COLD_START_RUN_TABLE, type RunId, type RunRecord, type RunnerDeps, ACCOUNT, REGION, BUCKET, VAR_NAME, DEPLOYMENT, VAR_FILE, GENERATED_IMPORTS_FILE, openBatch, dropTypedSecrets, ENGINE_VERSION, findEngine, dataDir, pairsReportAt, readPairsReport, personFiles, unitEnv, unitFiles, planAnswers, answerEnv, codePrint, parseInputs, fileGivenNames } from "./cold-start-run.ts";
-import { localStatePath, moduleInstanceOf, oldBackendHost, outsideResources, sensitiveVariables } from "./cold-start-backend.ts";
+import { localStatePath, moduleInstanceOf, oldBackendHost, outsideResources, sensitiveVariables, variableReaders } from "./cold-start-backend.ts";
 import { unreadStop, familyOfType, READ_PERMISSION, heldFolders, candidateFilter, untakenFilter, decideFamilyLists, decideFamilyRelists, estateScopes, familyPairs, familyScopeLines, listedFamilyNames, rootUpstream, usesAws, type EnvNeed, type VarNeed } from "./cold-start-families.ts";
 import { ACCOUNT_SCOPED, estateFamilies, estateNouns, FAMILY_WORDS, folderFamilies, kubeContextsFor, namedFamilies, PUBLIC_FAMILIES, providerSignInEnv, providerSignInLines, providersOfFamily } from "./cold-start-providers.ts";
 import { checksBucket, chosenStore, localStoreReads, parseRecordsUrl, recordsGiven, recordsUrl, storesHold, type StoreSplit } from "./cold-start-records.ts";
@@ -459,6 +459,8 @@ export interface Hold {
   free?: boolean;
   /** A secret: the terminal does not echo it. */
   secret?: boolean;
+  /** What [s] does on its screen, when it does more than skip: the answer it applies, and the key's words. */
+  skipAs?: { value: string; label: string };
   /** Apply a choice. Answers an error line when the choice is refused. */
   apply?: (choice: string) => Promise<string | undefined>;
   /** The choice the line that answers every question takes, when one is recommended. */
@@ -904,6 +906,8 @@ interface Kept {
   matchOut: Record<string, string[]>;
   /** Per unit, the adds of its plan the person chose to match now: each is asked at Match until a pairs line names it or it is left out. */
   matchNow?: Record<string, string[]>;
+  /** Per unit, the resources whose Match question was asked again by "match it now" and answered "leave it out": not offered for matching again. */
+  matchDeclined?: Record<string, string[]>;
   /** Folders on a backend of their own whose state the person said is not the lost one: kept as they are. */
   backendKept?: string[];
   /** Kinds of edit the person said yes to in every folder: a later run writes them as they come up. */
@@ -1098,6 +1102,14 @@ class Session {
   readonly memory: Record<string, string> = {};
   /** Values answered for one deployment of a folder deployed more than once, by unit key: that deployment's runs get them, no other's. */
   readonly unitMemory: Record<string, Record<string, string>> = {};
+  /**
+   * Per unit key, each secret variable left out with every resource that holds
+   * it and read by nothing else of the folder: its name to those resources.
+   * Not asked; its runs get an empty value, which nothing reads ({@link unneededSecrets}).
+   */
+  unneeded: Record<string, Record<string, string[]>> = {};
+  /** The empty values this process gave for {@link unneeded}, as `<unit key>\0<name>`: taken back once something reads the variable again. */
+  readonly emptyGiven = new Set<string>();
   /** Runs started by this process, by run key, to never loop on one that failed. */
   readonly tried = new Map<string, number>();
   readonly done: { run: RunId; unit?: string; state: string; ms: number }[] = [];
@@ -1160,6 +1172,7 @@ class Session {
                 ),
               }
             : {}),
+          ...(obj(k.matchDeclined) ? { matchDeclined: Object.fromEntries(Object.entries(k.matchDeclined).filter(([, x]) => Array.isArray(x)).map(([u, x]) => [u, (x as unknown[]).filter((a) => typeof a === "string")])) as Record<string, string[]> } : {}),
           ...(obj(k.matchNow) ? { matchNow: Object.fromEntries(Object.entries(k.matchNow).filter(([, x]) => Array.isArray(x)).map(([u, x]) => [u, (x as unknown[]).filter((a) => typeof a === "string")])) as Record<string, string[]> } : {}),
           ...(obj(k.leftOutAt) ? { leftOutAt: Object.fromEntries(Object.entries(k.leftOutAt).filter(([, x]) => Array.isArray(x)).map(([u, x]) => [u, (x as unknown[]).filter((a) => typeof a === "string")])) as Record<string, string[]> } : {}),
           ...(obj(k.repointed) ? { repointed: Object.fromEntries(Object.entries(k.repointed).filter(([, x]) => typeof x === "string")) as Record<string, string> } : {}),
@@ -1636,6 +1649,8 @@ class Session {
     [this.F.guide, this.F.oldService] = await Promise.all([this.get("/api/cold-start/guide"), this.get("/api/cold-start/old-service")]);
     // A deployment's variables file is a file in the folder: the panel's runs pass it per unit.
     this.applyVarFiles();
+    // A secret left out with every resource that holds it is no question: its runs get an empty value.
+    unneededSecrets(this);
     // Variables only a matched resource can give: Check lets Match run without them, and they are asked after it.
     this.F.later = laterVars(this);
     if (this.state.choice === "state" && G.completed({ ...this.F, cut: this.state.cut }, "pair", this.state)) await this.readEdits();
@@ -2323,14 +2338,17 @@ function valueHold(s: Session, r: Any, x: Any, found: (Found & { pick?: boolean 
       unit: r.key,
       units,
       text: `${r.label} needs the secret value of ${x.name}.`,
-      detail: [x.readable ? x.where : paired ? `${holder} holds it, and ${r.label} is matched to it. behold can read it back from there, or set it in this shell. Either way behold keeps it in memory only.` : holder ? `${holder} holds it, and ${r.label} is matched without it, so the value is set in this shell. The wizard asks it with the echo off. behold keeps it in memory only.` : `Set it in this shell. The wizard asks it with the echo off. Either way behold keeps it in memory only.`],
+      detail: [x.readable ? x.where : paired ? `${holder} holds it, and ${r.label} is matched to it. behold can read it back from there, or set it in this shell. Either way behold keeps it in memory only.` : holder ? `${holder} holds it, and ${r.label} is matched without it, so the value is set in this shell. The wizard asks it with the echo off. behold keeps it in memory only.` : `Set it in this shell. The wizard asks it with the echo off. Either way behold keeps it in memory only.`, `${r.label} can also wait for it, set aside with the folders that read it: ${answerFlag(code, "aside")}, or [s] in the wizard ([Esc] at the prompt shows it).`],
       // Read back is offered only where a matched resource holds the value: else typing it is the one way, and nothing says otherwise.
       choices: read ? [{ value: "read", text: `Read it back from ${x.readable ? "the resource that holds it" : holder}.` }] : [],
       flag: read ? answerFlag(code, "read") : own ? answerFlag(code, "<value>") : exportLine(x.name),
       ...(read ? { recommend: "read" } : { exportLine: exportLine(x.name) }),
       secret: true,
       free: true,
+      // The folder can always wait for it: [s] sets it aside, with the folders that read it.
+      skipAs: { value: "aside", label: `set ${r.label} aside` },
       apply: async (choice) => {
+        if (choice === "aside") return leaveForMe(s, r, code, [`${r.label} needs the secret value of ${x.name}.`, `Set it in this shell: ${exportLine(x.name)}`, `Then run ${againLine(s)}.`]);
         if (!s.kept.secretNames.includes(x.name)) s.kept.secretNames.push(x.name);
         if (choice !== "read") {
           give(choice);
@@ -2559,6 +2577,56 @@ function cloudRead(s: Session): CloudRead {
  * and an id that renders from the variable pairs once the value is given
  * (decidePair asks it first for a folder whose match is still open).
  */
+/**
+ * The secret variables no remaining code reads: every block that reads one is
+ * a resource left out of the folder (at Match, or commented out), so nothing
+ * needs its value. Each is said once, never asked, and its folder's runs get
+ * an empty value for terraform's declaration. Once something reads it again
+ * (its holder matched or put back) the empty value is taken back and it is
+ * asked as before.
+ */
+export function unneededSecrets(s: Session): void {
+  let rows: Any[] = [];
+  try {
+    rows = G.checkFacts(s.state, { ...s.F, later: [] }).rows;
+  } catch {
+    return;
+  }
+  const now: Record<string, Record<string, string[]>> = {};
+  for (const r of rows) {
+    const names = new Set<string>([...(r.findings || []).filter((f: Any) => f.kind === "sensitive_variable" || f.kind === "unset_variable").map(varName), ...[...s.emptyGiven].filter((k) => k.startsWith(`${r.key}\0`)).map((k) => k.split("\0")[1]!)]);
+    for (const name of names) {
+      if (!name || !isSecret(s, name)) continue;
+      // Given by the person, for this unit or every one: theirs stands.
+      if (!s.emptyGiven.has(`${r.key}\0${name}`) && (s.memory[name] !== undefined || (s.unitMemory[r.key] ?? {})[name] !== undefined || s.io.env[`TF_VAR_${name}`] !== undefined)) continue;
+      const readers = variableReaders(join(s.project, r.dir), name);
+      const left = leftOutOf(s, r.key);
+      // Something must be left out that reads it: a variable nothing in the code reads is terraform's to ask about.
+      if (!readers.length || readers.some((a) => !left.has(a))) continue;
+      (now[r.key] ??= {})[name] = readers;
+    }
+  }
+  for (const k of [...s.emptyGiven]) {
+    const [key, name] = k.split("\0") as [string, string];
+    if (now[key]?.[name]) continue;
+    if (s.unitMemory[key]) delete s.unitMemory[key]![name];
+    s.emptyGiven.delete(k);
+    s.valuesAt = s.now();
+  }
+  for (const [key, names] of Object.entries(now)) {
+    for (const [name, holders] of Object.entries(names)) {
+      const k = `${key}\0${name}`;
+      if (s.emptyGiven.has(k)) continue;
+      s.unitMemory[key] = { ...(s.unitMemory[key] ?? {}), [name]: "" };
+      s.emptyGiven.add(k);
+      s.valuesAt = s.now();
+      const label = s.units().find((u: Any) => String(u.key) === key)?.label ?? key;
+      s.io.stderr(`${label}: ${name} is left out with ${listWords(holders)}, which ${holders.length === 1 ? "holds" : "hold"} it. Nothing else in ${label} reads it, so it is not asked. Its runs give terraform an empty value for it.\n`);
+    }
+  }
+  s.unneeded = now;
+}
+
 function laterVars(s: Session): string[] {
   const out: string[] = [];
   const have = s.secrets();
@@ -2571,6 +2639,7 @@ function laterVars(s: Session): string[] {
   const names = new Set<string>(rows.flatMap((r: Any) => (r.findings || []).filter((f: Any) => f.kind === "unset_variable").map(varName)));
   for (const name of names) {
     if (!name || have[name] !== undefined) continue;
+    if (needing(s, name).every((r) => s.unneeded[r.key]?.[name])) continue;
     if (!usesOf(s, name).some((x) => x.uses.length)) continue;
     if (findsFor(s, name, false).length) continue;
     out.push(name);
@@ -2579,7 +2648,7 @@ function laterVars(s: Session): string[] {
   for (const r of rows) {
     for (const f of r.findings || []) {
       const name = f.kind === "sensitive_variable" ? varName(f) : "";
-      if (!name || have[name] !== undefined || out.includes(name)) continue;
+      if (!name || have[name] !== undefined || out.includes(name) || s.unneeded[r.key]?.[name]) continue;
       if (codeHolder(join(s.project, r.dir), name)) out.push(name);
     }
   }
@@ -3185,23 +3254,25 @@ function engineCandidates(report: Any, address: string): boolean {
 }
 
 /** A leave-out as the server answers it: the blocks that go, readers first, each with its edit; or why it cannot be written; or, for one instance, what its for_each reads. */
-type LeavePlan = { order: string[]; edits: Map<string, Any>; error?: string; wide?: string };
+type LeavePlan = { order: string[]; edits: Map<string, Any>; error?: string; wide?: string; orderOnly?: string[]; readers?: string[] };
 
 /** What leaving a resource out takes: its block, and every block that reads it, found reader by reader. */
 async function leavePlan(s: Session, r: Any, address: string): Promise<LeavePlan> {
   const seen = [address];
   const edits = new Map<string, Any>();
+  let firstOrderOnly: string[] = [];
   for (let i = 0; i < seen.length && i < 60; i++) {
     const a = seen[i]!;
     const q = new URLSearchParams({ root: r.dir, address: a });
     for (const x of seen) q.append("along", x);
     const res = await s.request(`/api/cold-start/set-aside?${q}`).then((x) => x.json()).catch(() => null);
     if (res && res.wide && a === address) return { order: [], edits, wide: String(res.expr || "") };
-    if (!res || !res.edit) return { order: [], edits, error: (res && (res.error || res.none)) || "behold could not ask its own server for the edit." };
+    if (!res || !res.edit) return { order: [], edits, error: (res && (res.error || res.none)) || "behold could not ask its own server for the edit.", ...(a === address && res && Array.isArray(res.readers) ? { readers: res.readers } : {}) };
     edits.set(a, res.edit);
+    if (a === address && Array.isArray(res.orderOnly)) firstOrderOnly = res.orderOnly.filter((x: unknown): x is string => typeof x === "string");
     for (const y of (res.readers || []) as string[]) if (!seen.includes(y)) seen.push(y);
   }
-  return { order: [...seen].reverse(), edits };
+  return { order: [...seen].reverse(), edits, orderOnly: firstOrderOnly };
 }
 
 /** Write a leave-out: each block commented out, readers first, the server checking that every reader leaves with it. */
@@ -3225,6 +3296,13 @@ function leaveDiffs(p: LeavePlan): string[] {
     const e = p.edits.get(a);
     return e ? [`${a} (${e.file}):`, ...(e.diff as string[]).map((l) => `  ${l}`)] : [];
   });
+}
+
+/** The blocks a leave-out takes with it, counted, each with whether it is matched: a matched one leaves the recovery too. */
+export function readerWords(readers: readonly string[], paired: readonly string[]): string {
+  const n = readers.length;
+  const m = readers.filter((x) => paired.includes(x)).length;
+  return `${n} block${n === 1 ? "" : "s"} ${n === 1 ? "reads" : "read"} it and ${n === 1 ? "leaves" : "leave"} with it${m ? `, ${m} of them matched` : ""}: ${readers.map((x) => `${x} (${paired.includes(x) ? "paired: will be left out too" : "not paired"})`).join(", ")}.`;
 }
 
 /**
@@ -3256,23 +3334,35 @@ async function addHold(s: Session, r: Any, address: string, report: Any, stop: s
   const takes = inModule ? known.filter((x) => under(x, whole ? block : target)).sort() : [];
   const takenMatched = takes.filter((x) => paired.includes(x));
   const writable = !plan.error && plan.order.length > 0;
+  // Every reader only orders after it: dropping each one's depends_on entry, then leaving it out alone, is the narrower edit.
+  const depsOnly = writable && !whole && !inModule && readers.length > 0 && readers.every((x) => (own.orderOnly ?? []).includes(x)) ? readers : undefined;
+  // A Match question answered "leave it out" again after "match it now": the match is declined, and not offered once more.
+  const declined = ((s.kept.matchDeclined ?? {})[r.key] ?? []).includes(address);
   // Recovery brings back what exists: with no candidate from the engine's pairing, leaving it out is marked.
   // A module's resource: its call's instance left out is marked; the whole block only when no other instance of it is matched. Otherwise it is left for the person.
   const noCandidate = !engineCandidates(report, address);
-  const recommend = inModule ? (noCandidate && writable && !takenMatched.length && !(whole && siblings.some((x) => paired.includes(x))) ? (whole ? "block" : "out") : "leave") : !plan.error && !whole && noCandidate ? "out" : undefined;
+  const recommend0 = inModule ? (noCandidate && writable && !takenMatched.length && !(whole && siblings.some((x) => paired.includes(x))) ? (whole ? "block" : "out") : "leave") : !plan.error && !whole && noCandidate ? "out" : undefined;
+  // One course is always marked: the narrower edit when every reader only orders after it, and leaving it for the person when nothing else can be.
+  const recommend = depsOnly && recommend0 === "out" ? "order" : (recommend0 ?? "leave");
   const rec = (v: string) => (recommend === v ? " (recommended)" : "");
   const ask = `The plan would make ${address}${left ? ", which was left out at Match" : ""}.`;
   const notes = [
     ...(inModule ? [`${address} is made by ${target}. Leaving it out takes ${takes.length === 1 ? "this resource" : `all ${takes.length} of its resources`} with it: ${listWords(takes)}.${takenMatched.length ? ` ${listWords(takenMatched)} ${takenMatched.length === 1 ? "is" : "are"} matched and leave${takenMatched.length === 1 ? "s" : ""} the match too.` : ""}`] : []),
-    ...(readers.length ? [`${listWords(readers)} ${readers.length === 1 ? "reads" : "read"} it, so ${readers.length === 1 ? "it leaves" : "they leave"} with it.`] : []),
+    ...(readers.length ? [readerWords(readers, paired)] : []),
+    ...(depsOnly ? [`${depsOnly.length === 1 ? `${depsOnly[0]} only orders` : `${listWords(depsOnly)} only order`} after it (depends_on) and ${depsOnly.length === 1 ? "reads" : "read"} no value of it. Dropping that entry keeps ${depsOnly.length === 1 ? "it" : "them"} in ${r.label}.`] : []),
     ...(whole ? [`${target} is one instance of ${block}, whose for_each is ${own.wide}. The edit that takes it out covers the whole block${siblings.length ? `, with ${listWords(siblings)}` : ""}.`] : []),
     ...(plan.error ? [plan.error] : []),
+    // A secret only this resource holds was left out with it: the plan read an empty value for it.
+    ...Object.entries(s.unneeded[r.key] ?? {})
+      .filter(([, holders]) => holders.includes(address) || holders.includes(target))
+      .map(([name]) => `It holds the secret ${name}, which is left out with it: its plan read an empty value for ${name}. Leaving it out keeps that value out of your ${G.nouns().scope}.`),
   ];
   const body = [...notes, ...leaveDiffs(plan)];
   const outText = `behold comments out ${listWords(plan.order)}, then plans ${r.label} again`;
   const choices: Hold["choices"] = [
     // A module's resource already left out at Match: its Match question has nothing more to write, so it is not offered again.
-    ...(inModule && left ? [] : [{ value: "match", text: "Match it now: back to its Match question, to type its import id or leave it out", label: "match it now" }]),
+    ...((inModule && left) || declined ? [] : [{ value: "match", text: "Match it now: back to its Match question, to type its import id or leave it out", label: "match it now" }]),
+    ...(depsOnly ? [{ value: "order", text: `Keep ${listWords(depsOnly)}: drop ${depsOnly.length === 1 ? "its" : "their"} depends_on entry for ${address}, then leave ${address} out alone${rec("order")}`, label: `keep ${depsOnly.length === 1 ? "its reader" : "its readers"}, drop the depends_on entry${rec("order")}` }] : []),
     ...(writable && !whole ? [{ value: "out", text: `${inModule ? `Leave ${target} out` : "Leave it out"}: ${outText}${rec("out")}`, label: `${inModule ? `leave ${target} out` : "leave it out"}${readers.length ? " with its readers" : ""}${rec("out")}` }] : []),
     ...(writable && whole ? [{ value: "block", text: `Leave the whole block out: ${outText}${rec("block")}`, label: `leave the whole block ${block} out${rec("block")}` }] : []),
     ...(writable && !whole && !inModule ? [{ value: "later", text: "It is new: keep it for later. Its block is set aside in the code, for you to put back after the recovery", label: "it is new: keep it for later" }] : []),
@@ -3297,6 +3387,27 @@ async function addHold(s: Session, r: Any, address: string, report: Any, stop: s
         s.kept.matchNow = { ...(s.kept.matchNow ?? {}), [r.key]: [...new Set([...(s.kept.matchNow?.[r.key] || []), ...group])] };
         if (s.state.leftOut) delete s.state.leftOut[r.key];
         s.save();
+        await s.refresh(true);
+        return undefined;
+      }
+      if (choice === "order" && depsOnly) {
+        for (const reader of depsOnly) {
+          const q = new URLSearchParams({ root: r.dir, address: reader, drop: target });
+          const now = await s.request(`/api/cold-start/set-aside?${q}`).then((x) => x.json()).catch(() => null);
+          if (!now || !now.edit) return `${reader}: ${(now && (now.error || now.none)) || "there is no edit to write."}`;
+          const w = await s.post("/api/cold-start/set-aside", { root: r.dir, address: reader, sha: now.edit.sha, drop: target });
+          if (w.status !== 200) return w.body.error || "The edit was refused.";
+          s.noteEdit(w.body.file || now.edit.file);
+          s.io.stderr(`Edited ${w.body.file || now.edit.file}: ${reader} no longer orders after ${target}.\n`);
+        }
+        const alone = await leavePlan(s, r, target);
+        if (alone.error || !alone.order.length) return alone.error || `${address}: the edit changed since it was shown. Look at it again.`;
+        const err = await writeLeave(s, r, alone.order, "");
+        if (err) return err;
+        s.kept.matchOut[r.key] = [...new Set([...(s.kept.matchOut[r.key] || []), ...alone.order.filter((x) => x === address)])];
+        if (s.kept.matchNow?.[r.key]) s.kept.matchNow[r.key] = s.kept.matchNow[r.key]!.filter((x) => !alone.order.includes(x));
+        s.save();
+        s.replanned.delete(`failed:${r.key}`);
         await s.refresh(true);
         return undefined;
       }
@@ -3695,6 +3806,7 @@ function matchHold(s: Session, r: Any, report: Any, engineRaw: Any): Hold {
       if (foreign && choice === "how") return `In ${foreign.value}'s own folder, this dry run lists what it would release. behold never runs it:\n  ${G.engineCommand(s.F.runs)} live-release -estate=${foreign.value}\nThen run behold cold-start again.`;
       if (choice === "out") {
         s.kept.matchOut[r.key] = [...new Set([...(s.kept.matchOut[r.key] || []), raw.address])];
+        if ((s.kept.matchNow?.[r.key] || []).includes(raw.address)) s.kept.matchDeclined = { ...(s.kept.matchDeclined ?? {}), [r.key]: [...new Set([...((s.kept.matchDeclined ?? {})[r.key] || []), raw.address])] };
         s.save();
         return undefined;
       }
@@ -7544,17 +7656,21 @@ async function holdScreen(s: Session, t: Term, h: Hold, ctx: { same: number; top
   const body = holdBody(t, h);
   const w = where(s);
   const bk = beholdKey(s, h.unit ?? "", /^match\./.test(h.code) ? "[v] shows this folder's candidates" : "");
+  // A value with no choices beside it is typed at once; Esc there opens its screen, where [s] does more than skip.
+  let screenFirst = h.choices.length > 0;
   for (;;) {
     // A value to type, with or without choices beside it.
     if (h.free) {
       const options = [...h.choices.map((c) => ({ label: c.label || c.text || c.value, value: c.value, ...(c.source ? { source: c.source } : {}) })), { label: h.screen && h.screen.typeLabel ? h.screen.typeLabel : h.secret ? "Type it (echo off)" : "Type it", value: "\u0000type" }];
       const open = !!(h.screen && h.screen.noDefault);
-      const pick = h.choices.length ? await menu(t, w, { question, body, options, keys: [{ key: "s", label: "skip", value: "skip" }], help, top: ctx.top, note: ctx.note, noDefault: open, ...bk }) : "\u0000type";
+      // A question whose [s] does more than skip is a screen of its own first, so the key is there to press.
+      const pick = screenFirst ? await menu(t, w, { question, body, options, keys: [{ key: "s", label: h.skipAs ? h.skipAs.label : "skip", value: "skip" }], help, top: ctx.top, note: ctx.note, noDefault: open, ...bk }) : "\u0000type";
       if (pick === "quit" || pick === "skip") return pick;
       if (pick !== "\u0000type") return pick;
       const v = await askValue(s, t, h, question);
       if (v === undefined) {
-        if (!h.choices.length) return "skip";
+        if (!h.choices.length && !h.skipAs) return "skip";
+        screenFirst = true;
         continue;
       }
       return v;
@@ -7663,6 +7779,19 @@ async function wizardHolds(s: Session, holds: Hold[], note?: string[]): Promise<
       for (;;) {
         const v = await holdScreen(s, t, h, ctx);
         if (v === "quit") return quit();
+        if (v === "skip" && h.skipAs) {
+          // [s] answers it: the folder is set aside, or the stop that says how to give the value.
+          const err = await apply(h, h.skipAs.value);
+          if (!err) break;
+          if (s.halt) {
+            const a = s.halt;
+            s.halt = undefined;
+            await flushPairs(s);
+            return toOutcome(a, false);
+          }
+          ctx.note = err;
+          continue;
+        }
         if (v === "skip") {
           skipped++;
           skippedHolds.push(h);
@@ -8396,7 +8525,12 @@ async function wizardSteps(s: Session, t: Term, drive: () => Promise<Outcome>): 
     if (out.quit || s.stopAsked) return stopped(s, t, out);
     let go: string;
     if (out.kind === "usage") go = await usageScreens(s, t, out);
-    else if (out.kind === "hold") go = await menu(t, where(s), { question: out.skipped ? "Nothing moves on until the questions are answered." : firstSentence(wizWords(out.text[0] ?? ""))[0], body: (out.holds ?? []).map((h) => `  ${firstSentence(wizWords(h.text))[0]}`), keys: [{ key: "enter", label: "ask again", value: "again" }], ...beholdKey(s, out.unit ?? "") });
+    else if (out.kind === "hold") {
+      // Questions skipped where nothing else goes on: [s] sets their folder aside, with the folders that read it, when another folder is left.
+      const aside = out.skipped ? [...new Set((out.holds ?? []).map((h) => (h.unit ? asideFolder(s, h.unit, true) : "")))] : [];
+      const d = aside.length === 1 ? aside[0]! : "";
+      go = await menu(t, where(s), { question: out.skipped ? "Nothing moves on until the questions are answered." : firstSentence(wizWords(out.text[0] ?? ""))[0], body: (out.holds ?? []).map((h) => `  ${firstSentence(wizWords(h.text))[0]}`), keys: [{ key: "enter", label: "ask again", value: "again" }, ...(d ? [{ key: "s", label: `set ${asideLabel(s, d)} aside`, value: `aside:${d}` }] : [])], ...beholdKey(s, out.unit ?? "") });
+    }
     else if (out.kind === "apply") {
       const key = `${out.unit}\u0000${out.command}`;
       go = await applyScreen(s, t, out, key === lastApply);
