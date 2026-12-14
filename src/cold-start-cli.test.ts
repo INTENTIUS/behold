@@ -316,7 +316,15 @@ function harness(o: Opts = {}) {
         const dep = /-var-file=(\w+)\.tfvars/.exec(a)?.[1];
         if (dep) return out(c, existsSync(join(opts.cwd, `terraform.${dep}.tfstate`)) ? "No changes. Your infrastructure matches the configuration.\n" : "Plan: 1 to import, 0 to add, 0 to change, 0 to destroy.\n");
         const code = readdirSync(opts.cwd).filter((f) => f.endsWith(".tf")).map((f) => readFileSync(join(opts.cwd, f), "utf8")).join("\n");
-        const adds = (o.planAdds?.[root] ?? []).filter((a) => new RegExp(`^resource "${a.split(".")[0]}" "${a.split(".")[1]}"`, "m").test(code));
+        // An instance is planned while its block is in the code; a commented line names nothing.
+        const live = code.split("\n").filter((l) => !/^\s*#/.test(l)).join("\n");
+        const adds = (o.planAdds?.[root] ?? []).filter((a) => {
+          const m = /^([^.]+)\.([^.[]+)(?:\[(.+)\])?$/.exec(a)!;
+          const blk = new RegExp(`(?:^|\\n)resource "${m[1]}" "${m[2]}" \\{[\\s\\S]*?(?=\\nresource |$)`).exec(live);
+          // A for_each over a literal names its keys; over anything else, every key is planned.
+          const literal = /for_each\s*=\s*(?:toset\(\s*)?[[{]/.test(blk ? blk[0] : "");
+          return !!blk && (!m[3] || !literal || blk[0].includes(m[3]));
+        });
         const done = existsSync(join(opts.cwd, "terraform.tfstate"));
         if (adds.length) return out(c, `${adds.map((a) => `  # ${a} will be created\n  + resource "${a.split(".")[0]}" "${a.split(".")[1]}" {\n    }\n\n`).join("")}Plan: ${done ? 0 : 1} to import, ${adds.length} to add, 0 to change, 0 to destroy.\n`);
         return out(c, existsSync(join(opts.cwd, "terraform.tfstate")) ? "No changes. Your infrastructure matches the configuration.\n" : "Plan: 1 to import, 0 to add, 0 to change, 0 to destroy.\n");
@@ -2038,12 +2046,15 @@ describe("behold cold-start: the audit's terminal defects", () => {
     await h.run(FIRST);
     const r = await h.run(["--answer", "backend.app=write", ...OLD]);
     expect(r.code).toBe(EXIT.hold);
-    // The match question first: its id, a listed candidate, or out; never a loop of "check again".
-    expect(r.out).toContain("The plan would make aws_sqs_queue.y. If it exists, give its import id. If it is new, take it out and set its block aside.");
-    expect(r.out).toContain("id:<import id>: Type its import id: a match by hand");
-    expect(r.out).toContain("--answer 'match.app.aws_sqs_queue.y=id:<import id>'");
+    // One question: match it, leave it out with its edit shown, keep it for later, or leave it; never a loop of "check again".
+    expect(r.out).toContain("The plan would make aws_sqs_queue.y. If it exists, match it. If it is new, take it out and set its block aside.");
+    expect(r.out).toContain("--answer 'add.app.aws_sqs_queue.y=match|out|later|leave'");
     expect(readFileSync(join(h.dir, "app", "queue.tf"), "utf8")).toBe('resource "aws_sqs_queue" "y" {}\n');
-    // Out: then the set-aside, with its edit shown first.
+    // Match: its id typed, or out.
+    const m = await h.run(["--answer", "add.app.aws_sqs_queue.y=match"]);
+    expect(m.out).toContain("id:<import id>: Type its import id: a match by hand");
+    expect(m.out).toContain("--answer 'match.app.aws_sqs_queue.y=id:<import id>'");
+    // Out at Match: then the set-aside, with its edit shown first.
     const o = await h.run(["--answer", "match.app.aws_sqs_queue.y=out"]);
     expect(o.out).toContain("--answer set-aside.app.aws_sqs_queue.y=write");
   });
@@ -3033,7 +3044,7 @@ describe("behold cold-start: the wizard", () => {
     await h.run([], { term: t, ...runner(h, ran) });
     const out = text(t);
     expect(out).toContain("The plan would make aws_sqs_queue.x.");
-    expect(out).toContain("Type its import id: a match by hand");
+    expect(out).toContain("match it now");
     expect(out).not.toContain("[Enter] run the apply");
     expect(ran).toEqual([]);
   });
@@ -4511,27 +4522,29 @@ describe("behold cold-start: an import the code would make again, and an add lef
     expect(r.out).toContain(`match.app.${OIDC}`);
     // Left out at Match, as the walk did.
     r = await h.run(["--answer", `match.app.${OIDC}=out`, "--answer", "backend.app=write", ...OLD]);
-    for (let i = 0; i < 3 && !r.out.includes(`left-out.app.${OIDC}`); i++) r = await h.run(["--answer", "backend.app=write", ...OLD]);
+    for (let i = 0; i < 3 && !r.out.includes(`add.app.${OIDC}`); i++) r = await h.run(["--answer", "backend.app=write", ...OLD]);
     expect(r.code).toBe(EXIT.hold);
     // Two questions, never a lone "check again": the add left out at Match, and the replace.
-    expect(r.out).toContain(`${OIDC} was left out at Match, so this plan would make it new. aws_iam_role.tracker refers to it in the code.`);
-    expect(r.out).toContain(`--answer 'left-out.app.${OIDC}=match|leave'`);
+    expect(r.out).toContain(`The plan would make ${OIDC}, which was left out at Match. If it exists, match it. If it is new, take it out and set its block aside. aws_iam_role.tracker reads it, so it leaves with it.`);
+    expect(r.out).toContain(`--answer 'add.app.${OIDC}=match|out|later|leave'`);
     expect(r.out).toContain("--answer 'ignore.app.aws_eks_cluster.main=ignore|leave'");
     expect(r.out).not.toMatch(/check again|create it/i);
     const st = await h.json(["--status"]);
     const holds = st.doc.holds as Any[];
-    expect(holds.map((x) => x.code)).toEqual([`left-out.app.${OIDC}`, "ignore.app.aws_eks_cluster.main"]);
-    expect(holds[0].choices.map((c: Any) => c.value)).toEqual(["match", "leave"]);
+    expect(holds.map((x) => x.code)).toEqual([`add.app.${OIDC}`, "ignore.app.aws_eks_cluster.main"]);
+    expect(holds[0].choices.map((c: Any) => c.value)).toEqual(["match", "out", "later", "leave"]);
     expect(holds[1].choices.map((c: Any) => c.value)).toEqual(["ignore", "leave"]);
-    expect(r.out).not.toContain("(recommended)");
+    // The engine named nothing it could be: leaving it out is the marked choice of the add; the replace marks nothing.
+    expect(holds[0].choices.find((c: Any) => c.value === "out").text).toMatch(/\(recommended\)$/);
+    expect(holds[1].choices.some((c: Any) => /recommended/.test(c.text))).toBe(false);
     // The replace ignored; the OIDC provider back at Match, where its import id is typed.
-    r = await h.run(["--answer", "ignore.app.aws_eks_cluster.main=ignore", "--answer", `left-out.app.${OIDC}=match`]);
+    r = await h.run(["--answer", "ignore.app.aws_eks_cluster.main=ignore", "--answer", `add.app.${OIDC}=match`]);
     expect(readFileSync(join(h.dir, "app", "eks.tf"), "utf8")).toContain("ignore_changes = [access_config]");
     expect(r.out).toContain(`match.app.${OIDC}`);
     expect(r.out).toContain("id:<import id>");
     r = await h.run(["--answer", `match.app.${OIDC}=id:${ARN}`]);
     expect(readFileSync(join(h.dir, "app", "pairs.jsonl"), "utf8")).toContain(ARN);
-    expect(r.out).not.toContain(`left-out.app.${OIDC}`);
+    expect(r.out).not.toContain(`add.app.${OIDC}`);
     expect(r.out).not.toContain("would be made again");
   });
 
@@ -5077,5 +5090,186 @@ describe("behold cold-start: moving to a new backend, the marked choice and leav
     // The later queue is asked about: the folder was never left out whole. The one left out is not asked again.
     expect(screens.some((x) => /aws_sqs_queue\.later matches nothing listed/.test(x)), screens.join("\n=====\n")).toBe(true);
     expect(screens.some((x) => /aws_sqs_queue\.q matches nothing listed/.test(x))).toBe(false);
+  });
+});
+
+describe("behold cold-start: a resource the plan would make", () => {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  type Any = any;
+  const Q = 'resource "aws_sqs_queue" "x" {\n  name = "x"\n}\n\nresource "aws_sns_topic_subscription" "s" {\n  endpoint = aws_sqs_queue.x.arn\n}\n';
+  const statusHold = async (h: ReturnType<typeof harness>, code: string): Promise<Any> => (await h.json(["--status"])).doc.holds.find((x: Any) => x.code === code);
+  /** To the folder's first plan, past the backend edit and the old service. */
+  const toPlan = async (h: ReturnType<typeof harness>) => {
+    await h.run(FIRST);
+    return h.run(["--answer", "backend.app=write", ...OLD]);
+  };
+
+  it("an add with a reader: four choices, leave-out marked with no candidate, and leaving it out comments out it and its reader, then plans again", async () => {
+    const report = { app: () => ({ pairs: [{ address: "aws_sns_topic_subscription.s", id: "sub-1" }] }) };
+    const h = harness({ report, planAdds: { app: ["aws_sqs_queue.x"] } });
+    writeFileSync(join(h.dir, "app", "q.tf"), Q);
+    let r = await toPlan(h);
+    expect(r.code).toBe(EXIT.hold);
+    expect(r.out).toContain("The plan would make aws_sqs_queue.x. If it exists, match it. If it is new, take it out and set its block aside. aws_sns_topic_subscription.s reads it, so it leaves with it.");
+    expect(r.out).toContain("--answer 'add.app.aws_sqs_queue.x=match|out|later|leave'");
+    expect(r.out).not.toMatch(/check again|create it/i);
+    // --status --json carries the question.
+    const q = await statusHold(h, "add.app.aws_sqs_queue.x");
+    expect(q.choices.map((c: Any) => c.value)).toEqual(["match", "out", "later", "leave"]);
+    expect(q.choices.find((c: Any) => c.value === "out").text).toMatch(/\(recommended\)$/);
+    expect(q.detail.join("\n")).toContain('+ # resource "aws_sns_topic_subscription" "s" {');
+    const plans = () => h.calls.filter((c) => c.args[0] === "plan" && c.cwd.endsWith("/app")).length;
+    const imports = () => h.calls.filter((c) => c.args.some((a) => a.startsWith("-imports-out=")) && c.cwd.endsWith("/app")).length;
+    const [p0, i0] = [plans(), imports()];
+    r = await h.run(["--answer", "add.app.aws_sqs_queue.x=out"]);
+    const code = readFileSync(join(h.dir, "app", "q.tf"), "utf8");
+    expect(code).toContain("# Set aside by the cold-start guide until after the import: aws_sqs_queue.x");
+    expect(code).toContain("# Set aside by the cold-start guide until after the import: aws_sns_topic_subscription.s");
+    expect(code).not.toMatch(/^resource /m);
+    // The reader was matched: it leaves the match, its imports are written again, and the folder plans again.
+    expect(imports()).toBeGreaterThan(i0);
+    expect(plans()).toBeGreaterThan(p0);
+    expect(r.out).not.toContain("add.app.aws_sqs_queue.x");
+    expect(r.code).toBe(EXIT.apply);
+  });
+
+  it("marks nothing when the engine's pairing gave the add a candidate, and says it was left out at Match", async () => {
+    const report = { app: () => ({ unmatched: [{ address: "aws_sqs_queue.x", type: "aws_sqs_queue", reason: "two queues share its name", candidates: [{ listedType: "AWS::SQS::Queue", nativeId: "q-1", node: "n", line: JSON.stringify({ address: "aws_sqs_queue.x", id: "q-1", from: "hand" }) }] }] }) };
+    const h = harness({ report, planAdds: { app: ["aws_sqs_queue.x"] } });
+    // Its reader keeps the block in the code before the first plan.
+    writeFileSync(join(h.dir, "app", "q.tf"), Q);
+    await h.run(FIRST);
+    let r = await h.run(["--answer", "match.app.aws_sqs_queue.x=out", "--answer", "backend.app=write", ...OLD]);
+    for (let i = 0; i < 3 && !r.out.includes("add.app.aws_sqs_queue.x"); i++) r = await h.run(["--answer", "backend.app=write", ...OLD]);
+    expect(r.out).toContain("The plan would make aws_sqs_queue.x, which was left out at Match.");
+    const q = await statusHold(h, "add.app.aws_sqs_queue.x");
+    expect(q.choices.map((c: Any) => c.value)).toEqual(["match", "out", "later", "leave"]);
+    expect(q.choices.some((c: Any) => /recommended/.test(c.text))).toBe(false);
+    expect(r.out).not.toContain("(recommended)");
+  });
+
+  it("match it now goes back to the Match question, and its import id ends the question", async () => {
+    const h = harness({ planAdds: { app: ["aws_sqs_queue.x"] } });
+    writeFileSync(join(h.dir, "app", "q.tf"), 'resource "aws_sqs_queue" "x" {}\n');
+    await toPlan(h);
+    let r = await h.run(["--answer", "add.app.aws_sqs_queue.x=match"]);
+    expect(r.out).toContain("The plan would make aws_sqs_queue.x. If it exists, give its import id.");
+    expect(r.out).toContain("--answer 'match.app.aws_sqs_queue.x=id:<import id>'");
+    r = await h.run(["--answer", "match.app.aws_sqs_queue.x=id:https://sqs/1/x"]);
+    expect(readFileSync(join(h.dir, "app", "pairs.jsonl"), "utf8")).toContain("https://sqs/1/x");
+  });
+
+  it("it is new: keep it for later sets its block aside with the same edit, said as one to put back", async () => {
+    const h = harness({ planAdds: { app: ["aws_sqs_queue.x"] } });
+    writeFileSync(join(h.dir, "app", "q.tf"), 'resource "aws_sqs_queue" "x" {}\n');
+    await toPlan(h);
+    const r = await h.run(["--answer", "add.app.aws_sqs_queue.x=later"]);
+    expect(readFileSync(join(h.dir, "app", "q.tf"), "utf8")).toContain("# Set aside by the cold-start guide until after the import: aws_sqs_queue.x");
+    expect(r.err).toContain("aws_sqs_queue.x is set aside. Put its block back after the recovery.");
+  });
+
+  it("in the wizard, the add is one screen with its choices, leave-out marked", async () => {
+    const h = harness({ planAdds: { app: ["aws_sqs_queue.x"] } });
+    writeFileSync(join(h.dir, "app", "q.tf"), 'resource "aws_sqs_queue" "x" {}\n');
+    await toPlan(h);
+    const t = scriptedTerm(["q"]);
+    await h.run([], { term: t });
+    const out = t.out.join("");
+    expect(out).toContain("The plan would make aws_sqs_queue.x.");
+    expect(out).toMatch(/› 1 {2}leave it out \(recommended\)\n {2}2 {2}match it now\n {2}3 {2}it is new: keep it for later\n {2}4 {2}leave it for me/);
+    expect(out).toContain('+ # resource "aws_sqs_queue" "x" {}');
+  });
+
+  it("one instance of a for_each over a literal set: the leave-out drops only its key", async () => {
+    const report = { app: () => ({ pairs: [{ address: 'aws_sqs_queue.q["b"]', id: "q-b" }] }) };
+    const h = harness({ report, planAdds: { app: ['aws_sqs_queue.q["a"]'] } });
+    writeFileSync(join(h.dir, "app", "q.tf"), 'resource "aws_sqs_queue" "q" {\n  for_each = toset(["a", "b"])\n  name     = each.key\n}\n');
+    let r = await toPlan(h);
+    const code = 'add.app.aws_sqs_queue.q["a"]';
+    expect(r.out).toContain(`--answer '${code}=match|out|later|leave'`);
+    const q = await statusHold(h, code);
+    expect(q.detail.join("\n")).toContain('+   for_each = toset(["b"])');
+    r = await h.run(["--answer", `${code}=out`]);
+    const after = readFileSync(join(h.dir, "app", "q.tf"), "utf8");
+    expect(after).toContain('for_each = toset(["b"])');
+    expect(after).toContain('# Set aside by the cold-start guide until after the import, from this for_each: "a"');
+    expect(after).toMatch(/^resource "aws_sqs_queue" "q" \{/m);
+    expect(r.out).not.toContain(code);
+  });
+
+  it("one instance of a for_each over a literal map: the leave-out drops only its line", async () => {
+    const h = harness({ planAdds: { app: ['aws_sqs_queue.q["a"]'] }, report: { app: () => ({ pairs: [{ address: 'aws_sqs_queue.q["b"]', id: "q-b" }] }) } });
+    writeFileSync(join(h.dir, "app", "q.tf"), 'resource "aws_sqs_queue" "q" {\n  for_each = {\n    "a" = "one"\n    "b" = "two"\n  }\n  name = each.value\n}\n');
+    await toPlan(h);
+    await h.run(["--answer", 'add.app.aws_sqs_queue.q["a"]=out']);
+    expect(readFileSync(join(h.dir, "app", "q.tf"), "utf8")).toBe('resource "aws_sqs_queue" "q" {\n  # Set aside by the cold-start guide until after the import, from this for_each: "a"\n  for_each = {\n    "b" = "two"\n  }\n  name = each.value\n}\n');
+  });
+
+  it("one instance of a for_each over a variable: says so, and offers the whole block or leave it for me", async () => {
+    const h = harness({ planAdds: { app: ['aws_sqs_queue.q["a"]'] }, report: { app: () => ({ pairs: [{ address: 'aws_sqs_queue.q["b"]', id: "q-b" }] }) } });
+    writeFileSync(join(h.dir, "app", "q.tf"), 'variable "names" {\n  default = ["a", "b"]\n}\n\nresource "aws_sqs_queue" "q" {\n  for_each = toset(var.names)\n  name     = each.key\n}\n');
+    await toPlan(h);
+    const code = 'add.app.aws_sqs_queue.q["a"]';
+    const q = await statusHold(h, code);
+    expect(q.choices.map((c: Any) => c.value)).toEqual(["match", "block", "leave"]);
+    expect(q.choices.some((c: Any) => /recommended/.test(c.text))).toBe(false);
+    expect(q.text).toContain('aws_sqs_queue.q["a"] is one instance of aws_sqs_queue.q, whose for_each is toset(var.names). The edit that takes it out covers the whole block, with aws_sqs_queue.q["b"].');
+    // Never the whole block without the answer.
+    expect(readFileSync(join(h.dir, "app", "q.tf"), "utf8")).toContain("for_each = toset(var.names)");
+    expect((await h.run(["--answer", `${code}=out`])).out).toContain("out is not a choice here");
+    await h.run(["--answer", `${code}=block`]);
+    expect(readFileSync(join(h.dir, "app", "q.tf"), "utf8")).toContain("# Set aside by the cold-start guide until after the import: aws_sqs_queue.q\n");
+  });
+
+  it("every instance an add: the question is about the block, and the leave-out comments it out whole", async () => {
+    const h = harness({ planAdds: { app: ['aws_sqs_queue.q["a"]', 'aws_sqs_queue.q["b"]'] } });
+    writeFileSync(join(h.dir, "app", "q.tf"), 'resource "aws_sqs_queue" "q" {\n  for_each = toset(["a", "b"])\n}\n');
+    const r = await toPlan(h);
+    expect(r.out).toContain("--answer 'add.app.aws_sqs_queue.q=match|out|later|leave'");
+    expect(r.out).not.toContain('add.app.aws_sqs_queue.q["a"]');
+    await h.run(["--answer", "add.app.aws_sqs_queue.q=out"]);
+    expect(readFileSync(join(h.dir, "app", "q.tf"), "utf8")).toContain("# Set aside by the cold-start guide until after the import: aws_sqs_queue.q\n");
+  });
+});
+
+describe("behold cold-start: a pair the engine made that does not line up", () => {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  type Any = any;
+  const LIVE = `arn:aws:iam::${ACCT}:policy/qfl-prod-a`;
+  const CODE = `arn:aws:iam::${ACCT}:policy/qfl-stage-a`;
+  const reason = `The configuration gives aws_iam_policy.a the ARN composed from its configuration and the account, "${CODE}", and the pair names id "${LIVE}" (the live object reads "${LIVE}"). The pair does not name the object this address declares. Nothing is written for it.`;
+  const setup = (verdict: string) => {
+    const dry = (root: string) => (root === "app" ? { live_import_ids: "v1", estate: "acme-app", approve: false, bar_holds: false, entries: [{ address: "aws_vpc.main", status: "VERIFIED" }, { address: "aws_iam_policy.a", status: verdict, ...(verdict === "REFUSED" ? { reason: "The pair names another object." } : {}) }], plan: { ran: true, error: "", creates: [], updates: [], deletes: [], replaces: [] } } : undefined);
+    const h = harness({ refused: (root) => (root === "app" ? [{ address: "aws_iam_policy.a", reason }] : []), report: { app: () => ({ pairs: [{ address: "aws_iam_policy.a", id: LIVE }] }) }, dry });
+    writeFileSync(join(h.dir, "app", "estate.chdf.hcl"), 'estate "acme-app" {}\n');
+    return h;
+  };
+  /** To the imports run: matched, then the engine's data home for app made, as the engine's prepare leaves it. */
+  const toImports = async (h: ReturnType<typeof harness>) => {
+    await h.run(FIRST);
+    const unit = h.cacheFiles().find((f) => /\/units\/app\/_\//.test(f))!.replace(/(\/units\/app\/_)\/.*$/, "$1");
+    mkdirSync(join(unit, "engine-home", "app"), { recursive: true });
+    return h.run(["--answer", "backend.app=write"]);
+  };
+
+  it("the engine paired it with its reason and its dry run takes the pair: said plainly, nothing marked", async () => {
+    const h = setup("VERIFIED");
+    const r = await toImports(h);
+    expect(r.code).toBe(EXIT.hold);
+    expect(r.out).toContain(`aws_iam_policy.a does not line up. The engine paired it with "${LIVE}": tags Name. The configuration renders "${CODE}". The engine's dry run takes the pair (verified).`);
+    expect(r.out).not.toContain("(recommended)");
+    expect(h.engine.dryEnv.some((x) => x.root === "app")).toBe(true);
+    const q = (await h.json(["--status"])).doc.holds.find((x: Any) => x.code === "refused.app.aws_iam_policy.a");
+    expect(q.choices.some((c: Any) => /recommended/.test(c.text))).toBe(false);
+    expect(q.choices.map((c: Any) => c.value)).toEqual(["out", "leave"]);
+  });
+
+  it("the dry run refuses the pair too: take it out is marked", async () => {
+    const h = setup("REFUSED");
+    const r = await toImports(h);
+    expect(r.out).toContain("The engine's dry run refuses the pair too. The pair names another object.");
+    expect(r.out).toContain("take it out of the recovery (recommended)");
+    const q = (await h.json(["--status"])).doc.holds.find((x: Any) => x.code === "refused.app.aws_iam_policy.a");
+    expect(q.choices.find((c: Any) => c.value === "out").text).toMatch(/\(recommended\)/);
   });
 });
