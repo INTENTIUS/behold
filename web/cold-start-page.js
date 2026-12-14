@@ -14,7 +14,7 @@
 // can disagree. The report names no product but its own maker, in the small
 // provenance line on page 1. The page has no script and loads nothing: its
 // style is inline and its pictures are inline SVG.
-import { MARKER_TAGS, addressTable, appliedNames, closingCount, indexSources, ownershipLine, ownershipReasons, OWNERSHIP_RUNGS, shellWord, someoneElses, uncomparedLine, appliedQuietLine, stampWords, copiedLine, settledLine, stampedKeys, diffOwners, markerChanges, noImportWords } from "./cold-start-steps.js";
+import { MARKER_TAGS, pairedTypes, addressTable, appliedNames, closingCount, indexSources, ownershipLine, ownershipReasons, OWNERSHIP_RUNGS, shellWord, someoneElses, uncomparedLine, appliedQuietLine, stampWords, copiedLine, settledLine, stampedKeys, diffOwners, markerChanges, noImportWords } from "./cold-start-steps.js";
 
 /**
  * The nouns the page says the estate's cloud with: the run's own (one
@@ -343,7 +343,8 @@ export function deckView(facts) {
     for (const p of [...((s.report && s.report.paired) || []), ...((s.report && s.report.owned) || [])]) {
       const k = `${s.root || "."}|${dep}|${p.address}`;
       const id = str(p.nativeId) || str(p.native_id) || str(p.id);
-      if (!paired.has(k)) paired.set(k, { ids: [], node: str(p.node), how: howWord(p.from === "hand" || /^hand/.test(str(p.from)) ? "hand" : str(p.from) || str(p.on)) });
+      // The engine's own note of what it matched on, kept as given when a value in it was read from another paired resource.
+      if (!paired.has(k)) paired.set(k, { ids: [], node: str(p.node), how: howWord(p.from === "hand" || /^hand/.test(str(p.from)) ? "hand" : str(p.from) || str(p.on)), ...(/\(read from paired /.test(str(p.on)) ? { on: str(p.on) } : {}) });
       const e = paired.get(k);
       if (id && !e.ids.includes(id)) e.ids.push(id);
     }
@@ -437,7 +438,7 @@ export function deckView(facts) {
         versions: obj(u.versions) ? { terraform: str(u.versions.terraform), providers: list(u.versions.providers).filter(obj).map((x) => ({ source: str(x.source), version: str(x.version) })), lockFileCommitted: typeof u.versions.lockFileCommitted === "boolean" ? u.versions.lockFileCommitted : null } : null,
         state: obj(u.state) && str(u.state.backend) ? { backend: str(u.state.backend), lineage: str(u.state.lineage), serial: typeof u.state.serial === "number" ? num(u.state.serial) : null, sha256: str(u.state.sha256), resources: typeof u.state.resources === "number" ? num(u.state.resources) : null, versioning: str(u.state.versioning), encryption: str(u.state.encryption), locking: str(u.state.locking) } : null,
         commands: obj(u.commands) && str(u.commands.init) && str(u.commands.plan) ? { init: str(u.commands.init), plan: str(u.commands.plan) } : null,
-        engine: engine ? { tagged: num(engine.tagged), records: num(engine.records), bucket: str(engine.bucket), estate: str(engine.estate), published: list(engine.published).map(str).filter(Boolean), unread: list(engine.unread).filter(obj).map((x) => ({ address: str(x.address), why: str(x.why) })) } : null,
+        engine: engine ? { tagged: num(engine.tagged), ...(Number.isInteger(engine.stamped) ? { stamped: num(engine.stamped) } : {}), records: num(engine.records), bucket: str(engine.bucket), estate: str(engine.estate), published: list(engine.published).map(str).filter(Boolean), unread: list(engine.unread).filter(obj).map((x) => ({ address: str(x.address), why: str(x.why), ...(x.stamped === true ? { stamped: true } : {}) })) } : null,
         pairOf,
       };
     });
@@ -500,6 +501,8 @@ export function deckView(facts) {
   const sources = indexSources(graph);
   const src = sources[0];
   const notCovered = src && src.coverage && src.coverage.declaredUnlisted ? src.coverage.declaredUnlisted : (files.declared && files.declared.unmapped) || [];
+  // The types every resource of which is matched: from each folder's run record where it has one, and from the pairing reports.
+  const recoveredTypes = pairedTypes(graph, units.flatMap((u) => (u.byRecord && u.byRecord.size ? u.code.map((a) => ({ address: str(a), paired: u.byRecord.has(str(a)) })) : [])));
   const regions = run && list(run.regions).length ? list(run.regions).map(str).sort() : regionsOf(graph, files);
   const codeRegions = list(files.declared && files.declared.regions).map(str);
   const unlistedRegions = regions.length ? codeRegions.filter((r) => !regions.includes(r)) : [];
@@ -620,7 +623,7 @@ export function deckView(facts) {
     const asideSet = new Set(u.aside);
     for (const address of [...u.code, ...u.extra]) {
       const p = u.pairOf(address);
-      resources.push({ address, folder: u.folder, deployment: u.deployment, id: leftSet.has(address) || asideSet.has(address) ? "" : p && p.ids.length ? p.ids.join(" ") : "", state: asideSet.has(address) ? "set aside" : leftSet.has(address) ? "no match" : p && p.ids.length ? "" : "id not in this export", how: leftSet.has(address) || asideSet.has(address) ? "" : u.byRecord.has(address) ? HOW_SHORT[u.byRecord.get(address)] || "" : p ? p.how : "" });
+      resources.push({ address, folder: u.folder, deployment: u.deployment, id: leftSet.has(address) || asideSet.has(address) ? "" : p && p.ids.length ? p.ids.join(" ") : "", state: asideSet.has(address) ? "set aside" : leftSet.has(address) ? "no match" : p && p.ids.length ? "" : "id not in this export", how: leftSet.has(address) || asideSet.has(address) ? "" : u.byRecord.has(address) ? HOW_SHORT[u.byRecord.get(address)] || "" : p ? p.how : "", ...(p && p.on && !leftSet.has(address) && !asideSet.has(address) ? { on: p.on } : {}) });
     }
   }
   const generated = units.flatMap((u) => u.generated.map((g) => ({ ...g, folder: u.label, clean: u.planClean, ignoredIn: g.course === "out" && !!g.foundIn && u.codeEdits.some((e) => e.kind === "ignore_changes" && e.address === g.foundIn) })));
@@ -670,7 +673,8 @@ export function deckView(facts) {
       return words.length === 1 ? words[0] : "";
     })(),
     listings: { first, second, latest: src && typeof src.nodes === "number" ? src.nodes : null, hasDiff, secondListed, bracketed, before, after },
-    made: { tags: stateless && engineRead ? sum((u) => (u.engine ? u.engine.tagged : 0)) : stateless && hasDiff ? gained.length : 0, tagsListed: stateless && hasDiff ? gained.length : 0, tagNames: stateless ? tagNames : [], settings: settings.map(({ node: _n, ids: _i, ...s }) => s), touched: touched.map((t) => ({ ...t, settings: t.settings.map(({ node: _n, ids: _i, ...s }) => s) })), readers: readerWrites.map(({ node: _n, ...r }) => r), unrecorded: unrecordedChanges(units) },
+    // Tags: the engine's own count of its tagging write where it was kept, else the release dry run's reading. tagsRead: that reading, said beside it.
+    made: { tags: stateless && engineRead ? sum((u) => (u.engine ? (u.engine.stamped ?? u.engine.tagged) : 0)) : stateless && hasDiff ? gained.length : 0, tagsRead: stateless && engineRead ? sum((u) => (u.engine ? u.engine.tagged : 0)) : 0, tagsListed: stateless && hasDiff ? gained.length : 0, tagNames: stateless ? tagNames : [], settings: settings.map(({ node: _n, ids: _i, ...s }) => s), touched: touched.map((t) => ({ ...t, settings: t.settings.map(({ node: _n, ids: _i, ...s }) => s) })), readers: readerWrites.map(({ node: _n, ...r }) => r), unrecorded: unrecordedChanges(units) },
     localStates: stateless ? 0 : units.filter((u) => u.proven && u.state && u.state.backend === "local").length,
     records: stateless && engineRead ? 0 : stateless ? units.reduce((a, u) => a + (u.state && u.state.resources !== null ? u.state.resources : 0), 0) : 0,
     // The tool's own reading of each folder, when it ran: its tags, its records and the outputs it published.
@@ -700,7 +704,8 @@ export function deckView(facts) {
     notInCodeScopes,
     scopeListings: list(run && run.scopeListings).filter((x) => obj(x) && typeof x.where === "string").map((x) => ({ where: str(x.where), first: listing(x.first), second: listing(x.second) })),
     unsafe,
-    left: [...units.flatMap((u) => u.left.map((l) => ({ ...l, folder: u.label }))), ...notCovered.map((t) => ({ address: str(t), folder: "", why: "Its type is outside the listing. Match its resources by hand." }))],
+    // A type outside the listing whose resources were paired all the same (by configuration, say) is recovered: in no list of work left.
+    left: [...units.flatMap((u) => u.left.map((l) => ({ ...l, folder: u.label }))), ...notCovered.filter((t) => !recoveredTypes.has(str(t))).map((t) => ({ address: str(t), folder: "", why: "Its type is outside the listing. Match its resources by hand." }))],
     generated,
     handMatched: units.filter((u) => u.handMatched > 0).map((u) => ({ folder: u.label, n: u.handMatched })),
     undo: undoView(f.written, f.git, units, folderName),
@@ -930,7 +935,8 @@ export function followUps(facts, pageOf = () => 0) {
   }
   if (v.openCount && !has.has(C.outsideOpen)) out.push({ key: "outside-open", text: `${plural(v.openCount, "resource")} of other providers ${v.openCount === 1 ? "is" : "are"} not matched.${otherAt}` });
   // A resource the way back could not read: it may carry tags no release line takes off.
-  if (v.engine) for (const u of v.engine.unread) out.push({ key: "unread", text: `${u.folder}: the release line could not read ${u.address}. Check it for tofu- tags with the cloud's own tools before any release.` });
+  // One the engine stamped in this recovery is said as stamped: the release line reads tags by identity, and settles none for it.
+  if (v.engine) for (const u of v.engine.unread) out.push({ key: "unread", text: u.stamped ? `${u.folder}: the tag write stamped ${u.address}, and the release line settles no identity for it. Before any release, take its tofu- tags off with the cloud's own tools.` : `${u.folder}: the release line could not read ${u.address}. Check it for tofu- tags with the cloud's own tools before any release.` });
   if (v.ending === "stateless" && !has.has(C.stock)) out.push({ key: "stock", text: "Any run of stock terraform apply in these folders removes the tags." });
   return out;
 }
@@ -1303,7 +1309,10 @@ function pageAccount(v) {
     const scanCol = M.touched.length > 0;
     const row = (cls, res, what, scan) => `<tr${cls}><td data-h="Resource">${res}</td><td data-h="What this recovery did">${what}</td>${scanCol ? `<td data-h="Second scan">${scan}</td>` : ""}</tr>`;
     const madeRows = [];
-    const seen = M.tagsListed < M.tags ? ` The second scan shows them on ${M.tagsListed}. A scan does not read the tags of every type. The tool's own reading of each folder counts all ${M.tags}.` : "";
+    // Each count as what it is: the engine's write, the release dry run's reading, the second scan.
+    const read = M.tagsRead && M.tagsRead < M.tags ? ` The release dry run reads the tags on ${M.tagsRead} of them.` : "";
+    const scan = M.tagsListed < (read ? M.tagsRead : M.tags) ? ` The second scan shows them on ${M.tagsListed}. A scan does not read the tags of every type.` : "";
+    const seen = `${read}${scan}${scan && !read ? ` The tool's own reading of each folder counts all ${M.tags}.` : ""}`;
     if (M.tags) madeRows.push(row("", plural(M.tags, "resource"), `Tags added${M.tagNames.length ? `: ${esc(M.tagNames.join(", "))}` : ""}.${esc(seen)}`, ""));
     const over = (t) => t.settings.some((x) => x.kind === "overwrite");
     for (const t of [...wrote.filter(over), ...wrote.filter((x) => !over(x))]) {
@@ -1528,10 +1537,10 @@ ${written.length ? `<p class="say">After the undo, Terraform loses track of thes
 
 function pageResources(v) {
   const deps = v.units.some((u) => u.deployment);
-  const how = v.resources.some((r) => r.how);
+  const how = v.resources.some((r) => r.how || r.on);
   const head = ["Address", "Folder", ...(deps ? ["Deployment"] : []), "ID", ...(how ? ["Matched by"] : [])];
   const rows = [
-    ...v.resources.map((r) => `<tr><td>${esc(r.address)}</td><td>${esc(r.folder)}</td>${deps ? `<td>${esc(r.deployment)}</td>` : ""}<td class="id">${r.id ? esc(r.id) : `<span class="${r.state === "no match" ? "warn" : ""}">${esc(r.state)}</span>`}</td>${how ? `<td>${esc(r.how)}</td>` : ""}</tr>`),
+    ...v.resources.map((r) => `<tr><td>${esc(r.address)}</td><td>${esc(r.folder)}</td>${deps ? `<td>${esc(r.deployment)}</td>` : ""}<td class="id">${r.id ? esc(r.id) : `<span class="${r.state === "no match" ? "warn" : ""}">${esc(r.state)}</span>`}</td>${how ? `<td>${esc(r.on ? `${r.how ? `${r.how}: ` : ""}${r.on}` : r.how)}</td>` : ""}</tr>`),
     ...v.generated.map((g) => {
       const u = v.units.find((x) => x.label === g.folder) || { folder: g.folder, deployment: "" };
       return `<tr><td>${esc(g.address)}</td><td>${esc(u.folder)}</td>${deps ? `<td>${esc(u.deployment)}</td>` : ""}<td class="id">Generated value, not counted</td>${how ? `<td>${esc(HOW_SHORT.generated)}</td>` : ""}</tr>`;

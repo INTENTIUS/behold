@@ -156,7 +156,7 @@ function harness(o: Opts = {}) {
   const gen = (root: string) => !!o.secret && root === "app";
   let listed = false;
   /** The engine's side of moving to a new backend: the bucket's settings, the folders the person's line stamped, and what each dry run was given. */
-  const engine = { outputs: { net: ["vpc_id"] } as Record<string, string[]>, values: {} as Record<string, string>, bucketOk: false, initFails: false, dryFails: false, stamped: new Set<string>(), dryEnv: [] as { root: string; home: string; vars: string[] }[], published: new Set<string>(), plan: "" as "" | "add" | "inplace" | "secret" | "unread" | "tls", planIn: "net", planError: "", classify: "" as "" | "unread" | "writing" | "state" | "novalue" };
+  const engine = { outputs: { net: ["vpc_id"] } as Record<string, string[]>, values: {} as Record<string, string>, bucketOk: false, initFails: false, dryFails: false, stamped: new Set<string>(), dryEnv: [] as { root: string; home: string; vars: string[] }[], published: new Set<string>(), plan: "" as "" | "add" | "inplace" | "secret" | "unread" | "tls", planIn: "net", planError: "", classify: "" as "" | "unread" | "writing" | "state" | "novalue", releaseUnread: {} as Record<string, { address: string; reason: string }[]>, initSays: "" };
   const calls: { cmd: string; args: string[]; cwd: string }[] = [];
   /** Every run the runner started, with the environment it was given. */
   const runEnvs: { args: string[]; cwd: string; env: NodeJS.ProcessEnv }[] = [];
@@ -218,7 +218,7 @@ function harness(o: Opts = {}) {
       if (args[0]?.startsWith("-chdir=") && args[1] === "init") {
         // A failed prepare can leave the data home half filled.
         mkdirSync(join(String(opts.env.CHOUDOUFU_DATA_HOME), root), { recursive: true });
-        return engine.initFails ? out(c, "Error: Failed to query available provider packages\n", 1) : out(c, "initialized\n");
+        return engine.initFails ? out(c, "Error: Failed to query available provider packages\n", 1) : out(c, `${engine.initSays}initialized\n`);
       }
       if (a.includes("live-import") && a.includes("-no-color -ids=") && !a.includes("-imports-out=") && !a.includes("-read-variable=")) {
         if (engine.dryFails) return out(c, "Error: Cannot open the record store\n", 1);
@@ -255,7 +255,7 @@ function harness(o: Opts = {}) {
       }
       // The engine stops on a folder with no markers yet: "Direct read could not settle a tag-index-lagged instance", and no document.
       if (a.includes("live-release") && !engine.stamped.has(root)) return out(c, "", 1);
-      if (a.includes("live-release")) return out(c, JSON.stringify({ live_release: "v1", estate: `acme-${root}`, approve: false, complete: true, resources: engine.stamped.has(root) ? [{ address: "aws_vpc.main", type: "aws_vpc", id: `vpc-${root}`, keys: ["tofu-estate", "tofu-address"] }] : [], unread: [], records: { prefixes: [], objects: [] } }));
+      if (a.includes("live-release")) return out(c, JSON.stringify({ live_release: "v1", estate: `acme-${root}`, approve: false, complete: true, resources: engine.stamped.has(root) ? [{ address: "aws_vpc.main", type: "aws_vpc", id: `vpc-${root}`, keys: ["tofu-estate", "tofu-address"] }] : [], unread: engine.releaseUnread[root] ?? [], records: { prefixes: [], objects: [] } }));
       if (a.includes("-pair-out=")) {
         const file = join(opts.cwd, args.find((x) => x.startsWith("-pair-out="))!.slice("-pair-out=".length));
         const had = existsSync(file) ? readFileSync(file, "utf8") : "";
@@ -6356,7 +6356,7 @@ describe("behold cold-start: Done's offer to write answered values, per deployme
 });
 
 describe("behold cold-start: a reader that waits for its upstream's outputs, moving to a new backend", () => {
-  it("says it waits for that folder's outputs, never a count of matches or that its provider is outside the listing", async () => {
+  it("says it waits for that folder's outputs in the progress, in its row and in --status, never a count of matches or that its provider is outside the listing", async () => {
     // The engine paired the reader before its upstream published: a resource came back outside the listing, 1 of 2 matched.
     const why = "provider kubernetes is outside this listing";
     const h = harness({ reads: true, report: { app: () => ({ unmatched: [{ address: "kubernetes_namespace_v1.t", type: "kubernetes_namespace_v1", reason: why, candidates: [] }] }) } });
@@ -6371,7 +6371,9 @@ describe("behold cold-start: a reader that waits for its upstream's outputs, mov
     expect(r.err).toContain("app waits for net's outputs. It is matched again once that folder publishes them.");
     expect(r.err).not.toContain("matched app:");
     const app = st.doc.folders.find((f: { unit: string }) => f.unit === "app");
-    expect(app.hold).toBe("app reads the outputs of net. Move net first.");
+    // The settled screens say it too, for as long as app waits: its row in the list and in --status.
+    expect(app.hold).toBe("app waits for net's outputs. It is matched again once that folder publishes them.");
+    expect(s.out.replace(/\s+/g, " ")).toContain("app waits for net's outputs. It is matched again once that folder publishes them.");
     for (const t of [r.out, r.err, s.out, JSON.stringify(st.doc)]) {
       expect(t).not.toContain("outside this listing");
       expect(t).not.toContain("does not cover");
@@ -6450,6 +6452,143 @@ describe("behold cold-start: moving to a new backend, a dry run that refuses a p
     // The replaces that follow are not questions of their own.
     expect(holds.some((x) => /aws_eks_cluster\.c$|aws_route_table_association\.x$/.test(x.code))).toBe(false);
     expect(flat).not.toContain("check again");
+  });
+});
+
+describe("behold cold-start: moving to a new backend, in the wizard, a dry run's replaces and the edits that answer them", () => {
+  const PATH = "access_config[0].bootstrap_cluster_creator_admin_permissions";
+  const BAR = "with every pair that would be written marked, the root's plan has 2 to replace (aws_eks_cluster.main, aws_iam_openid_connect_provider.cluster). The bar is no create, destroy or replace.";
+  const CODE = `resource "aws_eks_cluster" "main" {\n  name = "demo"\n\n  access_config {\n    authentication_mode                         = "API"\n    bootstrap_cluster_creator_admin_permissions = false\n  }\n}\n\nresource "aws_iam_openid_connect_provider" "cluster" {\n  url = aws_eks_cluster.main.identity[0].oidc[0].issuer\n}\n`;
+  const proven = { address: "aws_eks_cluster.main", paths: [{ path: PATH, steps: ["access_config", 0, "bootstrap_cluster_creator_admin_permissions"], proven: true }] };
+  const MOVE = ["--account", ACCT, "--regions", "us-east-1", "--ending", "stateless", "--bucket", "recs", "--bucket-region", "us-east-1"];
+  /** A dry run of the folder: the two replaces until the code ignores the path, then the stock ready document. follows: the engine names the cluster in the provider's follows_from. */
+  const setup = (follows: boolean) => {
+    const dryAt: number[] = [];
+    const h = harness({
+      rootOnly: true,
+      dry: (_root, cwd) => {
+        dryAt.push(Date.now());
+        if (readFileSync(join(cwd, "eks.tf"), "utf8").includes("ignore_changes")) return undefined;
+        const oidc = { address: "aws_iam_openid_connect_provider.cluster", paths: [{ path: "url", steps: ["url"], proven: false, reason: "the planned value is known only after the apply", ...(follows ? { follows_from: ["aws_eks_cluster.main"] } : {}) }] };
+        return { live_import_ids: "v1", estate: "acme-small", approve: false, bar_holds: false, bar_reason: BAR, wrote: false, counts: { pairs: 1, refused: 0, missing: 0, would_write: 1, found_by_configuration: 0, record_carried: 0, would_record: 0, not_written: 0 }, entries: [{ address: "aws_vpc.main", status: "VERIFIED", carrier: "tags" }], plan: { ran: true, error: "", creates: [], updates: [], deletes: [], replaces: ["aws_eks_cluster.main", "aws_iam_openid_connect_provider.cluster"], unread_replace_paths: [proven, oidc] }, imports: null };
+      },
+    });
+    writeFileSync(join(h.dir, "eks.tf"), CODE);
+    const bin = join(h.base, "choudoufu");
+    writeFileSync(bin, "");
+    h.engine.bucketOk = true;
+    return { h, dryAt, env: { PATH: "", XDG_DATA_HOME: join(h.base, "data"), CHOUDOUFU_BIN: bin } };
+  };
+  const walk = async (follows: boolean) => {
+    const { h, env, dryAt } = setup(follows);
+    const term = autoTerm(30, (x) => (/still run terraform/.test(x) ? "1" : /Type yes to run/.test(x) ? "q" : undefined));
+    const ended = await h.run(MOVE, { env, term: term as never, runLine: async () => 0, openUrl: () => undefined, copy: () => true }).catch((e) => ({ out: String(e), err: "", code: -1 }));
+    return { h, dryAt, screens: term.screens(), all: [...term.screens(), ended.out, ended.err].join("\n=====\n") };
+  };
+
+  it("says a replace the engine shows follows from the cluster's under the cluster's question, and never asks it alone", async () => {
+    const { h, screens, all, dryAt } = await walk(true);
+    const forced = screens.find((x) => x.includes("terraform would make aws_eks_cluster.main again"));
+    expect(forced, all).toBeDefined();
+    expect(forced!.replace(/\s+/g, " ")).toContain("1 more follows from this: the dry run would replace aws_iam_openid_connect_provider.cluster only because this one is replaced.");
+    expect(all).not.toContain("The dry run would replace aws_iam_openid_connect_provider.cluster.");
+    expect(readFileSync(join(h.dir, "eks.tf"), "utf8")).toContain(`ignore_changes = [${PATH}]`);
+    // The edit made the dry run run again before anything more was asked.
+    expect(dryAt.length).toBeGreaterThanOrEqual(2);
+  });
+
+  it("after an answer edits the folder's code, drops the other questions of that dry run and runs it again before the next: the stale replace is never shown", async () => {
+    // The engine names no follows_from here: the provider's replace is a question of its own until the edit.
+    const { h, screens, all, dryAt } = await walk(false);
+    const forced = screens.findIndex((x) => x.includes("terraform would make aws_eks_cluster.main again"));
+    expect(forced, all).toBeGreaterThanOrEqual(0);
+    expect(readFileSync(join(h.dir, "eks.tf"), "utf8")).toContain(`ignore_changes = [${PATH}]`);
+    // The fresh dry run shows nothing to replace: the provider's question, built from the old one, is never shown.
+    expect(all).not.toContain("The dry run would replace aws_iam_openid_connect_provider.cluster");
+    expect(dryAt.length).toBeGreaterThanOrEqual(2);
+  });
+
+  it("never shows a question whose one choice is to leave it for me and ends the run: with nothing else to offer, the stop offers check again and stopping", async () => {
+    // net is read by app, so leaving net for the person would end the run: a replace of a block out of the code has no leave-out, no ignore.
+    const h = harness({ reads: true, dry: (root) => (root === "net" ? { live_import_ids: "v1", estate: "acme-net", approve: false, bar_holds: false, bar_reason: BAR, wrote: false, counts: { pairs: 1, refused: 0, missing: 0, would_write: 1, found_by_configuration: 0, record_carried: 0, would_record: 0, not_written: 0 }, entries: [{ address: "aws_vpc.main", status: "VERIFIED", carrier: "tags" }], plan: { ran: true, error: "", creates: [], updates: [], deletes: [], replaces: ["aws_iam_openid_connect_provider.cluster"], unread_replace_paths: [{ address: "aws_iam_openid_connect_provider.cluster", paths: [{ path: "url", steps: ["url"], proven: true }] }] }, imports: null } : undefined) });
+    const bin = join(h.base, "choudoufu");
+    writeFileSync(bin, "");
+    h.engine.bucketOk = true;
+    const env = { PATH: "", XDG_DATA_HOME: join(h.base, "data"), CHOUDOUFU_BIN: bin };
+    const term = autoTerm(12, (x) => (/still run terraform/.test(x) ? "1" : /check again/.test(x) ? "s" : undefined));
+    const ended = await h.run(MOVE, { env, term: term as never, runLine: async () => 0, openUrl: () => undefined, copy: () => true }).catch((e) => ({ out: String(e), err: "", code: -1 }));
+    const all = [...term.screens(), ended.out, ended.err].join("\n=====\n");
+    expect(all).not.toMatch(/\[Enter\] leave it for me/);
+    const stop = term.screens().find((x) => x.includes("aws_iam_openid_connect_provider.cluster") && x.includes("check again"));
+    expect(stop, all).toBeDefined();
+    expect(stop).toContain("[s] stop here, keep everything");
+    expect(stop).toMatch(/\[s\] (stop here, keep everything|set this folder aside)/);
+  });
+});
+
+describe("behold cold-start: moving to a new backend, in the wizard, the counts of the tagging write", () => {
+  it("says the engine's count of what it tagged, the release dry run's reading beside it, and never that the release could not read an object the write stamped", async () => {
+    const h = harness({ rootOnly: true });
+    const bin = join(h.base, "choudoufu");
+    writeFileSync(bin, "");
+    h.engine.bucketOk = true;
+    const env = { PATH: "", XDG_DATA_HOME: join(h.base, "data"), CHOUDOUFU_BIN: bin };
+    // The release dry run settles no identity for one object the write stamped.
+    const REASON = "its identity could not be settled from configuration, its parents' ids or its record, so it was not read.";
+    h.engine.releaseUnread = { small: [{ address: "aws_eks_access_entry.admin", reason: REASON }] };
+    const runLine = async (line: string, _c: string, _e: NodeJS.ProcessEnv, on: (l: string) => void) => {
+      if (line.includes("-approve")) {
+        h.engine.stamped.add("small");
+        for (const [a, t] of [["aws_vpc.main", "aws_vpc"], ["aws_eks_access_entry.admin", "aws_eks_access_entry"]]) {
+          on(`  ${a}    ${t}    id: x-${t}`);
+          on("    -approve: STAMPED: Wrote tofu-estate and tofu-address.");
+        }
+        on("2 resource(s) stamped, 0 already stamped, 0 recorded, 0 re-recorded for sensitivity only, 0 already recorded, 0 failed, 0 skipped. Plan the root again before anything else.");
+      } else if (/ apply /.test(line)) on("Apply complete! Resources: 0 added, 0 changed, 0 destroyed.");
+      return 0;
+    };
+    const term = autoTerm(40, (x) => (/still run terraform/.test(x) ? "1" : undefined));
+    const MOVE = ["--account", ACCT, "--regions", "us-east-1", "--ending", "stateless", "--bucket", "recs", "--bucket-region", "us-east-1"];
+    const ended = await h.run(MOVE, { env, term: term as never, runLine, openUrl: () => undefined, copy: () => true }).catch((e) => ({ out: String(e), err: "", code: -1 }));
+    const all = [...term.screens(), ended.out, ended.err].join("\n=====\n");
+    const st = await h.run(["--status", ...MOVE], { env });
+    const said = `${all}\n${st.out}`.replace(/\s+/g, " ");
+    expect(said, all + st.out).toContain("The engine tagged 2 resources in 1 folder, with 0 records in the records bucket. The release dry run reads the tags on 1 of them.");
+    expect(said).toContain("the tag write stamped aws_eks_access_entry.admin, and the release dry run settles no identity for it.");
+    expect(said).not.toContain("could not read its tags");
+    expect(said).not.toMatch(/The tool reads its tags on 1 resource\b/);
+  });
+});
+
+describe("behold cold-start: moving to a new backend, in the wizard, whether the old backend can still run terraform", () => {
+  const MOVE = ["--account", ACCT, "--regions", "us-east-1", "--ending", "stateless", "--bucket", "recs", "--bucket-region", "us-east-1"];
+  const ask = async (says: string) => {
+    const h = harness({ rootOnly: true });
+    const bin = join(h.base, "choudoufu");
+    writeFileSync(bin, "");
+    h.engine.bucketOk = true;
+    h.engine.initSays = says;
+    const term = autoTerm(12, (x) => (/still run terraform/.test(x) ? "q" : undefined));
+    await h.run(MOVE, { env: { PATH: "", XDG_DATA_HOME: join(h.base, "data"), CHOUDOUFU_BIN: bin }, term: term as never, runLine: async () => 0, openUrl: () => undefined, copy: () => true }).catch(() => undefined);
+    const screen = term.screens().find((x) => /still run terraform/.test(x));
+    expect(screen, term.screens().join("\n=====\n")).toBeDefined();
+    return screen!.replace(/\s+/g, " ");
+  };
+
+  it("with no evidence marks nothing and says what each answer leads to", async () => {
+    const screen = await ask("");
+    expect(screen).toContain("No: behold writes the tags, and the report lists the steps that switch app.terraform.io (organisation acme) off for good.");
+    expect(screen).toContain("Yes or not sure: behold stops before any write");
+    expect(screen).not.toContain("(recommended)");
+    expect(screen).not.toContain("did not answer");
+  });
+
+  it("marks no when a run of this recovery shows the host did not answer terraform's discovery request, and says so", async () => {
+    const line = 'Error: Failed to request discovery document: Get "https://app.terraform.io/.well-known/terraform.json": dial tcp: lookup app.terraform.io: no such host';
+    const screen = await ask(`${line}\n`);
+    expect(screen).toContain("app.terraform.io (organisation acme) did not answer terraform's discovery request in this recovery's runs.");
+    expect(screen).toContain(line);
+    expect(screen).toMatch(/no \(recommended\)/);
   });
 });
 

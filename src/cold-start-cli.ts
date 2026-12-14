@@ -44,7 +44,7 @@ import { userIndexDir } from "./graph-db/sources.ts";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { createApp, type ServerOptions } from "./server.ts";
-import { dropCachedPlans, dropHeldPlan, dropHeldPlans, estateFileText, RECORD_DIR, codeEditedAfter, createdIn, planStale as planInputsStale, COLD_START_RUN_TABLE, type RunId, type RunRecord, type RunnerDeps, ACCOUNT, REGION, BUCKET, VAR_NAME, DEPLOYMENT, VAR_FILE, GENERATED_IMPORTS_FILE, openBatch, dropTypedSecrets, ENGINE_VERSION, findEngine, dataDir, pairsReportAt, readPairsReport, personFiles, unitEnv, unitFiles, planAnswers, answerEnv, codePrint, parseInputs, fileGivenNames } from "./cold-start-run.ts";
+import { dropCachedPlans, dropHeldPlan, dropHeldPlans, estateFileText, RECORD_DIR, codeEditedAfter, createdIn, planStale as planInputsStale, COLD_START_RUN_TABLE, type RunId, type RunRecord, type RunnerDeps, ACCOUNT, REGION, BUCKET, VAR_NAME, DEPLOYMENT, VAR_FILE, GENERATED_IMPORTS_FILE, openBatch, dropTypedSecrets, ENGINE_VERSION, findEngine, dataDir, pairsReportAt, readPairsReport, personFiles, unitEnv, unitFiles, planAnswers, answerEnv, codePrint, parseInputs, fileGivenNames, planInputFiles } from "./cold-start-run.ts";
 import { localStatePath, moduleInstanceOf, oldBackendHost, outsideResources, sensitiveVariables, undeclaredAddresses, variableReaders } from "./cold-start-backend.ts";
 import { unreadStop, familyOfType, READ_PERMISSION, heldFolders, candidateFilter, untakenFilter, decideFamilyLists, decideFamilyRelists, estateScopes, familyPairs, familyScopeLines, listedFamilyNames, rootUpstream, usesAws, type EnvNeed, type VarNeed } from "./cold-start-families.ts";
 import { ACCOUNT_SCOPED, estateFamilies, estateNouns, FAMILY_WORDS, folderFamilies, kubeContextsFor, namedFamilies, PUBLIC_FAMILIES, providerSignInEnv, providerSignInLines, providersOfFamily } from "./cold-start-providers.ts";
@@ -433,6 +433,10 @@ export function parseOptions(argv: string[]): { options: Options } | { usage: st
 /** One choice the panel asks of a person, as a terminal asks it. */
 export interface Hold {
   code: string;
+  /** Worked out from a folder's dry run or plan: dropped once an answer edits that folder's code, and asked again from the fresh one. */
+  fromPlan?: boolean;
+  /** Its "leave it for me" sets the folder aside for Done to name, even as the last folder with work: the walk goes on to Done. */
+  leaveToDone?: boolean;
   /** A secret's answer: the shell line that sets it (`export TF_VAR_x=<value>`). Never part of the command line. */
   exportLine?: string;
   /** Values found for it, each with where (a variable's value): the choices offered, said in --json as candidates. */
@@ -609,6 +613,8 @@ export interface ApproveCounts {
   /** The pairs it set out to tag. */
   total: number;
   failedAddresses: string[];
+  /** The addresses the write left carrying their tags: stamped now, or stamped already. */
+  stampedAddresses?: string[];
 }
 
 /** The counts the engine's summary gives: "N resource(s) stamped, M already stamped, ..., K failed", with "P pair(s): ... T to tag". */
@@ -622,12 +628,22 @@ export function approveCounts(lines: readonly string[]): ApproveCounts | undefin
 
 /** The addresses the engine's approve log names FAILED: each entry's header line, then its `-approve: FAILED:` line. */
 export function failedAddresses(lines: readonly string[]): string[] {
+  return approveOutcome(lines, /^\s*-approve: FAILED: /);
+}
+
+/** The addresses a tagging write left carrying their tags: its STAMPED and ALREADY_STAMPED lines, each under its address. */
+export function stampedAddresses(lines: readonly string[]): string[] {
+  return approveOutcome(lines, /^\s*-approve: (?:STAMPED|ALREADY_STAMPED)\b/);
+}
+
+/** The addresses whose -approve line matches `outcome`, each under its address line. */
+function approveOutcome(lines: readonly string[], outcome: RegExp): string[] {
   const out: string[] = [];
   let at = "";
   for (const l of lines) {
     const head = /^ {2}(\S+)\s{2,}\S+\s+id: /.exec(l);
     if (head) at = head[1]!;
-    else if (/^\s*-approve: FAILED: /.test(l) && at && !out.includes(at)) out.push(at);
+    else if (outcome.test(l) && at && !out.includes(at)) out.push(at);
   }
   return out;
 }
@@ -1262,7 +1278,7 @@ class Session {
                 approved: Object.fromEntries(
                   Object.entries(k.approved)
                     .filter(([, x]) => obj(x) && ["stamped", "already", "failed", "total"].every((n) => Number.isInteger((x as Any)[n])))
-                    .map(([u, x]) => [u, { stamped: (x as Any).stamped, already: (x as Any).already, failed: (x as Any).failed, total: (x as Any).total, failedAddresses: Array.isArray((x as Any).failedAddresses) ? ((x as Any).failedAddresses as unknown[]).filter((a): a is string => typeof a === "string") : [] }]),
+                    .map(([u, x]) => [u, { stamped: (x as Any).stamped, already: (x as Any).already, failed: (x as Any).failed, total: (x as Any).total, failedAddresses: Array.isArray((x as Any).failedAddresses) ? ((x as Any).failedAddresses as unknown[]).filter((a): a is string => typeof a === "string") : [], ...(Array.isArray((x as Any).stampedAddresses) ? { stampedAddresses: ((x as Any).stampedAddresses as unknown[]).filter((a): a is string => typeof a === "string") } : {}) }]),
                 ) as Record<string, ApproveCounts>,
               }
             : {}),
@@ -3421,7 +3437,44 @@ export const IGNORE_UNREAD_NOTES = "The provider does not read these arguments f
 export const IMPORT_READ_NOTE = "An import may fill an argument the cloud does not return with the provider's default, so the value it read may differ from the live one.";
 
 /** One argument forcing a replace, as the engine's proof names it: the plan's path key, its reference, and whether it is proven unread. */
-export type ReplaceProof = { key: string; path: string; proven: boolean };
+export type ReplaceProof = { key: string; path: string; proven: boolean; follows?: string[] };
+
+/**
+ * The replaces a dry run names only because another replace or refusal of the
+ * same run makes them: every forcing path of each names, in the engine's
+ * follows_from, a resource that has its own question (`asked`). Each is
+ * answered to the question at the head of its chain, which it is said under.
+ */
+export function followingReplaces(proofs: Map<string, ReplaceProof[]> | null, open: readonly string[], asked: (a: string) => boolean): Map<string, string> {
+  const anchor = new Map<string, string>();
+  if (!proofs) return anchor;
+  const head = (f: string): boolean => !anchor.has(f) && (asked(f) || open.includes(f));
+  for (let grew = true; grew; ) {
+    grew = false;
+    for (const a of open) {
+      if (anchor.has(a)) continue;
+      const l = proofs.get(a);
+      if (!l || !l.length) continue;
+      const heads = l.map((p) => (p.follows ?? []).find((f) => f !== a && head(f)));
+      if (!heads.every((x): x is string => !!x)) continue;
+      anchor.set(a, heads[0]!);
+      grew = true;
+    }
+  }
+  // Each follower said under the question its chain ends at.
+  const top = (a: string): string => {
+    let x = a;
+    for (let i = 0; anchor.has(x) && i < 100; i++) x = anchor.get(x)!;
+    return x;
+  };
+  return new Map([...anchor.keys()].map((a) => [a, top(a)]));
+}
+
+/** The sentence a question says for the replaces that follow from its own resource's replace. */
+export function followWords(after: readonly string[]): string {
+  const n = after.length;
+  return `${n} more follow${n === 1 ? "s" : ""} from this: the dry run would replace ${listWords([...after])} only because this one is replaced. The dry run runs again after your answer.`;
+}
 
 /**
  * Evidence that the value an import read for every argument forcing a
@@ -3485,7 +3538,8 @@ async function importReplaceHold(s: Session, r: Any, x: Any, line: string, notRe
     { value: "leave", text: "Leave it for me: the folder waits, and the other folders go on", label: "leave it for me" },
   ];
   const note = recommend ? (attrs.length === 1 ? IGNORE_UNREAD_NOTE : IGNORE_UNREAD_NOTES) : IMPORT_READ_NOTE;
-  const body = [note, ...(ignore ? ["Ignore it in the code:", ...ignore.diff] : []), ...(set ? ["Set the code to what the import read:", ...set.diff] : [])];
+  const after: string[] = Array.isArray(x.after) ? x.after : [];
+  const body = [note, ...(after.length ? [followWords(after)] : []), ...(ignore ?["Ignore it in the code:", ...ignore.diff] : []), ...(set ? ["Set the code to what the import read:", ...set.diff] : [])];
   return {
     code,
     unit: r.key,
@@ -3651,7 +3705,7 @@ export function readerWords(readers: readonly string[], paired: readonly string[
  * already), and the course to mark (set it aside, for a live resource the
  * move keeps for later).
  */
-type AddAsk = { code?: string; ask?: string; lead?: string[]; follows?: string[]; noMatch?: boolean; prefer?: "later"; unmarked?: boolean };
+type AddAsk = { code?: string; ask?: string; lead?: string[]; follows?: string[]; after?: string[]; noMatch?: boolean; prefer?: "later"; unmarked?: boolean };
 
 async function addHold(s: Session, r: Any, address: string, report: Any, stop: string[], adds: string[], o: AddAsk = {}): Promise<Hold> {
   const code = o.code ?? `add.${r.key}.${address}`;
@@ -3704,6 +3758,7 @@ async function addHold(s: Session, r: Any, address: string, report: Any, stop: s
   const notes = [
     ...(o.lead ?? []),
     ...(o.follows && o.follows.length ? [`${o.follows.length} more follow${o.follows.length === 1 ? "s" : ""} from this: the dry run would replace ${listWords(o.follows)}, ${o.follows.length === 1 ? "which reads" : "which read"} it.`] : []),
+    ...(o.after && o.after.length ? [followWords(o.after)] : []),
     ...(inModule ? [`${address} is made by ${target}. Leaving it out takes ${takes.length === 1 ? "this resource" : `all ${takes.length} of its resources`} with it: ${listWords(takes)}.${takenMatched.length ? ` ${listWords(takenMatched)} ${takenMatched.length === 1 ? "is" : "are"} matched and leave${takenMatched.length === 1 ? "s" : ""} the match too.` : ""}`] : []),
     ...(readers.length && !plan.error ? [readerWords(readers, paired)] : []),
     ...(depsOnly ? [`${depsOnly.length === 1 ? `${depsOnly[0]} only orders` : `${listWords(depsOnly)} only order`} after it, through depends_on. Dropping that entry keeps ${depsOnly.length === 1 ? "it" : "them"} in ${r.label}.`] : []),
@@ -3757,6 +3812,7 @@ async function addHold(s: Session, r: Any, address: string, report: Any, stop: s
     choices,
     flag: answerFlag(code, choices.map((c) => c.value).join("|")),
     ...(recommend ? { recommend } : {}),
+    ...(whyAside ? { leaveToDone: true } : {}),
     apply: async (choice: string) => {
       if (choice === "leave") return leaveForMe(s, r, code, stop, whyAside);
       if (choice === "match") {
@@ -3861,12 +3917,27 @@ async function dryRunHolds(s: Session, r: Any): Promise<Hold[] | undefined> {
   const quote = (t: string) => `  "${String(t).replace(/\s+/g, " ").trim()}"`;
   const claimed = new Set<string>();
   const holds: Hold[] = [];
-  for (const a of [...new Set(roots.map(blockOf))]) {
-    const mine = refused.filter((e) => e.address === a || blockOf0(e.address) === a);
+  const heads = [...new Set(roots.map(blockOf))];
+  const proofs: Map<string, ReplaceProof[]> | null = G.replaceUnread({ importsRun: doc });
+  // The replaces each question reads under it: found by its leave-out (blocks that read it), filled in per head below.
+  const readsUnder = new Map<string, string[]>();
+  for (const a of heads) {
     const lp = await leavePlan(s, r, a);
     const lpWide = lp.wide !== undefined ? await leavePlan(s, r, blockOf0(a)) : lp;
     const follows = replaces.filter((x) => !claimed.has(x) && (lpWide.order.includes(x) || lpWide.order.includes(blockOf0(x))));
     for (const x of follows) claimed.add(x);
+    readsUnder.set(a, follows);
+  }
+  // A replace the engine says follows from another resource's replace (follows_from on every forcing path) is said under that resource's question, never asked alone.
+  const headOf = (f: string): string | undefined => heads.find((h) => h === f || h === blockOf0(f));
+  const open = replaces.filter((x) => !claimed.has(x));
+  const anchors = followingReplaces(proofs, open, (f) => headOf(f) !== undefined);
+  const afterOf = (h: string): string[] => [...anchors].filter(([, t]) => t === h || headOf(t) === h).map(([a]) => a);
+  for (const a of anchors.keys()) claimed.add(a);
+  for (const a of heads) {
+    const mine = refused.filter((e) => e.address === a || blockOf0(e.address) === a);
+    const follows = readsUnder.get(a) ?? [];
+    const after = afterOf(a);
     if (mine.length) {
       const makes = creates.some((c) => c === a || blockOf0(c) === a);
       holds.push(
@@ -3875,18 +3946,19 @@ async function dryRunHolds(s: Session, r: Any): Promise<Hold[] | undefined> {
           ask: `The engine refuses the pair of ${a}${makes ? ", so the dry run would create it" : ""}.`,
           lead: [mine.length === 1 ? `The engine's words for ${mine[0].address}:` : "The engine's words:", ...mine.flatMap((e) => [...(mine.length === 1 ? [] : [`${e.address}:`]), quote(e.reason || "no reason given")])],
           follows,
+          after,
           noMatch: true,
           prefer: "later",
         }),
       );
-    } else holds.push(await addHold(s, r, a, report, stop, creates, { follows }));
+    } else holds.push(await addHold(s, r, a, report, stop, creates, { follows, after }));
   }
-  const proofs: Map<string, ReplaceProof[]> | null = G.replaceUnread({ importsRun: doc });
   for (const a of replaces.filter((x) => !claimed.has(x))) {
     const l = proofs && proofs.get(a);
+    const after = afterOf(a);
     if (l && l.length && l.every((p) => p.proven)) {
       const x = { address: a, attrs: [...new Set(l.map((p) => p.path))], forced: true, forcingPaths: l.map((p) => p.key) };
-      holds.push(await importReplaceHold(s, r, { ...x, refs: ignoreRefs(proofs, x) }, `The dry run would replace ${a}: the provider does not read ${x.attrs.join(", ")} from the ${G.nouns().scope === "cluster" ? "cluster" : "cloud"}.`, true, stop));
+      holds.push(await importReplaceHold(s, r, { ...x, refs: ignoreRefs(proofs, x), after }, `The dry run would replace ${a}: the provider does not read ${x.attrs.join(", ")} from the ${G.nouns().scope === "cluster" ? "cluster" : "cloud"}.`, true, stop));
       continue;
     }
     holds.push(
@@ -3894,12 +3966,13 @@ async function dryRunHolds(s: Session, r: Any): Promise<Hold[] | undefined> {
         code: `dry.${r.key}.${a}`,
         ask: `The dry run would replace ${a}.`,
         lead: ["The engine's reason:", quote(doc.bar_reason || "its plan replaces it")],
+        after,
         noMatch: true,
         prefer: "later",
       }),
     );
   }
-  return holds.length && holds.every((h) => h.choices.length) ? holds : undefined;
+  return holds.length && holds.every((h) => h.choices.length) ? planBuilt(holds) : undefined;
 }
 
 /** A leave-out's reason that says the block or the instance is out of the code already. */
@@ -4784,7 +4857,7 @@ async function decideState(s: Session): Promise<Action | undefined> {
       };
       if (adds.length && p.todo.length === 1) {
         const holds = await addHolds();
-        if (holds.every((h) => h.choices.length)) return { kind: "hold", holds };
+        if (holds.every((h) => h.choices.length)) return { kind: "hold", holds: planBuilt(holds) };
         return { kind: "fix", unit: u, text: [p.headline, ...holds.map((h) => h.text)] };
       }
       // An import that would be made again: the page's "Ignore these in the code" is a hold here, with the same edit.
@@ -4831,7 +4904,7 @@ async function decideState(s: Session): Promise<Action | undefined> {
       const otherTodo = p.todo.filter((t: string) => t !== addLine && !replaces.some((x) => t.startsWith(`${x.address} `)));
       if (holds.length && holds.length === firsts.length && !otherTodo.length && forAdds.every((h) => h.choices.length)) {
         if (waiting.length) holds[0]!.detail = [...(holds[0]!.detail ?? []), `Then it plans again. ${waiting.map((x) => x.address).join(", ")} would be made again only because of this replace: asked after, if still so.`];
-        return { kind: "hold", holds: [...forAdds, ...holds] };
+        return { kind: "hold", holds: planBuilt([...forAdds, ...holds]) };
       }
       return { kind: "fix", unit: u, text: stop };
     }
@@ -4895,7 +4968,7 @@ async function decideState(s: Session): Promise<Action | undefined> {
       text.push("Then run behold cold-start again: it plans again.");
       return { kind: "fix", unit: u, text: text.filter(Boolean), lines };
     }
-    if (p.status === "secret" || p.status === "read-changes") return { kind: "hold", holds: await planChoiceHolds(s, r, p) };
+    if (p.status === "secret" || p.status === "read-changes") return { kind: "hold", holds: planBuilt(await planChoiceHolds(s, r, p)) };
     // Ready: the apply line is the person's. At the first one, the old backend in one line, and its steps as a note.
     const text = [`${r.label}: ${p.headline}`];
     const firstApply = !sf.rows.some((x: Any) => x.done);
@@ -5677,6 +5750,24 @@ export function ownerWords(line: string): string {
 }
 
 /** Whether the code was ever on a hosted backend: a cloud block or a remote backend now, a place that names one, or a backend edit made. */
+/**
+ * terraform's own line from a run of this recovery saying the old backend's
+ * host did not answer its discovery request, or "" when no run says so.
+ */
+function hostSilent(s: Session, host: string): string {
+  // The host's own name, without the organisation the code names beside it.
+  const name = host.split(" ")[0]!;
+  if (!/^[a-z0-9.-]+\.[a-z]{2,}$/i.test(name)) return "";
+  const runs = (s.F.runs && s.F.runs.runs) || {};
+  for (const r of Object.values(runs) as RunRecord[]) {
+    for (const l of (r && r.tail) || []) {
+      const line = String(l).replace(/^[\s│|]+/, "").trim();
+      if (/discovery/i.test(line) && line.includes(name)) return line;
+    }
+  }
+  return "";
+}
+
 function hostedBackend(s: Session): boolean {
   if (s.F.files && s.F.files.cloud) return true;
   if (s.F.oldService && ((s.F.oldService.hits || []).length || (s.F.oldService.folders || []).some((f: Any) => f.workspace || (f.outputs || []).length))) return true;
@@ -5718,15 +5809,20 @@ function oldBackendHold(s: Session): Hold | undefined {
   if (s.kept.oldBackendOff || !hostedBackend(s)) return undefined;
   const host = oldHost(s) || "the old backend";
   const steps: string[] = G.oldBackendSteps(host);
+  // Evidence from this recovery's own runs: terraform asked the host for its discovery document and got no answer.
+  const silent = oldHost(s) ? hostSilent(s, host) : "";
+  const leads = [`No: behold writes the tags, and the report lists the steps that switch ${host} off for good.`, `Yes or not sure: behold stops before any write, with the steps that switch ${host} off first.`];
+  const body = silent ? [`${host} did not answer terraform's discovery request in this recovery's runs. terraform's words:`, `  "${silent}"`, ...leads] : leads;
   return {
     code: "old-backend",
     text: `Can ${host} still run terraform on these folders? Answer off once it cannot.`,
-    detail: steps,
-    screen: { ask: `Can ${host} still run terraform on these folders?`, noDefault: true },
+    detail: [...(silent ? body.slice(0, 2) : []), ...steps],
+    screen: { ask: `Can ${host} still run terraform on these folders?`, body, ...(silent ? {} : { noDefault: true }) },
     choices: [
-      { value: "off", text: "No", label: "no" },
+      { value: "off", text: `No${silent ? " (recommended)" : ""}`, label: `no${silent ? " (recommended)" : ""}` },
       { value: "on", text: "Yes, or not sure", label: "yes or not sure" },
     ],
+    ...(silent ? { recommend: "off" } : {}),
     flag: answerFlag("old-backend", "off"),
     apply: async (choice: string) => {
       if (choice === "off") {
@@ -6229,7 +6325,7 @@ async function decideStateless(s: Session): Promise<Action | undefined> {
           });
           holds.push(h);
         }
-        return { kind: "hold", holds };
+        return { kind: "hold", holds: planBuilt(holds) };
       }
       // What the dry run would create, the pairs it refuses and what it would replace: each a question with its courses, the edit shown first.
       const dryHolds = await dryRunHolds(s, r);
@@ -6240,7 +6336,7 @@ async function decideStateless(s: Session): Promise<Action | undefined> {
       if (dryHolds || (lost.length && r.dry && r.dry.todo.length === lost.length + staleN && !r.dry.waits.length)) {
         return {
           kind: "hold",
-          holds: [...(dryHolds ?? []), ...await Promise.all(lost.map(async (g: Any) => {
+          holds: planBuilt([...(dryHolds ?? []), ...await Promise.all(lost.map(async (g: Any) => {
             // Its provider imports no such value: no old value can be kept, so a new value or leaving it and its readers out are the courses.
             if (g.noImport) return newOrLeaveHold(s, r, g);
             const code = `lost.${r.key}.${g.address}`;
@@ -6297,7 +6393,7 @@ async function decideStateless(s: Session): Promise<Action | undefined> {
                 return undefined;
               },
             } as Hold;
-          }))],
+          }))]),
         };
       }
       // The promise of a question is said only beside the question: here the stop says what the dry run found, and offers the folder set aside.
@@ -6369,7 +6465,7 @@ async function decideTagged(s: Session, f: Any, r: Any): Promise<Action | undefi
     const row = again.rows.find((x: Any) => x.key === r.key);
     return row ? decideTagged(s, again, row) : undefined;
   }
-  if (t.status === "accept") return { kind: "hold", holds: await planChoiceHolds(s, { key: r.key, dir: r.dir, planAt: t.planAt, label: r.label }, t.view) };
+  if (t.status === "accept") return { kind: "hold", holds: planBuilt(await planChoiceHolds(s, { key: r.key, dir: r.dir, planAt: t.planAt, label: r.label }, t.view)) };
   if (t.status !== "apply") return undefined;
   // A saved plan lives as long as the process that made it: the wizard plans again to have one to run.
   if (s.wizard && !(u.data as Any).planFile && !s.o.status && !s.tried.has(`outputsplan@${r.key}`)) return runOrFail(s, "outputsplan", u);
@@ -6448,7 +6544,7 @@ async function decideOutputs(s: Session, f: Any, r: Any): Promise<Action | undef
       const again = G.statelessFacts(s.state, s.F);
       return decideOutputs(s, again, again.rows.find((o: Any) => o.key === r.key) ?? r);
     }
-    if (x.status === "accept") return { kind: "hold", holds: await planChoiceHolds(s, { key: upRow.key, dir: upRow.dir, planAt: x.plan.planAt, label: upRow.label }, x.plan.view) };
+    if (x.status === "accept") return { kind: "hold", holds: planBuilt(await planChoiceHolds(s, { key: upRow.key, dir: upRow.dir, planAt: x.plan.planAt, label: upRow.label }, x.plan.view)) };
     // The person may have brought the folder back since: plan it again once per pass.
     if (x.status === "changes" && !s.tried.has(`outputsplan@${up.key}`)) return runOrFail(s, "outputsplan", up);
     if (x.status === "changes") return { kind: "fix", unit: up, text: [`${r.label}: ${x.text}`] };
@@ -7047,8 +7143,35 @@ async function decide(s: Session): Promise<Action> {
     else if (a.kind === "recovered") a = { ...a, text: [...a.text, ...asideDoneLines(s)] };
     else a = { kind: "recovered", text: [...a.text.slice(0, 1), ...asideDoneLines(s)] };
   }
+  if (a.kind === "hold") a = loneLeaveStop(s, a);
   if (a.kind === "hold") for (const h of a.holds) withRecommend(h);
   return a;
+}
+
+/** A question whose one choice is to leave it for the person: nothing to choose, so never a question. */
+export function onlyLeave(h: Pick<Hold, "choices" | "free" | "tick">): boolean {
+  return !h.free && !h.tick && h.choices.length === 1 && h.choices[0]!.value === "leave" && /^leave it for me\b/i.test(h.choices[0]!.label ?? h.choices[0]!.text ?? "");
+}
+
+/**
+ * A stop whose questions offer nothing but leaving it for the person: the
+ * other questions are asked first, and with none left the stop is said as
+ * what it is, a stop of the folder with its words, where the folder can be
+ * set aside while another goes on.
+ */
+function loneLeaveStop(s: Session, a: Extract<Action, { kind: "hold" }>): Action {
+  // Only one whose answer ends the run: the folder can be set aside while another goes on, or Done names it, and then leaving it is a course.
+  const ends = (h: Hold) => !!h.unit && !asideFolder(s, h.unit, true) && !(h.leaveToDone && asideFolder(s, h.unit, true, true));
+  const lone = a.holds.filter((h) => onlyLeave(h) && ends(h));
+  if (!lone.length) return a;
+  const rest = a.holds.filter((h) => !lone.includes(h));
+  if (rest.some((h) => !h.alt)) return { ...a, holds: rest };
+  const h = lone[0]!;
+  const u = (s.units() as Any[]).find((x) => x.key === h.unit);
+  const ask = h.screen ? h.screen.ask : h.text;
+  const words = [ask, ...((h.screen ? h.screen.body : h.detail) ?? []).filter((l) => !isDiff([l]))];
+  for (const x of lone.slice(1)) words.push(x.screen ? x.screen.ask : x.text);
+  return { kind: "fix", ...(u ? { unit: u } : {}), aside: true, text: words };
 }
 
 /** Whether a unit is out of the walk by a set-aside: itself, or its whole folder. */
@@ -7210,7 +7333,9 @@ function folderRows(s: Session): FolderRow[] {
     };
     const reads = upstreams.length && upstreams.every(back) ? "" : reading.per[u.dir] && reading.per[u.dir].line;
     // The table says what the folder waits for, never an edit asked later: the repoint is said when it is asked.
-    const wait = done ? "" : h ? (h.kind === "repoint" ? "" : h.line) : reads || "";
+    // A reader whose open matches wait for another folder says so in its row for as long as it waits: the same sentence its matching said.
+    const matchWait = !done && p && Array.isArray(p.waiting) && p.waiting.length ? upstreamWait(s, u) : "";
+    const wait = done ? "" : matchWait || (h ? (h.kind === "repoint" ? "" : h.line) : reads || "");
     // A deployment the person set aside says so, whatever its own state.
     if (s.aside.has(String(u.key)) && u.deployment) word = `set aside by you, ${word}`;
     return { unit: u.key, folder: u.dir, label: u.label, ...(u.deployment ? { deployment: u.deployment } : {}), order: order.indexOf(u.dir) + 1, state: word, ...(plan ? { plan } : {}), done, ...(wait ? { hold: wait } : {}) };
@@ -8031,6 +8156,61 @@ async function flushPairs(s: Session): Promise<void> {
 }
 
 /**
+ * The folder a hold is about, with a print of the code its next dry run or
+ * plan reads (every .tf and variables file, behold's own included). Undefined
+ * for a hold of no folder.
+ */
+function holdFolder(s: Session, h: Hold): { dir: string; print: string } | undefined {
+  if (!h.unit) return undefined;
+  const u = ([...s.units(), ...s.waitingUnits] as Any[]).find((x) => x.key === h.unit || x.dir === h.unit);
+  if (!u) return undefined;
+  const dir = join(s.project, String(u.dir));
+  const hash = createHash("sha256");
+  for (const f of planInputFiles(dir)) {
+    let text = "";
+    try {
+      text = readFileSync(join(dir, f), "utf8");
+    } catch {
+      text = "";
+    }
+    hash.update(f).update("\0").update(text).update("\0");
+  }
+  return { dir: String(u.dir), print: hash.digest("hex") };
+}
+
+/** Mark questions as worked out from a folder's dry run or plan. */
+function planBuilt(holds: Hold[]): Hold[] {
+  for (const h of holds) h.fromPlan = true;
+  return holds;
+}
+
+/**
+ * Questions answered one after another from one stop were all worked out
+ * from the dry run or plan that stop read. Once an answer writes to a
+ * folder's code, every later question of that folder is of a plan that no
+ * longer holds: it is dropped, and the folder's dry run or plan runs again
+ * (its record is of other code: codeStale) before anything more is asked of it.
+ */
+class EditedFolders {
+  private readonly dirs = new Set<string>();
+  constructor(private readonly s: Session) {}
+  /** Apply one answer, noting the folder when the answer changed its code. */
+  async apply(h: Hold, run: () => Promise<string | undefined>): Promise<string | undefined> {
+    const before = holdFolder(this.s, h);
+    const err = await run();
+    const after = before ? holdFolder(this.s, h) : undefined;
+    if (before && after && after.print !== before.print) this.dirs.add(before.dir);
+    return err;
+  }
+  /** Whether a question was worked out from a dry run or plan made before an edit to its folder's code. */
+  stale(h: Hold): boolean {
+    if (!this.dirs.size || !h.fromPlan) return false;
+    const f = holdFolder(this.s, h);
+    return !!f && this.dirs.has(f.dir);
+  }
+}
+
+/**
  * Answer holds from the flags, else ask on a terminal; answers an outcome
  * when one is left for a person. Every hold with an answer is answered,
  * whatever its place in the list; a folder with new matches is matched again
@@ -8040,7 +8220,10 @@ async function answerHolds(s: Session, holds: Hold[], note?: string[]): Promise<
   holds = holds.map(readableHold);
   let moved = false;
   const left: Hold[] = [];
+  const edited = new EditedFolders(s);
   for (const h of holds) {
+    // A question of a folder whose code an earlier answer changed: its answer waits for the folder's next dry run or plan.
+    if (edited.stale(h)) continue;
     // A value given with --var answers its hold.
     const m = /^value\.(?:.+\.)?([^.]+)$/.exec(h.code);
     let choice = s.answers.get(h.code);
@@ -8051,7 +8234,7 @@ async function answerHolds(s: Session, holds: Hold[], note?: string[]): Promise<
     }
     s.used.add(h.code);
     s.answers.delete(h.code);
-    const err = h.apply ? await h.apply(choice) : undefined;
+    const err = await edited.apply(h, async () => (h.apply ? await h.apply(choice) : undefined));
     s.record(h.code, choice === "read" || !(h.secret || m) ? choice : "<value>", "flag");
     if (err && s.halt) {
       const a = s.halt;
@@ -8348,8 +8531,9 @@ async function wizardHolds(s: Session, holds: Hold[], note?: string[]): Promise<
   const all = new Set<string>();
   const family = (h: Hold) => h.code.split(".")[0]!;
   const given = new Map<string, string>();
+  const edited = new EditedFolders(s);
   const apply = async (h: Hold, v: string): Promise<string | undefined> => {
-    const err = h.apply ? await h.apply(v) : undefined;
+    const err = await edited.apply(h, async () => (h.apply ? await h.apply(v) : undefined));
     if (!err && /^value\./.test(h.code) && !h.secret) given.set(h.code.split(".").pop()!, v);
     if (!err) {
       s.record(h.code, h.secret || /^value\./.test(h.code) ? "<value>" : v, "terminal");
@@ -8361,6 +8545,8 @@ async function wizardHolds(s: Session, holds: Hold[], note?: string[]): Promise<
   const ask = async (list: Hold[]): Promise<Outcome | undefined> => {
     for (let i = 0; i < list.length; i++) {
       const h = list[i]!;
+      // Worked out from a dry run or plan made before an answer edited its folder's code: dropped, and asked again from the fresh one.
+      if (edited.stale(h)) continue;
       // A variable answered at one folder is the answer at the next: runs get one value per name.
       const vname = /^value\./.test(h.code) && !h.secret ? h.code.split(".").pop()! : "";
       if (vname && given.has(vname)) {
@@ -8867,7 +9053,7 @@ async function runOffer(s: Session, offer: Offer, shownHash: string): Promise<{ 
   const counts = offer.kind === "tags" && u ? approveCounts(summary) : undefined;
   const failed = offer.kind === "tags" ? failedAddresses(all) : [];
   if (counts && u) {
-    s.kept.approved = { ...(s.kept.approved ?? {}), [u.key]: { ...counts, failedAddresses: failed } };
+    s.kept.approved = { ...(s.kept.approved ?? {}), [u.key]: { ...counts, failedAddresses: failed, stampedAddresses: stampedAddresses(all) } };
     s.F.approved = s.kept.approved;
   }
   if ((exit !== 0 || (counts && counts.failed > 0)) && quoted.length && u) {
