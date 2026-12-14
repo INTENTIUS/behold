@@ -551,7 +551,8 @@ export function cloudWorkspaceName(dir: string): string | undefined {
 // ---------------------------------------------------------------------------
 
 export interface RemoteRead {
-  kind: "terraform_remote_state" | "tfe_outputs";
+  /** terraform_estate_outputs: a read the engine serves from an estate's published outputs, listed only when asked for. */
+  kind: "terraform_remote_state" | "tfe_outputs" | "terraform_estate_outputs";
   /** The data source's name: `data.terraform_remote_state.<name>`. */
   name: string;
   address: string;
@@ -565,13 +566,21 @@ export interface RemoteRead {
   key: string;
   /** The outputs the folder's code reads from it, by name. */
   outputs: string[];
+  /** For a terraform_estate_outputs read: the estate it names. */
+  estate?: string;
 }
 
 const DATA_BLOCK = /^[ \t]*data\s+"(terraform_remote_state|tfe_outputs)"\s+"([^"]+)"\s*\{/gm;
+const DATA_BLOCK_ESTATE = /^[ \t]*data\s+"(terraform_remote_state|tfe_outputs|terraform_estate_outputs)"\s+"([^"]+)"\s*\{/gm;
 const lineAt = (src: string, at: number) => src.slice(0, at).split("\n").length;
 
-/** Every remote read in a folder, with the outputs the folder's code reads from each. */
-export function remoteReads(dir: string): RemoteRead[] {
+/**
+ * Every remote read in a folder, with the outputs the folder's code reads from
+ * each. With `estateOutputs`, the folder's reads of an estate's published
+ * outputs (`data "terraform_estate_outputs"`) too, each with the estate it names.
+ */
+export function remoteReads(dir: string, estateOutputs = false): RemoteRead[] {
+  const BLOCK = estateOutputs ? DATA_BLOCK_ESTATE : DATA_BLOCK;
   const out: RemoteRead[] = [];
   const texts: string[] = [];
   for (const path of tfFiles(dir)) {
@@ -582,7 +591,7 @@ export function remoteReads(dir: string): RemoteRead[] {
       continue;
     }
     texts.push(src);
-    for (let m = DATA_BLOCK.exec(src); m; m = DATA_BLOCK.exec(src)) {
+    for (let m = BLOCK.exec(src); m; m = BLOCK.exec(src)) {
       const open = m.index + m[0].length - 1;
       const close = closingBrace(src, open);
       if (close < 0) continue;
@@ -597,15 +606,16 @@ export function remoteReads(dir: string): RemoteRead[] {
         line: lineAt(src, m.index + (m[0].length - m[0].trimStart().length)),
         backend: kind === "tfe_outputs" ? "" : (/^\s*backend\s*=\s*"([^"]+)"/m.exec(body)?.[1] ?? ""),
         workspace: ws ?? "",
-        key: /\b(?:key|path)\s*=\s*"([^"]*)"/.exec(body)?.[1] ?? "",
+        key: kind === "terraform_estate_outputs" ? "" : (/\b(?:key|path)\s*=\s*"([^"]*)"/.exec(body)?.[1] ?? ""),
         outputs: [],
+        ...(kind === "terraform_estate_outputs" ? { estate: /^\s*estate\s*=\s*"([^"]*)"/m.exec(body)?.[1] ?? "" } : {}),
       });
     }
-    DATA_BLOCK.lastIndex = 0;
+    BLOCK.lastIndex = 0;
   }
   const all = texts.join("\n");
   for (const r of out) {
-    const field = r.kind === "tfe_outputs" ? "(?:nonsensitive_)?values" : "outputs";
+    const field = r.kind === "tfe_outputs" ? "(?:nonsensitive_)?values" : r.kind === "terraform_estate_outputs" ? "values" : "outputs";
     const base = `data\\.${r.kind}\\.${r.name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\.${field}`;
     const names = new Set<string>();
     for (const m of all.matchAll(new RegExp(`${base}\\.([A-Za-z_][A-Za-z0-9_-]*)`, "g"))) names.add(m[1]!);

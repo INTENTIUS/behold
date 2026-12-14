@@ -92,7 +92,7 @@ import { valueProvider } from "./cold-start-backend.ts";
 import { applyBackendEdit, applyRemoteStateEdit, backendEdit, editSha, findBackendBlock, hostedJsonFile, lineDiff, ignoreChangesEdit, argumentValueEdit, ignoredNow, removeIgnoreEdit, unfinishedOps, commonStem, oldServiceHits, outputNames, outsideResources, setAsideEdit, putBackEdit, SET_ASIDE_MARK, sensitiveVariables, tfvarsSetting, planSecrets, type OldServiceHit, moduleCopyTargets, moduleSubdir, moduleSourceEdit, registryName, remoteModules, valuesEdit, versionNotes, writeFileEdit, type FileEdit, cloudWorkspaceName, deploymentHint, findCloudBlock, localStatePath, planSummary, readPlanJson, remoteReads, sensitiveChanged, SENSITIVE_CHANGED, SENSITIVE_MASK, remoteStateEdit, stateKey, supportsLockfile, updatesFromText, upstreamCandidates, type StatePlace, type PlanValues } from "./cold-start-backend.ts";
 // @ts-expect-error plain browser ESM: the old backend's follow-ups, the same words the guide says
 import { oldBackendSteps, ownershipOf } from "../web/cold-start-steps.js";
-import { applyEstateOutputsEdit, enginePlanRead, estateOutputsEdit, publishedOutputs } from "./cold-start-outputs.ts";
+import { applyEstateOutputsEdit, enginePlanRead, estateOutputsEdit, publishedOutputs, publishedValues } from "./cold-start-outputs.ts";
 import { userIndexDir } from "./graph-db/sources.ts";
 import { awsCredentialSource, tfFiles } from "./index-defaults.ts";
 import { beholdCacheDir, layoutKey } from "./layout.ts";
@@ -565,11 +565,13 @@ export function outsideOf(dir: string, scopes: readonly string[], pairsText: str
     .map((l) => JSON.parse(l) as { address: string; from?: string });
   const hand = new Set(lines.filter((l) => l.from === "hand").map((l) => l.address));
   const fromEngine = new Map<string, { provider?: string; import_id?: string }>();
-  const r = report as { outside_listing?: Array<{ address?: string; provider?: string; import_id?: string }>; not_listed?: Array<{ addresses?: string[] }> } | undefined;
+  const r = report as { outside_listing?: Array<{ address?: string; provider?: string; import_id?: string }>; not_listed?: Array<{ addresses?: string[] }>; unpaired?: Array<{ address?: string; status?: string }> } | undefined;
   for (const x of r?.outside_listing ?? []) if (x.address) fromEngine.set(x.address, x);
   // What the engine settled is not outside: a resource it matched (a generated value found in a matched one), or one it files under a type with no cloud object.
   const settled = new Set<string>(lines.filter((l) => l.from !== "hand").map((l) => l.address));
   for (const g of r?.not_listed ?? []) for (const a of g.addresses ?? []) settled.add(a);
+  // The same in the report's newer form: an unpaired resource the engine files as listed nowhere (a value terraform generated).
+  for (const x of r?.unpaired ?? []) if (x && x.address && x.status === "not_listed") settled.add(x.address);
   const out: OutsideResource[] = outsideResources(dir, scopes).filter((o) => !settled.has(o.address)).map((o) => ({ address: o.address, provider: o.provider, course: hand.has(o.address) ? "hand" : "open", referencedBy: o.referencedBy }));
   for (const [a, x] of fromEngine) if (!out.some((o) => o.address === a)) out.push({ address: a, provider: x.provider ?? a.split("_")[0]!, course: hand.has(a) ? "hand" : "open", referencedBy: [] });
   // Set aside: the guide's marker line names it.
@@ -4092,7 +4094,7 @@ export function coldStartRunner(deps: RunnerDeps) {
       importsRun: imp && typeof imp === "object" ? imp : null,
       release: rel && typeof rel === "object" ? rel : null,
       /** The outputs the estate has published, read by the engine, and when; null before that read. */
-      outputs: outRec && outRec.state === "succeeded" ? { names: publishedOutputs(doc("outputs")), at: outRec.startedAt } : null,
+      outputs: outRec && outRec.state === "succeeded" ? { names: publishedOutputs(doc("outputs")), values: publishedValues(doc("outputs")), at: outRec.startedAt } : null,
       /** The engine plan that would publish them, read; null before it ran. */
       outputsPlan: opRec && opRec.state === "succeeded" ? { ...enginePlanRead(stdout(project, "outputsplan", root, deployment)), at: opRec.startedAt, endedAt: opRec.endedAt ?? opRec.startedAt } : null,
       /** The engine's classification of that very plan, when it gave one. */
@@ -4118,6 +4120,12 @@ export function coldStartRunner(deps: RunnerDeps) {
     // Each folder's former identity: the workspace its cloud block names, or the key its own backend block names.
     const ws = found.map((r) => ({ dir: r.dir, workspace: cloudWorkspaceName(join(abs, r.dir)), key: findBackendBlock(join(abs, r.dir))?.settings.key }));
     const recs = Object.values(runs(project));
+    // Each folder's own estate, as its estate file names it: a folder deployed more than once names none there.
+    const estateFolders = new Map<string, string>();
+    for (const r of found) {
+      const e = estateOfFile(readFileSafe(join(abs, r.dir, ESTATE_FILE)));
+      if (e && !estateFolders.has(e)) estateFolders.set(e, r.dir);
+    }
     return found.map((r) => {
       const dir = join(abs, r.dir);
       const estateText = existsSync(join(dir, ESTATE_FILE)) ? readFileSafe(join(dir, ESTATE_FILE)) : undefined;
@@ -4181,7 +4189,9 @@ export function coldStartRunner(deps: RunnerDeps) {
         /** Module calls whose source is not in the repository, each with the folders here that may hold its copy. */
         modules: remoteModules(dir).map((m) => ({ ...m, copies: moduleCopyTargets(abs, m.source, found.map((x) => x.dir)) })),
         /** What this folder reads from other folders, and which folder each read names. */
-        reads: remoteReads(dir).map((x) => {
+        reads: remoteReads(dir, true).map((x) => {
+          // A read of an estate's published outputs names the folder whose estate file names that estate.
+          if (x.kind === "terraform_estate_outputs") return { ...x, upstream: estateFolders.get(x.estate ?? "") ?? "" };
           const candidates = upstreamCandidates(x, ws, r.dir);
           return { ...x, upstream: candidates.length === 1 ? candidates[0]! : "", ...(candidates.length > 1 ? { candidates } : {}) };
         }),

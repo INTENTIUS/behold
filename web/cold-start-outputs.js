@@ -113,7 +113,10 @@ export function taggedPlan(row, state, runs, need = [], after = "") {
   if (need.length && s && s.noChanges && after && Date.parse(after) < Date.parse(plan.at)) return { status: "read", text: `${label} is tagged. behold reads the outputs it has published.` };
   const unpublishable = need.filter((n) => !(plan.outputs || []).includes(n));
   if (need.length && unpublishable.length) return out({ status: "unpublishable", view, unpublishable, text: `${label} publishes no value for ${joinAnd(unpublishable)}: a sensitive output stays in its folder.` });
-  if (!need.length && !inPlace.length) return out({ status: "clean", view, text: "" });
+  // Outputs the plan would change, needed by another folder or not: the apply publishes them, so the next plan is empty.
+  const pending = (plan.outputs || []).filter((n) => !need.includes(n));
+  if (!need.length && !inPlace.length && !pending.length) return out({ status: "clean", view, text: "" });
+  if (!need.length && !inPlace.length) return out({ status: "apply", view, inPlace, writes: [], quiet: [], line: publishLine(row.dir, runs, row.unit, row.name || ""), note: publishNote([], false), text: `${label} is tagged. Its plan changes outputs only: ${joinAnd(pending)}. The line below publishes ${pending.length === 1 ? "it" : "them"} to the records bucket. You run it yourself.` });
   // The updates the engine proves write nothing, said apart: the apply keeps their settings, and the next plan has none.
   const quiet = view ? view.quiet || [] : [];
   const quietNames = new Set(quiet.map((q) => q.address));
@@ -125,13 +128,16 @@ export function taggedPlan(row, state, runs, need = [], after = "") {
   return out({ status: "apply", view, inPlace, writes, quiet: quiet.map((q) => q.address), line: publishLine(row.dir, runs, row.unit, row.name || ""), note: publishNote(inPlace, need.length > 0), text: what });
 }
 
+/** The reads a folder's outputs serve once published: a remote state read (moved by an edit), and a read of the estate's outputs (moved already). */
+const MOVABLE = ["terraform_remote_state", "terraform_estate_outputs"];
+
 /**
  * A tagged unit before its own apply: the outputs other folders wait for
  * (read first when they have not been), then its plan (taggedPlan). `rows`
  * carry each folder's reads (`reads`, with upstream and outputs).
  */
 export function afterTag(row, rows, state, runs) {
-  const wanted = [...new Set(rows.filter((o) => o.dir !== row.dir && !row.deployment).flatMap((o) => (o.reads || []).filter((x) => x.kind === "terraform_remote_state" && x.upstream === row.dir).flatMap((x) => x.outputs)))].sort();
+  const wanted = [...new Set(rows.filter((o) => o.dir !== row.dir && !row.deployment).flatMap((o) => (o.reads || []).filter((x) => MOVABLE.includes(x.kind) && x.upstream === row.dir).flatMap((x) => x.outputs)))].sort();
   const data = (row.unit && row.unit.data) || {};
   if (wanted.length && !data.outputs) return { status: "read", text: `${row.label || row.dir} is tagged. behold reads the outputs it has published.` };
   const need = data.outputs ? wanted.filter((n) => !data.outputs.names.includes(n)) : [];
@@ -149,14 +155,16 @@ export function afterTag(row, rows, state, runs) {
  * that folder has published), "plan" (behold plans that folder), "changes"
  * (that folder's plan adds, destroys or replaces), "accept" (its in-place
  * changes wait for the person), "publish" (the person's apply publishes the
- * outputs), "repoint" (the edit is ready).
+ * outputs), "repoint" (the edit is ready), "moved" (the read is of the
+ * published outputs already, and they are there).
  */
 export function outputReads(row, rows, runs, edits = {}, state = {}) {
   return (row.reads || []).map((x) => {
     const up = x.upstream;
     const mine = up ? rows.filter((o) => o.dir === up) : [];
     const base = { ...x, publish: "", edit: edits[`${row.dir}|${x.address}`] || null };
-    if (x.kind !== "terraform_remote_state" || !up || !mine.length) return { ...base, status: "variables", text: x.text };
+    if (!MOVABLE.includes(x.kind) || !up || !mine.length) return { ...base, status: "variables", text: x.text };
+    const moved = x.kind === "terraform_estate_outputs";
     if (mine.some((o) => o.deployment)) return { ...base, status: "variables", text: `${up} has several deployments. ${readVariables(x)}` };
     const upRow = mine[0];
     if (!upRow.done) return { ...base, status: "wait", text: `Move ${up} first. Then this read takes ${up}'s outputs from the records bucket.` };
@@ -164,6 +172,7 @@ export function outputReads(row, rows, runs, edits = {}, state = {}) {
     const published = data.outputs || null;
     if (!published) return { ...base, status: "read", text: `${up} is tagged. behold reads the outputs it has published.` };
     const missing = x.outputs.filter((n) => !published.names.includes(n));
+    if (!missing.length && moved) return { ...base, status: "moved", text: `${x.address} reads ${joinAnd(x.outputs)} from the outputs ${up} has published.` };
     if (!missing.length) return { ...base, status: "repoint", text: `${up} has published ${joinAnd(x.outputs)}. Read ${x.outputs.length === 1 ? "it" : "them"} from the records bucket with the edit below.` };
     const t = taggedPlan(upRow, state, runs, missing, published.at);
     if (t.status === "unpublishable") return { ...base, status: "variables", text: `${t.text} ${readVariables(x)}` };
@@ -174,7 +183,7 @@ export function outputReads(row, rows, runs, edits = {}, state = {}) {
 
 /** The hold on a reading unit's dry run, in this ending: the first read not moved yet, in words; null when none holds it. */
 export function outputsHold(label, reads) {
-  const open = (reads || []).filter((x) => x.status !== "variables");
+  const open = (reads || []).filter((x) => x.status !== "variables" && x.status !== "moved");
   if (!open.length) return null;
   const wait = open.filter((x) => x.status === "wait").map((x) => x.upstream);
   if (wait.length) {

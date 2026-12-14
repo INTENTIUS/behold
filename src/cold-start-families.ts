@@ -17,7 +17,7 @@ export interface FamilySession {
   io: { env: NodeJS.ProcessEnv; stderr(t: string): void; pollMs?: number; coldStartRun?: Partial<Pick<RunnerDeps, "resolve" | "engineScopes">> };
   o: { status: boolean };
   memory: Record<string, string>;
-  F: { runs?: { runs?: Record<string, Record<string, unknown>> }; roots?: { roots?: { dir: string; reads?: { address?: string; upstream?: string }[] }[] } };
+  F: { runs?: { runs?: Record<string, Record<string, unknown>> }; roots?: { roots?: { dir: string; reads?: { address?: string; upstream?: string }[]; outputs?: { values?: Record<string, string> } | null }[] } };
   forceReread: boolean;
   units(): { dir: string; deployment?: string; label: string; key: string }[];
   get(path: string): Promise<any>;
@@ -59,13 +59,20 @@ export function usesAws(s: FamilySession): boolean {
   return estateFamilies(folders(s).map((f) => join(s.project, f.dir))).includes("aws");
 }
 
-/** The folder a remote state read names, from the Open step's reads. */
+/**
+ * The folder a read of another folder's outputs names, from the Open step's
+ * reads: a remote state read, or a read of the estate outputs that folder
+ * publishes. With the plain values it has published, once the engine read
+ * them back (the outputs run of the new-backend ending).
+ */
 export function rootUpstream(s: Pick<FamilySession, "project" | "F">): Upstream {
-  const roots = s.F.roots?.roots ?? [];
-  return (dir, name) => {
+  return (dir, name, kind = "terraform_remote_state") => {
+    const roots = s.F.roots?.roots ?? [];
     const root = roots.find((r) => join(s.project, r.dir) === dir);
-    const up = root?.reads?.find((x) => x.address === `data.terraform_remote_state.${name}`)?.upstream;
-    return up ? { dir: join(s.project, up), label: up === "." ? "the root folder" : up } : undefined;
+    const up = root?.reads?.find((x) => x.address === `data.${kind}.${name}`)?.upstream;
+    if (!up) return undefined;
+    const values = roots.find((r) => r.dir === up)?.outputs?.values;
+    return { dir: join(s.project, up), label: up === "." ? "the root folder" : up, ...(values ? { published: values } : {}) };
   };
 }
 

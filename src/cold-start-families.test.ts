@@ -157,6 +157,30 @@ describe("each family's scope", () => {
     expect(r.scopes).toEqual([{ family: "kubernetes", scopeId: "kind-qfl", kubeconfig: kc, context: "kind-kind-qfl", words: "Cluster kind-qfl (context kind-kind-qfl, platform's output kube_context)." }]);
   });
 
+  it("kubernetes: a context read from another folder's published estate outputs: its published value, else its variable, else it waits for the publish and asks no code edit", () => {
+    const base = tmp("cs-k8s-est-");
+    const kc = join(base, "kubeconfig");
+    writeFileSync(kc, KUBECONFIG());
+    mkdirSync(join(base, "platform"));
+    mkdirSync(join(base, "access"));
+    writeFileSync(join(base, "platform", "main.tf"), K8S_MAIN("kind-kind-qfl"));
+    writeFileSync(join(base, "platform", "outputs.tf"), 'output "kube_context" {\n  value = var.kube_context\n}\noutput "made" {\n  value = kubernetes_namespace.apps.metadata[0].name\n}\n');
+    writeFileSync(join(base, "access", "main.tf"), 'data "terraform_estate_outputs" "platform" {\n  estate = "repo-platform"\n  names  = ["kube_context"]\n}\nprovider "kubernetes" {\n  config_context = data.terraform_estate_outputs.platform.values.kube_context\n}\nresource "kubernetes_namespace_v1" "x" {}\n');
+    const up = (published?: Record<string, string>) => (dir: string, name: string, kind?: string) => (dir === join(base, "access") && name === "platform" && kind === "terraform_estate_outputs" ? { dir: join(base, "platform"), label: "platform", ...(published ? { published } : {}) } : undefined);
+    const env = { KUBE_CONFIG_PATH: kc };
+    // Published: the value the engine read back.
+    const pub = folderScopes(join(base, "access"), "access", { env, vars: {}, upstream: up({ kube_context: "kind-kind-qfl" }) });
+    expect(pub.stops).toEqual([]);
+    expect(pub.scopes[0]).toMatchObject({ context: "kind-kind-qfl", words: "Cluster kind-qfl (context kind-kind-qfl, platform's published output kube_context)." });
+    // Not published yet: the output is the upstream's own variable, given or asked as that variable.
+    expect(folderScopes(join(base, "access"), "access", { env, vars: { kube_context: "kind-kind-qfl" }, upstream: up() }).scopes[0]).toMatchObject({ context: "kind-kind-qfl" });
+    expect(folderScopes(join(base, "access"), "access", { env, vars: {}, upstream: up() }).stops[0]).toMatchObject({ kind: "usage", lines: ["--var kube_context=<context>"] });
+    // An output only a plan knows, not published yet: the folder waits for it, and nothing asks for a code edit.
+    writeFileSync(join(base, "access", "main.tf"), readFileSync(join(base, "access", "main.tf"), "utf8").replace("values.kube_context", "values.made"));
+    const wait = folderScopes(join(base, "access"), "access", { env, vars: {}, upstream: up() });
+    expect(wait.stops[0]!.text).toEqual(["access: its kubernetes provider names its context with platform's output made. behold reads it once platform has published it, and lists the cluster then."]);
+  });
+
   it("kubernetes: a context the kubeconfig lacks is a plain stop; an exec sign-in is run for each listing", () => {
     const a = kfolder("nope");
     expect(folderScopes(a.dir, "k", { env: {}, vars: { kubeconfig_path: a.kc } }).stops[0]!.text[0]).toMatch(/has no context nope/);

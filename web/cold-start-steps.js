@@ -549,7 +549,7 @@ export function readsFacts(facts) {
   const per = {};
   const waits = {};
   for (const r of roots) {
-    const reads = (r.reads || []).map((x) => ({ address: x.address, kind: x.kind, file: x.file, line: x.line, upstream: x.upstream || "", outputs: x.outputs || [], backend: x.backend || "", key: x.key || "" }));
+    const reads = (r.reads || []).map((x) => ({ address: x.address, kind: x.kind, file: x.file, line: x.line, upstream: x.upstream || "", outputs: x.outputs || [], backend: x.backend || "", key: x.key || "", ...(x.estate ? { estate: x.estate } : {}) }));
     for (const f of r.findings || []) {
       if (!READ_KINDS.includes(f.kind)) continue;
       if (reads.some((x) => (f.address && x.address === f.address) || (x.file === f.file && x.line === f.line))) continue;
@@ -560,8 +560,12 @@ export function readsFacts(facts) {
     per[r.dir] = {
       reads: reads.map((x) => ({
         ...x,
-        values: x.outputs.map((o) => `${x.address}.${x.kind === "tfe_outputs" ? "values" : "outputs"}.${o}`),
-        text: x.upstream ? `${x.address} (${x.file}${x.line ? `:${x.line}` : ""}) reads values from ${x.upstream}.` : `${x.address || "A read"} (${x.file}${x.line ? `:${x.line}` : ""}) reads a workspace's state from outside this repository. Pass the values it reads as variables.`,
+        values: x.outputs.map((o) => `${x.address}.${x.kind === "tfe_outputs" || x.kind === "terraform_estate_outputs" ? "values" : "outputs"}.${o}`),
+        text: x.upstream
+          ? `${x.address} (${x.file}${x.line ? `:${x.line}` : ""}) reads values from ${x.upstream}.`
+          : x.kind === "terraform_estate_outputs"
+            ? `${x.address} (${x.file}${x.line ? `:${x.line}` : ""}) reads the outputs estate ${x.estate || "(unnamed)"} publishes, and no folder here names that estate.`
+            : `${x.address || "A read"} (${x.file}${x.line ? `:${x.line}` : ""}) reads a workspace's state from outside this repository. Pass the values it reads as variables.`,
       })),
       waitsFor: ups,
       line: ups.length ? `This folder reads values from ${ups.join(" and ")}; finish ${ups.length === 1 ? ups[0] : "those"} first.` : "",
@@ -1291,7 +1295,9 @@ function upstreamWaits(state, facts) {
     // published, and the read moved onto them (the "outputs" hold): only then do its import ids render.
     if (h && (h.kind === "upstream" || h.kind === "repoint" || h.kind === "outputs")) return { waiting: h.on.length ? h.on : ups, rematch: "" };
     const matched = Date.parse((runs[`pair@${u.key}`] || {}).endedAt || "") || 0;
-    const back = ups.find((d) => units.some((x) => x.dir === d && x.data && x.data.planAt && Date.parse(x.data.planAt) > matched));
+    // Its upstream came back since: its state planned, or (moving to a new backend) its outputs published and read back.
+    const published = (x) => !!(x.data && x.data.outputs && (x.data.outputs.names || []).length && Date.parse(x.data.outputs.at) > matched);
+    const back = ups.find((d) => units.some((x) => x.dir === d && x.data && ((x.data.planAt && Date.parse(x.data.planAt) > matched) || published(x))));
     return { waiting: [], rematch: back || "" };
   };
 }
@@ -2413,7 +2419,8 @@ export function statelessFacts(state, facts) {
   for (const r of rows) {
     r.outputReads = outputReads(r, rows, runs, facts.outputsEdits || {}, state);
     r.afterTag = r.done ? afterTag(r, rows, state, runs) : null;
-    if (r.reads.length && r.outputReads.every((x) => x.status !== "variables")) r.readsLine = "This folder reads values from another folder's state. Once that folder is tagged, behold moves each read onto the outputs it publishes.";
+    if (r.reads.length && r.outputReads.every((x) => x.kind === "terraform_estate_outputs" && x.status !== "variables")) r.readsLine = "This folder reads the outputs another folder publishes. That folder goes first.";
+    else if (r.reads.length && r.outputReads.every((x) => x.status !== "variables")) r.readsLine = "This folder reads values from another folder's state. Once that folder is tagged, behold moves each read onto the outputs it publishes.";
   }
   return {
     engine: engineSentence(runs),

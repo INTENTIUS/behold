@@ -95,6 +95,8 @@ interface Opts {
   classifyPlan?: Record<string, unknown>;
   /** A folder's dry run document (live-import -ids without -approve), in place of the stock one; undefined falls through. */
   dry?: (root: string, cwd: string) => object | undefined;
+  /** The engine pairs other families' listings (-index-scope), and a kubernetes listing writes its index under the cluster of the context it names. */
+  k8s?: boolean;
 }
 
 
@@ -139,7 +141,7 @@ function harness(o: Opts = {}) {
   const gen = (root: string) => !!o.secret && root === "app";
   let listed = false;
   /** The engine's side of moving to a new backend: the bucket's settings, the folders the person's line stamped, and what each dry run was given. */
-  const engine = { bucketOk: false, initFails: false, dryFails: false, stamped: new Set<string>(), dryEnv: [] as { root: string; home: string; vars: string[] }[], published: new Set<string>(), plan: "" as "" | "add" | "inplace" | "secret" | "unread" | "tls", planIn: "net", planError: "", classify: "" as "" | "unread" | "writing" };
+  const engine = { outputs: { net: ["vpc_id"] } as Record<string, string[]>, values: {} as Record<string, string>, bucketOk: false, initFails: false, dryFails: false, stamped: new Set<string>(), dryEnv: [] as { root: string; home: string; vars: string[] }[], published: new Set<string>(), plan: "" as "" | "add" | "inplace" | "secret" | "unread" | "tls", planIn: "net", planError: "", classify: "" as "" | "unread" | "writing" };
   const calls: { cmd: string; args: string[]; cwd: string }[] = [];
   /** What each -classify-plan call read from the file behold gave it. */
   const classified: string[] = [];
@@ -154,6 +156,14 @@ function harness(o: Opts = {}) {
     const a = args.join(" ");
     const root = opts.cwd.split("/").pop()!;
     setImmediate(() => {
+      if (args.includes("index") && args.includes("kubernetes")) {
+        // A kubernetes listing: its index under the cluster of the context it names, as behold index writes it.
+        const store = String(opts.env.CHANT_SNAPSHOT_STORE_DIR ?? join(data, "behold"));
+        const stamp = new Date(Date.now() + 1000).toISOString().replace(/[-:]/g, "").replace(/\.\d+Z$/, "Z");
+        mkdirSync(join(store, "index", "cloud", "kubernetes", "kind-qfl", "d"), { recursive: true });
+        writeFileSync(join(store, "index", "cloud", "kubernetes", "kind-qfl", "d", `${stamp}-ab.json`), "{}");
+        return out(c, `behold index: wrote ${stamp}-ab.json under cloud/kubernetes/kind-qfl/d in ${store}\n`);
+      }
       if (args.includes("index")) {
         mkdirSync(join(data, "behold", "index"), { recursive: true });
         listed = true;
@@ -188,7 +198,7 @@ function harness(o: Opts = {}) {
         const mine = root === engine.planIn ? engine.plan : "";
         return out(c, JSON.stringify({ resource_changes: mine === "unread" ? [{ address: "aws_vpc.main", mode: "managed", type: "aws_vpc", provider_name: "registry.terraform.io/hashicorp/aws", change: { actions: ["update"], before: { example_flag: null }, after: { example_flag: true }, after_unknown: {} } }] : [] }));
       }
-      if (sub === "output") return out(c, JSON.stringify(Object.fromEntries([...engine.published].map((n) => [n, { sensitive: false, type: "string", value: `${n}-${root}` }]))));
+      if (sub === "output") return out(c, JSON.stringify(Object.fromEntries([...engine.published].filter((n) => (engine.outputs[root] ?? []).includes(n)).map((n) => [n, { sensitive: false, type: "string", value: engine.values[n] ?? `${n}-${root}` }]))));
       if (sub === "plan" && engine.planError && root === engine.planIn) return out(c, engine.planError, 1);
       if (sub === "plan") {
         // The tool's saved plan, when asked for one.
@@ -197,11 +207,14 @@ function harness(o: Opts = {}) {
           mkdirSync(join(planOut, ".."), { recursive: true });
           writeFileSync(planOut, `engine plan ${root} ${engine.plan}`);
         }
-        const outputs = engine.published.has("vpc_id") ? "" : 'Changes to Outputs:\n  + vpc_id = "vpc-net"\n\nYou can apply this plan to save these new output values to the OpenTofu\nstate, without changing any real infrastructure.\n';
+        // A deployment publishes its own outputs: `<name>@<deployment>` once its apply ran.
+        const dep = /-var-file=(\w+)\.tfvars/.exec(a)?.[1];
+        const unpublished = (engine.outputs[root] ?? []).filter((n) => !engine.published.has(n) && !(dep && engine.published.has(`${n}@${dep}`)));
+        const outputs = !unpublished.length ? "" : `Changes to Outputs:\n${unpublished.map((n) => `  + ${n} = "${engine.values[n] ?? (n === "vpc_id" ? "vpc-net" : `${n}-${root}`)}"\n`).join("")}\nYou can apply this plan to save these new output values to the OpenTofu\nstate, without changing any real infrastructure.\n`;
         const mine = root === engine.planIn ? engine.plan : "";
         const inPlace = (line: string) => `  # aws_vpc.main will be updated in-place\n  ~ resource "aws_vpc" "main" {\n${line}\n        id = "vpc-${root}"\n    }\n\n`;
         const res = mine === "unread" ? `${inPlace("      + example_flag = true")}Plan: 0 to add, 1 to change, 0 to destroy.\n\n` : mine === "add" ? `  # aws_s3_bucket.extra will be created\n  + resource "aws_s3_bucket" "extra" {\n    }\n\nPlan: 1 to add, 0 to change, 0 to destroy.\n\n` : mine === "inplace" ? `${inPlace("      + endpoint_auto_confirms = false")}Plan: 0 to add, 1 to change, 0 to destroy.\n\n` : mine === "secret" ? `${inPlace("      ~ password = (sensitive value)")}Plan: 0 to add, 1 to change, 0 to destroy.\n\n` : mine === "tls" ? `  # tls_private_key.k will be created\n  + resource "tls_private_key" "k" {\n    }\n\n  # aws_secretsmanager_secret_version.s will be updated in-place\n  ~ resource "aws_secretsmanager_secret_version" "s" {\n      ~ secret_string = (sensitive value)\n    }\n\nPlan: 1 to add, 1 to change, 0 to destroy.\n\n` : "";
-        const outs = root === "net" ? outputs : "";
+        const outs = outputs;
         return out(c, res + outs || "No changes. Your infrastructure matches the configuration.\n");
       }
       // The engine stops on a folder with no markers yet: "Direct read could not settle a tag-index-lagged instance", and no document.
@@ -378,7 +391,7 @@ function harness(o: Opts = {}) {
     env: { PATH: "", XDG_DATA_HOME: data },
     // Whether a browser opens is pinned: never this machine's platform or display.
     platform: "darwin",
-    coldStartRun: { spawn, resolve: resolveOk, identity: idOf(o.identity ?? ACCT), cacheRoot: () => cache, git: () => ({ repo: true, branch: "cold-start", changes: [] }), tfVersion: () => "1.9.0" },
+    coldStartRun: { spawn, resolve: resolveOk, identity: idOf(o.identity ?? ACCT), cacheRoot: () => cache, git: () => ({ repo: true, branch: "cold-start", changes: [] }), tfVersion: () => "1.9.0", ...(o.k8s ? { engineScopes: () => true } : {}) },
     intercept,
     report: async (_p, outDir) => {
       reports.push(outDir);
@@ -4709,6 +4722,173 @@ describe("behold cold-start: moving to a new backend, a folder others read, in t
     // app was matched again after its edit, and that match paired the queue.
     expect(pairsOfApp().length).toBeGreaterThanOrEqual(2);
     expect(readFileSync(join(h.dir, "app", "pairs.jsonl"), "utf8")).toContain('"q-app"');
+  });
+});
+
+/** A kubeconfig with the cluster kind-qfl behind context kind-kind-qfl, and another context. */
+const KUBECONFIG = ["apiVersion: v1", "kind: Config", "current-context: kind-kind-qfl", "clusters:", "- name: kind-qfl", "  cluster:", "    server: https://127.0.0.1:6443", "contexts:", "- name: kind-kind-qfl", "  context:", "    cluster: kind-qfl", "    user: me", "- name: other", "  context:", "    cluster: elsewhere", "    user: me", "users:", "- name: me", "  user:", "    token: t", ""].join("\n");
+
+describe("behold cold-start: moving to a new backend, readers whose kubernetes provider takes its context from another folder's output, in the wizard", () => {
+  const cloud = (name: string) => `terraform {\n  cloud {\n    organization = "acme"\n    workspaces {\n      name = "${name}"\n    }\n  }\n}\n`;
+  const readNet = 'data "terraform_remote_state" "net" {\n  backend = "remote"\n\n  config = {\n    organization = "acme"\n    workspaces = {\n      name = "net"\n    }\n  }\n}\n\nprovider "kubernetes" {\n  config_context = data.terraform_remote_state.net.outputs.kube_context\n}\n';
+  const HELM_REASON = 'There is no identity knowledge for resource type "helm_release", so this run cannot read or verify it.';
+  const STOCK = { live_import_ids: "v1", approve: false, bar_holds: true, bar_reason: "", wrote: false, counts: { pairs: 1, refused: 0, missing: 0, would_write: 1, found_by_configuration: 0, record_carried: 0, would_record: 0, not_written: 0 }, plan: { ran: true, error: "", creates: [], updates: [], deletes: [], replaces: [] }, imports: null };
+
+  it("reads a repointed reader's context from the outputs its upstream published, keeps every folder counted, pairs the readers again, and takes an edge-shaped folder through its unmarked type and generated value before its tag write", async () => {
+    let dir = "";
+    const code = (root: string, f: string) => readFileSync(join(dir, root, f), "utf8");
+    const out = (root: string, re: RegExp) => re.test(code(root, "main.tf"));
+    const h = harness({
+      k8s: true,
+      more: ["kube", "edge"],
+      report: {
+        // The engine pairs both helm and the namespace at Match; the key is a value terraform generated.
+        edge: () => ({ pairs: [{ address: "kubernetes_namespace_v1.edge", id: "edge" }, { address: "helm_release.web", id: "default/web" }], unpaired: [{ address: "tls_private_key.k", type: "tls_private_key", status: "not_listed", reason: "tls_private_key.k is a value terraform generated; no listing holds it." }] }),
+        kube: () => ({ pairs: [{ address: "kubernetes_namespace_v1.apps", id: "apps" }] }),
+      },
+      // edge's dry run: the helm release is outside the marker subset, and the key is generated with no import, until each is left out.
+      dry: (root) => {
+        if (root !== "edge") return undefined;
+        const helm = out("edge", /^resource "helm_release"/m);
+        const tls = out("edge", /^resource "tls_private_key"/m);
+        const entries = [{ address: "kubernetes_namespace_v1.edge", status: "VERIFIED", carrier: "tags" }, ...(helm ? [{ address: "helm_release.web", status: "UNADMITTED_TYPE", reason: HELM_REASON }] : [])];
+        return { ...STOCK, estate: "acme-edge", entries, plan: { ...STOCK.plan, creates: tls ? ["tls_private_key.k"] : [], generated: tls ? [{ address: "tls_private_key.k", type: "tls_private_key", importable: false, consumers: [{ address: "kubernetes_secret_v1.tls", action: "update", attributes: ["data"] }] }] : [] } };
+      },
+    });
+    dir = h.dir;
+    const kc = join(h.base, "kubeconfig");
+    writeFileSync(kc, KUBECONFIG);
+    // net publishes the context its readers' providers name: its own variable.
+    writeFileSync(join(h.dir, "net", "outputs.tf"), 'variable "kube_context" {\n  type = string\n}\n\noutput "kube_context" {\n  value = var.kube_context\n}\n');
+    writeFileSync(join(h.dir, "kube", "main.tf"), `${cloud("kube")}${readNet}\nresource "kubernetes_namespace_v1" "apps" {\n  metadata {\n    name = "apps"\n  }\n}\n`);
+    writeFileSync(
+      join(h.dir, "edge", "main.tf"),
+      `${cloud("edge")}${readNet}\nprovider "helm" {\n  kubernetes = {\n    config_context = data.terraform_remote_state.net.outputs.kube_context\n  }\n}\n\nresource "kubernetes_namespace_v1" "edge" {\n  metadata {\n    name = "edge"\n  }\n}\n\nresource "helm_release" "web" {\n  name  = "web"\n  chart = "web"\n}\n\nresource "tls_private_key" "k" {\n  algorithm = "RSA"\n}\n\nresource "kubernetes_secret_v1" "tls" {\n  data = {\n    key = tls_private_key.k.private_key_pem\n  }\n}\n`,
+    );
+    h.engine.bucketOk = true;
+    h.engine.outputs = { net: ["vpc_id", "kube_context"] };
+    h.engine.values = { kube_context: "kind-kind-qfl" };
+    const bin = join(h.base, "choudoufu");
+    writeFileSync(bin, "");
+    const env = { PATH: "", XDG_DATA_HOME: join(h.base, "data"), CHOUDOUFU_BIN: bin, KUBE_CONFIG_PATH: kc };
+    const order: string[] = [];
+    const runLine = async (line: string, _cwd: string, _e: NodeJS.ProcessEnv, on: (l: string) => void) => {
+      const root = /^cd (\w+) /.exec(line)?.[1] ?? "";
+      if (line.includes("live-import") && line.includes("-approve")) {
+        order.push(`tag ${root}`);
+        h.engine.stamped.add(root);
+        on("1 resource(s) stamped, 0 refused");
+        return 0;
+      }
+      if (/ apply /.test(line)) {
+        order.push(`apply ${root}`);
+        for (const n of h.engine.outputs[root] ?? []) h.engine.published.add(n);
+        on("Apply complete! Resources: 0 added, 0 changed, 0 destroyed.");
+        return 0;
+      }
+      return 0;
+    };
+    const pairsOf = (root: string) => h.calls.filter((c) => c.cwd.endsWith(`/${root}`) && c.args.some((a) => a.startsWith("-pair-out="))).length;
+    const t = autoTerm(140, (x) => (/still run terraform/.test(x) ? "1" : /imports no such value/.test(x) ? "2" : undefined));
+    await h.run(["--account", ACCT, "--regions", "us-east-1", "--ending", "stateless", "--bucket", "recs", "--bucket-region", "us-east-1", "--var", "kube_context=kind-kind-qfl"], { env, term: t as never, runLine, openUrl: () => undefined, copy: () => true }).catch(() => undefined);
+    const screens = t.screens();
+    const all = screens.join("\n=====\n");
+    // The wizard's own edit never turns a folder it could list into one it cannot, and never asks for a code edit of the context.
+    expect(all).not.toMatch(/Set config_context to a name or a variable/);
+    expect(all).not.toMatch(/folders? waits?\. Fix this/);
+    for (const r of ["kube", "edge"]) expect(code(r, "main.tf"), all).toContain("data.terraform_estate_outputs.net.values.kube_context");
+    // Every folder stays counted from the first header with a count to the last.
+    const totals = [...all.matchAll(/ of (\d+) folders/g)].map((m) => Number(m[1]));
+    expect(totals.length).toBeGreaterThan(0);
+    expect(new Set(totals)).toEqual(new Set([4]));
+    // Each reader was matched again after its edit.
+    for (const r of ["kube", "edge"]) expect(pairsOf(r), r).toBeGreaterThanOrEqual(2);
+    // edge: the unmarked type's stop and the two-course screen, both before its tag write; the leave-out edits are in its code, and the rest of it is tagged.
+    const unmarked = screens.findIndex((x) => /helm_release\.web is of a type the tool cannot mark/.test(x));
+    const twoCourses = screens.findIndex((x) => /tls_private_key\.k held a value that only the lost state had/.test(x));
+    const tagEdge = screens.findIndex((x) => /edge: ready with 0 to add/.test(x));
+    expect(unmarked, all).toBeGreaterThan(-1);
+    expect(twoCourses).toBeGreaterThan(unmarked);
+    expect(tagEdge).toBeGreaterThan(twoCourses);
+    expect(screens[unmarked]).toContain(`The engine says: ${HELM_REASON}`);
+    expect(code("edge", "main.tf")).toMatch(/^# *resource "helm_release" "web"/m);
+    expect(code("edge", "main.tf")).toMatch(/^# *resource "tls_private_key" "k"/m);
+    expect(code("edge", "main.tf")).toMatch(/^# *resource "kubernetes_secret_v1" "tls"/m);
+    expect(code("edge", "main.tf")).toMatch(/^resource "kubernetes_namespace_v1" "edge"/m);
+    expect(order.indexOf("tag edge")).toBeGreaterThan(order.indexOf("apply net"));
+    expect(order).toContain("tag kube");
+  });
+});
+
+describe("behold cold-start: moving to a new backend, every folder counted to the end, in the wizard", () => {
+  const ARGS = ["--account", ACCT, "--regions", "us-east-1", "--ending", "stateless", "--bucket", "recs", "--bucket-region", "us-east-1"];
+  const env = (h: { base: string }, more: Record<string, string> = {}) => {
+    const bin = join(h.base, "choudoufu");
+    writeFileSync(bin, "");
+    return { PATH: "", XDG_DATA_HOME: join(h.base, "data"), CHOUDOUFU_BIN: bin, ...more };
+  };
+  // The tagging write stamps its folder; an apply publishes the outputs of the folder, or of the deployment, it ran in.
+  const lines = (h: ReturnType<typeof harness>, order: string[]) => async (line: string, _c: string, _e: NodeJS.ProcessEnv, on: (l: string) => void) => {
+    const root = /^cd (\w+) /.exec(line)?.[1] ?? "";
+    // A folder deployed once keeps its engine home under "_".
+    const dep = (/units\/\w+\/(\w+)\/engine-home/.exec(line)?.[1] ?? "").replace(/^_$/, "");
+    if (line.includes("-approve")) {
+      h.engine.stamped.add(root);
+      order.push(`tag ${root}${dep ? ` ${dep}` : ""}`);
+      on("1 resource(s) stamped, 0 refused");
+    } else if (/ apply /.test(line)) {
+      order.push(`apply ${root}${dep ? ` ${dep}` : ""}`);
+      for (const n of h.engine.outputs[root] ?? []) h.engine.published.add(dep ? `${n}@${dep}` : n);
+      on("Apply complete! Resources: 0 added, 0 changed, 0 destroyed.");
+    }
+    return 0;
+  };
+
+  it("publishes each deployment's outputs-only plan, read by no other folder, at a typed yes as an apply that changes nothing in the account, and only then is it done", async () => {
+    const h = harness({ deploy: true });
+    h.engine.bucketOk = true;
+    h.engine.outputs = { net: ["vpc_id"], app: ["namespace"] };
+    const order: string[] = [];
+    const t = autoTerm(80, (x) => (/still run terraform/.test(x) ? "1" : undefined));
+    await h.run(ARGS, { env: env(h), term: t as never, runLine: lines(h, order), openUrl: () => undefined, copy: () => true }).catch(() => undefined);
+    const screens = t.screens();
+    const all = screens.join("\n=====\n");
+    for (const d of ["prod", "stage"]) {
+      const at = screens.findIndex((x) => new RegExp(`app \\(${d}\\) is tagged\\. Its plan changes outputs only: namespace\\.`).test(x));
+      expect(at, `${d}\n${all}`).toBeGreaterThan(-1);
+      expect(screens[at]).toMatch(/Nothing in your account changes/);
+      expect(order).toContain(`apply app ${d}`);
+      expect(order.indexOf(`apply app ${d}`)).toBeGreaterThan(order.indexOf(`tag app ${d}`));
+    }
+    expect(order).toContain("apply net");
+    // Done comes once every plan is empty.
+    const done = screens.findIndex((x) => /● Done/.test(x) && /Each\s+folder.s\s+plan\s+adds\s+and\s+destroys\s+nothing/.test(x));
+    expect(done, all).toBeGreaterThan(-1);
+  });
+
+  it("counts a folder behold cannot connect yet as waiting on every screen, never reaches Done while it waits, and names it on Done once the person sets it aside", async () => {
+    const h = harness({ more: ["kube"] });
+    h.engine.bucketOk = true;
+    h.engine.outputs = {};
+    // kube's provider connects with host and credentials in its code: behold cannot list it, so it waits.
+    writeFileSync(join(h.dir, "kube", "main.tf"), 'terraform {\n  cloud {\n    organization = "acme"\n    workspaces {\n      name = "kube"\n    }\n  }\n}\nprovider "kubernetes" {\n  host  = "https://127.0.0.1:6443"\n  token = "t"\n}\nresource "kubernetes_namespace_v1" "apps" {}\n');
+    const order: string[] = [];
+    const t = autoTerm(80, (x) => (/still run terraform/.test(x) ? "1" : /kube waits, and the rest of the estate is done/.test(x) ? "2" : undefined));
+    await h.run(ARGS, { env: env(h), term: t as never, runLine: lines(h, order), openUrl: () => undefined, copy: () => true }).catch(() => undefined);
+    const screens = t.screens();
+    const all = screens.join("\n=====\n");
+    const totals = [...all.matchAll(/ of (\d+) folders/g)].map((m) => Number(m[1]));
+    expect(totals.length).toBeGreaterThan(0);
+    expect(new Set(totals), all).toEqual(new Set([3]));
+    const wait = screens.findIndex((x) => /kube waits, and the rest of the estate is done/.test(x));
+    expect(wait, all).toBeGreaterThan(-1);
+    expect(screens[wait]).toMatch(/connects with host and credentials in its code/);
+    expect(screens[wait]).toContain("set it aside");
+    // No screen before the person set it aside shows Done reached.
+    for (const x of screens.slice(0, wait + 1)) expect(x).not.toMatch(/● Done/);
+    const done = screens.slice(wait + 1).find((x) => /Set aside by you, 1 folder waits: kube/.test(x));
+    expect(done, screens.slice(wait).join("\n=====\n")).toBeDefined();
+    expect(done).toMatch(/● Done/);
   });
 });
 

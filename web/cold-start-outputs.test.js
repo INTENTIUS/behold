@@ -55,10 +55,12 @@ describe("a read of another folder, moving to a new backend", () => {
     expect(outputReads(data, [secret, data], runs, {}, { overwrites: { identity: { at: "s1", keys: ["aws_db_instance.main"] } } })[0].status).toBe("publish");
   });
 
-  it("plans a tagged folder nobody reads, and hands over its apply only when its plan changes resources", () => {
+  it("plans a tagged folder nobody reads, and hands over its apply when its plan changes resources or outputs", () => {
     const solo = (data) => ({ ...up(data), label: "messaging", dir: "messaging", key: "messaging" });
     expect(afterTag(solo(), [solo()], {}, runs)).toMatchObject({ status: "plan", text: "messaging is tagged. behold plans it to see what its apply would change." });
-    expect(afterTag(solo({ outputsPlan: { ...outputsOnly, at: at(1) } }), [solo()], {}, runs).status).toBe("clean");
+    // Outputs only, read by no other folder: still published, so the next plan is empty.
+    expect(afterTag(solo({ outputsPlan: { ...outputsOnly, at: at(1) } }), [solo()], {}, runs)).toMatchObject({ status: "apply", inPlace: [], writes: [], text: "messaging is tagged. Its plan changes outputs only: app_instance_profile_name and role_arns. The line below publishes them to the records bucket. You run it yourself." });
+    expect(afterTag(solo({ outputsPlan: { noChanges: true, resources: [], outputs: [], summary: null, updates: [], sig: "s9", at: at(1) } }), [solo()], {}, runs).status).toBe("clean");
     const ticked = { ticks: { messaging: { at: "s1", keys: subs } } };
     expect(afterTag(solo({ outputsPlan: { ...inPlace(), at: at(1) } }), [solo()], ticked, runs)).toMatchObject({
       status: "apply",
@@ -85,6 +87,19 @@ describe("a read of another folder, moving to a new backend", () => {
     expect(sensitive.status).toBe("variables");
     expect(sensitive.text).toBe("identity publishes no value for role_arns: a sensitive output stays in its folder. Pass each value it reads as a variable to do this folder before identity: data.terraform_remote_state.identity.outputs.role_arns.");
     expect(outputReads(data, [{ ...up(), deployment: "prod" }, data], runs)[0].status).toBe("variables");
+  });
+
+  it("takes a read already on the published outputs through the same publish, and holds nothing once they are there", () => {
+    const moved = { ...read, kind: "terraform_estate_outputs", address: "data.terraform_estate_outputs.identity", values: ["data.terraform_estate_outputs.identity.values.role_arns"], estate: "repo-identity" };
+    const reader = { ...data, reads: [moved] };
+    const status = (u) => outputReads(reader, [u, reader], runs)[0];
+    expect(status({ ...up(), done: false }).status).toBe("wait");
+    expect(status(up({ outputs: { names: [], at: at(1) }, outputsPlan: { ...outputsOnly, at: at(2) } })).status).toBe("publish");
+    const there = status(up({ outputs: { names: ["role_arns"], at: at(3) } }));
+    expect(there).toMatchObject({ status: "moved", text: "data.terraform_estate_outputs.identity reads role_arns from the outputs identity has published." });
+    expect(outputsHold("data", [there])).toBeNull();
+    // The folder it reads publishes what it reads.
+    expect(afterTag(up({ outputs: { names: [], at: at(1) }, outputsPlan: { ...outputsOnly, at: at(2) } }), [up(), reader], {}, runs).status).toBe("apply");
   });
 
   it("holds the dry run in this ending's words", () => {

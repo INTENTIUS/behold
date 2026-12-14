@@ -932,6 +932,8 @@ interface Kept {
   repointed?: Record<string, string>;
   /** The folders, or deployments of a folder deployed more than once, set aside in the wizard: each with the print of its folder's files when set aside. A change to them, or the walk coming back to it, ends it. */
   aside?: Record<string, string>;
+  /** The folders that wait (held back) and that the person set aside, each with the print of its files then: Done names them. A change to them ends it. */
+  heldAside?: Record<string, string>;
 }
 
 const FOLDER_FILE = /\.(tf|tfvars|tfvars\.json|tfstate)$/;
@@ -1144,6 +1146,7 @@ class Session {
             : {}),
           ...(obj(k.leftOutAt) ? { leftOutAt: Object.fromEntries(Object.entries(k.leftOutAt).filter(([, x]) => Array.isArray(x)).map(([u, x]) => [u, (x as unknown[]).filter((a) => typeof a === "string")])) as Record<string, string[]> } : {}),
           ...(obj(k.repointed) ? { repointed: Object.fromEntries(Object.entries(k.repointed).filter(([, x]) => typeof x === "string")) as Record<string, string> } : {}),
+          ...(obj(k.heldAside) ? { heldAside: Object.fromEntries(Object.entries(k.heldAside).filter(([key, x]) => typeof x === "string" && /^[^\0]{1,300}$/.test(key))) as Record<string, string> } : {}),
           ...(obj(k.aside) ? { aside: Object.fromEntries(Object.entries(k.aside).filter(([key, x]) => typeof x === "string" && /^[^\0]{1,300}$/.test(key))) as Record<string, string> } : {}),
           ...(Array.isArray(k.always) ? { always: k.always.filter((x) => typeof x === "string" && /^[a-z][a-z0-9-]*$/i.test(x)) } : {}),
           ...(Array.isArray(k.backendFileKept) ? { backendFileKept: k.backendFileKept.filter((x) => typeof x === "string") } : {}),
@@ -1196,6 +1199,9 @@ class Session {
 
   /** The folders held back this pass (src/cold-start-families.ts heldFolders): each with why. */
   held: { dir: string; label: string; text: string[] }[] = [];
+
+  /** The units out of the walk this pass, held back or set aside: still counted, and shown as waiting. */
+  waitingUnits: Unit[] = [];
 
   /**
    * Folders, or deployments (`<folder>#<name>`) of a folder deployed more than
@@ -1490,8 +1496,17 @@ class Session {
     }
     // A folder behold cannot connect yet, and the folders that read it, wait: the rest of the estate goes on without them.
     this.held = heldFolders(this);
+    // A waiting folder the person set aside stays aside while its files are as they were.
+    for (const [d, print] of Object.entries(this.kept.heldAside ?? {})) {
+      if (this.held.some((h) => h.dir === d) && this.asidePrint(d) === print) continue;
+      delete this.kept.heldAside![d];
+      if (!this.o.status) this.save();
+    }
+    this.waitingUnits = [];
     if (this.held.length || this.aside.size) {
       const out = new Set([...this.held.map((h) => h.dir), ...this.asideDirs()]);
+      // Still counted: a folder that waits is one of the estate's, shown as waiting.
+      this.waitingUnits = this.units().filter((u) => out.has(u.dir));
       if (files && Array.isArray(files.roots)) files.roots = files.roots.filter((r: Any) => !out.has(String(r.dir)));
       if (files && Array.isArray(files.nodes)) files.nodes = files.nodes.filter((n: Any) => !out.has(String(n.root)));
       if (roots && Array.isArray(roots.roots)) roots.roots = roots.roots.filter((r: Any) => !out.has(String(r.dir)));
@@ -2846,7 +2861,8 @@ async function newOrLeaveHold(s: Session, r: Any, g: Any): Promise<Hold> {
       if (choice !== "leave") return `${choice} is not a choice here: new or leave.`;
       for (const a of order) {
         const q = `root=${encodeURIComponent(r.dir)}&address=${encodeURIComponent(a)}`;
-        const now = await s.get(`/api/cold-start/set-aside?${q}`).catch(() => null);
+        // The refusal's own words when there is no edit: another block reads it, say.
+        const now = await s.request(`/api/cold-start/set-aside?${q}`).then((x) => x.json()).catch(() => null);
         if (!now || !now.edit) return `${a}: ${(now && (now.none || now.error)) || "there is no edit to write."}`;
         const w = await s.post("/api/cold-start/set-aside", { root: r.dir, address: a, sha: now.edit.sha });
         if (w.status !== 200) return w.body.error || "The edit was refused.";
@@ -5172,6 +5188,8 @@ async function decideStateless(s: Session): Promise<Action | undefined> {
     const init = s.rec("init", u);
     if (!r.initialized || (init && init.state !== "succeeded" && init.state !== "running")) return runOrFail(s, "init", u);
     const dry = s.rec("dryrun", u);
+    // Code changed since the dry run (each leave-out edit of the folder, say): it runs again, however often it ran in this pass.
+    if (dry && dry.state === "succeeded" && codeStale(s, r, dry)) s.tried.delete(`dryrun@${r.key}`);
     if (!dry || dry.state !== "succeeded" || codeStale(s, r, dry)) {
       const a = runOrFail(s, "dryrun", u);
       if (a.kind !== "failed" || !r.dry) return a;
@@ -5614,13 +5632,48 @@ export async function decideDone(s: Session): Promise<Action | undefined> {
   const line = d.terminalLine || d.line;
   // The facts as they are now: a second listing run just above (another family's, inline) changed them since this step began.
   if (!G.completed({ ...s.F, cut: s.state.cut }, "done", s.state)) return { kind: "fix", text: [line, ...d.open, ...(d.notes || [])] };
-  // The rest is recovered; the held folders are the person's to fix, each with why.
-  if ((s.held ?? []).length) return { kind: "fix", text: [line, `${s.held.length === 1 ? "1 folder waits" : `${s.held.length} folders wait`}. Fix this, then run behold cold-start again:`, ...s.held.flatMap((h) => h.text.map((t) => (t.startsWith(`${h.label}:`) ? t : `${h.label}: ${t}`)))] };
+  // The rest is recovered; each folder that waits is the person's: fixed, or set aside, each with why.
+  const waiting = (s.held ?? []).filter((h) => !(s.kept.heldAside ?? {})[h.dir]);
+  if (waiting.length) return { kind: "hold", holds: waiting.map((h) => heldHold(s, h, line)) };
+  const setAside = (s.held ?? []).filter((h) => (s.kept.heldAside ?? {})[h.dir]);
+  const asideLines = setAside.length ? [`Set aside by you, ${setAside.length === 1 ? "1 folder waits" : `${setAside.length} folders wait`}: ${setAside.map((h) => h.label).join(", ")}. Run behold cold-start again once each is fixed:`, ...setAside.flatMap((h) => h.text.map((t) => `  ${t.startsWith(`${h.label}:`) ? t : `${h.label}: ${t}`}`))] : [];
   // A plain terraform plan needs the values behold was given: offered once per folder as a tfvars file, secrets never.
   const tfvars = stateless ? [] : await tfvarsHolds(s);
   if (tfvars.length) return { kind: "hold", holds: tfvars };
   // The result first; the undo line and the account's other resources sit behind ? in the wizard, one line each in plain output.
-  return { kind: "recovered", text: [line, ...(d.notes || []), ...leftOutLines(s, facts)].filter(Boolean), after: (s.F.written || []).length ? [`To see what undoes the guide's edits: ${againLine(s)} --undo`] : [] };
+  return { kind: "recovered", text: [line, ...(d.notes || []), ...leftOutLines(s, facts), ...asideLines].filter(Boolean), after: (s.F.written || []).length ? [`To see what undoes the guide's edits: ${againLine(s)} --undo`] : [] };
+}
+
+/**
+ * A folder that waits at the end: everything else is recovered. Fixed and
+ * checked again, or set aside by the person, so that Done names it.
+ */
+function heldHold(s: Session, h: { dir: string; label: string; text: string[] }, line: string): Hold {
+  const code = `wait.${h.dir}`;
+  const why = h.text.map((t) => (t.startsWith(`${h.label}:`) ? t.slice(h.label.length + 1).trim() : t));
+  return {
+    code,
+    unit: h.dir,
+    text: `${h.label} waits. ${why.join(" ")}`,
+    detail: [line],
+    screen: { ask: `${h.label} waits, and the rest of the estate is done.`, body: why },
+    choices: [
+      { value: "again", text: "Check it again: fix what it names first", label: "check it again" },
+      { value: "aside", text: "Set it aside: Done names it as waiting for you", label: "set it aside" },
+    ],
+    flag: answerFlag(code, "again|aside"),
+    apply: async (choice) => {
+      if (choice === "aside") {
+        s.kept.heldAside = { ...(s.kept.heldAside ?? {}), [h.dir]: s.asidePrint(h.dir) };
+        s.save();
+        return undefined;
+      }
+      if (choice !== "again") return `${choice} is not a choice here: again or aside.`;
+      s.forceReread = true;
+      await s.refresh(true);
+      return undefined;
+    },
+  };
 }
 
 /** A folder's declared variables whose non-secret value this recovery was given and no .tfvars file of the folder sets. */
@@ -5916,7 +5969,17 @@ function folderRows(s: Session): FolderRow[] {
   const sf = pairDone ? sfAll : [];
   const sl = pairDone ? slAll : [];
   const holds = pairDone && s.state.choice ? G.orderFacts(s.state, s.F).holds : {};
-  return G.inOrder(s.units(), order).map((u: Any) => {
+  const mine = new Set(s.units().map((u: Unit) => u.key));
+  // A folder out of the walk (held back, or set aside) is still a row: it waits, and says why.
+  const waiting: FolderRow[] = s.waitingUnits
+    .filter((u) => !mine.has(u.key))
+    .map((u) => {
+      const h = s.held.find((x) => x.dir === u.dir);
+      const first = h ? (h.text[0] ?? "") : "";
+      const why = h && first.startsWith(`${h.label}:`) ? first.slice(h.label.length + 1).trim() : first;
+      return { unit: u.key, folder: u.dir, label: u.label, ...(u.deployment ? { deployment: u.deployment } : {}), order: order.indexOf(u.dir) + 1, state: (s.kept.heldAside ?? {})[u.dir] ? "set aside by you" : "waiting", done: false, ...(why ? { hold: why } : {}) };
+    });
+  return [...G.inOrder(s.units(), order).map((u: Any) => {
     const c = checked.find((x: Any) => x.key === u.key);
     const p = paired.find((x: Any) => x.key === u.key);
     const r = sf.find((x: Any) => x.key === u.key);
@@ -5946,7 +6009,7 @@ function folderRows(s: Session): FolderRow[] {
     // The table says what the folder waits for, never an edit asked later: the repoint is said when it is asked.
     const wait = done ? "" : h ? (h.kind === "repoint" ? "" : h.line) : reads || "";
     return { unit: u.key, folder: u.dir, label: u.label, ...(u.deployment ? { deployment: u.deployment } : {}), order: order.indexOf(u.dir) + 1, state: word, ...(plan ? { plan } : {}), done, ...(wait ? { hold: wait } : {}) };
-  });
+  }), ...waiting];
 }
 
 // ---------------------------------------------------------------------------
@@ -6830,8 +6893,13 @@ function where(s: Session): Where & { inState: { done: number; total: number } }
     rows = [];
   }
   const done = rows.filter((r) => r.done).length;
-  const noun = s.units().some((u: Unit) => u.deployment) ? "deployment" : "folder";
-  const v = { steps, noun, folders: { done, total: rows.length }, inState: { done, total: rows.length } };
+  // The folders that wait are rows too: held back, or set aside by a skip or by the person.
+  const total = rows.length;
+  // Done is reached only when no folder waits but one the person set aside.
+  const open = s.held.some((h) => !(s.kept.heldAside ?? {})[h.dir]);
+  if (open && steps.length) steps[steps.length - 1] = { ...steps[steps.length - 1]!, done: false };
+  const noun = [...s.units(), ...s.waitingUnits].some((u: Unit) => u.deployment) ? "deployment" : "folder";
+  const v = { steps, noun, folders: { done, total }, inState: { done, total } };
   s.whereCache = { at: now, v };
   return v;
 }
