@@ -2878,7 +2878,7 @@ describe("behold cold-start: the wizard", () => {
     });
     const out = text(t);
     expect(out).toContain("This writes ownership tags on 1 resource in your account.");
-    expect(out.match(/Type yes to run the apply\. s shows the line\. v shows this folder and what changes\. q then Enter stops\./g)!.length).toBeGreaterThanOrEqual(2);
+    expect(out.match(/Type yes to run the apply\. l shows the line\. s sets this folder aside\. v shows this folder and what changes\. q then Enter stops\./g)!.length).toBeGreaterThanOrEqual(2);
     expect(ran).toEqual([`cd app && CHOUDOUFU_DATA_HOME=${h.engine.dryEnv.find((d) => d.root === "app")!.home} ${bin} live-import -ids=pairs.jsonl -approve`]);
     expect(out).not.toContain("s3cret");
   });
@@ -2910,7 +2910,7 @@ describe("behold cold-start: the wizard", () => {
     it("a plain value given with --var goes to the run as TF_VAR_<name>, and the shown line names it with its value", async () => {
       const { h, env } = await atTags({ app: [{ name: "kube_context" }] }, ["--var", "kube_context=kind-test"], 'variable "kube_context" {\n  type = string\n}\n');
       const envs: NodeJS.ProcessEnv[] = [];
-      const t = scriptedTerm([{ line: "s" }, { line: "yes" }, "q"]);
+      const t = scriptedTerm([{ line: "l" }, { line: "yes" }, "q"]);
       await h.run(["--var", "kube_context=kind-test"], {
         env,
         term: t,
@@ -2937,7 +2937,7 @@ describe("behold cold-start: the wizard", () => {
       const { h, env } = await atTags({ app: [{ name: "token", secret: true }] }, ["--var", "token=s3cret"], 'variable "token" {\n  type      = string\n  sensitive = true\n}\n');
       const envs: NodeJS.ProcessEnv[] = [];
       // No --var this time: the wizard asks for the secret, typed with echo off.
-      const t = scriptedTerm([{ line: "s3cret" }, { line: "s" }, { line: "yes" }, "q"]);
+      const t = scriptedTerm([{ line: "s3cret" }, { line: "l" }, { line: "yes" }, "q"]);
       await h.run([], {
         env,
         term: t,
@@ -2996,7 +2996,7 @@ describe("behold cold-start: the wizard", () => {
       expect(flat.match(/FAILED: Stamping this aws_vpc/g)!.length).toBe(1);
       expect(flat).not.toContain("The apply stopped.");
       expect(flat).not.toContain("Cloud configuration ignored");
-      expect(flat.match(/Type yes to run the apply\. s shows/g)).toHaveLength(1);
+      expect(flat.match(/Type yes to run the apply\. l shows/g)).toHaveLength(1);
     });
 
     it("after a partial stamp a restart never offers the same tagging write again: the stop with its courses comes back, and stop here is honoured", async () => {
@@ -3076,7 +3076,7 @@ describe("behold cold-start: the wizard", () => {
       for (const a of ["aws_vpc.other", "aws_route_table.r"]) expect(code).toContain(`# Set aside by the cold-start guide until after the import: ${a}`);
       expect(readFileSync(join(h.dir, "app", "main.tf"), "utf8")).toContain("# Set aside by the cold-start guide until after the import: aws_vpc.main");
       // The same write is not offered again for these objects: the folder's runs read afresh.
-      expect(flat.match(/Type yes to run the apply\. s shows/g)).toHaveLength(1);
+      expect(flat.match(/Type yes to run the apply\. l shows/g)).toHaveLength(1);
     });
 
     it("an approve that exits 0 having written nothing is one stop with the engine's reason, never the same write offered again", async () => {
@@ -3100,7 +3100,7 @@ describe("behold cold-start: the wizard", () => {
       expect(flat).toContain("app: the engine wrote no tags. It refused 1 of 1 pair. Its reason: the root's plan is the bar, and the root could not be planned: No value for required variable");
       // The stop once, with its courses: Enter sets the folder aside, and the same write is never offered again.
       expect(flat.match(/Its reason: /g)).toHaveLength(1);
-      expect(flat.match(/Type yes to run the apply\. s shows/g)).toHaveLength(1);
+      expect(flat.match(/Type yes to run the apply\. l shows/g)).toHaveLength(1);
       expect(flat).toContain("set app aside (recommended)");
       // Set aside: the walk goes on with the other folder.
       expect(flat.slice(flat.indexOf("set app aside (recommended)"))).toContain("behold writes this file as net/estate.chdf.hcl.");
@@ -5063,7 +5063,8 @@ describe("behold cold-start: a folder deployed twice, moving to a new backend, i
 
   it("sets one deployment aside while the other goes on, applies each saved plan with its input closed, and keeps the set-aside across a restart until the folder's files change", async () => {
     const { h, env } = await taggedTwice();
-    let t = scriptedTerm([{ line: "s" }, { line: "q" }]);
+    // l shows the line, s sets the deployment aside.
+    let t = scriptedTerm([{ line: "l" }, { line: "s" }, { line: "q" }]);
     await h.run([], { env, term: t, ...quiet });
     let out = t.out.join("");
     // prod's saved plan applies with its input closed and its own variables file: the engine plans again before it writes, with the variables a plain apply collects.
