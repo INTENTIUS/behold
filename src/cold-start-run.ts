@@ -89,7 +89,7 @@ import type { Context, Hono } from "hono";
 import { hostedFindings, rootsOf } from "./cold-start.ts";
 import { KEPT_MARK, keptValueEdits, generatedBlocks, maskSecretImportIds, addValueImport, retireValueImports, valueSites, solveTemplate, siteWords, secretId, valueImportsFile } from "./cold-start-values.ts";
 import { valueProvider } from "./cold-start-backend.ts";
-import { applyBackendEdit, applyRemoteStateEdit, backendEdit, editSha, findBackendBlock, hostedJsonFile, lineDiff, ignoreChangesEdit, argumentValueEdit, ignoredNow, removeIgnoreEdit, unfinishedOps, commonStem, oldServiceHits, outputNames, outsideResources, setAsideEdit, instanceAsideEdit, instanceReaders, putBackEdit, SET_ASIDE_MARK, sensitiveVariables, tfvarsSetting, planSecrets, type OldServiceHit, moduleCopyTargets, moduleSubdir, moduleSourceEdit, registryName, remoteModules, valuesEdit, versionNotes, writeFileEdit, type FileEdit, cloudWorkspaceName, deploymentHint, findCloudBlock, localStatePath, planSummary, readPlanJson, remoteReads, sensitiveChanged, SENSITIVE_CHANGED, SENSITIVE_MASK, remoteStateEdit, stateKey, supportsLockfile, updatesFromText, upstreamCandidates, type StatePlace, type PlanValues } from "./cold-start-backend.ts";
+import { applyBackendEdit, applyRemoteStateEdit, backendEdit, editSha, findBackendBlock, hostedJsonFile, lineDiff, ignoreChangesEdit, argumentValueEdit, ignoredNow, removeIgnoreEdit, unfinishedOps, commonStem, oldServiceHits, outputNames, outsideResources, moduleCalls, setAsideEdit, instanceAsideEdit, instanceReaders, putBackEdit, SET_ASIDE_MARK, sensitiveVariables, tfvarsSetting, planSecrets, type OldServiceHit, moduleCopyTargets, moduleSubdir, moduleSourceEdit, registryName, remoteModules, valuesEdit, versionNotes, writeFileEdit, type FileEdit, cloudWorkspaceName, deploymentHint, findCloudBlock, localStatePath, planSummary, readPlanJson, remoteReads, sensitiveChanged, SENSITIVE_CHANGED, SENSITIVE_MASK, remoteStateEdit, stateKey, supportsLockfile, updatesFromText, upstreamCandidates, type StatePlace, type PlanValues } from "./cold-start-backend.ts";
 // @ts-expect-error plain browser ESM: the old backend's follow-ups, the same words the guide says
 import { oldBackendSteps, ownershipOf } from "../web/cold-start-steps.js";
 import { applyEstateOutputsEdit, enginePlanRead, estateOutputsEdit, publishedOutputs, publishedValues } from "./cold-start-outputs.ts";
@@ -1680,7 +1680,7 @@ export function unitFiles(root: string, v: RunInputs, unitDir: string, hasEstate
  * `indexStore`, when given, holds a listing (`behold index`) to behold's own
  * store ({@link listingStoreEnv}).
  */
-export function unitEnv(tool: Tool, base: NodeJS.ProcessEnv, unitDir: string, v: RunInputs, pluginCache?: string, indexStore?: string): NodeJS.ProcessEnv {
+export function unitEnv(tool: Tool, base: NodeJS.ProcessEnv, unitDir: string, v: RunInputs, pluginCache?: string, indexStore?: string, rootDir?: string): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...base };
   if (tool === "engine") {
     delete env.TF_DATA_DIR;
@@ -1691,7 +1691,62 @@ export function unitEnv(tool: Tool, base: NodeJS.ProcessEnv, unitDir: string, v:
   if (tool === "terraform" && v.deployment && v.stateLayout === "workspaces") env.TF_WORKSPACE = v.deployment;
   // Secret values reach terraform and the engine as the variables they are, and nothing else sees them.
   if (tool === "terraform" || tool === "engine") for (const [k, val] of Object.entries(v.secrets ?? {})) env[`TF_VAR_${k}`] = val;
+  // A value a variables file of the folder gives is the file's: never also in the environment, where another deployment's answer would collide with it.
+  if ((tool === "terraform" || tool === "engine") && rootDir !== undefined) for (const n of fileGivenNames(rootDir, v)) delete env[`TF_VAR_${n}`];
   return env;
+}
+
+/** The files terraform and the engine read variables from by themselves, beside any named one. */
+const AUTO_VAR_FILE = /^(terraform\.tfvars|terraform\.tfvars\.json|.+\.auto\.tfvars|.+\.auto\.tfvars\.json)$/;
+
+/** The top-level names a variables file sets: `name =` at depth 0 of a .tfvars file, or the keys of a .tfvars.json. */
+export function varFileNames(file: string): string[] {
+  const text = readFileSafe(file);
+  if (!text) return [];
+  if (file.endsWith(".json")) {
+    try {
+      const v = JSON.parse(text) as unknown;
+      return v && typeof v === "object" && !Array.isArray(v) ? Object.keys(v as object) : [];
+    } catch {
+      return [];
+    }
+  }
+  const out: string[] = [];
+  let depth = 0;
+  let quote = false;
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.replace(/^\s*(#|\/\/).*$/, "");
+    if (depth === 0 && !quote) {
+      const m = /^\s*([A-Za-z_][A-Za-z0-9_-]*)\s*=/.exec(line);
+      if (m) out.push(m[1]!);
+    }
+    for (let i = 0; i < line.length; i++) {
+      const c = line[i];
+      if (c === "\\" && quote) i++;
+      else if (c === '"') quote = !quote;
+      else if (!quote && (c === "{" || c === "[" || c === "(")) depth++;
+      else if (!quote && (c === "}" || c === "]" || c === ")")) depth = Math.max(0, depth - 1);
+    }
+  }
+  return out;
+}
+
+/**
+ * The variables a folder's variables files give a run: the files terraform
+ * reads by itself, the deployment's own file and any `more` named (another
+ * deployment's), and for a deployment of a folder deployed more than once
+ * every variables file in the folder. Their values are the files'; none of
+ * them goes in a run's environment.
+ */
+export function fileGivenNames(rootDir: string, v: Pick<RunInputs, "varFile" | "deployment">, more: readonly string[] = []): Set<string> {
+  let files: string[] = [];
+  try {
+    files = readdirSync(rootDir).filter((f) => AUTO_VAR_FILE.test(f) || (!!v.deployment && /\.tfvars(\.json)?$/.test(f)));
+  } catch {
+    files = [];
+  }
+  for (const f of [v.varFile, ...more]) if (f && !files.includes(f)) files.push(f);
+  return new Set(files.flatMap((f) => varFileNames(join(rootDir, f))));
 }
 
 /** The engine's setting for where it keeps each folder's data directory and lock file. */
@@ -1832,7 +1887,7 @@ export function planAnswers(env: NodeJS.ProcessEnv, rootDir: string, inputs: Run
     const t = splitTypedVars(inputs.vars, new Set(sensitiveVariables(rootDir).map((x) => x.name)));
     v = { ...inputs, vars: t.vars, secrets: { ...(inputs.secrets ?? {}), ...t.secrets } };
   }
-  return answersHandedTo(unitEnv("terraform", env, "", v), v.vars);
+  return answersHandedTo(unitEnv("terraform", env, "", v, undefined, undefined, rootDir), v.vars);
 }
 
 /**
@@ -1847,6 +1902,8 @@ export function answerEnv(env: NodeJS.ProcessEnv, rootDir: string, inputs: RunIn
   const answers = planAnswers(env, rootDir, inputs);
   for (const [k, v] of Object.entries(answers)) if (k.startsWith("TF_VAR_")) out[k] = v;
   for (const [k, v] of Object.entries(answers)) if (k.startsWith("typed:")) out[`TF_VAR_${k.slice("typed:".length)}`] = v;
+  // The folder's variables files give their own values: the line names the file, and the environment holds none of them.
+  for (const n of fileGivenNames(rootDir, inputs)) delete out[`TF_VAR_${n}`];
   return out;
 }
 
@@ -1858,6 +1915,11 @@ export function answerEnv(env: NodeJS.ProcessEnv, rootDir: string, inputs: RunIn
  * as stale.
  */
 const PLAN_ANSWERS = new Map<string, Record<string, string>>();
+
+/** Forget every plan's answers: the process as a later one finds it, holding none. For tests. */
+export function forgetPlanAnswers(): void {
+  PLAN_ANSWERS.clear();
+}
 
 /**
  * The content of what one deployment's plan reads, hashed: its files, and each
@@ -2863,6 +2925,8 @@ export interface RunRecord {
   codeSha?: string;
   /** For a plan: the hash of every file it read (planInputPrint), as the folder stood when it started, or after behold's own clean-up at its end. */
   inputSha?: string;
+  /** For a plan: the hash of the files it read alone, with no answers. A later process, which holds none of the answers, reads the plan as of its files. */
+  fileSha?: string;
   /** terraform init: what `terraform version -json` said after it. */
   versions?: { terraform: string; providers: { source: string; version: string }[] };
   /** The deployment, for a folder deployed more than once. */
@@ -3594,7 +3658,7 @@ export function coldStartRunner(deps: RunnerDeps) {
     if (id === "tfplan" && root !== undefined) PLAN_ANSWERS.set(`${pkey(project)}\0${unitKey(root, deployment)}`, answers);
     // terraform's generator refuses a file that is there: each run gets a fresh one in behold's cache.
     if (id === "generate") files.generatedOut = join(unitDir, `generated-${now().getTime().toString(36)}-${randomBytes(3).toString("hex")}.tf`);
-    const r: RunRecord = { run: id, ...(root !== undefined ? { root } : {}), ...(deployment ? { deployment } : {}), ...(family ? { family, ...(inputs.scopeId ? { scopeId: inputs.scopeId } : {}) } : {}), runId: `${now().getTime().toString(36)}-${randomBytes(3).toString("hex")}`, line: c.line, cwd: rootDir, startedAt: now().toISOString(), state: "running", bytes: 0, owner: me, beat: now().toISOString(), ...(root !== undefined ? { codeSha: codePrint(rootDir, createdIn(written(project), root)) } : {}), ...(id === "tfplan" && root !== undefined ? { inputSha: planInputPrint(rootDir, deployment, answers) } : {}) };
+    const r: RunRecord = { run: id, ...(root !== undefined ? { root } : {}), ...(deployment ? { deployment } : {}), ...(family ? { family, ...(inputs.scopeId ? { scopeId: inputs.scopeId } : {}) } : {}), runId: `${now().getTime().toString(36)}-${randomBytes(3).toString("hex")}`, line: c.line, cwd: rootDir, startedAt: now().toISOString(), state: "running", bytes: 0, owner: me, beat: now().toISOString(), ...(root !== undefined ? { codeSha: codePrint(rootDir, createdIn(written(project), root)) } : {}), ...(id === "tfplan" && root !== undefined ? { inputSha: planInputPrint(rootDir, deployment, answers), fileSha: planInputPrint(rootDir, deployment) } : {}) };
     mkdirSync(dirOf(project), { recursive: true, mode: 0o700 });
     const logFile = file(project, id, root, "log", deployment, family);
     const outFile = file(project, id, root, "out", deployment, family);
@@ -3754,7 +3818,7 @@ export function coldStartRunner(deps: RunnerDeps) {
         done.generation = { file: existsSync(files.generatedOut) ? files.generatedOut : "", batch, ...g };
       }
       if (id === "tfinit" && state === "succeeded") {
-        const v = terraformVersions(rootDir, unitEnv("terraform", env(), unitDir, inputs, pluginCache(project)));
+        const v = terraformVersions(rootDir, unitEnv("terraform", env(), unitDir, inputs, pluginCache(project), undefined, rootDir));
         if (v) done.versions = v;
       }
       if (id === "logpairs" && state === "succeeded") {
@@ -3804,6 +3868,7 @@ export function coldStartRunner(deps: RunnerDeps) {
             append(`behold: took the import blocks that read a variable out of ${gone.join(", ")}. A copy is in ${RECORD_DIR}.\n`);
             // behold's own clean-up after the plan: the plan stays of what the folder now holds.
             done.inputSha = planInputPrint(rootDir, deployment, answers);
+            done.fileSha = planInputPrint(rootDir, deployment);
           }
         } catch (err) {
           append(`behold: the import blocks that read a variable could not be taken out: ${(err as Error).message}\n`);
@@ -3828,6 +3893,7 @@ export function coldStartRunner(deps: RunnerDeps) {
             writeFileSync(ledgerFile(project), JSON.stringify(noteRemoved(written(project), [rel(root, files.imports)], "the plan that said no changes"), null, 2), { mode: 0o600 });
             append(`behold: removed ${files.imports}; the ${deployment} deployment has its state back\n`);
             done.inputSha = planInputPrint(rootDir, deployment, answers);
+            done.fileSha = planInputPrint(rootDir, deployment);
             done.tail = tailLines(text);
           }
         } catch (err) {
@@ -3913,7 +3979,10 @@ export function coldStartRunner(deps: RunnerDeps) {
     r.from = tool.from;
     let child: Spawned;
     const launch = (argsNow: string[], main: boolean, step = -1) => {
-      child = spawnRun(tool.cmd, argsNow, { cwd: rootDir, env: { ...unitEnv(e.tool, env(), unitDir, inputs, e.tool === "engine" || e.tool === "terraform" ? pluginCache(project) : undefined, e.tool === "behold" ? dataDir(env()) : undefined), ...signIn.env, ...(e.tool === "behold" && inputs.family === "kubernetes" ? { [KUBE_EXEC_ENV]: "1" } : {}) }, detached: process.platform !== "win32" });
+      // The line at the top of the log is the match as the table shows it; a match against a listing other than AWS's names that listing.
+      const scope = chain ? argsNow.find((a) => a.startsWith("-index-scope=")) : undefined;
+      if (scope) append(`behold: this match reads the listing ${scope.slice("-index-scope=".length)} (${scope}).\n`);
+      child = spawnRun(tool.cmd, argsNow, { cwd: rootDir, env: { ...unitEnv(e.tool, env(), unitDir, inputs, e.tool === "engine" || e.tool === "terraform" ? pluginCache(project) : undefined, e.tool === "behold" ? dataDir(env()) : undefined, rootDir), ...signIn.env, ...(e.tool === "behold" && inputs.family === "kubernetes" ? { [KUBE_EXEC_ENV]: "1" } : {}) }, detached: process.platform !== "win32" });
       r.pid = child.pid;
       child.stdout?.on("data", (d) => {
         if (step >= 0) {
@@ -4052,7 +4121,7 @@ export function coldStartRunner(deps: RunnerDeps) {
   }
 
   /** One unit as it stands on disk and in its last runs. */
-  function unitState(project: string, root: string, deployment: string) {
+  function unitState(project: string, root: string, deployment: string, asOfFiles = false) {
     const dir = join(resolve(project), root);
     const pairs = pairsFileOf(deployment);
     const imports = importsFileOf(deployment);
@@ -4061,7 +4130,10 @@ export function coldStartRunner(deps: RunnerDeps) {
     const doc = (id: RunId) => (last(id) ? jsonOf(stdout(project, id, root, deployment)) : undefined);
     // A plan older than an edit of the folder's code is of other code: no plan, and no Done, until it plans again.
     const planRec0 = last("tfplan");
-    const planRec = planRec0 && planStale(dir, deployment, planRec0, createdIn(written(project), root), PLAN_ANSWERS.get(`${pkey(project)}\0${unitKey(root, deployment)}`)) ? undefined : planRec0;
+    const handed = PLAN_ANSWERS.get(`${pkey(project)}\0${unitKey(root, deployment)}`);
+    // A process that holds none of the answers a plan was handed (a --status read) takes the plan as of its files: they are what it can check.
+    const asOf = asOfFiles && !handed && !!planRec0?.fileSha && planRec0.fileSha === planInputPrint(dir, deployment);
+    const planRec = planRec0 && !asOf && planStale(dir, deployment, planRec0, createdIn(written(project), root), handed) ? undefined : planRec0;
     const planText = planRec && (planRec.state === "succeeded" || planRec.state === "failed") ? stdout(project, "tfplan", root, deployment) : "";
     const show = last("tfshow");
     // A saved plan read is used only when it is of the newest plan.
@@ -4085,7 +4157,7 @@ export function coldStartRunner(deps: RunnerDeps) {
       /** The newest plan, read resource by resource, or null. */
       planRead: showFresh ? (readPlanJson(jsonOf(stdout(project, "tfshow", root, deployment))) ?? null) : null,
       planAt: planRec?.endedAt ?? null,
-      /** The engine's classification of this very plan, when it gave one: what the apply writes, and what writes nothing. */
+      /** The engine's classification of this very plan, when it gave one: what the apply writes, and the updates that change no value. */
       planClass: (() => {
         const c = readPlanClass(unitCacheDir(dirOf(project), root, deployment));
         return c && planRec?.endedAt && c.at === planRec.endedAt ? { at: c.at, doc: c.plan ? { plan: c.plan } : null, ...(c.error ? { error: c.error } : {}) } : null;
@@ -4114,7 +4186,7 @@ export function coldStartRunner(deps: RunnerDeps) {
   }
 
   /** Each root as it stands on disk and in the last runs. `units` names deployments to read beside the ones behold finds. */
-  function rootsState(project: string, units: readonly string[] = []) {
+  function rootsState(project: string, units: readonly string[] = [], asOfFiles = false) {
     const abs = resolve(project);
     const found = rootsOf(abs);
     // Each folder's former identity: the workspace its cloud block names, or the key its own backend block names.
@@ -4144,7 +4216,7 @@ export function coldStartRunner(deps: RunnerDeps) {
       } catch {
         // no folder
       }
-      const one = unitState(project, r.dir, "");
+      const one = unitState(project, r.dir, "", asOfFiles);
       const hint = deploymentHint(dir);
       return {
         dir: r.dir,
@@ -4195,7 +4267,7 @@ export function coldStartRunner(deps: RunnerDeps) {
           const candidates = upstreamCandidates(x, ws, r.dir);
           return { ...x, upstream: candidates.length === 1 ? candidates[0]! : "", ...(candidates.length > 1 ? { candidates } : {}) };
         }),
-        units: Object.fromEntries([...names].sort().map((n) => [n, unitState(project, r.dir, n)])),
+        units: Object.fromEntries([...names].sort().map((n) => [n, unitState(project, r.dir, n, asOfFiles)])),
       };
     });
   }
@@ -4553,7 +4625,8 @@ export function coldStartRunner(deps: RunnerDeps) {
       if (!Array.isArray(rawAlong) || rawAlong.some((x) => typeof x !== "string")) return { ok: false as const, status: 400 as const, error: "along names the resources that leave with it" };
       const along = new Set(rawAlong as string[]);
       const block = rawAddress.replace(/\[[^\]]*\]$/, "");
-      const o = outsideResources(dir, [" every "]).find((x) => x.address === block);
+      // A module call leaves the plan as a resource block does: its block, or one key of its for_each.
+      const o = (block.startsWith("module.") ? moduleCalls(dir) : outsideResources(dir, [" every "])).find((x) => x.address === block);
       if (!o) return { ok: false as const, status: 409 as const, error: `${block} is not a resource block in ${root}.` };
       if (block !== rawAddress) {
         const readers = instanceReaders(dir, rawAddress);
@@ -4678,7 +4751,7 @@ export function coldStartRunner(deps: RunnerDeps) {
     const argv = idsArgv.map((a) => (a.startsWith("-imports-out=") ? `-read-variable=${variable}` : a));
     mkdirSync(unitDir, { recursive: true, mode: 0o700 });
     const lock = snapshotLock(rootDir, unitDir);
-    const childEnv = { ...unitEnv("engine", env(), unitDir, inputs, pluginCache(project)), ...signInFor("engine", rootDir, inputs).env };
+    const childEnv = { ...unitEnv("engine", env(), unitDir, inputs, pluginCache(project), undefined, rootDir), ...signInFor("engine", rootDir, inputs).env };
     for (const k of ["TF_LOG", "TF_LOG_CORE", "TF_LOG_PROVIDER", "TF_LOG_PATH"]) delete childEnv[k];
     /**
      * Why the object a pair names could not be read: the engine's reason for
@@ -4815,20 +4888,20 @@ export function coldStartRunner(deps: RunnerDeps) {
     let planJson = byEngine ? "" : (livePlans.get(livePlanKey(project, root, deployment)) ?? "");
     if (byEngine) {
       // The tool's own plan file: the tool reads it, with the data home and sign-in its plan had.
-      const shown = await collect(engine.cmd, [...engine.pre, ...engineArgs(rootDir, ["show", "-json", "-no-color", files.planFile])], { ...unitEnv("engine", env(), unitDir, inputs, pluginCache(project)), ...signInFor("engine", rootDir, inputs).env });
+      const shown = await collect(engine.cmd, [...engine.pre, ...engineArgs(rootDir, ["show", "-json", "-no-color", files.planFile])], { ...unitEnv("engine", env(), unitDir, inputs, pluginCache(project), undefined, rootDir), ...signInFor("engine", rootDir, inputs).env });
       planJson = shown.code === 0 ? shown.out : "";
       if (!jsonOf(planJson)) return { ok: false, status: 422, error: "The tool could not read its saved plan." };
     }
     if (!jsonOf(planJson)) {
       const tf = resolveTool("terraform", env());
       if (!("cmd" in tf)) return { ok: false, status: 422, error: "terraform is not on this computer." };
-      const shown = await collect(tf.cmd, [...tf.pre, "show", "-json", "-no-color", files.planFile], { ...unitEnv("terraform", env(), unitDir, inputs, pluginCache(project)), ...signInFor("terraform", rootDir, inputs).env });
+      const shown = await collect(tf.cmd, [...tf.pre, "show", "-json", "-no-color", files.planFile], { ...unitEnv("terraform", env(), unitDir, inputs, pluginCache(project), undefined, rootDir), ...signInFor("terraform", rootDir, inputs).env });
       planJson = shown.code === 0 ? shown.out : "";
       if (!jsonOf(planJson)) return { ok: false, status: 422, error: "terraform could not read the saved plan." };
     }
     mkdirSync(unitDir, { recursive: true, mode: 0o700 });
     const lock = snapshotLock(rootDir, unitDir);
-    const childEnv = { ...unitEnv("engine", env(), unitDir, inputs, pluginCache(project)), ...signInFor("engine", rootDir, inputs).env };
+    const childEnv = { ...unitEnv("engine", env(), unitDir, inputs, pluginCache(project), undefined, rootDir), ...signInFor("engine", rootDir, inputs).env };
     for (const k of ["TF_LOG", "TF_LOG_CORE", "TF_LOG_PROVIDER", "TF_LOG_PATH"]) delete childEnv[k];
     const classified = (r: { out: string }) => {
       const d = jsonOf(r.out) as { format?: unknown; plan?: unknown } | undefined;
@@ -4872,7 +4945,7 @@ export function coldStartRunner(deps: RunnerDeps) {
   /** Kept of the engine's document: what the plan writes and why, by address and attribute name. Values never. */
   function keptClass(res: { out: string }): { ok: true; plan: Record<string, unknown> } {
     const plan = (jsonOf(res.out) as { plan: Record<string, unknown> }).plan;
-    const keep = ["ran", "not_run", "error", "quiet_updates", "writing_updates", "computed_unknown_updates", "unread_replace_paths"];
+    const keep = ["ran", "not_run", "error", "quiet_updates", "no_value_change_updates", "writing_updates", "computed_unknown_updates", "unread_replace_paths"];
     return { ok: true, plan: Object.fromEntries(keep.filter((k) => k in plan).map((k) => [k, plan[k]])) };
   }
 
@@ -5189,7 +5262,8 @@ export function mountColdStartRuns(app: Hono, runner: ColdStartRunner, deps: Pic
     const no = refused(c);
     if (no) return no;
     const units = (c.req.query("units") ?? "").split(",").filter(Boolean);
-    return c.json({ roots: runner.rootsState(deps.projectDir(), units), written: runner.written(deps.projectDir()).map((w) => (w.how === "created" && !existsSync(join(resolve(deps.projectDir()), w.file)) ? { ...w, missing: true } : w)) }, 200, { "cache-control": "no-store" });
+    // asOf=files: a read that runs nothing (--status) takes each plan as of its files when this process holds none of its answers.
+    return c.json({ roots: runner.rootsState(deps.projectDir(), units, c.req.query("asOf") === "files"), written: runner.written(deps.projectDir()).map((w) => (w.how === "created" && !existsSync(join(resolve(deps.projectDir()), w.file)) ? { ...w, missing: true } : w)) }, 200, { "cache-control": "no-store" });
   });
 
   app.get("/api/cold-start/check", async (c) => {
@@ -5801,7 +5875,7 @@ export function readGuideKeptFrom(v: Record<string, unknown>): GuideKept {
       if (!obj(a) || typeof a.at !== "string" || !Array.isArray(a.changes)) continue;
       out.accepted[k] = {
         at: a.at,
-        changes: a.changes.filter((c): c is { address: string; attributes: string[]; kind: "unread" | "real" | "overwrite" | "quiet"; why?: string; values?: unknown } => obj(c) && typeof c.address === "string" && Array.isArray(c.attributes) && (c.kind === "unread" || c.kind === "real" || c.kind === "overwrite" || c.kind === "quiet")).map((c) => ({ address: c.address, attributes: c.attributes.map(String), kind: c.kind, ...(typeof (c as { why?: unknown }).why === "string" ? { why: (c as { why: string }).why } : {}), ...(obj(c.values) ? { values: keptValues(c.values, c.attributes.map(String)) } : {}) })),
+        changes: a.changes.filter((c): c is { address: string; attributes: string[]; kind: "unread" | "real" | "overwrite" | "quiet"; quietKind?: unknown; why?: string; values?: unknown } => obj(c) && typeof c.address === "string" && Array.isArray(c.attributes) && (c.kind === "unread" || c.kind === "real" || c.kind === "overwrite" || c.kind === "quiet")).map((c) => ({ address: c.address, attributes: c.attributes.map(String), kind: c.kind, ...(c.kind === "quiet" && (c.quietKind === "state" || c.quietKind === "novalue") ? { quietKind: c.quietKind } : {}), ...(typeof (c as { why?: unknown }).why === "string" ? { why: (c as { why: string }).why } : {}), ...(obj(c.values) ? { values: keptValues(c.values, c.attributes.map(String)) } : {}) })),
       };
     }
   for (const field of ["planned", "applied"] as const) {

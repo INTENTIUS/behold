@@ -928,7 +928,7 @@ export function valuesFacts(row, state, live = [], secrets = {}, recovered = [])
       const name = String(f.address || "").replace(/^var\./, "") || (/Variable "([^"]+)"/.exec(String(f.message)) || [])[1] || "";
       const secret = f.kind === "sensitive_variable";
       const at = (live || []).find((x) => x && x.variable === name);
-      const where = at ? (at.read === "returned" ? `The value is still in your account, in ${at.address}.` : `The value is in ${at.address}. Reading it back gave nothing. Type it.`) : secret ? "Type it. The guide keeps it in this page only." : "";
+      const where = at ? (at.read === "returned" ? `The value is still in your ${NOUNS.scope}, in ${at.address}.` : `The value is in ${at.address}. Reading it back gave nothing. Type it.`) : secret ? "Type it. The guide keeps it in this page only." : "";
       return { name, secret, filled: !!(secrets && secrets[name]), readable: !!(at && at.read === "returned"), where };
     })
     .filter((v) => v.name && !skip.has(v.name));
@@ -1103,7 +1103,7 @@ export function strangerItem(raw) {
   const n = cands.length;
   const facts = cands.map((c) => candidateFact(c, cands));
   return {
-    text: `${raw.address} could be ${n === 2 ? "either of two" : `any of ${n}`} ${kind.endsWith("s") ? `${kind}es` : /[^aeiou]y$/.test(kind) ? `${kind.slice(0, -1)}ies` : `${kind}s`} in your account.`,
+    text: `${raw.address} could be ${n === 2 ? "either of two" : `any of ${n}`} ${kind.endsWith("s") ? `${kind}es` : /[^aeiou]y$/.test(kind) ? `${kind.slice(0, -1)}ies` : `${kind}s`} in your ${NOUNS.scope}.`,
     reason: `Nothing in its code tells them apart. Pick the one this code made.${facts.some(Boolean) ? "" : " The listing shows only their ids. The AWS console shows more about each one."}`,
     candidates: cands.map((c, i) => {
       const fact = facts[i];
@@ -1358,11 +1358,6 @@ const UNREAD_EFFECT = [
   [SECRET_ARG, "the secret is set again from the code"],
 ];
 /**
- * The engine's updates that write nothing to the cloud (plan.quiet_updates),
- * by address: null when the engine's plan says nothing of them, so an older
- * engine keeps behold's own reading.
- */
-/**
  * The engine's classification of the plan this unit's apply line would
  * apply: its classification of that saved plan (`planClass`, made for the
  * same plan time), else the one its own dry run carried. Null when the engine
@@ -1423,11 +1418,37 @@ export function appliedClass(d) {
   return c && c.at && c.at === d.planAt && c.doc && c.doc.plan ? c : null;
 }
 
+/** The engine's proof classes of an update that keeps every value the live resource reports while the provider's update still runs. */
+export const NO_VALUE_CHANGE_CLASSES = Object.freeze(["unread_only", "default_tags_overlap", "merged_view_unchanged"]);
+
+/**
+ * The engine's updates that are not writing updates, by address, each of
+ * one kind. `state`: the values are equal and only how state marks a value's
+ * sensitivity changes; the apply records it in state and calls no provider
+ * (plan.quiet_updates). `novalue`: every value the live resource reports stays
+ * the same, and the provider's update still runs
+ * (plan.no_value_change_updates). An older engine lists both under
+ * quiet_updates: an entry there with a proof class, or proof detail, is read
+ * as `novalue`, so the words never claim more than the newer engine does.
+ * Null when the engine's plan names neither list: behold's own reading is
+ * used then.
+ */
 export function engineQuiet(doc) {
-  const q = doc && typeof doc === "object" && doc.plan && Array.isArray(doc.plan.quiet_updates) ? doc.plan.quiet_updates : null;
-  if (!q) return null;
+  const plan = doc && typeof doc === "object" && doc.plan ? doc.plan : null;
+  const q = plan && Array.isArray(plan.quiet_updates) ? plan.quiet_updates : null;
+  const nv = plan && Array.isArray(plan.no_value_change_updates) ? plan.no_value_change_updates : null;
+  if (!q && !nv) return null;
   const strs = (x) => (Array.isArray(x) ? x.map(String) : []);
-  return new Map(q.filter((x) => x && typeof x.address === "string").map((x) => [x.address, { classes: strs(x.classes), unreadOnly: strs(x.unread_only), tags: strs(x.default_tags_overlap), merged: strs(x.merged_view_unchanged), attrClasses: x.attribute_classes && typeof x.attribute_classes === "object" ? { ...x.attribute_classes } : {} }]));
+  const entry = (x, listed) => {
+    const e = { classes: strs(x.classes), unreadOnly: strs(x.unread_only), tags: strs(x.default_tags_overlap), merged: strs(x.merged_view_unchanged), attrClasses: x.attribute_classes && typeof x.attribute_classes === "object" ? { ...x.attribute_classes } : {}, reason: typeof x.reason === "string" ? x.reason : "" };
+    const proof = e.classes.some((c) => NO_VALUE_CHANGE_CLASSES.includes(c)) || e.unreadOnly.length > 0 || e.tags.length > 0 || e.merged.length > 0;
+    return { ...e, kind: listed === "novalue" || proof ? "novalue" : "state" };
+  };
+  const out = new Map();
+  for (const x of q || []) if (x && typeof x.address === "string") out.set(x.address, entry(x, "quiet"));
+  // An address in both lists is read as the kind that claims less.
+  for (const x of nv || []) if (x && typeof x.address === "string") out.set(x.address, entry(x, "novalue"));
+  return out;
 }
 
 /** The engine's updates of a classified plan that write, or that only go unknown: address to the changed attribute names. */
@@ -1465,13 +1486,13 @@ export function unaskedText(address, attrs, unasked) {
 /** The top-level attribute a classified path names: "tags.env:tags_all" is tags, "terraform_labels.demo" is terraform_labels. */
 const topOf = (path) => String(path).split(":")[0].split(".")[0];
 
-/** Why an update the plan shows live already writes nothing: "the live value of terraform_labels already equals the code's (effective_labels)". */
+/** Why an update the plan shows live already keeps its value: "the live value of terraform_labels already equals the code's (effective_labels)". */
 export function liveEqualWhy(attrs, liveEq) {
   const by = [...new Set(attrs.map((a) => liveEq[a]))];
   return `the live value of ${attrs.join(", ")} already equals the code's (the plan's ${by.join(", ")})`;
 }
 
-/** Why a quiet update writes nothing, in a few words. */
+/** Why an update keeps every value, or changes only how state marks one, in a few words. */
 export function quietWhy(q) {
   const out = [];
   if (q.unreadOnly.length || q.classes.includes("unread_only")) out.push(`${q.unreadOnly.length ? q.unreadOnly.join(", ") : "its settings"} ${q.unreadOnly.length === 1 ? "is" : "are"} never read back from the cloud`);
@@ -1482,15 +1503,32 @@ export function quietWhy(q) {
     const maps = [...new Set(merged.map(topOf))];
     out.push(`${maps.length ? maps.join(", ") : "its labels"} ${maps.length === 1 ? "is" : "are"} already in ${views.length ? views.join(", ") : "the live view"}, which the plan leaves as it is`);
   }
-  return out.join("; ") || "the provider reports no write";
+  if (!out.length && q.kind === "state") out.push("only how state marks a value's sensitivity changes");
+  if (!out.length && q.reason) out.push(q.reason);
+  return out.join("; ") || "every value the live resource reports stays the same";
 }
 
-/** The line for a plan's quiet updates: "N updates write nothing to your account: <why>." */
+/** The family's word for what an estate holds: cluster objects for a cluster, resources elsewhere. */
+export const liveThings = () => (NOUNS.family === "kubernetes" ? "cluster objects" : "resources");
+
+/** The sentence for the updates that only change how state marks a value's sensitivity. */
+export function stateOnlyLine(n) {
+  return n ? `${n} update${n === 1 ? " changes" : "s change"} how state marks a value's sensitivity; the apply records ${n === 1 ? "it" : "them"} in state and calls no provider.` : "";
+}
+
+/** The sentence for the updates that keep every value the live resources report while the provider's update still runs. */
+export function noValueChangeLine(n) {
+  return n ? `${n} update${n === 1 ? " keeps" : "s keep"} every value your live ${liveThings()} report; the provider still runs its update, so the cloud may record a new modification time.` : "";
+}
+
+/** The kind of one update said apart from the writing ones: state, or novalue (behold's own reading included: the provider's update runs). */
+export const quietKindOf = (c) => (c && c.quietKind === "state" ? "state" : "novalue");
+
+/** The lines for a plan's updates said apart from the writing ones, one sentence for each kind. */
 export function quietLine(quiet) {
   if (!quiet || !quiet.length) return "";
-  const kinds = new Set(quiet.flatMap((c) => c.quietClasses || []));
-  const why = [kinds.has("unread_only") ? "settings the provider never reads back" : "", kinds.has("default_tags_overlap") ? "tags that repeat the provider's default tags" : "", kinds.has("merged_view_unchanged") ? "tags or labels the live view already holds" : "", kinds.has("live_equal") ? "values the plan shows live already" : ""].filter(Boolean).join(" and ") || "the provider reports no write";
-  return `${quiet.length} update${quiet.length === 1 ? "" : "s"} write${quiet.length === 1 ? "s" : ""} nothing to your ${NOUNS.scope}: ${why}.`;
+  const st = quiet.filter((c) => quietKindOf(c) === "state").length;
+  return [stateOnlyLine(st), noValueChangeLine(quiet.length - st)].filter(Boolean).join(" ");
 }
 
 export function unreadEffect(attrs) {
@@ -1675,17 +1713,18 @@ export function planView(plan, opts = {}) {
     const liveEq = quietOf ? {} : u.liveEqual || {};
     if (attrs.length > 0 && attrs.every((a) => liveEq[a])) {
       const why = liveEqualWhy(attrs, liveEq);
-      return { address: u.address, attrs, onlyUnread: false, quiet: true, quietClasses: ["live_equal"], effect: why, text: `${u.address}: ${why}.` };
+      return { address: u.address, attrs, onlyUnread: false, quiet: true, quietKind: "novalue", quietClasses: ["live_equal"], effect: why, text: `${u.address}: ${why}.` };
     }
     // The engine says this update only marks computed values unknown: the code asks no change. Never quiet, never Enter.
     if (unknownOf.has(u.address)) return { address: u.address, attrs, onlyUnread: false, computed: true, effect: COMPUTED_WORDS, text: `${u.address}: ${COMPUTED_WORDS}.` };
     // What the engine says this update writes, by attribute name: the question says those.
     const writes = writingOf.get(u.address);
     // Quiet only when the engine names every changed attribute of the resource: one it leaves out may write.
+    // A state-only update names no attribute: its values are equal, so it covers every one the plan shows.
     const covered = q && !writes ? new Set([...q.unreadOnly, ...q.tags, ...(q.merged || []), ...Object.keys(q.attrClasses || {})].map(topOf)) : new Set();
-    if (q && attrs.length > 0 && attrs.every((a) => covered.has(a))) {
+    if (q && attrs.length > 0 && (attrs.every((a) => covered.has(a)) || (q.kind === "state" && !writes))) {
       const classes = q.classes.length ? q.classes : [...(q.unreadOnly.length ? ["unread_only"] : []), ...(q.tags.length ? ["default_tags_overlap"] : [])];
-      return { address: u.address, attrs, onlyUnread: false, quiet: true, quietClasses: classes, effect: quietWhy(q), text: `${u.address}: ${quietWhy(q)}.` };
+      return { address: u.address, attrs, onlyUnread: false, quiet: true, quietKind: q.kind, quietClasses: classes, effect: quietWhy(q), text: `${u.address}: ${quietWhy(q)}.` };
     }
     if (quietOf) {
       const shown = writes && writes.length ? writes : attrs;
@@ -1707,13 +1746,14 @@ export function planView(plan, opts = {}) {
   });
   // terraform sets what it could not read back: one tick for the group. Each real difference: a tick each.
   const unread = changeList.filter((c) => c.onlyUnread);
-  // An update the engine says writes nothing needs no tick: it is said, and the report keeps it.
+  // An update that is not a writing one (state-only, or no value changed) needs no tick: it is said, and the report keeps it.
   const quiet = changeList.filter((c) => c.quiet);
   // Updates the provider plans on every run with no change asked: said, never ticked, never quiet.
   const computed = changeList.filter((c) => c.computed);
   const real = changeList.filter((c) => !c.onlyUnread && !c.quiet && !c.computed);
-  // Import-only for the apply's Enter: only the engine's classification of this very plan, and every update quiet in it.
-  const allQuiet = !!applied && counts.change > 0 && quiet.length === counts.change && quiet.length === updates.length && quiet.every((c) => !c.quietClasses.includes("live_equal"));
+  // Import-only for the apply's Enter: only the engine's classification of this very plan, and every update one the apply records in state with no provider call.
+  // An update whose provider call still runs keeps the apply the person's: it runs on the typed yes.
+  const allQuiet = !!applied && counts.change > 0 && quiet.length === counts.change && quiet.length === updates.length && quiet.every((c) => quietKindOf(c) === "state" && !c.quietClasses.includes("live_equal"));
   // Nothing left but what the provider plans every run: the state matches what is live.
   if (applied && read && !counts.import && !counts.add && !counts.destroy && updates.length && computed.length === updates.length) {
     return { status: "applied", ready: true, applied: true, line: `The state matches what is live. ${computedLine(computed)}`, todo: [], updates: changeList, unread: [], real: [], quiet: [], computed, overwrites: [], importReplaces: [], generated: [], ticked: {} };
@@ -1908,7 +1948,7 @@ export const nouns = () => NOUNS;
  * list the terminal, the wizard and the panel name.
  */
 export function applyNames(p) {
-  // An update said to write nothing (quiet, or one the provider plans every run) is not a resource the apply changes.
+  // An update that changes no value (state-only, no value change, or one the provider plans every run) is said apart, not named as a change.
   const still = new Set([...((p && p.quiet) || []), ...((p && p.computed) || [])].map((x) => x.address));
   return [...new Set([...((p && p.updates) || []).filter((u) => !still.has(u.address)), ...((p && p.overwrites) || [])].map((u) => u.address).concat(((p && p.generated) || []).filter((g) => g.choice === "accept").map((g) => g.address)).filter(Boolean))];
 }
@@ -1919,7 +1959,7 @@ export function applyEffect(p) {
   if (!n) return `This line writes the state. The plan changes nothing in your ${NOUNS.scope}.`;
   if (p && p.allQuiet && !c.add && !c.destroy) return `This line writes the state. ${p.quietLine}`;
   if (p && p.classified) {
-    // The engine classified this plan: what it writes, by attribute, then what writes nothing.
+    // The engine classified this plan: what it writes, by attribute, then the updates that change no value.
     const quietAt = new Set([...(p.quiet || []), ...(p.computed || [])].map((x) => x.address));
     const writes = [...(p.updates || []).filter((x) => !quietAt.has(x.address)).map((x) => (x.attrs && x.attrs.length ? `${x.address} (${x.attrs.join(", ")})` : x.address)), ...(p.overwrites || []).map((x) => `${x.address} (${x.attrs.join(", ")})`), ...((p.generated || []).filter((g) => g.choice === "accept").map((g) => g.address))];
     const uniq = [...new Set(writes)];
@@ -2560,13 +2600,18 @@ export function appliedChanges(state, facts, rows) {
   const quiet = [];
   for (const r of rows || []) {
     if (!r.done) continue;
-    // An update the engine says writes nothing is no change to the account: it is said apart.
-    for (const c of (accepted[r.key] && accepted[r.key].changes) || []) (c.kind === "quiet" ? quiet : c.kind === "overwrite" ? over : other).push(`${c.address} (${(c.attributes || []).join(", ")})`);
+    // An update that changes no value is said apart, by its kind: no change asked of the account.
+    for (const c of (accepted[r.key] && accepted[r.key].changes) || []) {
+      if (c.kind === "quiet") quiet.push({ address: c.address, quietKind: c.quietKind });
+      else (c.kind === "overwrite" ? over : other).push(`${c.address} (${(c.attributes || []).join(", ")})`);
+    }
     for (const [address, choice] of Object.entries((state.generated && state.generated[r.key]) || {})) if (choice === "accept") other.push(`${address} (a new value)`);
   }
   const lines = [...over.map((x) => `Secret value overwritten: ${x}.`), ...(other.length ? [`Changed in place: ${other.join(", ")}.`] : [])];
   const n = over.length + other.length;
-  const still = quiet.length ? `${quiet.length} update${quiet.length === 1 ? "" : "s"} wrote nothing to your ${NOUNS.scope}.` : "";
+  const st = quiet.filter((c) => c.quietKind === "state").length;
+  const nv = quiet.length - st;
+  const still = [st ? `${st} update${st === 1 ? " changed" : "s changed"} how state marks a value's sensitivity; the apply recorded ${st === 1 ? "it" : "them"} in state and called no provider.` : "", nv ? `${nv} update${nv === 1 ? " kept" : "s kept"} every value your live ${liveThings()} report; the provider still ran its update, so the cloud may have recorded a new modification time.` : ""].filter(Boolean).join(" ");
   return { over, other, quiet, lines, still, changed: n ? `The applies changed ${n} resource${n === 1 ? "" : "s"}. ${lines.join(" ")}` : "", line: [n ? `The applies changed ${n} resource${n === 1 ? "" : "s"}. ${lines.join(" ")}` : "", still].filter(Boolean).join(" ") };
 }
 
@@ -2731,7 +2776,7 @@ export function doneFacts(state, facts) {
     markers,
     applied,
     // The terminal has no drawing: it names what differs instead.
-    // What wrote nothing is its own line: a list sentence before it ends where the list ends.
+    // The updates that changed no value are their own line: a list sentence before it ends where the list ends.
     terminalLine: differs.length ? [[...differs, ...(applied.changed ? [applied.changed] : [])].join(" "), applied.still].filter(Boolean).join("\n") : "",
     line: !(facts.diff && facts.diff.diff)
       ? `List the ${NOUNS.scope} again to compare.`

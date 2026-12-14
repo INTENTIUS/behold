@@ -65,12 +65,16 @@ describe("the cold-start report deck: what run5 showed", () => {
     expect(where).not.toContain("versioning unknown");
   });
 
-  it("names the updates that wrote nothing, with why", () => {
+  it("names the updates that changed no value, each kind in its own sentence, with why", () => {
     const f = local();
     f.run.units[1] = { ...f.run.units[1], acceptedChanges: [{ address: "aws_sqs_queue.q", attributes: ["tags"], kind: "quiet", why: "tags.team repeats the provider's default tags" }], applied: { import: 2, add: 0, change: 1, destroy: 0 } };
     const t = text(pageOf(coldStartPage(f, WHEN), "accepted"));
-    expect(t).toContain("1 update writes nothing to your account: tags that repeat the provider's default tags.");
+    // A record with no kind reads as the kind that claims less.
+    expect(t).toContain("1 update keeps every value your live resources report; the provider still runs its update, so the cloud may record a new modification time.");
     expect(t).toContain("aws_sqs_queue.q app tags.team repeats the provider's default tags");
+    expect(t).not.toMatch(/writes? nothing/);
+    f.run.units[1] = { ...f.run.units[1], acceptedChanges: [{ address: "aws_ssm_parameter.p", attributes: ["value"], kind: "quiet", quietKind: "state", why: "only how state marks a value's sensitivity changes" }] };
+    expect(text(pageOf(coldStartPage(f, WHEN), "accepted"))).toContain("1 update changes how state marks a value's sensitivity; the apply records it in state and calls no provider.");
   });
 
   it("shows each value behold found and where, never a sensitive one's value", () => {

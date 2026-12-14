@@ -12,7 +12,7 @@ import { describe, expect, it } from "vitest";
 import { createApp } from "./server.ts";
 import { beholdCacheDir, layoutKey, userCacheDir } from "./layout.ts";
 // @ts-expect-error plain browser ESM, shared with the page
-import { initialColdStartState } from "../web/cold-start-steps.js";
+import { initialColdStartState, setNouns } from "../web/cold-start-steps.js";
 // @ts-expect-error plain browser ESM, shared with the page
 import { sharedForm, takeShared } from "../web/cold-start-handoff.js";
 // @ts-expect-error plain browser ESM, shared with the page
@@ -22,6 +22,8 @@ import { claim } from "./cold-start-lock.ts";
 import { hostname } from "node:os";
 import { IMPORT_READ_NOTE, IGNORE_UNREAD_NOTE, tfvarsValues, wizWords, valueDetail, keepValueHold, staleMatches, kindsCount, matchedListedTypes, importsStale, secretImportHold, stopLine, needsWhat, oldStateIds, defaultScopeValue, codeHolder, withRecommend, EXIT, JSON_VERSION, confirmHold, engineVersionWords, keepFirstCopies, logIds, logIdsAt, leftFilesLine, cannotTellWords, stateSummary, tagOnlyMatches, changeAsk, doneLines, planOffer, USAGE, answerFlag, engineWords, invokedAs, ownerWords, parseOptions, projectPrint, runColdStartCli, signInText, stepWords, varFlag, type ColdStartCliIO } from "./cold-start-cli.ts";
 import { findSecrets, zipOf } from "./secret-scan.ts";
+import { estateNouns } from "./cold-start-providers.ts";
+import { forgetPlanAnswers } from "./cold-start-run.ts";
 import { heldPlanFile, unitCacheDir, coldStartReportFor, COLD_START_RUN_TABLE, defaultGit, IMPORTS_HEADER, IMPORTS_NOTE, RUN_IDS, headerFirst, TERMINAL_DRIVES, type ReadIdentity, type ResolveTool, type SpawnRun } from "./cold-start-run.ts";
 
 const ACCT = "123456789012";
@@ -70,6 +72,8 @@ interface Opts {
   report?: Record<string, (hand: { address: string; id: string }[], env: NodeJS.ProcessEnv) => { ambiguous?: unknown[]; unmatched?: unknown[]; unclaimed?: unknown[]; estate?: string; cannot_tell?: unknown[]; unobserved_kinds?: unknown[]; pairs?: { address: string; id: string; from?: string }[]; unpaired?: { address: string; type: string; status: string }[] }>;
   /** More folders beside net and app, each one resource. */
   more?: string[];
+  /** live-check before the folder's init: the engine has no provider schema, refuses its types as unadmitted-type, and exits 1 with the document. */
+  checkBeforeInit?: boolean;
   /** Entries the imports run refuses, by folder, given the run's environment. */
   refused?: (root: string, env: NodeJS.ProcessEnv) => { address: string; reason: string }[];
   /** An address whose import the plan finds nothing for, by folder, while imports.tf names it. */
@@ -141,8 +145,10 @@ function harness(o: Opts = {}) {
   const gen = (root: string) => !!o.secret && root === "app";
   let listed = false;
   /** The engine's side of moving to a new backend: the bucket's settings, the folders the person's line stamped, and what each dry run was given. */
-  const engine = { outputs: { net: ["vpc_id"] } as Record<string, string[]>, values: {} as Record<string, string>, bucketOk: false, initFails: false, dryFails: false, stamped: new Set<string>(), dryEnv: [] as { root: string; home: string; vars: string[] }[], published: new Set<string>(), plan: "" as "" | "add" | "inplace" | "secret" | "unread" | "tls", planIn: "net", planError: "", classify: "" as "" | "unread" | "writing" };
+  const engine = { outputs: { net: ["vpc_id"] } as Record<string, string[]>, values: {} as Record<string, string>, bucketOk: false, initFails: false, dryFails: false, stamped: new Set<string>(), dryEnv: [] as { root: string; home: string; vars: string[] }[], published: new Set<string>(), plan: "" as "" | "add" | "inplace" | "secret" | "unread" | "tls", planIn: "net", planError: "", classify: "" as "" | "unread" | "writing" | "state" | "novalue" };
   const calls: { cmd: string; args: string[]; cwd: string }[] = [];
+  /** Every run the runner started, with the environment it was given. */
+  const runEnvs: { args: string[]; cwd: string; env: NodeJS.ProcessEnv }[] = [];
   /** What each -classify-plan call read from the file behold gave it. */
   const classified: string[] = [];
   const posts: { path: string; body: Record<string, unknown> }[] = [];
@@ -152,6 +158,8 @@ function harness(o: Opts = {}) {
   };
   const spawn: SpawnRun = (cmd, args, opts) => {
     calls.push({ cmd, args, cwd: opts.cwd });
+    // Each run's environment, kept apart so a list of calls compares as before.
+    runEnvs.push({ args, cwd: opts.cwd, env: { ...opts.env } });
     const c = fakeChild();
     const a = args.join(" ");
     const root = opts.cwd.split("/").pop()!;
@@ -172,6 +180,8 @@ function harness(o: Opts = {}) {
       if (a.includes("live-check")) {
         const findings: unknown[] = (o.needs?.[root] ?? []).filter((n) => !opts.env[`TF_VAR_${n.name}`]).map((n) => ({ kind: n.secret ? "sensitive_variable" : "unset_variable", file: "main.tf", address: `var.${n.name}`, message: `Variable "${n.name}" has no value` }));
         if (o.module && root === "app" && readFileSync(join(opts.cwd, "mod.tf"), "utf8").includes("app.terraform.io")) findings.push({ kind: "module_source", file: "mod.tf", address: "module.queue", message: "The module comes from the hosted registry" });
+        if (o.checkBeforeInit && !existsSync(join(String(opts.env.CHOUDOUFU_DATA_HOME ?? ""), root)))
+          return out(c, JSON.stringify({ blocked: true, exit_code: 1, refusals: [{ rule: "unadmitted-type", layer: "lint", reason: "Resource type is outside the live-markers subset", remedy: 'resource type "aws_vpc" is not in the live-markers admission table, and neither the provider\'s identity schema nor this configuration\'s own arguments settled its identity either.', count: 1, types: [{ type: "aws_vpc", count: 1 }] }], hosted_service: { findings } }), 1);
         return out(c, JSON.stringify({ hosted_service: { findings } }));
       }
       if (a.includes("-backend=false")) return out(c, "");
@@ -319,6 +329,9 @@ function harness(o: Opts = {}) {
         // An instance is planned while its block is in the code; a commented line names nothing.
         const live = code.split("\n").filter((l) => !/^\s*#/.test(l)).join("\n");
         const adds = (o.planAdds?.[root] ?? []).filter((a) => {
+          // A module's resource is planned while its module call is in the code.
+          const mod = /^module\.([^.[]+)\./.exec(a);
+          if (mod) return new RegExp(`(?:^|\\n)module "${mod[1]}" \\{`).test(live);
           const m = /^([^.]+)\.([^.[]+)(?:\[(.+)\])?$/.exec(a)!;
           const blk = new RegExp(`(?:^|\\n)resource "${m[1]}" "${m[2]}" \\{[\\s\\S]*?(?=\\nresource |$)`).exec(live);
           // A for_each over a literal names its keys; over anything else, every key is planned.
@@ -326,7 +339,7 @@ function harness(o: Opts = {}) {
           return !!blk && (!m[3] || !literal || blk[0].includes(m[3]));
         });
         const done = existsSync(join(opts.cwd, "terraform.tfstate"));
-        if (adds.length) return out(c, `${adds.map((a) => `  # ${a} will be created\n  + resource "${a.split(".")[0]}" "${a.split(".")[1]}" {\n    }\n\n`).join("")}Plan: ${done ? 0 : 1} to import, ${adds.length} to add, 0 to change, 0 to destroy.\n`);
+        if (adds.length) return out(c, `${adds.map((a) => `  # ${a} will be created\n  + resource "${a.replace(/^(module\.[^.]+\.)+/, "").split(".")[0]}" "${a.replace(/^(module\.[^.]+\.)+/, "").split(".")[1]}" {\n    }\n\n`).join("")}Plan: ${done ? 0 : 1} to import, ${adds.length} to add, 0 to change, 0 to destroy.\n`);
         return out(c, existsSync(join(opts.cwd, "terraform.tfstate")) ? "No changes. Your infrastructure matches the configuration.\n" : "Plan: 1 to import, 0 to add, 0 to change, 0 to destroy.\n");
       }
       const shown = args[0] === "show" && o.show ? o.show(root, opts.cwd) : undefined;
@@ -362,6 +375,9 @@ function harness(o: Opts = {}) {
     if (o.classify === "none") return out(c, "flag provided but not defined: -classify-plan\n", 1);
     // The tool's own plan of a tagged folder: the unread proof's class, or a writing update.
     if (engine.classify === "unread") return out(c, JSON.stringify({ format: "live-import-classify/v1", plan_file: "p", plan: { ran: true, update: 1, quiet_updates: [{ address: "aws_vpc.main", classes: ["unread_only"], unread_only: ["example_flag"], attribute_classes: { example_flag: "unread_only" } }], writing_updates: [] } }));
+    // The newer engine's two lists: a state-only update, and one that keeps every value while the provider's update runs.
+    if (engine.classify === "state") return out(c, JSON.stringify({ format: "live-import-classify/v1", plan_file: "p", plan: { ran: true, update: 1, quiet_updates: [{ address: "aws_vpc.main", classes: ["sensitivity_only"] }], no_value_change_updates: [], writing_updates: [] } }));
+    if (engine.classify === "novalue") return out(c, JSON.stringify({ format: "live-import-classify/v1", plan_file: "p", plan: { ran: true, update: 1, quiet_updates: [], no_value_change_updates: [{ address: "aws_vpc.main", classes: ["unread_only"], unread_only: ["example_flag"], attribute_classes: { example_flag: "unread_only" }, reason: "The provider never reads example_flag back." }], writing_updates: [] } }));
     if (engine.classify === "writing") return out(c, JSON.stringify({ format: "live-import-classify/v1", plan_file: "p", plan: { ran: true, update: 1, quiet_updates: [], writing_updates: [{ address: "aws_vpc.main", attributes: ["example_flag"] }] } }));
     if (o.classifyPlan) return out(c, JSON.stringify({ format: "live-import-classify/v1", plan_file: "p", plan: o.classifyPlan }));
     const plan = o.classify === "quiet" ? { ran: true, update: 1, quiet_updates: [{ address: "aws_vpc.main", classes: ["merged_view_unchanged"], merged_view_unchanged: ["tags.team:tags_all"], attribute_classes: { "tags.team:tags_all": "merged_view_unchanged" } }], writing_updates: [] } : { ran: true, update: 1, quiet_updates: [], writing_updates: ["aws_vpc.main", "aws_subnet.a"].filter((x) => text.includes(`"${x}"`)).map((x) => ({ address: x, attributes: ["tags"], ...(o.writing || {}) })) };
@@ -453,7 +469,7 @@ function harness(o: Opts = {}) {
     writeFileSync(f, JSON.stringify(report));
     mkdirSync(join(dir, "net", ".terraform"), { recursive: true });
   };
-  return { dir, cache, base, calls, classified, posts, run, json, apply, cacheFiles, reports, unclaimed, engine, io };
+  return { dir, cache, base, calls, runEnvs, classified, posts, run, json, apply, cacheFiles, reports, unclaimed, engine, io };
 }
 
 /** Run one recovery to its end: both folders' state back. */
@@ -1216,7 +1232,7 @@ describe("behold cold-start: move to a new backend", () => {
   describe("a tagged folder's own plan, in the wizard", () => {
     const text = (t: ReturnType<typeof scriptedTerm>) => t.out.join("");
     /** Both folders tagged; app's plan updates aws_vpc.main's example_flag, classified as the engine says. */
-    const tagged = async (classify: "unread" | "writing") => {
+    const tagged = async (classify: "unread" | "writing" | "state" | "novalue") => {
       const h = harness();
       const bin = join(h.base, "choudoufu");
       writeFileSync(bin, "");
@@ -1242,13 +1258,13 @@ describe("behold cold-start: move to a new backend", () => {
       copy: () => true,
     });
 
-    it("an update the engine proves writes nothing is said, asked nothing, and its saved plan runs at a typed yes with the folder's answers", async () => {
+    it("an update the engine proves keeps every value is said, asked nothing, and its saved plan runs at a typed yes with the folder's answers", async () => {
       const { h, env, bin } = await tagged("unread");
       // Without a terminal: no accept or keep, and the line is the person's.
       const plain = await h.run(["--var", "token=s3cret", ...FILES], { env });
       expect(plain.code).toBe(EXIT.apply);
       expect(plain.out).not.toContain("--answer changes.app.aws_vpc.main");
-      expect(plain.out.replace(/\s+/g, " ")).toContain("app is tagged. Its plan updates 1 resource in place: aws_vpc.main. 1 update writes nothing to your account: settings the provider never reads back. The apply records its setting, so the next plan has no change for it.");
+      expect(plain.out.replace(/\s+/g, " ")).toContain("app is tagged. Its plan updates 1 resource in place: aws_vpc.main. 1 update keeps every value your live resources report; the provider still runs its update, so the cloud may record a new modification time. The apply records its setting, so the next plan has no change for it.");
       expect(h.calls.filter((c) => c.args.includes("-classify-plan=-")).length).toBe(1);
       const ran: { line: string; env: NodeJS.ProcessEnv }[] = [];
       const t = scriptedTerm([{ line: "yes" }, "q"]);
@@ -1257,7 +1273,7 @@ describe("behold cold-start: move to a new backend", () => {
       const flat = out.replace(/\s+/g, " ");
       expect(flat).not.toContain("terraform apply changes aws_vpc.main");
       expect(flat).not.toContain("You run it yourself");
-      expect(flat).toContain("This applies the plan. Its update writes nothing to your account.");
+      expect(flat).toContain("This applies the plan. 1 update keeps every value your live resources report; the provider still runs its update, so the cloud may record a new modification time.");
       expect(flat).toContain("s sets this folder aside.");
       expect(ran).toHaveLength(1);
       const home = h.engine.dryEnv.find((d) => d.root === "app")!.home;
@@ -1268,6 +1284,24 @@ describe("behold cold-start: move to a new backend", () => {
       expect(flat.match(/This applies the plan\./g)).toHaveLength(1);
       expect(h.calls.filter((c) => c.cwd.endsWith("/app") && c.args.includes("plan")).length).toBeGreaterThanOrEqual(2);
     });
+
+    for (const [kind, said] of [["state", "1 update changes how state marks a value's sensitivity; the apply records it in state and calls no provider."], ["novalue", "1 update keeps every value your live resources report; the provider still runs its update, so the cloud may record a new modification time."]] as const) {
+      it(`the newer engine's ${kind === "state" ? "state-only" : "no-value-change"} update: said in its own sentence, asked nothing, and run at a typed yes; no screen says it writes nothing`, async () => {
+        const { h, env } = await tagged(kind);
+        const plain = await h.run(["--var", "token=s3cret", ...FILES], { env });
+        expect(plain.code).toBe(EXIT.apply);
+        expect(plain.out).not.toContain("--answer changes.app.aws_vpc.main");
+        expect(plain.out.replace(/\s+/g, " ")).toContain(`app is tagged. Its plan updates 1 resource in place: aws_vpc.main. ${said}`);
+        const ran: { line: string; env: NodeJS.ProcessEnv }[] = [];
+        const t = scriptedTerm([{ line: "yes" }, "q"]);
+        await h.run(["--var", "token=s3cret"], { env, term: t, ...applies(h, ran) });
+        const flat = text(t).replace(/\s+/g, " ");
+        expect(flat).toContain(`This applies the plan. ${said}`);
+        expect(flat).toContain("Type yes");
+        expect(ran).toHaveLength(1);
+        for (const x of [plain.out, text(t)]) expect(x).not.toMatch(/writes? nothing|wrote nothing/);
+      });
+    }
 
     it("an update the engine says writes is asked accept or keep, naming its folder, then runs at a typed yes", async () => {
       const { h, env } = await tagged("writing");
@@ -1316,7 +1350,7 @@ describe("behold cold-start: move to a new backend", () => {
       const stops = out.split("Cold Start").filter((x) => x.includes("the apply stopped"));
       expect(stops.length).toBeGreaterThanOrEqual(2);
       for (const screen of stops) expect(screen).toContain("[s] set this folder aside");
-      expect(out).toContain("app waits. behold goes on with the other folders and comes back to it after them.");
+      expect(out).toContain("app is set aside. behold goes on with the other folders.");
     });
 
     it("s sets the folder aside, and the other folders go on", async () => {
@@ -1325,9 +1359,9 @@ describe("behold cold-start: move to a new backend", () => {
       const t = scriptedTerm([{ line: "s" }, { line: "q" }]);
       await h.run(["--var", "token=s3cret"], { env, term: t, ...applies(h, ran) });
       const out = text(t);
-      expect(out).toContain("app waits. behold goes on with the other folders and comes back to it after them.");
+      expect(out).toContain("app is set aside. behold goes on with the other folders.");
       // The next screen is net's, not app's apply.
-      const after = out.slice(out.indexOf("app waits."));
+      const after = out.slice(out.indexOf("app is set aside."));
       expect(after).toContain("net");
       expect(after).not.toContain("This applies the plan.");
       expect(ran).toHaveLength(0);
@@ -1367,10 +1401,10 @@ describe("behold cold-start: the engine's classification of the plan it offers",
     return { h, r };
   };
 
-  it("asks the engine once per plan, through a file it removes, and says the quiet update writes nothing", async () => {
+  it("asks the engine once per plan, through a file it removes, and says the update that keeps every value", async () => {
     const { h, r } = await go("quiet");
     expect(r.code).toBe(EXIT.apply);
-    expect(r.out).toContain("This line writes the state. 1 update writes nothing to your account: tags or labels the live view already holds.");
+    expect(r.out).toContain("This line writes the state. 1 update keeps every value your live resources report; the provider still runs its update, so the cloud may record a new modification time.");
     expect(h.classified.length).toBe(1);
     expect(h.classified[0]).toContain('"aws_vpc.main"');
     // The plan went on stdin: no classify file was ever in the cache.
@@ -1378,6 +1412,26 @@ describe("behold cold-start: the engine's classification of the plan it offers",
     expect(h.cacheFiles().some((f) => /classify-[0-9a-f]+\.json$/.test(f))).toBe(false);
     await h.run([]);
     expect(h.classified.length).toBe(1);
+  });
+
+  it("the newer engine's two lists in the state ending: a state-only update takes Enter with its sentence; a no-value-change update is the person's typed yes with its own; no screen says it writes nothing", async () => {
+    const doc = (kind: "state" | "novalue") => (kind === "state" ? { ran: true, update: 1, quiet_updates: [{ address: "aws_vpc.main", classes: ["sensitivity_only"] }], no_value_change_updates: [], writing_updates: [] } : { ran: true, update: 1, quiet_updates: [], no_value_change_updates: [{ address: "aws_vpc.main", classes: ["merged_view_unchanged"], merged_view_unchanged: ["tags.team:tags_all"], attribute_classes: { "tags.team:tags_all": "merged_view_unchanged" }, reason: "tags.team is already in tags_all" }], writing_updates: [] });
+    for (const [kind, said] of [["state", "1 update changes how state marks a value's sensitivity; the apply records it in state and calls no provider."], ["novalue", "1 update keeps every value your live resources report; the provider still runs its update, so the cloud may record a new modification time."]] as const) {
+      const h = harness({ classify: "quiet", classifyPlan: doc(kind) });
+      await h.run(FIRST);
+      const r = await h.run(["--answer", "backend.app=write"]);
+      expect(r.code, kind).toBe(EXIT.apply);
+      expect(r.out).toContain(`This line writes the state. ${said}`);
+      expect(r.out).not.toContain("changes.app.aws_vpc.main");
+      expect(r.out).not.toMatch(/writes? nothing|wrote nothing/);
+      // The wizard's offer: Enter for the state-only kind, a typed yes for the other.
+      const st = (await h.json(["--status"])).doc;
+      const app = st.folders.find((f: { unit: string }) => f.unit === "app");
+      expect(app.state, kind).toMatch(/^ready to apply/);
+      const u = { key: "app", dir: "app" } as never;
+      const p = { counts: { import: 1, add: 0, change: 1, destroy: 0 }, allQuiet: kind === "state", quiet: [{ address: "aws_vpc.main", quietKind: kind }], quietLine: said, updates: [{ address: "aws_vpc.main" }] };
+      expect(planOffer(p, "l", "p", 1, u)?.kind, kind).toBe(kind === "state" ? "imports" : "changes");
+    }
   });
 
   it("holds an update the engine says writes, and names the attribute it writes", async () => {
@@ -1447,7 +1501,7 @@ describe("behold cold-start: the engine's classification of the plan it offers",
 
   it("keeps today's behaviour when the engine gives no classification", async () => {
     const { r } = await go("none");
-    expect(r.out).not.toContain("writes nothing to your account");
+    expect(r.out).not.toContain("keeps every value your live resources report");
     expect(r.out).not.toContain("It also writes to");
   });
 });
@@ -1788,6 +1842,39 @@ describe("behold cold-start: progress, time and the table", () => {
     h.apply("app");
     r = await h.json([]);
     for (const f of r.doc.folders) expect(f.hold, f.unit).toBeUndefined();
+  });
+
+  it("--status in a later process reads a plan made with answers as of its files: an applied folder is in state there too, and the wizard still plans again", async () => {
+    const h = harness({ needs: { app: [{ name: "zone_label" }] } });
+    await h.run([...FIRST, "--var", "zone_label=a"]);
+    await h.run(["--answer", "backend.net=write", "--answer", "backend.app=write", ...OLD]);
+    h.apply("app");
+    await h.run([]);
+    const inState = async () => (await h.json(["--status"])).doc.folders.find((f: { unit: string }) => f.unit === "app").state;
+    expect(await inState()).toBe("in state");
+    // A later process holds none of the answers the plans were handed.
+    forgetPlanAnswers();
+    expect(await inState()).toBe("in state");
+    // The wizard of that process plans app again, with its answers.
+    const plans = () => h.calls.filter((c) => c.args[0] === "plan" && c.cwd.endsWith("/app")).length;
+    const p0 = plans();
+    await h.run([]);
+    expect(plans()).toBeGreaterThan(p0);
+  });
+
+  it("a check run before the folder's init, whose engine refuses its types for want of a provider schema, builds no question: only its hosted findings are read, and the walk reaches the plan", async () => {
+    const h = harness({ checkBeforeInit: true });
+    await h.run(FIRST);
+    const r = await h.run(["--answer", "backend.net=write", "--answer", "backend.app=write", ...OLD]);
+    const checks = h.calls.filter((c) => c.args.includes("live-check"));
+    const inits = h.calls.filter((c) => c.args.includes("init"));
+    expect(checks.length).toBeGreaterThan(0);
+    // The checks ran before any init: their documents carry the refusal.
+    if (inits.length) expect(h.calls.indexOf(checks[0]!)).toBeLessThan(h.calls.indexOf(inits[0]!));
+    expect(r.out + r.err).not.toMatch(/unadmitted|admission table|identity schema/i);
+    const doc = (await h.json(["--status"])).doc;
+    expect(doc.steps.find((x: { id: string }) => x.id === "check").done).toBe(true);
+    expect(doc.folders.find((f: { unit: string }) => f.unit === "app").state).toMatch(/^ready to apply/);
   });
 
   it("--help shows one stop of each kind, by its exit status", () => {
@@ -3032,8 +3119,10 @@ describe("behold cold-start: the wizard", () => {
     expect(planOffer({ counts: { import: 2, add: 0, change: 0, destroy: 0 } }, "cd app && terraform apply p", "p", 1, u)?.kind).toBe("imports");
     expect(planOffer({ counts: { import: 2, add: 0, change: 1, destroy: 0 }, updates: [{ address: "aws_s3_bucket.b" }] }, "l", "p", 1, u)).toMatchObject({ kind: "changes", effect: expect.stringContaining("aws_s3_bucket.b") });
     expect(planOffer({ counts: { import: 2, add: 1, change: 0, destroy: 0 } }, "l", "p", 1, u)).toBeUndefined();
-    // Every update one the engine says writes nothing: Enter, as an import-only plan. Not so for any other update.
-    expect(planOffer({ counts: { import: 2, add: 0, change: 1, destroy: 0 }, allQuiet: true, quietLine: "1 update writes nothing to your account: tags that repeat the provider's default tags.", updates: [{ address: "aws_sqs_queue.q" }] }, "l", "p", 1, u)).toMatchObject({ kind: "imports", effect: "This writes the state file, and nothing in your account." });
+    // Every update one the apply records in state with no provider call: Enter, as an import-only plan. Not so for any other update.
+    expect(planOffer({ counts: { import: 2, add: 0, change: 1, destroy: 0 }, allQuiet: true, quietLine: "1 update changes how state marks a value's sensitivity; the apply records it in state and calls no provider.", updates: [{ address: "aws_sqs_queue.q" }] }, "l", "p", 1, u)).toMatchObject({ kind: "imports", effect: "This writes the state file and calls no provider. 1 update changes how state marks a value's sensitivity; the apply records it in state and calls no provider." });
+    // Every update keeps its values while the provider's update runs: the person's typed yes, said so.
+    expect(planOffer({ counts: { import: 2, add: 0, change: 1, destroy: 0 }, allQuiet: false, quiet: [{ address: "aws_sqs_queue.q" }], quietLine: "1 update keeps every value your live resources report; the provider still runs its update, so the cloud may record a new modification time.", updates: [{ address: "aws_sqs_queue.q" }] }, "l", "p", 1, u)).toMatchObject({ kind: "changes", effect: "This writes the state. 1 update keeps every value your live resources report; the provider still runs its update, so the cloud may record a new modification time." });
     expect(planOffer({ counts: { import: 2, add: 0, change: 2, destroy: 0 }, allQuiet: false, updates: [{ address: "a.b" }, { address: "c.d" }] }, "l", "p", 1, u)?.kind).toBe("changes");
     expect(planOffer({ counts: { import: 2, add: 1, change: 1, destroy: 0 }, allQuiet: true }, "l", "p", 1, u)).toBeUndefined();
     expect(planOffer({ counts: { import: 2, add: 0, change: 0, destroy: 1 } }, "l", "p", 1, u)).toBeUndefined();
@@ -3550,6 +3639,34 @@ describe("behold cold-start: a folder whose names come from another folder's out
     expect(readFileSync(join(h.dir, "app", "pairs.jsonl"), "utf8")).toContain('"aws_ssm_parameter.partner_token"');
     expect(r.code, show).toBe(EXIT.recovered);
     for (const f of h.cacheFiles()) expect(readFileSync(f).includes(TOKEN), f).toBe(false);
+  });
+
+  it("pairs a reader again only once its upstream's state is back and its read points at it: no pairing in between, and the id that renders from that state is matched", async () => {
+    let dir = "";
+    const seen: { back: boolean; pointed: boolean }[] = [];
+    const h = harness({
+      reads: true,
+      report: {
+        app: () => {
+          const back = existsSync(join(dir, "net", "terraform.tfstate"));
+          const pointed = !readFileSync(join(dir, "app", "remote.tf"), "utf8").includes('backend = "remote"');
+          seen.push({ back, pointed });
+          // The queue's id renders from net's state only through the read that points at it.
+          return back && pointed ? { pairs: [{ address: "aws_sqs_queue.q", id: "q-net", from: "config" }] } : { unpaired: [{ address: "aws_sqs_queue.q", type: "aws_sqs_queue", status: "not_listed" }] };
+        },
+      },
+    });
+    dir = h.dir;
+    writeFileSync(join(h.dir, "app", "queue.tf"), 'resource "aws_sqs_queue" "q" {\n  name = local.vpc\n}\n');
+    const ran: string[] = [];
+    const t = autoTerm(60);
+    await h.run(FIRST, { term: t as never, ...runner(h, ran) }).catch(() => undefined);
+    const all = t.screens().join("\n=====\n");
+    // No pairing of app between net's state coming back and its read pointing at it; one after both.
+    expect(seen.filter((x) => x.back && !x.pointed), all).toEqual([]);
+    expect(seen.some((x) => x.back && x.pointed), all).toBe(true);
+    expect(all).not.toContain("The plan would make aws_sqs_queue.q");
+    expect(readFileSync(join(h.dir, "app", "pairs.jsonl"), "utf8")).toContain('"q-net"');
   });
 
   it("asks the secret before Match only as a value to type: read-back comes once its holder is matched", async () => {
@@ -4221,8 +4338,9 @@ describe("behold cold-start: a secret's prompt says where the value lives", () =
 });
 
 describe("behold cold-start: Done's list ends where the list ends", () => {
-  it("keeps what wrote nothing on its own line, never inside the last item", () => {
-    expect(doneLines(["The applies changed 2 resources. Changed in place: aws_sns_topic.digest (tags), aws_lambda_function.h (filename).\n1 update wrote nothing to your account."])).toEqual(["The applies changed 2 resources.", "Changed in place:", "- aws_sns_topic.digest (tags)", "- aws_lambda_function.h (filename)", "1 update wrote nothing to your account."]);
+  it("keeps the updates that changed no value on their own line, never inside the last item", () => {
+    const kept = "1 update kept every value your live resources report; the provider still ran its update, so the cloud may have recorded a new modification time.";
+    expect(doneLines([`The applies changed 2 resources. Changed in place: aws_sns_topic.digest (tags), aws_lambda_function.h (filename).\n${kept}`])).toEqual(["The applies changed 2 resources.", "Changed in place:", "- aws_sns_topic.digest (tags)", "- aws_lambda_function.h (filename)", kept]);
   });
 });
 
@@ -4444,7 +4562,7 @@ describe("behold cold-start: an import the code would make again, and an add lef
     const h = harness({ show: tenancy() });
     await start(h);
     const r = await h.run(["--answer", "ignore.app.aws_vpc.main=leave"]);
-    expect(r.err).toContain("app waits for you. behold goes on with the other folders");
+    expect(r.err).toContain("app is set aside. behold goes on with the other folders.");
     expect(r.out).toContain("backend.net");
     expect(readFileSync(join(h.dir, "app", "main.tf"), "utf8")).toContain('instance_tenancy = "dedicated"');
     // The only folder cannot wait: the stop as it was, nothing written.
@@ -4635,11 +4753,11 @@ describe("behold cold-start: a folder deployed twice, moving to a new backend, i
     let t = scriptedTerm([{ line: "s" }, { line: "q" }]);
     await h.run([], { env, term: t, ...quiet });
     let out = t.out.join("");
-    // prod's saved plan applies with its input closed: the plan carries its variables.
-    expect(out).toMatch(/units\/app\/prod\/engine-home \S+ apply -input=false \S+plan\.tfplan/);
-    expect(out).toContain("app (prod) waits. behold goes on with the other folders and comes back to it after them.");
+    // prod's saved plan applies with its input closed and its own variables file: the engine plans again before it writes, with the variables a plain apply collects.
+    expect(out).toMatch(/units\/app\/prod\/engine-home \S+ apply -input=false -var-file=prod\.tfvars \S+plan\.tfplan/);
+    expect(out).toContain("app (prod) is set aside. behold goes on with the other folders.");
     // stage, in the same folder, goes on.
-    const after = out.slice(out.indexOf("app (prod) waits."));
+    const after = out.slice(out.indexOf("app (prod) is set aside."));
     expect(after).toContain("app (stage)");
     expect(after).not.toContain("app (prod) is tagged");
     // A new run of the wizard in the same walk: prod is still aside, stage is first.
@@ -4882,6 +5000,143 @@ describe("behold cold-start: moving to a new backend, every folder counted to th
     // Done comes once every plan is empty.
     const done = screens.findIndex((x) => /● Done/.test(x) && /Each\s+folder.s\s+plan\s+adds\s+and\s+destroys\s+nothing/.test(x));
     expect(done, all).toBeGreaterThan(-1);
+  });
+
+  /** The engine's apply of a deployment's saved plan, as the engine does it under live markers: a fresh plan with the variables a plain apply collects, refused when it differs from the approved one. */
+  const replanning = (h: ReturnType<typeof harness>, order: string[], seen: { line: string; env: NodeJS.ProcessEnv }[], refuse: (dep: string) => boolean = () => false) => {
+    const base = lines(h, order);
+    return async (line: string, c: string, e: NodeJS.ProcessEnv, on: (l: string) => void) => {
+      seen.push({ line, env: { ...e } });
+      const dep = /units\/app\/(prod|stage)\/engine-home/.exec(line)?.[1];
+      if (dep && / apply -input=false /.test(line)) {
+        // TF_VAR_env from the environment would win over the plan; without the variables file the replan has no env at all.
+        const env = e.TF_VAR_env ?? (line.includes(`-var-file=${dep}.tfvars`) ? dep : undefined);
+        if (!env) {
+          on("Error: No value for required variable");
+          return 1;
+        }
+        if (env !== dep || refuse(dep)) {
+          for (const l of ["Error: The approved plan no longer matches the live system", "Nothing was applied."]) on(l);
+          return 3;
+        }
+      }
+      return base(line, c, e, on);
+    };
+  };
+
+  it("runs each deployment's line with its own values: no variables-file value and no other folder's answer in any of stage's runs, and both publish", async () => {
+    const h = harness({ deploy: true, needs: { net: [{ name: "zone_label" }] } });
+    h.engine.bucketOk = true;
+    h.engine.outputs = { net: ["vpc_id"], app: ["namespace"] };
+    const order: string[] = [];
+    const seen: { line: string; env: NodeJS.ProcessEnv }[] = [];
+    // zone_label is net's question alone; env is given estate-wide with --var, and each deployment's variables file gives its own.
+    const t = autoTerm(90, (x) => (/still run terraform/.test(x) ? "1" : undefined));
+    await h.run([...ARGS, "--var", "env=prod"], { env: env(h), term: t as never, runLine: replanning(h, order, seen), openUrl: () => undefined, copy: () => true }).catch(() => undefined);
+    const all = t.screens().join("\n=====\n");
+    expect(order, all).toContain("apply app prod");
+    expect(order, all).toContain("apply app stage");
+    expect(all).not.toContain("no longer matches");
+    // The engine runs behold started for stage, and the lines the wizard ran for it.
+    const stageRuns = h.runEnvs.filter((x) => String(x.env.CHOUDOUFU_DATA_HOME ?? "").includes("/units/app/stage/") || x.args.includes("-var-file=stage.tfvars"));
+    expect(stageRuns.length).toBeGreaterThan(2);
+    for (const x of [...stageRuns.map((r) => r.env), ...seen.filter((x) => x.line.includes("/units/app/stage/")).map((x) => x.env)]) {
+      expect(x.TF_VAR_env, JSON.stringify(Object.keys(x))).toBeUndefined();
+      expect(x.TF_VAR_zone_label).toBeUndefined();
+    }
+    // net took its own answer.
+    expect(h.runEnvs.some((x) => x.cwd.endsWith("/net") && x.env.TF_VAR_zone_label !== undefined)).toBe(true);
+    // Each saved plan runs with its own variables file: the engine plans again before it writes.
+    for (const d of ["prod", "stage"]) expect(seen.find((x) => x.line.includes(`/units/app/${d}/`) && / apply /.test(x.line))!.line).toMatch(new RegExp(` apply -input=false -var-file=${d}\\.tfvars \\S+plan\\.tfplan$`));
+    // --status --json prints the same course for stage: its own variables file, and no TF_VAR_env to set.
+    const st = await h.run(["--status", "--json"], { env: env(h) });
+    expect(st.out).not.toMatch(/TF_VAR_env/);
+  });
+
+  it("a deployment set aside at its stopped apply stays aside: the walk reaches a later folder and its unmarked-type stop, Done names it, and a restart keeps it aside", async () => {
+    let repo = "";
+    const helmIn = () => /^resource "aws_cloudformation_stack"/m.test(readFileSync(join(repo, "edge", "main.tf"), "utf8"));
+    const STOCK = { live_import_ids: "v1", approve: false, bar_holds: true, bar_reason: "", wrote: false, counts: { pairs: 1, refused: 0, missing: 0, would_write: 1, found_by_configuration: 0, record_carried: 0, would_record: 0, not_written: 0 }, plan: { ran: true, error: "", creates: [], updates: [], deletes: [], replaces: [] }, imports: null };
+    // edge holds a resource of a type the tool cannot mark, until it is left out.
+    const h = harness({ deploy: true, more: ["edge"], dry: (root) => (root !== "edge" ? undefined : { ...STOCK, estate: "acme-edge", entries: [{ address: "aws_vpc.main", status: "VERIFIED", carrier: "tags" }, ...(helmIn() ? [{ address: "aws_cloudformation_stack.web", status: "UNADMITTED_TYPE", reason: "There is no identity knowledge for this type." }] : [])] }) });
+    repo = h.dir;
+    writeFileSync(join(h.dir, "edge", "main.tf"), `${readFileSync(join(h.dir, "edge", "main.tf"), "utf8")}\nresource "aws_cloudformation_stack" "web" {\n  name = "web"\n}\n`);
+    h.engine.bucketOk = true;
+    h.engine.outputs = { net: ["vpc_id"], app: ["namespace"] };
+    const order: string[] = [];
+    const seen: { line: string; env: NodeJS.ProcessEnv }[] = [];
+    const run = (t: ReturnType<typeof autoTerm>) => h.run(ARGS, { env: env(h), term: t as never, runLine: replanning(h, order, seen, (d) => d === "stage"), openUrl: () => undefined, copy: () => true }).catch(() => undefined);
+    // stage's apply is refused; at its stop, s sets it aside; a second s on any later showing would too.
+    const t = autoTerm(90, (x) => (/still run terraform/.test(x) ? "1" : /app \(stage\): the apply stopped/.test(x) ? "s" : undefined));
+    await run(t);
+    const screens = t.screens();
+    const all = screens.join("\n=====\n");
+    const stop = screens.findIndex((x) => /app \(stage\): the apply stopped with exit 3/.test(x));
+    expect(stop, all).toBeGreaterThan(-1);
+    expect(all).toContain("app (stage) is set aside. behold goes on with the other folders.");
+    // Never shown again in this run, whatever the other folders answered.
+    expect(screens.slice(stop + 1).some((x) => /app \(stage\): the apply stopped|app \(stage\) is tagged/.test(x)), all).toBe(false);
+    // The later folder is reached: its unmarked type's stop comes after the set-aside, and it is tagged.
+    const unmarked = screens.findIndex((x) => /aws_cloudformation_stack\.web is of a type the tool cannot mark/.test(x));
+    expect(unmarked, all).toBeGreaterThan(stop);
+    expect(order, all).toContain("tag edge");
+    const end = screens.findIndex((x) => /app \(stage\) is set aside, and the rest of the estate has nothing more to do/.test(x));
+    expect(end, all).toBeGreaterThan(stop);
+    expect(screens.slice(end).some((x) => /Set aside by you, 1 waits: app \(stage\)/.test(x)), all).toBe(true);
+    // A restart keeps it aside: it opens on nothing of stage's.
+    const again = autoTerm(20);
+    await run(again);
+    const next = again.screens().join("\n=====\n");
+    expect(next).not.toMatch(/app \(stage\): the apply stopped|app \(stage\) is tagged/);
+    expect(next).toContain("Set aside by you, 1 waits: app (stage)");
+    const st = JSON.parse((await h.run(["--status", "--json"], { env: env(h) })).out);
+    expect(st.folders.find((f: { unit: string }) => f.unit === "app#stage").state).toMatch(/^set aside by you/);
+  });
+
+  it("s and Enter at a deployment's typed-yes prompt sets it aside, and the walk goes on to the later folder", async () => {
+    const h = harness({ deploy: true, more: ["edge"] });
+    h.engine.bucketOk = true;
+    h.engine.outputs = { net: ["vpc_id"], app: ["namespace"] };
+    const order: string[] = [];
+    const seen: { line: string; env: NodeJS.ProcessEnv }[] = [];
+    const t = autoTerm(90, (x) => (/still run terraform/.test(x) ? "1" : /app \(stage\) is tagged\. Its plan changes outputs only/.test(x) && /Type yes to run the apply/.test(x) ? "s" : undefined));
+    await h.run(ARGS, { env: env(h), term: t as never, runLine: replanning(h, order, seen), openUrl: () => undefined, copy: () => true }).catch(() => undefined);
+    const screens = t.screens();
+    const all = screens.join("\n=====\n");
+    const at = screens.findIndex((x) => /app \(stage\) is tagged\. Its plan changes outputs only/.test(x));
+    expect(at, all).toBeGreaterThan(-1);
+    expect(screens[at]).toContain("s sets this folder aside.");
+    expect(all).toContain("app (stage) is set aside. behold goes on with the other folders.");
+    expect(order).not.toContain("apply app stage");
+    expect(order, all).toContain("tag edge");
+  });
+
+  it("takes a resource left out at Match out of the folder's plan in one edit, readers first, shown before it is written, before the folder's dry run", async () => {
+    const h = harness({ report: { app: () => ({ unmatched: [{ address: "aws_sqs_queue.q", type: "aws_sqs_queue", reason: "No listed aws_sqs_queue has the name q.", candidates: [] }] }) } });
+    writeFileSync(join(h.dir, "app", "queue.tf"), 'resource "aws_sqs_queue" "q" {\n  name = "q"\n}\n\nresource "aws_sqs_queue_policy" "p" {\n  queue_url = aws_sqs_queue.q.id\n}\n');
+    h.engine.bucketOk = true;
+    const e = env(h);
+    const answers = ["--answer", "estate-file.app=write", "--answer", "estate-file.net=write", "--answer", "old-backend=off", "--answer", "match.app.aws_sqs_queue.q=out"];
+    const dryOfApp = () => h.calls.filter((c) => c.cwd.endsWith("/app") && c.args.join(" ").includes("-no-color -ids=")).length;
+    let r = await h.run([...ARGS, ...answers], { env: e });
+    for (let i = 0; i < 6 && !r.out.includes("left-out.app"); i++) {
+      if (r.code === EXIT.apply) {
+        const m = /cd (\w+) && \S+ \S+ live-import /.exec(r.out);
+        if (m) h.engine.stamped.add(m[1]!);
+      }
+      r = await h.run(answers, { env: e });
+    }
+    expect(r.out).toContain("app left aws_sqs_queue.q out at Match. This edit comments the blocks below out, so the plan does not make it.");
+    expect(r.out).toContain("aws_sqs_queue_policy.p reads it, so it leaves with it.");
+    expect(r.out).toContain("--answer left-out.app=write");
+    // Shown, not written: the code is as it was, and app was not dry run with the block in.
+    expect(readFileSync(join(h.dir, "app", "queue.tf"), "utf8")).toMatch(/^resource "aws_sqs_queue" "q"/m);
+    expect(dryOfApp()).toBe(0);
+    r = await h.run([...answers, "--answer", "left-out.app=write"], { env: e });
+    const code = readFileSync(join(h.dir, "app", "queue.tf"), "utf8");
+    expect(code).not.toMatch(/^resource "aws_sqs_queue" "q"/m);
+    expect(code).not.toMatch(/^resource "aws_sqs_queue_policy" "p"/m);
+    expect(r.out).not.toContain("left-out.app");
   });
 
   it("counts a folder behold cannot connect yet as waiting on every screen, never reaches Done while it waits, and names it on Done once the person sets it aside", async () => {
@@ -5138,6 +5393,60 @@ describe("behold cold-start: a resource the plan would make", () => {
     expect(r.code).toBe(EXIT.apply);
   });
 
+  it("a resource a module makes, with no candidate: leaving its module call out is marked, lists and counts what it takes, and is written; left out at Match it never loops back", async () => {
+    const M = "module.queue.aws_sqs_queue.this";
+    const h = harness({ planAdds: { app: [M, "module.queue.aws_sqs_queue_policy.this"] } });
+    mkdirSync(join(h.dir, "modules", "queue"), { recursive: true });
+    writeFileSync(join(h.dir, "modules", "queue", "main.tf"), 'resource "aws_sqs_queue" "this" {}\n\nresource "aws_sqs_queue_policy" "this" {\n  queue_url = aws_sqs_queue.this.id\n}\n');
+    writeFileSync(join(h.dir, "app", "q.tf"), 'module "queue" {\n  source = "../modules/queue"\n}\n');
+    let r = await toPlan(h);
+    expect(r.out).toContain(`The plan would make ${M}.`);
+    let q = await statusHold(h, `add.app.${M}`);
+    expect(q.text).toContain(`${M} is made by module.queue. Leaving it out takes all 2 of its resources with it: ${M} and module.queue.aws_sqs_queue_policy.this.`);
+    expect(q.choices.map((c: Any) => c.value)).toEqual(["match", "out", "leave"]);
+    expect(q.choices.find((c: Any) => c.value === "out").text).toMatch(/^Leave module\.queue out: .*\(recommended\)$/);
+    expect(q.detail.join("\n")).toContain('+ # module "queue" {');
+    // At Match, leaving it out writes nothing: the question comes back without "match it now", its module call's leave-out still marked.
+    r = await h.run(["--answer", `add.app.${M}=match`]);
+    r = await h.run(["--answer", `match.app.${M}=out`]);
+    q = await statusHold(h, `add.app.${M}`);
+    expect(q.text).toContain("which was left out at Match");
+    expect(q.choices.map((c: Any) => c.value)).toEqual(["out", "leave"]);
+    expect(q.choices[0].text).toMatch(/\(recommended\)$/);
+    r = await h.run(["--answer", `add.app.${M}=out`]);
+    const code = readFileSync(join(h.dir, "app", "q.tf"), "utf8");
+    expect(code).toContain("# Set aside by the cold-start guide until after the import: module.queue");
+    expect(code).not.toMatch(/^module /m);
+    expect(r.out).not.toContain(`add.app.${M}`);
+  });
+
+  it("leave it for me on a folder another folder reads: it is set aside, its reader waits on it, the other folder goes on, Done names both, and a restart keeps it so", async () => {
+    const h = harness({ reads: true, more: ["edge"], planAdds: { net: ["aws_sqs_queue.x"] } });
+    writeFileSync(join(h.dir, "net", "q.tf"), 'resource "aws_sqs_queue" "x" {}\n');
+    const ran: string[] = [];
+    const runner = { runLine: async (line: string, _c: string, _e: NodeJS.ProcessEnv, on: (l: string) => void) => (ran.push(line), on("Apply complete! Resources: 1 imported, 0 added, 0 changed, 0 destroyed."), h.apply(/cd (\w+)/.exec(line)![1]!), 0), openUrl: () => undefined, copy: () => true };
+    const numberOf = (x: string, re: RegExp) => /(\d+)\s+(.*)/.exec(x.split("\n").find((l) => re.test(l)) ?? "")?.[1];
+    const t = autoTerm(60, (x) => (/The plan would make aws_sqs_queue\.x/.test(x) ? numberOf(x, /^\W*\d+\s+leave it for me/i) : undefined));
+    await h.run(FIRST, { term: t as never, ...runner }).catch(() => undefined);
+    const all = t.screens().join("\n=====\n");
+    expect(all).toContain("The plan would make aws_sqs_queue.x");
+    // edge went on to its apply; net and its reader app ran none.
+    expect(ran.map((l) => /cd (\w+)/.exec(l)![1]), all).toEqual(["edge"]);
+    expect(all).not.toContain("Nothing moves on until");
+    expect(all).toMatch(/Set aside by you, 1 waits: net\. Waiting with it: app \(reads net\)\./);
+    const st = (await h.json(["--status"])).doc;
+    const row = (u: string) => st.folders.find((f: { unit: string }) => f.unit === u);
+    expect(row("net").state).toBe("set aside by you");
+    expect(row("app").state).toBe("waiting on net");
+    expect(row("app").hold).toBe("It reads net, which is set aside.");
+    // A restart keeps both out of the walk: no question of net's comes back.
+    const again = autoTerm(20);
+    await h.run([], { term: again as never, ...runner }).catch(() => undefined);
+    const next = again.screens().join("\n=====\n");
+    expect(next).not.toContain("The plan would make aws_sqs_queue.x");
+    expect(next).toMatch(/Set aside by you, 1 waits: net\. Waiting with it: app \(reads net\)\./);
+  });
+
   it("marks nothing when the engine's pairing gave the add a candidate, and says it was left out at Match", async () => {
     const report = { app: () => ({ unmatched: [{ address: "aws_sqs_queue.x", type: "aws_sqs_queue", reason: "two queues share its name", candidates: [{ listedType: "AWS::SQS::Queue", nativeId: "q-1", node: "n", line: JSON.stringify({ address: "aws_sqs_queue.x", id: "q-1", from: "hand" }) }] }] }) };
     const h = harness({ report, planAdds: { app: ["aws_sqs_queue.x"] } });
@@ -5276,5 +5585,17 @@ describe("behold cold-start: a pair the engine made that does not line up", () =
     expect(r.out).toContain("take it out of the recovery (recommended)");
     const q = (await h.json(["--status"])).doc.holds.find((x: Any) => x.code === "refused.app.aws_iam_policy.a");
     expect(q.choices.find((c: Any) => c.value === "out").text).toMatch(/\(recommended\)/);
+  });
+});
+
+describe("behold cold-start: the family's noun in every sentence about the estate's scope", () => {
+  it("says cluster for a Kubernetes estate where an AWS estate says account, in the match engine's words too", () => {
+    setNouns(estateNouns(["kubernetes"]));
+    try {
+      expect(engineWords("kubernetes_namespace_v1.a", "No listed kubernetes_namespace_v1 has name a.").text).toBe("kubernetes_namespace_v1.a: nothing in your cluster has name a.");
+    } finally {
+      setNouns(estateNouns(["aws"]));
+    }
+    expect(engineWords("aws_vpc.a", "No listed aws_vpc has name a.").text).toBe("aws_vpc.a: nothing in your account has name a.");
   });
 });

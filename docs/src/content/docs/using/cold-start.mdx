@@ -39,7 +39,7 @@ An Azure resource pairs on its resource id, compared without regard to letter ca
 
 When your code takes its project from a variable, behold offers the active gcloud project and you confirm it. Import ids use the project id where the inventory gives a project number. A secret version pairs under its paired secret. IAM grants the inventory search misses pair beside their parent from the code. A listing drops rows whose parent is gone and stores no one's email.
 
-A Kubernetes object pairs on its kind, namespace and name. Labels alone never pair. Helm releases pair by namespace and name. Settings an import leaves empty, such as `wait_for_rollout`, are updates that write nothing. A `kubernetes_manifest` or Helm release takes a typed `yes` on its first apply. A type that takes no import is set aside with its reason.
+A Kubernetes object pairs on its kind, namespace and name. Labels alone never pair. Helm releases pair by namespace and name. Settings an import leaves empty, such as `wait_for_rollout`, are updates that keep every value your live cluster objects report: the provider still runs its update, so the cluster may record a new modification time. A `kubernetes_manifest` or Helm release takes a typed `yes` on its first apply. A type that takes no import is set aside with its reason.
 
 ```
 Cold Start  ● Open ◉ List ○ Check ○ Match ○ Choose ○ Done   0 of 1 folder
@@ -171,7 +171,7 @@ An S3 records bucket has versioning on, a lifecycle rule that expires noncurrent
 aws s3api put-bucket-lifecycle-configuration --bucket <bucket> --lifecycle-configuration '{"Rules":[{"ID":"records-recovery-window","Status":"Enabled","Filter":{"Prefix":""},"NoncurrentVersionExpiration":{"NoncurrentDays":30}}]}'
 ```
 
-Once a folder is tagged, the tool plans it. Each update that writes asks accept or keep. An update that writes nothing is said and asked nothing. The wizard then runs that plan on a typed `yes`. Its apply records the settings the provider never reads back, and the next plan has no changes. `s` sets the folder aside while the other folders go on. A folder deployed twice sets each deployment aside on its own. A set-aside holds until that folder's files change or you pick it again. When an apply stops, the screen quotes the engine's error once, and the folder is planned again before its apply is offered.
+Once a folder is tagged, the tool plans it. Each update that writes asks accept or keep. Two kinds of update are said and asked nothing. One changes how state marks a value's sensitivity: the apply records it in state and calls no provider. The other keeps every value your live resources report: the provider still runs its update, so the cloud may record a new modification time. The wizard then runs that plan on a typed `yes`. Its apply records both kinds, and the next plan has no changes. `s` sets the folder aside while the other folders go on. A folder deployed twice sets each deployment aside on its own. A set-aside holds until that folder's files change or you pick it again. When an apply stops, the screen quotes the engine's error once, and the folder is planned again before its apply is offered.
 
 A folder whose outputs other folders read goes first: it is tagged, planned and applied, and its apply publishes the outputs. Then each reader gets the edit that reads the published outputs, and only then is it matched and asked anything.
 
@@ -182,7 +182,7 @@ A resource of a type outside the set the tool marks, such as a Helm release, sto
 </Card>
 </CardGrid>
 
-Enter runs a plan that only imports. So does a plan whose updates all write nothing. The screen counts them and says why they write nothing. Tags that repeat the provider's default tags are one cause.
+Enter runs a plan that only imports. So does a plan whose updates all change how state marks a value's sensitivity: the screen says "N updates change how state marks a value's sensitivity; the apply records them in state and calls no provider." A plan with an update that keeps every value your live resources report runs on a typed `yes`, as any apply of yours does: the provider still runs that update, so the cloud may record a new modification time. The screen counts those updates and says why each keeps its values. Tags that repeat the provider's default tags are one cause.
 
 ```
 Cold Start  ● Open ● List ● Check ● Match ◉ Choose ○ Done   1 of 8 deployments

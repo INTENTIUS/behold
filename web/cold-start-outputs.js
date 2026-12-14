@@ -15,23 +15,34 @@ import { engineApplyLine, engineCommand, engineEnv, engineGenerated, engineQuiet
 const joinAnd = (xs) => (xs.length <= 1 ? xs.join("") : `${xs.slice(0, -1).join(", ")} and ${xs[xs.length - 1]}`);
 const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
 
-/** The line that applies a tagged folder's plan with the tool, with the data home behold's runs used. The person runs it. */
-export function publishLine(root, runs, unit = null, estate = "") {
-  const line = engineApplyLine(root, runs, unit, estate);
-  const env = engineEnv(unit);
-  return env ? line.replace(`${engineCommand(runs)} apply`, `${env}${engineCommand(runs)} apply`) : line;
+/**
+ * The one line that applies a tagged folder's plan with the tool, with the
+ * data home behold's runs used: the terminal's course and --status --json's
+ * are both this. With `planFile`, the plan the guide read and the engine
+ * classified: under live markers the engine takes a saved plan as the
+ * approval of what it may do and plans the live system again before it
+ * writes, with the variables a plain apply collects. So a deployment's own
+ * variables file is named on the line, and the folder's other answers come
+ * in the environment; the plan names its estate. It takes no input: a value
+ * it lacks is an error that names it, never a prompt. Without `planFile` the
+ * person's own apply, which plans, shows the plan and asks.
+ */
+export function taggedApplyLine(root, runs, unit = null, estate = "", planFile = "") {
+  const dep = unit && unit.dep;
+  const line = planFile
+    ? `${engineEnv(unit)}${engineCommand(runs)} apply -input=false${dep && dep.varFile ? ` ${shellWord(`-var-file=${dep.varFile}`)}` : ""} ${shellWord(planFile)}`
+    : `${engineEnv(unit)}${engineApplyLine("", runs, unit, estate)}`;
+  return root === "." || !root ? line : `cd ${shellWord(root)} && ${line}`;
 }
 
-/**
- * The line that applies a tagged folder's saved plan with the tool: the plan
- * the guide read and the engine classified, with the data home behold's runs
- * used. The plan carries its estate and the variables it was made with; the
- * folder's answers also come in the environment. It takes no input: a value
- * it lacks is an error that names it, never a prompt.
- */
+/** The person's apply of a tagged folder's plan ({@link taggedApplyLine} without a saved plan). */
+export function publishLine(root, runs, unit = null, estate = "") {
+  return taggedApplyLine(root, runs, unit, estate);
+}
+
+/** The wizard's apply of a tagged folder's saved plan ({@link taggedApplyLine} with it). */
 export function savedPlanLine(root, runs, unit, planFile) {
-  const line = `${engineEnv(unit)}${engineCommand(runs)} apply -input=false ${shellWord(planFile)}`;
-  return root === "." || !root ? line : `cd ${shellWord(root)} && ${line}`;
+  return taggedApplyLine(root, runs, unit, "", planFile);
 }
 
 /**
@@ -97,7 +108,7 @@ export function taggedPlan(row, state, runs, need = [], after = "") {
   let view = null;
   if (s && !s.noChanges) {
     const c = chosen(state, row.key, planAt);
-    // The engine's word on each update of this very plan: an update it proves writes nothing is said, never asked.
+    // The engine's word on each update of this very plan: an update that changes no value is said, never asked.
     const cls = taggedPlanClass(row, state, plan);
     // A generated value the person chose to take anew is an add the plan may make: the engine's dry run named it, and the choice is kept per unit.
     const choices = (state && state.generated && state.generated[row.key]) || {};
@@ -117,7 +128,7 @@ export function taggedPlan(row, state, runs, need = [], after = "") {
   const pending = (plan.outputs || []).filter((n) => !need.includes(n));
   if (!need.length && !inPlace.length && !pending.length) return out({ status: "clean", view, text: "" });
   if (!need.length && !inPlace.length) return out({ status: "apply", view, inPlace, writes: [], quiet: [], line: publishLine(row.dir, runs, row.unit, row.name || ""), note: publishNote([], false), text: `${label} is tagged. Its plan changes outputs only: ${joinAnd(pending)}. The line below publishes ${pending.length === 1 ? "it" : "them"} to the records bucket. You run it yourself.` });
-  // The updates the engine proves write nothing, said apart: the apply keeps their settings, and the next plan has none.
+  // The updates that change no value, said apart by kind: the apply records them, and the next plan has none.
   const quiet = view ? view.quiet || [] : [];
   const quietNames = new Set(quiet.map((q) => q.address));
   const writes = inPlace.filter((a) => !quietNames.has(a));
@@ -125,7 +136,7 @@ export function taggedPlan(row, state, runs, need = [], after = "") {
   const changes = inPlace.length ? (writes.length ? `It changes ${plural(writes.length, "resource", "resources")} in place${need.length ? " and publishes outputs" : ""}.` : `Its plan updates ${plural(inPlace.length, "resource", "resources")} in place${need.length ? " and publishes outputs" : ""}.`) : "Its plan changes outputs only.";
   const tagged = writes.length ? `${label} is tagged. Its plan changes ${plural(writes.length, "resource", "resources")} in place: ${joinAnd(writes)}.` : `${label} is tagged. Its plan updates ${plural(inPlace.length, "resource", "resources")} in place: ${joinAnd(inPlace)}.`;
   const what = need.length ? `${label} has not published ${joinAnd(need)} yet. ${changes}${kept} The line below ${inPlace.length ? "applies that plan" : "publishes them to the records bucket"}. You run it yourself.` : `${tagged}${kept} The line below applies that plan. You run it yourself.`;
-  return out({ status: "apply", view, inPlace, writes, quiet: quiet.map((q) => q.address), line: publishLine(row.dir, runs, row.unit, row.name || ""), note: publishNote(inPlace, need.length > 0), text: what });
+  return out({ status: "apply", view, inPlace, writes, quiet: quiet.map((q) => q.address), quietSaid: quietLine(quiet), line: publishLine(row.dir, runs, row.unit, row.name || ""), note: publishNote(inPlace, need.length > 0), text: what });
 }
 
 /** The reads a folder's outputs serve once published: a remote state read (moved by an edit), and a read of the estate's outputs (moved already). */
@@ -176,7 +187,7 @@ export function outputReads(row, rows, runs, edits = {}, state = {}) {
     if (!missing.length) return { ...base, status: "repoint", text: `${up} has published ${joinAnd(x.outputs)}. Read ${x.outputs.length === 1 ? "it" : "them"} from the records bucket with the edit below.` };
     const t = taggedPlan(upRow, state, runs, missing, published.at);
     if (t.status === "unpublishable") return { ...base, status: "variables", text: `${t.text} ${readVariables(x)}` };
-    if (t.status === "apply") return { ...base, status: "publish", publish: t.line, note: t.note, inPlace: t.inPlace, writes: t.writes, quiet: t.quiet, text: t.text };
+    if (t.status === "apply") return { ...base, status: "publish", publish: t.line, note: t.note, inPlace: t.inPlace, writes: t.writes, quiet: t.quiet, quietSaid: t.quietSaid, text: t.text };
     return { ...base, status: t.status, plan: t, text: t.text };
   });
 }

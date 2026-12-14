@@ -22,6 +22,12 @@ import { MARKER_TAGS, addressTable, appliedNames, closingCount, indexSources, ow
  * Set from each view's facts before anything is said.
  */
 let PN = { scope: "account", place: "region" };
+/** The page's word for what the estate holds: cluster objects for a cluster, resources elsewhere. */
+const pageThings = () => (PN.scope === "cluster" ? "cluster objects" : "resources");
+/** An update said apart that keeps every value while the provider's update still runs (older records say no kind: read as this one). */
+const keptValues = (x) => x.kind === "quiet" && x.quietKind !== "state";
+/** An update said apart that changes only how state marks a value's sensitivity: recorded in state, no provider called. */
+const stateMark = (x) => x.kind === "quiet" && x.quietKind === "state";
 const capWord = (w) => w.charAt(0).toUpperCase() + w.slice(1);
 function setPageNouns(run) {
   const n = run && run.nouns;
@@ -416,7 +422,7 @@ export function deckView(facts) {
         applied: obj(u.applied) ? { add: num(u.applied.add), change: num(u.applied.change), destroy: num(u.applied.destroy) } : null,
         // The engine's ownership rung of each resource, when it gave one.
         ownership: list(u.ownership).filter((o) => obj(o) && OWNERSHIP_RUNGS.includes(o.rung)).map((o) => ({ address: str(o.address), rung: o.rung, reason: str(o.reason) })),
-        accepted: list(u.acceptedChanges).map((a) => ({ address: str(a.address), attributes: list(a.attributes).map(str).filter(Boolean), kind: a.kind === "real" || a.kind === "overwrite" || a.kind === "quiet" || a.kind === "computed" ? a.kind : "unread", why: str(a.why), values: obj(a.values) ? a.values : {} })),
+        accepted: list(u.acceptedChanges).map((a) => ({ address: str(a.address), attributes: list(a.attributes).map(str).filter(Boolean), kind: a.kind === "real" || a.kind === "overwrite" || a.kind === "quiet" || a.kind === "computed" ? a.kind : "unread", ...(a.kind === "quiet" ? { quietKind: a.quietKind === "state" ? "state" : "novalue" } : {}), why: str(a.why), values: obj(a.values) ? a.values : {} })),
         // How each cloud resource was matched; regenerated values are listed apart, so they have no row here.
         how: recorded.length ? Object.fromEntries(Object.keys(HOW).map((k) => [k, k === "generated" ? 0 : recorded.filter((r) => r.how === k).length])) : obj(u.how) ? Object.fromEntries(Object.keys(HOW).map((k) => [k, k === "generated" ? 0 : num(u.how[k])])) : null,
         byRecord,
@@ -506,7 +512,7 @@ export function deckView(facts) {
     const s = shownValue(attr, x[side]);
     return s === null ? "" : s;
   };
-  const settings = units.flatMap((u) => u.accepted.flatMap((a) => a.attributes.map((attr) => ({ address: a.address, folder: u.label, attribute: attr, kind: a.kind, why: a.why || "", before: valueOf(a, attr, "before"), after: valueOf(a, attr, "after"), node: (u.pairOf(a.address) || {}).node || "", ids: (u.pairOf(a.address) || {}).ids || [] }))));
+  const settings = units.flatMap((u) => u.accepted.flatMap((a) => a.attributes.map((attr) => ({ address: a.address, folder: u.label, attribute: attr, kind: a.kind, ...(a.quietKind ? { quietKind: a.quietKind } : {}), why: a.why || "", before: valueOf(a, attr, "before"), after: valueOf(a, attr, "after"), node: (u.pairOf(a.address) || {}).node || "", ids: (u.pairOf(a.address) || {}).ids || [] }))));
   // A write whose settings include a content hash or a local file path is the code uploaded again from this repository.
   const uploads = new Set(settings.filter((s) => s.kind === "real" && UPLOAD_SETTING.test(s.attribute)).map((s) => `${s.folder}|${s.address}`));
   for (const s of settings) if (s.kind === "real" && uploads.has(`${s.folder}|${s.address}`)) s.kind = "upload";
@@ -782,8 +788,9 @@ function accountSentence(v, complete) {
   if (!L.hasDiff) return { text: `The ${PN.scope} was not scanned a second time.`, tone: "none" };
   const made = madeClauses(v);
   const real = v.made.settings.filter((x) => x.kind === "real");
-  const unread = v.made.settings.filter((x) => x.kind === "unread" || x.kind === "quiet" || x.kind === "computed");
-  const settingsSay = [real.length ? `${plural(real.length, "setting")} of ${resourcesNamed(real)} ${real.length === 1 ? "was" : "were"} written to the ${PN.scope}.` : "", unread.length ? `${plural(unread.length, "setting")} of ${resourcesNamed(unread)} ${unread.length === 1 ? "was" : "were"} recorded in state only.` : ""].filter(Boolean);
+  const unread = v.made.settings.filter((x) => x.kind === "unread" || stateMark(x) || x.kind === "computed");
+  const kept = v.made.settings.filter(keptValues);
+  const settingsSay = [real.length ? `${plural(real.length, "setting")} of ${resourcesNamed(real)} ${real.length === 1 ? "was" : "were"} written to the ${PN.scope}.` : "", unread.length ? `${plural(unread.length, "setting")} of ${resourcesNamed(unread)} ${unread.length === 1 ? "was" : "were"} recorded in state only.` : "", kept.length ? `${plural(kept.length, "setting")} of ${resourcesNamed(kept)} kept every value the live ${pageThings()} report; the provider still ran ${kept.length === 1 ? "its update" : "their updates"}, so the cloud may have recorded a new modification time.` : ""].filter(Boolean);
   const madeSay = [made.length ? `This recovery ${andList(made)}.` : "", ...settingsSay].filter(Boolean).join(" ");
   if (v.outside.length) return { text: [madeSay, `${madeSay ? "It" : "This recovery"} did not make the other ${plural(v.outside.length, "change")}. Page 4 lists ${v.outside.length === 1 ? "it" : "them"}.`].filter(Boolean).join(" "), tone: "bad" };
   const when = L.bracketed ? "Scans before and after" : L.first && L.second ? `Scans at ${clockOf(L.first.at)} and ${clockOf(L.second.at)} UTC` : "Two scans";
@@ -883,7 +890,7 @@ export function followUps(facts, pageOf = () => 0) {
       out.push({ key: "ignored", text: `${e.file} sets ${e.address} to ignore ${andList(e.attributes)}. Changes to ${e.attributes.length === 1 ? "it" : "them"} in the code have no effect. Remove ${e.attributes.length === 1 ? "it" : "them"} from ignore_changes once the code holds the value the account holds; terraform plan then shows no changes.${at("accepted")}` });
   const up = [...new Set(v.made.settings.filter((s) => s.kind === "upload").map((s) => s.address))];
   if (up.length) out.push({ key: "upload", text: `${v.engine ? "The applies" : "terraform apply"} ${uploadSay(up)}${at("accepted")}` });
-  const set = v.made.settings.filter((s) => s.kind === "real" || s.kind === "unread" || s.kind === "quiet");
+  const set = v.made.settings.filter((s) => s.kind === "real" || s.kind === "unread" || stateMark(s));
   if (set.length && !has.has(C.updated)) {
     const real = set.filter((s) => s.kind === "real");
     const unkept = real.filter((s) => !s.before).length;
@@ -1266,7 +1273,7 @@ function pageAccount(v) {
   else {
     const M = v.made;
     // One row per resource, counted as resources: the count above the table is its row count.
-    // A resource whose every setting writes nothing is no account change: it is counted apart.
+    // A resource whose every setting changes no value is counted apart from the ones written.
     const quietOnly = (t) => t.settings.length > 0 && t.settings.every((x) => x.kind === "quiet");
     const wrote = M.touched.filter((t) => !quietOnly(t));
     const stillN = M.touched.length - wrote.length;
@@ -1288,8 +1295,10 @@ function pageAccount(v) {
       if (r.length) lines.push(`Written to the ${PN.scope}: ${esc(r.map(settingWords).join(", "))}.${r.some((x) => !x.before) ? " Old value not kept." : ""}`);
       const u = t.settings.filter((x) => x.kind === "unread");
       if (u.length) lines.push(`Recorded in state only: ${esc(u.map((x) => x.attribute).join(", "))}. The import could not read ${u.length === 1 ? "it" : "them"} back.`);
-      const q = t.settings.filter((x) => x.kind === "quiet");
-      if (q.length) lines.push(`Recorded in state only, nothing written to the ${PN.scope}: ${esc(q[0].why || q.map((x) => x.attribute).join(", "))}.`);
+      const q = t.settings.filter(stateMark);
+      if (q.length) lines.push(`Recorded in state only, no provider called: ${esc(q[0].why || q.map((x) => x.attribute).join(", "))}.`);
+      const kv = t.settings.filter(keptValues);
+      if (kv.length) lines.push(`Every value it reports kept; the provider still ran its update, so the cloud may have recorded a new modification time: ${esc(kv[0].why || kv.map((x) => x.attribute).join(", "))}.`);
       const scan = up.length && t.scan === "same" ? "No difference: the scan does not read uploaded code" : scanCell(t.scan);
       madeRows.push(row(o.length ? ' class="bad" data-overwrite="1"' : "", `<code>${esc(t.address)}</code> <span class="sub">${esc(t.folder)}</span>`, lines.join("<br>"), scan));
     }
@@ -1363,12 +1372,14 @@ ${edits}
 ${costLine}`;
 }
 
-/** The updates the engine said write nothing: one line, then each with its reason. */
+/** The updates the engine said apart from the writing ones, one line for each kind, then each with its reason. */
 function quietGroup(v) {
   const rows = v.made.settings.filter((s) => s.kind === "quiet");
   const by = [...new Map(rows.map((s) => [s.address, s])).values()];
-  const kinds = [rows.some((s) => /never read back/.test(s.why)) ? "settings the provider never reads back" : "", rows.some((s) => /default tags/.test(s.why)) ? "tags that repeat the provider's default tags" : "", rows.some((s) => /already in/.test(s.why)) ? "tags or labels the live view already holds" : ""].filter(Boolean).join(" and ") || "the provider reports no write";
-  const quiet = by.length ? `<p class="say" data-closing="quiet">${plural(by.length, "update")} ${by.length === 1 ? "writes" : "write"} nothing to your ${PN.scope}: ${esc(kinds)}.</p>${table(["Resource", "Folder", "Why"], by.map((s) => `<tr><td><code>${esc(s.address)}</code></td><td>${esc(s.folder)}</td><td>${esc(s.why)}</td></tr>`))}` : "";
+  const st = by.filter(stateMark).length;
+  const nv = by.length - st;
+  const said = [st ? `${plural(st, "update")} ${st === 1 ? "changes" : "change"} how state marks a value's sensitivity; the apply records ${st === 1 ? "it" : "them"} in state and calls no provider.` : "", nv ? `${plural(nv, "update")} ${nv === 1 ? "keeps" : "keep"} every value your live ${pageThings()} report; the provider still runs its update, so the cloud may record a new modification time.` : ""].filter(Boolean).join(" ");
+  const quiet = by.length ? `<p class="say" data-closing="quiet">${esc(said)}</p>${table(["Resource", "Folder", "Why"], by.map((s) => `<tr><td><code>${esc(s.address)}</code></td><td>${esc(s.folder)}</td><td>${esc(s.why)}</td></tr>`))}` : "";
   // The engine's computed-only updates: planned on every run, never quiet, never counted against a clean plan.
   const comp = [...new Map(v.made.settings.filter((s) => s.kind === "computed").map((s) => [s.address, s])).values()];
   const computed = comp.length ? `<p class="say" data-closing="computed">${plural(comp.length, "update")}: the provider plans ${comp.length === 1 ? "this" : "these"} on every run; your code asks for no change.</p>${table(["Resource", "Folder", "Attributes"], comp.map((s) => `<tr><td><code>${esc(s.address)}</code></td><td>${esc(s.folder)}</td><td>${esc(s.attributes.join(", "))}</td></tr>`))}` : "";
