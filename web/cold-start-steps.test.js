@@ -820,7 +820,8 @@ describe("one classification for every surface: the one kept beside the plan", (
   const st = { ...initialColdStartState(), choice: "state" };
   const plan = { import: 2, add: 0, change: 1, destroy: 0, noChanges: false };
   const planRead = { imports: 2, creates: [], replaces: [], deletes: [], importReplaces: [], generated: [], importedValues: [], updates: [{ address: "aws_sns_topic.digest", attrs: ["tags"] }] };
-  const quiet = { at: "t1", doc: { plan: { ran: true, quiet_updates: [{ address: "aws_sns_topic.digest", classes: ["merged_view_unchanged"], merged_view_unchanged: ["tags.owner:tags_all"] }] } } };
+  // A state-only update (the newer engine's quiet_updates): the apply records it in state and calls no provider, so it takes Enter.
+  const quiet = { at: "t1", doc: { plan: { ran: true, quiet_updates: [{ address: "aws_sns_topic.digest", classes: ["sensitivity_only"] }], no_value_change_updates: [] } } };
   const row = (over = {}, state = st) => stateFacts(state, { roots: roots(root("net", { plan, planRead, planAt: "t1", planFile: "/c/plan.tfplan", ...over })) }).rows[0];
 
   it("the panel, with no session of its own, reads the classification the terminal asked for", () => {
@@ -1509,7 +1510,7 @@ describe("the account and the deployed-twice question", () => {
   });
 });
 
-describe("updates the engine says write nothing", () => {
+describe("updates the engine says apart from the writing ones", () => {
   const read = (updates) => ({ imports: 3, creates: [], replaces: [], deletes: [], importReplaces: [], generated: [], importedValues: [], updates });
   const doc = (q) => ({ plan: { quiet_updates: q } });
   const quiet = [
@@ -1517,18 +1518,43 @@ describe("updates the engine says write nothing", () => {
     { address: "aws_sqs_queue.q", classes: ["default_tags_overlap"], default_tags_overlap: ["tags.team"] },
   ];
 
-  it("every update quiet: ready with no tick, said in one line, and import-only for the apply", () => {
+  it("an older engine's proof classes under quiet_updates: ready with no tick, said as updates that keep every value, and never import-only", () => {
     const p = planView(null, { read: read([{ address: "aws_lambda_function.f", attrs: ["filename"], unread: ["filename"] }, { address: "aws_sqs_queue.q", attrs: ["tags"] }]), quiet: engineQuiet(doc(quiet)), applied: { doc: doc(quiet) } });
     expect(p.status).toBe("ready");
-    expect(p.allQuiet).toBe(true);
+    expect(p.allQuiet).toBe(false);
     expect(p.unread).toEqual([]);
-    expect(p.quietLine).toBe("2 updates write nothing to your account: settings the provider never reads back and tags that repeat the provider's default tags.");
+    expect(p.quietLine).toBe("2 updates keep every value your live resources report; the provider still runs its update, so the cloud may record a new modification time.");
     expect(p.headline).toBe(`Ready: 3 to import, 0 to add, 2 to change, 0 to destroy. ${p.quietLine}`);
     expect(p.quiet.map((c) => c.text)).toEqual(["aws_lambda_function.f: filename is never read back from the cloud.", "aws_sqs_queue.q: tags.team repeats the provider's default tags."]);
     expect(applyEffect(p)).toBe(`This line writes the state. ${p.quietLine}`);
   });
 
-  it("the AWS walk's two plans: default tags repeated and a key's unread arguments write nothing, and Done counts neither", () => {
+  it("the newer engine's two lists: a state-only update takes Enter and says no provider is called; a no-value-change update says the provider still runs it; neither is asked", () => {
+    const st = { plan: { quiet_updates: [{ address: "aws_ssm_parameter.p", classes: ["sensitivity_only"] }], no_value_change_updates: [] } };
+    const a = planView(null, { read: read([{ address: "aws_ssm_parameter.p", attrs: ["value"] }]), quiet: engineQuiet(st), applied: { doc: st } });
+    expect(a.status).toBe("ready");
+    expect(a.allQuiet).toBe(true);
+    expect(a.quietLine).toBe("1 update changes how state marks a value's sensitivity; the apply records it in state and calls no provider.");
+    expect(applyEffect(a)).toBe(`This line writes the state. ${a.quietLine}`);
+    const nv = { plan: { quiet_updates: [], no_value_change_updates: [{ address: "google_bigquery_dataset.d", classes: ["unread_only"], unread_only: ["delete_contents_on_destroy"], reason: "the provider never reads it back" }] } };
+    const b = planView(null, { read: read([{ address: "google_bigquery_dataset.d", attrs: ["delete_contents_on_destroy"] }]), quiet: engineQuiet(nv), applied: { doc: nv } });
+    expect(b.status).toBe("ready");
+    expect(b.allQuiet).toBe(false);
+    expect(b.real).toEqual([]);
+    expect(b.quietLine).toBe("1 update keeps every value your live resources report; the provider still runs its update, so the cloud may record a new modification time.");
+    // Both kinds in one plan: one sentence each.
+    const both = { plan: { quiet_updates: st.plan.quiet_updates, no_value_change_updates: nv.plan.no_value_change_updates } };
+    const c = planView(null, { read: read([{ address: "aws_ssm_parameter.p", attrs: ["value"] }, { address: "google_bigquery_dataset.d", attrs: ["delete_contents_on_destroy"] }]), quiet: engineQuiet(both), applied: { doc: both } });
+    expect(c.quietLine).toBe(`${a.quietLine} ${b.quietLine}`);
+    expect(c.allQuiet).toBe(false);
+  });
+
+  it("an older engine's quiet_updates entry with a proof class reads as the no-value-change kind; one without stays state-only", () => {
+    const q = engineQuiet({ plan: { quiet_updates: [{ address: "a.x", classes: ["default_tags_overlap"] }, { address: "a.y", classes: ["merged_view_unchanged"] }, { address: "a.z", classes: [] }] } });
+    expect([...q.values()].map((x) => x.kind)).toEqual(["novalue", "novalue", "state"]);
+  });
+
+  it("the AWS walk's two plans: default tags repeated and a key's unread arguments keep every value, and Done counts neither as changed", () => {
     const q = [
       { address: "aws_sns_topic.digest", classes: ["default_tags_overlap"], default_tags_overlap: ["tags.owner", "tags.project"] },
       { address: "aws_kms_key.settings", classes: ["unread_only"], unread_only: ["bypass_policy_lockout_safety_check", "deletion_window_in_days"] },
@@ -1537,14 +1563,17 @@ describe("updates the engine says write nothing", () => {
     const kms = planView(null, { read: read([{ address: "aws_kms_key.settings", attrs: ["bypass_policy_lockout_safety_check", "deletion_window_in_days"], unread: ["bypass_policy_lockout_safety_check", "deletion_window_in_days"] }]), quiet: engineQuiet(doc(q)), applied: { doc: doc(q) } });
     for (const p of [digest, kms]) {
       expect(p.status).toBe("ready");
-      expect(p.allQuiet).toBe(true);
+      expect(p.allQuiet).toBe(false);
       expect(p.real).toEqual([]);
-      expect(applyEffect(p)).toMatch(/^This line writes the state\. 1 update writes nothing to your account/);
+      expect(applyEffect(p)).toBe("This line writes the state. 1 update keeps every value your live resources report; the provider still runs its update, so the cloud may record a new modification time.");
     }
     const accepted = { app: { changes: [{ address: "aws_sns_topic.digest", attributes: ["tags"], kind: "quiet" }, { address: "aws_kms_key.settings", attributes: ["bypass_policy_lockout_safety_check", "deletion_window_in_days"], kind: "quiet" }, { address: "aws_lambda_function.h", attributes: ["filename"], kind: "real" }] } };
     const a = appliedChanges({}, { guide: { accepted } }, [{ key: "app", done: true }]);
-    expect(a.line).toBe("The applies changed 1 resource. Changed in place: aws_lambda_function.h (filename). 2 updates wrote nothing to your account.");
-    expect(appliedChanges({}, { guide: { accepted: { app: { changes: accepted.app.changes.slice(0, 2) } } } }, [{ key: "app", done: true }]).line).toBe("2 updates wrote nothing to your account.");
+    const KEPT2 = "2 updates kept every value your live resources report; the provider still ran its update, so the cloud may have recorded a new modification time.";
+    expect(a.line).toBe(`The applies changed 1 resource. Changed in place: aws_lambda_function.h (filename). ${KEPT2}`);
+    expect(appliedChanges({}, { guide: { accepted: { app: { changes: accepted.app.changes.slice(0, 2) } } } }, [{ key: "app", done: true }]).line).toBe(KEPT2);
+    // A state-only update, kept with its kind: said as one recorded in state with no provider called.
+    expect(appliedChanges({}, { guide: { accepted: { app: { changes: [{ address: "aws_ssm_parameter.p", attributes: ["value"], kind: "quiet", quietKind: "state" }] } } } }, [{ key: "app", done: true }]).line).toBe("1 update changed how state marks a value's sensitivity; the apply recorded it in state and called no provider.");
   });
 
   it("is quiet only when the engine names every changed attribute, and names a token switch as no secret", () => {
@@ -1684,7 +1713,7 @@ describe("the engine's classification of the plan being applied (live-import -cl
     return planView(null, { read: read(updates), quiet: planQuiet(d), applied: appliedClass(d), ...opts });
   };
 
-  it("the AWS walk: the digest topic's tags, the SNS subscription's two settings and the KMS key take Enter", () => {
+  it("the AWS walk: the digest topic's tags, the SNS subscription's two settings and the KMS key keep every value, and the apply is the person's typed yes", () => {
     const p = view(
       [
         { address: "aws_sns_topic.digest", attrs: ["tags"] },
@@ -1702,17 +1731,18 @@ describe("the engine's classification of the plan being applied (live-import -cl
       },
     );
     expect(p.status).toBe("ready");
-    expect(p.allQuiet).toBe(true);
+    expect(p.allQuiet).toBe(false);
     expect(p.real).toEqual([]);
     expect(p.quiet.find((c) => c.address === "aws_sns_topic.digest").text).toBe("aws_sns_topic.digest: tags is already in tags_all, which the plan leaves as it is.");
-    expect(applyEffect(p)).toBe("This line writes the state. 3 updates write nothing to your account: settings the provider never reads back and tags or labels the live view already holds.");
+    expect(applyEffect(p)).toBe("This line writes the state. 3 updates keep every value your live resources report; the provider still runs its update, so the cloud may record a new modification time.");
   });
 
   it("the Google labels plan: terraform_labels already in effective_labels is quiet, and the fallback is not used", () => {
     const updates = ["google_pubsub_topic.events", "google_storage_bucket.data"].map((address) => ({ address, attrs: ["terraform_labels"], liveEqual: { terraform_labels: "effective_labels" } }));
     const q = (address) => ({ address, classes: ["merged_view_unchanged"], merged_view_unchanged: ["terraform_labels.demo:effective_labels", "terraform_labels.goog-terraform-provisioned:effective_labels"] });
     const p = view(updates, { update: 2, quiet_updates: [q("google_pubsub_topic.events"), q("google_storage_bucket.data")] });
-    expect(p.allQuiet).toBe(true);
+    expect(p.allQuiet).toBe(false);
+    expect(p.quiet.every((c) => c.quietKind === "novalue")).toBe(true);
     expect(p.quiet.every((c) => !c.quietClasses.includes("live_equal"))).toBe(true);
     expect(p.quiet[0].text).toBe("google_pubsub_topic.events: terraform_labels is already in effective_labels, which the plan leaves as it is.");
   });
@@ -1768,7 +1798,7 @@ describe("the engine's classification of the plan being applied (live-import -cl
     expect(mixed.real).toEqual([]);
     expect(mixed.status).toBe("ready");
     expect(mixed.computed[0].effect).toBe(COMPUTED_WORDS);
-    expect(applyEffect(mixed)).toBe("This line writes the state. 1 update writes nothing to your account: settings the provider never reads back. 1 update (aws_lambda_function.f): the provider plans this on every run; your code asks for no change.");
+    expect(applyEffect(mixed)).toBe("This line writes the state. 1 update keeps every value your live resources report; the provider still runs its update, so the cloud may record a new modification time. 1 update (aws_lambda_function.f): the provider plans this on every run; your code asks for no change.");
   });
 
   it("only the classification of this very plan counts: one for an older plan, or the dry run's, never takes Enter", () => {

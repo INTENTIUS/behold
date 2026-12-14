@@ -183,6 +183,12 @@ export function nodesOf(rows: Pick<LoadedRows, "resources">): ColdStartNode[] {
  * itself (an array), the section's `findings`, or under `hostedService` or
  * `hosted`; a finding without a message is dropped, any other field may be
  * missing, and a field it does not know is ignored.
+ *
+ * Only this section is read. The check runs before the folder's init, so
+ * the engine has no provider schema then and may refuse types as
+ * `unadmitted-type` under `refusals`; those rows rest on schemas, and no
+ * question is built from them. Type admission is read from the dry run and
+ * the match, which run after the init.
  */
 export function hostedFindings(doc: unknown): HostedFinding[] {
   const isRec = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);

@@ -44,8 +44,8 @@ import { userIndexDir } from "./graph-db/sources.ts";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { createApp, type ServerOptions } from "./server.ts";
-import { dropCachedPlans, dropHeldPlan, dropHeldPlans, estateFileText, RECORD_DIR, codeEditedAfter, createdIn, planStale as planInputsStale, COLD_START_RUN_TABLE, type RunId, type RunRecord, type RunnerDeps, ACCOUNT, REGION, BUCKET, VAR_NAME, DEPLOYMENT, VAR_FILE, GENERATED_IMPORTS_FILE, openBatch, dropTypedSecrets, ENGINE_VERSION, findEngine, dataDir, pairsReportAt, readPairsReport, personFiles, unitEnv, unitFiles, planAnswers, answerEnv, codePrint, parseInputs } from "./cold-start-run.ts";
-import { localStatePath, oldBackendHost, outsideResources, sensitiveVariables } from "./cold-start-backend.ts";
+import { dropCachedPlans, dropHeldPlan, dropHeldPlans, estateFileText, RECORD_DIR, codeEditedAfter, createdIn, planStale as planInputsStale, COLD_START_RUN_TABLE, type RunId, type RunRecord, type RunnerDeps, ACCOUNT, REGION, BUCKET, VAR_NAME, DEPLOYMENT, VAR_FILE, GENERATED_IMPORTS_FILE, openBatch, dropTypedSecrets, ENGINE_VERSION, findEngine, dataDir, pairsReportAt, readPairsReport, personFiles, unitEnv, unitFiles, planAnswers, answerEnv, codePrint, parseInputs, fileGivenNames } from "./cold-start-run.ts";
+import { localStatePath, moduleInstanceOf, oldBackendHost, outsideResources, sensitiveVariables } from "./cold-start-backend.ts";
 import { unreadStop, familyOfType, READ_PERMISSION, heldFolders, candidateFilter, untakenFilter, decideFamilyLists, decideFamilyRelists, estateScopes, familyPairs, familyScopeLines, listedFamilyNames, rootUpstream, usesAws, type EnvNeed, type VarNeed } from "./cold-start-families.ts";
 import { ACCOUNT_SCOPED, estateFamilies, estateNouns, FAMILY_WORDS, folderFamilies, kubeContextsFor, namedFamilies, PUBLIC_FAMILIES, providerSignInEnv, providerSignInLines, providersOfFamily } from "./cold-start-providers.ts";
 import { checksBucket, chosenStore, localStoreReads, parseRecordsUrl, recordsGiven, recordsUrl, storesHold, type StoreSplit } from "./cold-start-records.ts";
@@ -443,6 +443,8 @@ export interface Hold {
   pick?: string;
   /** The unit it is for, when it is for one. */
   unit?: string;
+  /** A value's question: every unit its answer is given for (Session.give). */
+  units?: Any[];
   /** The question, in one line. */
   text: string;
   /** More lines: a diff, the candidates, the effect. */
@@ -539,7 +541,8 @@ type Action =
   | { kind: "pairs"; units: Unit[] }
   | { kind: "hold"; holds: Hold[]; note?: string[] }
   | { kind: "apply"; unit?: Unit; command: string; text: string[]; offer?: Offer; oldBackend?: { line: string; steps: string[] }; aside?: boolean }
-  | { kind: "fix"; text: string[]; lines?: string[]; unit?: Unit; aside?: boolean }
+  /** `end`: the walk's own stop at its end (Choose or Done not complete), with no other folder's work left. */
+  | { kind: "fix"; text: string[]; lines?: string[]; unit?: Unit; aside?: boolean; end?: boolean }
   | { kind: "failed"; text: string[]; tail?: string[]; lines?: string[]; unit?: Unit; run?: RunId }
   | { kind: "usage"; text: string[]; lines?: string[]; after?: string[]; need?: Need }
   | { kind: "recovered"; text: string[]; after?: string[] };
@@ -569,13 +572,14 @@ export function planOffer(p: Any, line: string, planFile: string, readAt: number
   const c = p && p.counts;
   if (!c || !planFile || typeof c.add !== "number" || typeof c.change !== "number" || typeof c.destroy !== "number") return undefined;
   if (c.add || c.destroy) return undefined;
-  // Import-only also when every update is one the engine says writes nothing; behold's own reading never counts here.
-  // The headline says what writes nothing: the effect says only what the line does.
-  if (c.change && p.allQuiet) return { kind: "imports", line, effect: `This writes the state file, and nothing in your ${G.nouns().scope}.`, planFile, readAt, unit };
+  // Import-only also when every update is one the engine says the apply records in state with no provider call; behold's own reading never counts here.
+  if (c.change && p.allQuiet) return { kind: "imports", line, effect: `This writes the state file and calls no provider. ${p.quietLine}`, planFile, readAt, unit };
   if (c.change) {
     // Every resource the apply changes is named: the plan's changes, and a secret the person chose to overwrite.
-    // The count is of the names: an update that writes nothing is neither counted nor named.
+    // The count is of the names: an update that changes no value is said apart, neither counted nor named.
     const names: string[] = G.applyNames(p);
+    // Every update keeps its values, and the provider's update still runs: the person's apply at a typed yes, said so.
+    if (!names.length && (p.quiet || []).length) return { kind: "changes", line, effect: `This writes the state. ${p.quietLine}`, planFile, readAt, unit };
     const n = names.length || c.change;
     return { kind: "changes", line, effect: `This writes the state. It also changes ${n} resource${n === 1 ? "" : "s"} in your ${G.nouns().scope}${names.length ? `: ${names.join(", ")}` : ""}.`, planFile, readAt, unit };
   }
@@ -936,6 +940,14 @@ interface Kept {
   aside?: Record<string, string>;
   /** The folders that wait (held back) and that the person set aside, each with the print of its files then: Done names them. A change to them ends it. */
   heldAside?: Record<string, string>;
+  /** The units set aside that the person left set aside at the walk's end, each with its print then: Done names them. */
+  asideDone?: Record<string, string>;
+  /** The units the person set aside (not skipped questions): they stay aside until picked again or their own inputs change. */
+  asideHeld?: string[];
+  /** Per variable answered at a question, the units it was asked for: a deployment of a folder deployed more than once takes it only when it is one of them. A --var answers every unit. */
+  valueUnits?: Record<string, string[]>;
+  /** Per deployment of a folder deployed more than once, the plain values answered for it alone. */
+  unitValues?: Record<string, Record<string, string>>;
 }
 
 const FOLDER_FILE = /\.(tf|tfvars|tfvars\.json|tfstate)$/;
@@ -1084,6 +1096,8 @@ class Session {
   F: Any = {};
   /** Values read back from the cloud this run: in memory only. */
   readonly memory: Record<string, string> = {};
+  /** Values answered for one deployment of a folder deployed more than once, by unit key: that deployment's runs get them, no other's. */
+  readonly unitMemory: Record<string, Record<string, string>> = {};
   /** Runs started by this process, by run key, to never loop on one that failed. */
   readonly tried = new Map<string, number>();
   readonly done: { run: RunId; unit?: string; state: string; ms: number }[] = [];
@@ -1150,6 +1164,10 @@ class Session {
           ...(obj(k.leftOutAt) ? { leftOutAt: Object.fromEntries(Object.entries(k.leftOutAt).filter(([, x]) => Array.isArray(x)).map(([u, x]) => [u, (x as unknown[]).filter((a) => typeof a === "string")])) as Record<string, string[]> } : {}),
           ...(obj(k.repointed) ? { repointed: Object.fromEntries(Object.entries(k.repointed).filter(([, x]) => typeof x === "string")) as Record<string, string> } : {}),
           ...(obj(k.heldAside) ? { heldAside: Object.fromEntries(Object.entries(k.heldAside).filter(([key, x]) => typeof x === "string" && /^[^\0]{1,300}$/.test(key))) as Record<string, string> } : {}),
+          ...(obj(k.valueUnits) ? { valueUnits: Object.fromEntries(Object.entries(k.valueUnits).filter(([n, x]) => VAR_NAME.test(n) && Array.isArray(x)).map(([n, x]) => [n, (x as unknown[]).filter((a): a is string => typeof a === "string")])) } : {}),
+          ...(obj(k.unitValues) ? { unitValues: Object.fromEntries(Object.entries(k.unitValues).filter(([, x]) => obj(x)).map(([u, x]) => [u, Object.fromEntries(Object.entries(x as Record<string, unknown>).filter(([n, v]) => VAR_NAME.test(n) && typeof v === "string")) as Record<string, string>])) } : {}),
+          ...(Array.isArray(k.asideHeld) ? { asideHeld: k.asideHeld.filter((x): x is string => typeof x === "string") } : {}),
+          ...(obj(k.asideDone) ? { asideDone: Object.fromEntries(Object.entries(k.asideDone).filter(([key, x]) => typeof x === "string" && /^[^\0]{1,300}$/.test(key))) as Record<string, string> } : {}),
           ...(obj(k.aside) ? { aside: Object.fromEntries(Object.entries(k.aside).filter(([key, x]) => typeof x === "string" && /^[^\0]{1,300}$/.test(key))) as Record<string, string> } : {}),
           ...(Array.isArray(k.always) ? { always: k.always.filter((x) => typeof x === "string" && /^[a-z][a-z0-9-]*$/i.test(x)) } : {}),
           ...(Array.isArray(k.backendFileKept) ? { backendFileKept: k.backendFileKept.filter((x) => typeof x === "string") } : {}),
@@ -1205,6 +1223,8 @@ class Session {
 
   /** The units out of the walk this pass, held back or set aside: still counted, and shown as waiting. */
   waitingUnits: Unit[] = [];
+  /** The folders that read a folder set aside, each with the folder it waits on: out of the walk with it. */
+  asideWaiting = new Map<string, string>();
 
   /**
    * Folders, or deployments (`<folder>#<name>`) of a folder deployed more than
@@ -1215,18 +1235,62 @@ class Session {
    */
   aside = new Set<string>();
 
-  /** The print a set-aside stands on: the folder's own files, and which deployment. */
+  /**
+   * The print a set-aside stands on: the unit's own inputs. Its folder's code
+   * (behold's own writes left out), its own variables file (a deployment's,
+   * never another deployment's), and the answers its runs take for the
+   * variables the folder declares (a secret by name only). Files behold
+   * writes beside the code (pairs, plans, estate and record files) and
+   * another folder's or deployment's edits leave it as it was.
+   */
   asidePrint(key: string): string {
     const dir = key.split("#")[0]!;
-    return `${codePrint(join(this.project, dir), createdIn((this.F.written as Any[]) || [], dir))}#${key}`;
+    const abs = join(this.project, dir);
+    const created = createdIn((this.F.written as Any[]) || [], dir);
+    const u = key.includes("#") ? (this.units() as Any[]).find((x) => x.key === key) : undefined;
+    if (!u) return `${codePrint(abs, created)}#${key}`;
+    const h = createHash("sha256");
+    const code = personFiles(abs, created).filter((f) => f.endsWith(".tf"));
+    const own = String((u.dep && u.dep.varFile) || "");
+    for (const f of [...code, ...(own ? [own] : [])]) h.update(f).update("\0").update(readFileSafeCli(join(abs, f))).update("\0");
+    const declared = new Set(code.flatMap((f) => [...readFileSafeCli(join(abs, f)).matchAll(/^\s*variable\s+"([^"]+)"/gm)].map((m) => m[1]!)));
+    const secret = this.secretNames();
+    const answers = this.secrets(u);
+    for (const n of Object.keys(answers).filter((x) => declared.has(x)).sort()) h.update("answer\0").update(n).update("\0").update(secret.has(n) ? "" : answers[n]!).update("\0");
+    for (const l of String((u.dep && u.dep.vars) || "").split(/\r?\n/).filter((x) => x.trim()).sort()) h.update("typed\0").update(l).update("\0");
+    return `${h.digest("hex")}#${key}`;
   }
 
-  /** Set a folder or a deployment aside, for this walk: the next run of the wizard keeps it aside too. */
-  setAside(key: string): void {
+  /**
+   * Set a folder or a deployment aside, for this walk: the next run of the
+   * wizard keeps it aside too. `held`: the person set it aside (s on its stop
+   * or apply, or "leave it for me"), and it stays aside until they pick it
+   * again or its own inputs change. Otherwise its skipped questions come back
+   * once the rest has nothing more to do.
+   */
+  setAside(key: string, held = false): void {
     this.aside.add(key);
     this.asideOnce.add(key);
+    if (held && !(this.kept.asideHeld ?? []).includes(key)) this.kept.asideHeld = [...(this.kept.asideHeld ?? []), key];
     if (this.o.status) return;
     this.kept.aside = { ...(this.kept.aside ?? {}), [key]: this.asidePrint(key) };
+    this.save();
+  }
+
+  /** Whether the person set this unit aside, rather than skipping its questions. */
+  asideHeld(key: string): boolean {
+    return (this.kept.asideHeld ?? []).includes(key);
+  }
+
+  /** The person picked a unit set aside again: it rejoins the walk. */
+  pickAgain(key: string, fresh = true): void {
+    this.aside.delete(key);
+    // Picked by the person, it may be set aside again; back from a skip, a second skip of it is the stop.
+    if (fresh) this.asideOnce.delete(key);
+    if (this.o.status) return;
+    if (this.kept.aside) delete this.kept.aside[key];
+    if (this.kept.asideDone) delete this.kept.asideDone[key];
+    if (this.kept.asideHeld) this.kept.asideHeld = this.kept.asideHeld.filter((k) => k !== key);
     this.save();
   }
 
@@ -1271,11 +1335,44 @@ class Session {
     this.io.stderr(`${name} is ${value} for this session. To keep it in your shell: export ${name}=${value}\n`);
   }
 
-  /** Put one value in memory for the runs. */
-  give(name: string, value: string): void {
-    this.memory[name] = value;
+  /**
+   * Put one value in memory for the runs. `units`, when given, are the units
+   * the question was asked for: a deployment of a folder deployed more than
+   * once takes the value only when it is one of them, and a question asked
+   * for such deployments alone keeps the value for them alone. Without
+   * `units` (a --var), every unit takes it.
+   */
+  give(name: string, value: string, units?: readonly Unit[]): void {
+    const several = (units ?? []).filter((u) => this.deployedSeveral(u));
+    for (const u of several) this.unitMemory[u.key] = { ...(this.unitMemory[u.key] ?? {}), [name]: value };
+    if (!units || several.length < units.length) {
+      this.memory[name] = value;
+      const scope = { ...(this.kept.valueUnits ?? {}) };
+      if (units) scope[name] = units.map((u) => String(u.key));
+      else delete scope[name];
+      this.kept.valueUnits = scope;
+    }
     if (!this.kept.varNames.includes(name)) this.kept.varNames.push(name);
     this.valuesAt = this.now();
+  }
+
+  /** Whether a unit is one deployment of a folder deployed more than once. */
+  deployedSeveral(u: Unit | null | undefined): boolean {
+    if (!u || !u.deployment) return false;
+    const d = (this.state.deployments || {})[u.dir];
+    return !!(d && d.several);
+  }
+
+  /**
+   * The variables the folder's variables files give a unit's runs: the files
+   * terraform reads by itself, the unit's own, and every deployment's of the
+   * folder. Their values are the files', never an answer's.
+   */
+  fileGiven(u: Unit): Set<string> {
+    const d = (this.state.deployments || {})[u.dir];
+    const files: string[] = [...(d && d.several ? (d.list || []).map((x: Any) => String(x.varFile || "")) : []), String((this.state.varFiles || {})[u.dir] || "")].filter(Boolean);
+    const own = String((u.dep && u.dep.varFile) || "");
+    return fileGivenNames(join(this.project, u.dir), { varFile: own, deployment: String(u.deployment || "") }, files);
   }
 
   /** The variables whose values stay off disk: a check or the code calls them sensitive, or they are read back from the cloud. */
@@ -1291,6 +1388,13 @@ class Session {
     for (const n of Object.keys(this.kept.values)) if (secret.has(n)) delete this.kept.values[n];
     if (!this.F.files) return;
     for (const n of this.kept.varNames) if (this.memory[n] !== undefined && !secret.has(n)) this.kept.values[n] = this.memory[n]!;
+    const per: Record<string, Record<string, string>> = {};
+    for (const [k, vals] of Object.entries(this.unitMemory)) {
+      const plain = Object.fromEntries(Object.entries(vals).filter(([n]) => !secret.has(n)));
+      if (Object.keys(plain).length) per[k] = plain;
+    }
+    if (Object.keys(per).length) this.kept.unitValues = per;
+    else delete this.kept.unitValues;
   }
 
   /** The values the next run cannot take from disk: given on this run, and secret. */
@@ -1416,9 +1520,15 @@ class Session {
       if (env !== undefined) this.memory[n] = env;
       else if (this.kept.values[n] !== undefined) this.memory[n] = this.kept.values[n]!;
     }
+    for (const [u, vals] of Object.entries(this.kept.unitValues ?? {})) this.unitMemory[u] = { ...vals, ...(this.unitMemory[u] ?? {}) };
+    // A --var answers every unit: whatever question it was asked at before.
     for (const [k, v] of Object.entries(o.vars)) {
       this.memory[k] = v;
       if (!this.kept.varNames.includes(k)) this.kept.varNames.push(k);
+      if (this.kept.valueUnits && this.kept.valueUnits[k]) {
+        const { [k]: _gone, ...rest } = this.kept.valueUnits;
+        this.kept.valueUnits = rest;
+      }
     }
     for (const l of o.logs) {
       const abs = isAbsolute(l) ? l : resolve(l);
@@ -1475,7 +1585,8 @@ class Session {
       this.get(`/api/cold-start${reread ? "?reread=1" : ""}`),
       this.get(G.graphUrl(reread)),
       this.get("/api/cold-start/runs"),
-      this.get(`/api/cold-start/roots${units.length ? `?units=${encodeURIComponent(units.join(","))}` : ""}`),
+      // --status runs nothing: a plan made in the wizard with answers it holds in memory is read as of its files.
+      this.get(`/api/cold-start/roots?${[...(units.length ? [`units=${encodeURIComponent(units.join(","))}`] : []), ...(this.o.status ? ["asOf=files"] : [])].join("&")}`),
       this.get("/api/cold-start/git"),
     ]);
     Object.assign(this.F, { files, graph, runs, roots, git, written: (roots && roots.written) || [], edits: {}, remoteEdits: {}, targets: {}, outputsEdits: {} });
@@ -1495,6 +1606,8 @@ class Session {
       if (this.asidePrint(k) === print) continue;
       this.aside.delete(k);
       delete this.kept.aside![k];
+      if (this.kept.asideDone) delete this.kept.asideDone[k];
+      if (this.kept.asideHeld) this.kept.asideHeld = this.kept.asideHeld.filter((x) => x !== k);
       this.save();
     }
     // A folder behold cannot connect yet, and the folders that read it, wait: the rest of the estate goes on without them.
@@ -1506,8 +1619,11 @@ class Session {
       if (!this.o.status) this.save();
     }
     this.waitingUnits = [];
+    // The folders that read a folder set aside wait with it, at any depth.
+    this.asideWaiting = readersOf(this, this.asideDirs());
+    for (const h of this.held) this.asideWaiting.delete(h.dir);
     if (this.held.length || this.aside.size) {
-      const out = new Set([...this.held.map((h) => h.dir), ...this.asideDirs()]);
+      const out = new Set([...this.held.map((h) => h.dir), ...this.asideDirs(), ...this.asideWaiting.keys()]);
       // Still counted: a folder that waits is one of the estate's, shown as waiting.
       this.waitingUnits = this.units().filter((u) => out.has(u.dir));
       if (files && Array.isArray(files.roots)) files.roots = files.roots.filter((r: Any) => !out.has(String(r.dir)));
@@ -1582,12 +1698,30 @@ class Session {
   inputs(unit: Unit | null): Any {
     // Every value goes to the run; only a sensitive one, or one typed with echo off, is masked in its output.
     const secret = this.secretNames();
-    return { ...G.runInputs(this.state, this.F.files, this.F.graph, unit), secrets: this.secrets(), masked: Object.keys(this.memory).filter((n) => secret.has(n)) };
+    const given = this.secrets(unit);
+    return { ...G.runInputs(this.state, this.F.files, this.F.graph, unit), secrets: given, masked: Object.keys(given).filter((n) => secret.has(n)) };
   }
 
-  /** Every value given: typed with --var, and read back from the cloud. Each goes to a run as TF_VAR_<name> only. */
-  secrets(): Record<string, string> {
-    return { ...this.memory };
+  /**
+   * Every value given: typed with --var, answered, and read back from the
+   * cloud. Each goes to a run as TF_VAR_<name> only. For a unit, the ones
+   * that unit's runs take: never a variable its folder's variables files
+   * give, and for a deployment of a folder deployed more than once only the
+   * answers given for that deployment (or with --var), never another's.
+   */
+  secrets(unit?: Unit | null): Record<string, string> {
+    if (!unit) return { ...this.memory };
+    const given = this.fileGiven(unit);
+    const several = this.deployedSeveral(unit);
+    const scope = this.kept.valueUnits ?? {};
+    const out: Record<string, string> = {};
+    for (const [k, v] of Object.entries(this.memory)) {
+      if (given.has(k)) continue;
+      if (several && scope[k] && !scope[k]!.includes(String(unit.key))) continue;
+      out[k] = v;
+    }
+    for (const [k, v] of Object.entries(this.unitMemory[unit.key] ?? {})) if (!given.has(k)) out[k] = v;
+    return out;
   }
 
   query(extra: Record<string, string>, unit: Unit | null): string {
@@ -2055,7 +2189,7 @@ async function decideCheck(s: Session): Promise<Action | undefined> {
   // Every unit checked; checked again once the values or the code changed since its check.
   for (const r of rows) {
     const rec = s.rec("check", r.unit);
-    const changed = rec && rec.endedAt && (codeStale(s, r, rec) || (r.findings.some((x: Any) => (x.kind === "unset_variable" || x.kind === "sensitive_variable") && s.secrets()[varName(x)] !== undefined)));
+    const changed = rec && rec.endedAt && (codeStale(s, r, rec) || (r.findings.some((x: Any) => (x.kind === "unset_variable" || x.kind === "sensitive_variable") && s.secrets(r.unit)[varName(x)] !== undefined)));
     // A value answered in this process after the check ran: the check runs once more, so a first run with every answer goes on.
     const older = !!changed && !!rec && at(rec.startedAt) < s.valuesAt;
     if (!r.checked || (rec && rec.state !== "succeeded") || (changed && !r.ready)) {
@@ -2091,7 +2225,7 @@ async function decideCheck(s: Session): Promise<Action | undefined> {
     if (r.ready) continue;
     const out: Hold[] = [];
     const fixes: string[] = [];
-    const v = G.valuesFacts(r, s.state, G.liveValues(r.unit && r.unit.data && r.unit.data.importsRun), Object.fromEntries(Object.keys(s.secrets()).map((k) => [k, true])));
+    const v = G.valuesFacts(r, s.state, G.liveValues(r.unit && r.unit.data && r.unit.data.importsRun), Object.fromEntries(Object.keys(s.secrets(r.unit)).map((k) => [k, true])));
     for (const x of v.vars) {
       if (x.filled) continue;
       if ((s.F.later || []).includes(x.name)) continue;
@@ -2106,7 +2240,12 @@ async function decideCheck(s: Session): Promise<Action | undefined> {
       if ((x.kind === "module_source" || x.kind === "nested_module_source") && out.some((h) => h.code.startsWith(`module.${r.dir}.`))) continue;
       fixes.push(`${r.label}/${G.needText(x)}`);
     }
-    for (const h of out) if (!asked.some((a) => a.flag === h.flag && (h.flag.startsWith("--var ") || h.flag.startsWith("export ")))) asked.push(h);
+    for (const h of out) {
+      const same = asked.find((a) => a.flag === h.flag && (h.flag.startsWith("--var ") || h.flag.startsWith("export ")));
+      // One question for every folder that asks the same value: its answer is given for each of them.
+      if (same && same.units && h.units) same.units.push(...h.units);
+      else asked.push(h);
+    }
     if (fixes.length && !firstFix) firstFix = { kind: "fix", unit: r.unit, text: fixes };
   }
   if (asked.length) return { kind: "hold", holds: asked };
@@ -2169,6 +2308,11 @@ function isSecret(s: Session, name: string): boolean {
 
 function valueHold(s: Session, r: Any, x: Any, found: (Found & { pick?: boolean })[] = []): Hold {
   const code = `value.${r.key}.${x.name}`;
+  // The units this question answers: its own, and each folder's that asks the same value with it (decideCheck adds them).
+  const units: Unit[] = [r.unit || r];
+  // A deployment of a folder deployed more than once is answered for itself: its flag names it, never a --var every unit takes.
+  const own = s.deployedSeveral(r.unit);
+  const give = (value: string) => s.give(x.name, value, units);
   if (x.secret) {
     // A resource whose argument is exactly this variable holds it: read back is offered once a pairs line of the folder names that resource.
     const holder = x.readable ? "" : codeHolder(join(s.project, r.dir), x.name);
@@ -2177,18 +2321,19 @@ function valueHold(s: Session, r: Any, x: Any, found: (Found & { pick?: boolean 
     return {
       code,
       unit: r.key,
+      units,
       text: `${r.label} needs the secret value of ${x.name}.`,
       detail: [x.readable ? x.where : paired ? `${holder} holds it, and ${r.label} is matched to it. behold can read it back from there, or set it in this shell. Either way behold keeps it in memory only.` : holder ? `${holder} holds it, and ${r.label} is matched without it, so the value is set in this shell. The wizard asks it with the echo off. behold keeps it in memory only.` : `Set it in this shell. The wizard asks it with the echo off. Either way behold keeps it in memory only.`],
       // Read back is offered only where a matched resource holds the value: else typing it is the one way, and nothing says otherwise.
       choices: read ? [{ value: "read", text: `Read it back from ${x.readable ? "the resource that holds it" : holder}.` }] : [],
-      flag: read ? answerFlag(code, "read") : exportLine(x.name),
+      flag: read ? answerFlag(code, "read") : own ? answerFlag(code, "<value>") : exportLine(x.name),
       ...(read ? { recommend: "read" } : { exportLine: exportLine(x.name) }),
       secret: true,
       free: true,
       apply: async (choice) => {
         if (!s.kept.secretNames.includes(x.name)) s.kept.secretNames.push(x.name);
         if (choice !== "read") {
-          s.give(x.name, choice);
+          give(choice);
           s.save();
           return undefined;
         }
@@ -2199,7 +2344,7 @@ function valueHold(s: Session, r: Any, x: Any, found: (Found & { pick?: boolean 
         }
         const res = await s.post("/api/cold-start/read-value", { root: r.dir, variable: x.name, inputs: s.inputs(r.unit) });
         if (res.status !== 200 || typeof res.body.value !== "string") return readBackFailed(s, r, x.name, res.body);
-        s.give(x.name, res.body.value);
+        give(res.body.value);
         s.kept.readBack[x.name] = r.dir;
         s.save();
         s.io.stderr(`Filled ${x.name} from ${res.body.address || "the matched resource"}. Runs from here get it.\n`);
@@ -2208,7 +2353,7 @@ function valueHold(s: Session, r: Any, x: Any, found: (Found & { pick?: boolean 
     };
   }
   const keep = (choice: string) => {
-    s.give(x.name, choice);
+    give(choice);
     const f = found.find((y) => y.value === choice);
     s.kept.valueSources = { ...(s.kept.valueSources ?? {}), [x.name]: f ? f.source : "typed" };
     s.save();
@@ -2222,13 +2367,14 @@ function valueHold(s: Session, r: Any, x: Any, found: (Found & { pick?: boolean 
     return {
       code,
       unit: r.key,
+      units,
       text: ask,
       detail: [`Found: ${found.slice(0, 5).map((f) => `${f.value} (${f.source})`).join(", ")}${found.length > 5 ? `, and ${found.length - 5} more` : ""}.`, `Runs get it as TF_VAR_${x.name}. behold keeps it for the next run.`],
       screen: { ask, typeLabel: "type another value", ...(pick !== undefined ? {} : { noDefault: true }) },
       choices: [...found].sort((p1, p2) => Number(p2.value === pick) - Number(p1.value === pick)).map((f) => ({ value: f.value, text: `${f.value} (${f.source})`, label: `${f.value === pick ? "use " : ""}${f.value}${f.value === pick ? " (recommended)" : ""}`, source: f.source })),
       found,
       ...(pick !== undefined ? { pick } : {}),
-      flag: varFlag(x.name, pick ?? "<value>"),
+      flag: own ? answerFlag(code, pick ?? "<value>") : varFlag(x.name, pick ?? "<value>"),
       free: true,
       apply: async (choice) => keep(choice),
     };
@@ -2236,10 +2382,11 @@ function valueHold(s: Session, r: Any, x: Any, found: (Found & { pick?: boolean 
   return {
     code,
     unit: r.key,
+    units,
     text: `${r.label} needs a value for ${x.name}.`,
     detail: [`Give it with ${varFlag(x.name)}, or name a variables file in the folder with ${shellWord(`--var-file=${r.dir}=<file>`)}. Runs get it as TF_VAR_${x.name}. behold keeps it for the next run.`],
     choices: [],
-    flag: varFlag(x.name),
+    flag: own ? answerFlag(code, "<value>") : varFlag(x.name),
     free: true,
     apply: async (choice) => keep(choice),
   };
@@ -2373,7 +2520,9 @@ function valueChecks(s: Session): Hold[] {
           s.save();
           return undefined;
         }
-        s.give(name, choice);
+        // The same units the value was given for keep it.
+        const scope = (s.kept.valueUnits ?? {})[name];
+        s.give(name, choice, scope ? (s.units() as Any[]).filter((u) => scope.includes(String(u.key))) : undefined);
         s.kept.valueSources = { ...(s.kept.valueSources ?? {}), [name]: `${best.n} live names match` };
         s.kept.valueChecked = { ...(s.kept.valueChecked ?? {}), [name]: choice };
         s.save();
@@ -2601,6 +2750,29 @@ function pairReadStale(s: Session, unit: Unit): boolean {
   return was.print !== pairReadPrint(s, unit);
 }
 
+/** A reader's read edit was written (pointed at its upstream's recovered state, or at its published outputs): it is matched again before anything else of it. */
+function readerRepointed(s: Session, dir: string): void {
+  s.kept.repointed = { ...(s.kept.repointed ?? {}), [dir]: new Date(s.now()).toISOString() };
+  s.save();
+}
+
+/**
+ * The one rule, in both endings, for when a folder that reads another
+ * folder is matched: after its upstream is back (its state recovered, or its
+ * outputs published) and after its own read edit is written. "wait" while an
+ * upstream is back and the edit is still to write: a pairing then is of the
+ * old read, so none is made and none of its questions is asked. "again" when
+ * the edit was written after its newest pairing. "" otherwise.
+ */
+export function readerPairing(s: Session, r: Any): "wait" | "again" | "" {
+  const h = G.orderFacts(s.state, s.F).holds[r.key];
+  if (h && h.kind === "repoint") return "wait";
+  const when = (s.kept.repointed ?? {})[r.dir];
+  const rec = s.rec("pair", r.unit);
+  if (when && (!rec || at(rec.startedAt) < at(when))) return "again";
+  return "";
+}
+
 /** Match: every unit matched, each open match settled or left out knowingly. */
 async function decidePair(s: Session): Promise<Action | undefined> {
   // A value no live name carries, where another value is in many: asked once, before any matching runs.
@@ -2626,11 +2798,7 @@ async function decidePair(s: Session): Promise<Action | undefined> {
   }
   // A pairing of other values than a run would get now is matched again before any of its matches is shown.
   // So is a folder whose read moved onto another folder's published outputs since its match: its import ids may render from them now.
-  const repointed = (r: Any) => {
-    const when = (s.kept.repointed ?? {})[r.dir];
-    const rec = s.rec("pair", r.unit);
-    return !!when && (!rec || at(rec.startedAt) < at(when)) && !s.tried.has(`pair@${r.key}`);
-  };
+  const repointed = (r: Any) => readerPairing(s, r) === "again" && !s.tried.has(`pair@${r.key}`);
   const reread = new Set(rows.filter((r: Any) => pairReadStale(s, r.unit) || repointed(r)).map((r: Any) => r.key));
   if (!reread.size && G.completed(F, "pair", s.state)) return undefined;
   const todo: Unit[] = [];
@@ -2638,6 +2806,8 @@ async function decidePair(s: Session): Promise<Action | undefined> {
     if (!r.accountListed) return { kind: "fix", unit: r.unit, text: [`${r.label}: list its account ${r.account} first. Run behold cold-start with --account ${r.account} and credentials for it.`] };
     const rec = s.rec("pair", r.unit);
     if (reread.has(r.key)) s.tried.delete(`pair@${r.key}`);
+    // A reader whose upstream is back and whose read is not pointed at it yet: a pairing now would be of the old read, so it waits for the edit.
+    if (r.hasPairs && readerPairing(s, r) === "wait") continue;
     const want = reread.has(r.key) || !r.hasPairs || (r.section && !r.section.report) || r.stale || r.rematch || (rec && rec.state !== "succeeded") || (!r.section && rec && rec.state === "succeeded" && !s.tried.has(`pair@${r.key}`)) || (r.cannotTell.length > 0 && rec && rec.state === "succeeded" && listedSince(s, at(rec.startedAt)) && !s.tried.has(`pair@${r.key}`));
     if (!want) continue;
     // A folder whose upstream state came back: matched again, its earlier tries forgotten.
@@ -2703,7 +2873,7 @@ async function decidePair(s: Session): Promise<Action | undefined> {
     }
     // A value Match left for later that this folder needs: asked first, with what the matched resources give. An open match's id may render from it, and the folder is matched again with it.
     // A secret whose holder is not matched yet can be read back from nothing: it waits for the match, and the open matches come first.
-    const valuesFirst = ((s.F.later || []) as string[]).filter((n) => s.secrets()[n] === undefined).flatMap((n) => needing(s, n).filter((x) => x.key === r.key && !(isSecret(s, n) && secretWaits(s, x, n))).map((row) => ({ n, row })));
+    const valuesFirst = ((s.F.later || []) as string[]).filter((n) => s.secrets(r.unit)[n] === undefined).flatMap((n) => needing(s, n).filter((x) => x.key === r.key && !(isSecret(s, n) && secretWaits(s, x, n))).map((row) => ({ n, row })));
     if (valuesFirst.length) {
       const holds: Hold[] = [];
       for (const { n, row } of valuesFirst) {
@@ -2884,12 +3054,12 @@ async function newOrLeaveHold(s: Session, r: Any, g: Any): Promise<Hold> {
  * reads it, it was set aside once, or it is the last one) stops with `stop`.
  */
 async function leaveForMe(s: Session, r: Any, code: string, stop: string[]): Promise<string | undefined> {
-  const dirs = asideDirs(s, [{ code, unit: r.key, text: "", choices: [], flag: "" }]);
-  if (dirs.length) {
-    for (const d of dirs) {
-      s.setAside(d);
-    }
-    s.io.stderr(`${G.folderLabel(dirs[0]!, s.F)} waits for you. behold goes on with the other folders and asks again after them.\n`);
+  // The person leaves it: it is set aside until they pick it again, and the folders that read it wait with it.
+  const d = asideFolder(s, r.key, true);
+  if (d) {
+    const waits = [...readersOf(s, d.includes("#") ? [] : [d]).keys()];
+    s.setAside(d, true);
+    s.io.stderr(`${asideLabel(s, d)} is set aside.${waits.length ? ` ${listWords(waits.map((x) => G.folderLabel(x, s.F)))} ${waits.length === 1 ? "reads" : "read"} it and ${waits.length === 1 ? "waits" : "wait"} with it.` : ""} behold goes on with the other folders. It stays set aside until you pick it again at the end, or its code, variables file or answers change.\n`);
     await s.refresh(true);
     return undefined;
   }
@@ -3067,34 +3237,46 @@ function leaveDiffs(p: LeavePlan): string[] {
  */
 async function addHold(s: Session, r: Any, address: string, report: Any, stop: string[], adds: string[]): Promise<Hold> {
   const code = `add.${r.key}.${address}`;
-  const block = address.replace(/\[[^\]]*\]$/, "");
+  // A resource a module makes leaves with the module call's instance that makes it: its module block, or one key of its for_each.
+  const inModule = moduleInstanceOf(address);
+  const target = inModule ?? address;
+  const block = target.replace(/\[[^\]]*\]$/, "");
   const lo = [...leftOutOf(s, r.key)];
   const left = lo.some((x) => x === address || x.startsWith(`${address}[`));
-  const own = await leavePlan(s, r, address);
+  const own = await leavePlan(s, r, target);
   // One instance whose for_each reads something an edit cannot narrow: only its whole block can leave.
   const whole = own.wide !== undefined ? await leavePlan(s, r, block) : undefined;
   const plan = whole ?? own;
-  const readers = plan.order.filter((x) => x !== address && x !== block);
+  const readers = plan.order.filter((x) => x !== target && x !== block);
   const paired = pairsAddressesOf(join(s.project, r.dir, (r.unit && r.unit.data && r.unit.data.pairs) || "pairs.jsonl"));
-  const siblings = whole ? [...new Set([...paired, ...reportAddresses(report)])].filter((x) => x.startsWith(`${block}[`) && x !== address) : [];
+  const known = [...new Set([...paired, ...reportAddresses(report), ...adds])];
+  const siblings = whole ? known.filter((x) => x.startsWith(`${block}[`) && x !== address && !(inModule && x.startsWith(`${target}.`))) : [];
+  // Every resource the module call's instance makes, as the plan, the match and the report name them: all leave with it.
+  const under = (x: string, at: string) => x.startsWith(`${at}.`) || x.startsWith(`${at}[`);
+  const takes = inModule ? known.filter((x) => under(x, whole ? block : target)).sort() : [];
+  const takenMatched = takes.filter((x) => paired.includes(x));
+  const writable = !plan.error && plan.order.length > 0;
   // Recovery brings back what exists: with no candidate from the engine's pairing, leaving it out is marked.
-  const recommend = !plan.error && !whole && !engineCandidates(report, address) ? "out" : undefined;
+  // A module's resource: its call's instance left out is marked; the whole block only when no other instance of it is matched. Otherwise it is left for the person.
+  const noCandidate = !engineCandidates(report, address);
+  const recommend = inModule ? (noCandidate && writable && !takenMatched.length && !(whole && siblings.some((x) => paired.includes(x))) ? (whole ? "block" : "out") : "leave") : !plan.error && !whole && noCandidate ? "out" : undefined;
   const rec = (v: string) => (recommend === v ? " (recommended)" : "");
   const ask = `The plan would make ${address}${left ? ", which was left out at Match" : ""}.`;
   const notes = [
+    ...(inModule ? [`${address} is made by ${target}. Leaving it out takes ${takes.length === 1 ? "this resource" : `all ${takes.length} of its resources`} with it: ${listWords(takes)}.${takenMatched.length ? ` ${listWords(takenMatched)} ${takenMatched.length === 1 ? "is" : "are"} matched and leave${takenMatched.length === 1 ? "s" : ""} the match too.` : ""}`] : []),
     ...(readers.length ? [`${listWords(readers)} ${readers.length === 1 ? "reads" : "read"} it, so ${readers.length === 1 ? "it leaves" : "they leave"} with it.`] : []),
-    ...(whole ? [`${address} is one instance of ${block}, whose for_each is ${own.wide}. The edit that takes it out covers the whole block${siblings.length ? `, with ${listWords(siblings)}` : ""}.`] : []),
+    ...(whole ? [`${target} is one instance of ${block}, whose for_each is ${own.wide}. The edit that takes it out covers the whole block${siblings.length ? `, with ${listWords(siblings)}` : ""}.`] : []),
     ...(plan.error ? [plan.error] : []),
   ];
   const body = [...notes, ...leaveDiffs(plan)];
-  const writable = !plan.error && plan.order.length > 0;
   const outText = `behold comments out ${listWords(plan.order)}, then plans ${r.label} again`;
   const choices: Hold["choices"] = [
-    { value: "match", text: "Match it now: back to its Match question, to type its import id or leave it out", label: "match it now" },
-    ...(writable && !whole ? [{ value: "out", text: `Leave it out: ${outText}${rec("out")}`, label: `leave it out${readers.length ? " with its readers" : ""}${rec("out")}` }] : []),
-    ...(writable && whole ? [{ value: "block", text: `Leave the whole block out: ${outText}`, label: `leave the whole block ${block} out` }] : []),
-    ...(writable && !whole ? [{ value: "later", text: "It is new: keep it for later. Its block is set aside in the code, for you to put back after the recovery", label: "it is new: keep it for later" }] : []),
-    { value: "leave", text: "Leave it for me: the folder waits, and the other folders go on", label: "leave it for me" },
+    // A module's resource already left out at Match: its Match question has nothing more to write, so it is not offered again.
+    ...(inModule && left ? [] : [{ value: "match", text: "Match it now: back to its Match question, to type its import id or leave it out", label: "match it now" }]),
+    ...(writable && !whole ? [{ value: "out", text: `${inModule ? `Leave ${target} out` : "Leave it out"}: ${outText}${rec("out")}`, label: `${inModule ? `leave ${target} out` : "leave it out"}${readers.length ? " with its readers" : ""}${rec("out")}` }] : []),
+    ...(writable && whole ? [{ value: "block", text: `Leave the whole block out: ${outText}${rec("block")}`, label: `leave the whole block ${block} out${rec("block")}` }] : []),
+    ...(writable && !whole && !inModule ? [{ value: "later", text: "It is new: keep it for later. Its block is set aside in the code, for you to put back after the recovery", label: "it is new: keep it for later" }] : []),
+    { value: "leave", text: `Leave it for me: the folder waits, and the other folders go on${rec("leave")}`, label: `leave it for me${rec("leave")}` },
   ];
   return {
     code,
@@ -3120,14 +3302,14 @@ async function addHold(s: Session, r: Any, address: string, report: Any, stop: s
       }
       if (choice !== "out" && choice !== "later" && choice !== "block") return `${choice} is not a choice here: ${choices.map((c) => c.value).join(", ")}.`;
       if ((choice === "block") !== !!whole) return `${choice} is not a choice here: ${choices.map((c) => c.value).join(", ")}.`;
-      const now = await leavePlan(s, r, choice === "block" ? block : address);
+      const now = await leavePlan(s, r, choice === "block" ? block : target);
       if (now.error || now.wide !== undefined || !now.order.length) return now.error || `${address}: the edit changed since it was shown. Look at it again.`;
       const err = await writeLeave(s, r, now.order, choice === "later" ? ". Put its block back after the recovery" : "");
       if (err) return err;
-      // The blocks that went leave the match too, so no import block names them.
-      const gone = (x: string) => now.order.includes(x) || now.order.includes(x.replace(/\[[^\]]*\]$/, ""));
+      // The blocks that went leave the match too, so no import block names them: a module call's resources with it.
+      const gone = (x: string) => now.order.includes(x) || now.order.includes(x.replace(/\[[^\]]*\]$/, "")) || now.order.some((o) => o.startsWith("module.") && under(x, o));
       const matched = paired.filter(gone);
-      s.kept.matchOut[r.key] = [...new Set([...(s.kept.matchOut[r.key] || []), ...matched, ...now.order.filter((x) => x === address || x === block)])];
+      s.kept.matchOut[r.key] = [...new Set([...(s.kept.matchOut[r.key] || []), ...matched, ...now.order.filter((x) => x === address || x === block), ...(inModule ? [address] : [])])];
       if (s.kept.matchNow?.[r.key]) s.kept.matchNow[r.key] = s.kept.matchNow[r.key]!.filter((x) => !gone(x));
       s.save();
       if (matched.length) {
@@ -3136,6 +3318,95 @@ async function addHold(s: Session, r: Any, address: string, report: Any, stop: s
         await s.run("imports", r.unit);
       }
       s.replanned.delete(`failed:${r.key}`);
+      await s.refresh(true);
+      return undefined;
+    },
+  };
+}
+
+/** A leave-out's reason that says the block or the instance is out of the code already. */
+const ALREADY_OUT = /^behold did not find the block of |'s for_each names no key /;
+
+/**
+ * Move to a new backend: the resources a unit left out at Match whose code
+ * is still in its folder, taken out of its plan in one edit before its dry
+ * run, the way the would-create question takes one out: each block commented
+ * out with the blocks that read it, readers first, one for_each instance
+ * without its siblings where the code names the keys. The diff is shown
+ * before it is written, and one yes writes it. A plan of the folder then
+ * makes none of them. Undefined when nothing left out is in the code.
+ */
+async function leftOutBatchHold(s: Session, r: Any): Promise<Hold | undefined> {
+  const out = [...leftOutOf(s, r.key)].sort();
+  if (!out.length) return undefined;
+  const plans: LeavePlan[] = [];
+  const notes: string[] = [];
+  const pairedHere = pairsAddressesOf(join(s.project, r.dir, (r.unit && r.unit.data && r.unit.data.pairs) || "pairs.jsonl"));
+  for (const a0 of out) {
+    // A module's resource leaves with its module call's instance, and only when nothing else that instance makes is matched.
+    const mod = moduleInstanceOf(a0);
+    if (mod && pairedHere.some((x) => x.startsWith(`${mod}.`))) {
+      notes.push(`${a0} is made by ${mod}, whose other resources are matched, so it is asked on its own if the plan would make it.`);
+      continue;
+    }
+    const a = mod ?? a0;
+    if (plans.some((p) => p.order.includes(a))) continue;
+    const own = await leavePlan(s, r, a);
+    if (own.error && ALREADY_OUT.test(own.error)) continue;
+    if (own.wide !== undefined) {
+      // One instance of a block whose keys the code does not name: the whole block goes only when every instance of it was left out.
+      const block = a.replace(/\[[^\]]*\]$/, "");
+      if (pairedHere.some((x) => x.startsWith(`${block}[`))) {
+        notes.push(`${a} is one instance of ${block}, whose for_each is ${own.wide}. Its other instances are matched, so it is asked on its own if the plan would make it.`);
+        continue;
+      }
+      if (plans.some((p) => p.order.includes(block))) continue;
+      const whole = await leavePlan(s, r, block);
+      if (whole.error && ALREADY_OUT.test(whole.error)) continue;
+      if (whole.error || !whole.order.length) {
+        notes.push(`${a}: ${whole.error || "there is no edit to write."}`);
+        continue;
+      }
+      plans.push(whole);
+      continue;
+    }
+    if (own.error || !own.order.length) {
+      notes.push(`${a}: ${own.error || "there is no edit to write."}`);
+      continue;
+    }
+    plans.push(own);
+  }
+  if (!plans.length) return undefined;
+  const order: string[] = [];
+  const edits = new Map<string, Any>();
+  for (const p of plans) {
+    for (const a of p.order) if (!order.includes(a)) order.push(a);
+    for (const [a, e] of p.edits) if (!edits.has(a)) edits.set(a, e);
+  }
+  const merged: LeavePlan = { order, edits };
+  const code = `left-out.${r.key}`;
+  const readers = order.filter((a) => !out.includes(a) && !out.some((x) => x.replace(/\[[^\]]*\]$/, "") === a || moduleInstanceOf(x) === a || moduleInstanceOf(x)?.replace(/\[[^\]]*\]$/, "") === a));
+  const ask = `${r.label} left ${out.length === 1 ? `${out[0]} out` : `${out.length} resources out`} at Match. This edit comments ${order.length === 1 ? "its block" : "the blocks below"} out, ${out.length === 1 ? "so the plan does not make it" : "so the plan makes none of them"}.`;
+  const them = out.length === 1 ? "it" : "them";
+  const body = [...(readers.length ? [`${listWords(readers)} ${readers.length === 1 ? "reads" : "read"} ${them}, so ${readers.length === 1 ? "it leaves" : "they leave"} with ${them}.`] : []), ...notes, ...leaveDiffs(merged)];
+  return {
+    code,
+    unit: r.key,
+    text: ask,
+    detail: body,
+    screen: { ask, body },
+    choices: [
+      { value: "write", text: "Write the edit: the plan makes none of them (recommended)", label: "write the edit (recommended)" },
+      { value: "leave", text: "Leave it for me: the folder waits, and the other folders go on", label: "leave it for me" },
+    ],
+    recommend: "write",
+    flag: answerFlag(code, "write"),
+    apply: async (choice: string) => {
+      if (choice === "leave") return leaveForMe(s, r, code, [`${r.label} waits: the plan would make what was left out at Match until its blocks are commented out.`]);
+      if (choice !== "write") return `${choice} is not a choice here: write or leave.`;
+      const err = await writeLeave(s, r, order, ": it was left out at Match");
+      if (err) return err;
+      s.tried.delete(`dryrun@${r.key}`);
       await s.refresh(true);
       return undefined;
     },
@@ -3255,7 +3526,7 @@ export function engineWords(address: string, reason: string): { text: string; go
   const r = String(reason || "").trim();
   const m = (re: RegExp) => re.exec(r);
   let x: RegExpExecArray | null;
-  if ((x = m(/^The provider's read of \S+ by id "((?:[^"\\]|\\.)*)" \(.*\) found no object\./))) return { text: `${address} is not in your account: nothing exists at the id its code gives (${x[1]}).`, gone: true, out: true };
+  if ((x = m(/^The provider's read of \S+ by id "((?:[^"\\]|\\.)*)" \(.*\) found no object\./))) return { text: `${address} is not in your ${G.nouns().scope}: nothing exists at the id its code gives (${x[1]}).`, gone: true, out: true };
   if ((x = m(/^\S+'s id "((?:[^"\\]|\\.)*)" \(.*\) could not be confirmed: /))) return { text: `${address}: behold could not read the id its code gives (${x[1]}) to check it.` };
   if ((x = m(/^\S+'s id "((?:[^"\\]|\\.)*)" is rendered from configuration, and no provider schema/))) return { text: `${address}: its code gives the id ${x[1]}, and behold has no way to read that id to check it.` };
   if ((x = m(/^\S+'s id "((?:[^"\\]|\\.)*)" could not be read to confirm it: its provider configuration (\S+) could not be configured/))) return { text: `${address}: its code gives the id ${x[1]}, and its provider ${x[2]} could not be set up to check it.` };
@@ -3265,21 +3536,21 @@ export function engineWords(address: string, reason: string): { text: string; go
   if (m(/cannot be imported by its provider, so it cannot be adopted/)) return { text: `${address}: its provider cannot import this type.`, out: true };
   if ((x = m(/^\S+'s import id is built from (.+?), and not every one of them is paired/))) return { text: `${address}: its import id is built from ${x[1]}, which are not all matched yet.` };
   if ((x = m(/^\S+'s import id is built from (\S+)\.([^.\s]+), and \S+ is paired but its \S+ could not be read/))) return { text: `${address}: its import id is built from ${x[1]}'s ${x[2]}, which could not be read.` };
-  if (m(/is a value terraform generated\. No cloud object holds it/)) return { text: `${address} is a value terraform generated. No resource in your account holds it.` };
+  if (m(/is a value terraform generated\. No cloud object holds it/)) return { text: `${address} is a value terraform generated. No resource in your ${G.nouns().scope} holds it.` };
   const noId = / Its import id does not render from configuration either\./.test(r) ? " Its code gives no import id." : "";
   if (m(/^No listed AWS type corresponds to /)) return { text: `${address}: the listing has no AWS type for it.${noId}` };
   if ((x = m(/^The index version read (\S+) in (\S+) with verdict/))) return { text: `${address}: the listing could not read ${x[1]} in ${x[2]}.${noId}` };
   if ((x = m(/^The index version did not list (\S+) in (\S+)\./))) return { text: `${address}: the listing did not cover ${x[1]} in ${x[2]}.${noId}` };
   if ((x = m(/^The configuration gives \S+ the import id "((?:[^"\\]|\\.)*)", and no listed \S+ gives an import id to compare it with/))) return { text: `${address}: its code gives the id ${x[1]}, and nothing listed shows that id to compare.` };
-  if ((x = m(/^No listed (\S+) translates to the import id "((?:[^"\\]|\\.)*)" the configuration gives/))) return { text: `${address}: nothing in your account has the id its code gives (${x[2]}). It may be gone.`, gone: true };
+  if ((x = m(/^No listed (\S+) translates to the import id "((?:[^"\\]|\\.)*)" the configuration gives/))) return { text: `${address}: nothing in your ${G.nouns().scope} has the id its code gives (${x[2]}). It may be gone.`, gone: true };
   if (m(/^The listed object that matches \(.*\) is in the way: /)) return { text: `${address}: the one resource that fits belongs to another owner.`, out: true };
-  if ((x = m(/^One listed object matches \((.*)\), and it gives no import id/))) return { text: `${address}: one resource in your account fits (${x[1]}), and the listing gives no import id for it.` };
-  if ((x = m(/^(\d+) listed objects match (.*), and one to one or nothing gives no pair/))) return { text: `${address}: ${x[1]} resources in your account fit (${x[2]}). Pick the one this code made.` };
-  if ((x = m(/^One listed object \((.*)\) matches (\d+) declared instances/))) return { text: `${address}: one resource in your account (${x[1]}) fits ${x[2]} resources in your code, and each gets one at most.` };
+  if ((x = m(/^One listed object matches \((.*)\), and it gives no import id/))) return { text: `${address}: one resource in your ${G.nouns().scope} fits (${x[1]}), and the listing gives no import id for it.` };
+  if ((x = m(/^(\d+) listed objects match (.*), and one to one or nothing gives no pair/))) return { text: `${address}: ${x[1]} resources in your ${G.nouns().scope} fit (${x[2]}). Pick the one this code made.` };
+  if ((x = m(/^One listed object \((.*)\) matches (\d+) declared instances/))) return { text: `${address}: one resource in your ${G.nouns().scope} (${x[1]}) fits ${x[2]} resources in your code, and each gets one at most.` };
   if ((x = m(/^The import id "((?:[^"\\]|\\.)*)" renders for (\d+) declared instances/))) return { text: `${address}: its code gives the id ${x[1]} to ${x[2]} resources, and an id goes to one only.` };
   if ((x = m(/^\S+'s import id is not in configuration, and nothing in its configuration tells one listed (\S+) from another/))) return { text: `${address}: its code gives no import id, and nothing in it tells one ${x[1]} from another.` };
   if ((x = m(/^\S+ pairs on (.*?), and .* Pair it from a log or by hand\.$/))) return { text: `${address}: behold could not read the resources that fit on ${x[1]}.` };
-  if ((x = m(/^No listed (\S+) has (.*)\.$/))) return { text: `${address}: nothing in your account has ${x[2]}.` };
+  if ((x = m(/^No listed (\S+) has (.*)\.$/))) return { text: `${address}: nothing in your ${G.nouns().scope} has ${x[2]}.` };
   if ((x = m(/^Its markers name owner "((?:[^"\\]|\\.)*)"/))) return { text: `${address}: its tags name another owner, ${x[1]}.`, out: true };
   return { text: r };
 }
@@ -3381,7 +3652,7 @@ function matchHold(s: Session, r: Any, report: Any, engineRaw: Any): Hold {
     text = `${raw.address}${where} has one candidate in your ${G.nouns().scope}.${sure ? "" : ` Its name does not carry the code's name "${codeName(raw.address)}".`}`;
     detail.push("Pick it if this code made it.");
   } else if (words) {
-    text = `${words.text.replace(/ in your account\.$/, "")}${where} in your ${G.nouns().scope}.`;
+    text = `${words.text.replace(new RegExp(` in your ${G.nouns().scope}\\.$`), "")}${where} in your ${G.nouns().scope}.`;
     detail.push(words.reason);
   } else {
     const said = raw.reason && !parents.length ? engineWords(raw.address, String(raw.reason)) : null;
@@ -3768,6 +4039,7 @@ async function decideState(s: Session): Promise<Action | undefined> {
             if (res.status !== 200) return res.body.error || "The edit was refused.";
             s.noteEdit(res.body.file || now.edit.file);
             s.io.stderr(`Edited ${res.body.file}: ${x.address} now reads ${now.edit.upstream}'s new state.\n`);
+            readerRepointed(s, r.dir);
             await s.refresh(true);
             return undefined;
           },
@@ -3778,7 +4050,7 @@ async function decideState(s: Session): Promise<Action | undefined> {
     if (hold && hold.runs.includes("tfplan")) continue;
     // A generated secret found in a matched resource: the person chooses its course first; neither is taken silently.
     const courses = (s.state.generated && s.state.generated[r.key]) || {};
-    const rv = G.recoveredView(G.recoveredValues(u.data && u.data.importsRun), s.secrets(), courses);
+    const rv = G.recoveredView(G.recoveredValues(u.data && u.data.importsRun), s.secrets(u), courses);
     if (rv.toChoose.length) {
       const holds: Hold[] = [];
       for (const x of rv.toChoose) {
@@ -4041,7 +4313,7 @@ async function decideState(s: Session): Promise<Action | undefined> {
     // A deployment's workspace was made before its first plan (the check refuses terraform without it), so the apply needs no other line.
     text.push(G.applyEffect(p));
     text.push("Run it yourself in your terminal. Then run behold cold-start again: it plans again until the plan says no changes.");
-    // Updates that write nothing are kept for the report without a tick.
+    // Updates that change no value are kept for the report without a tick.
     if (((p.quiet || []).length || (p.computed || []).length) && !s.o.status) await keepAccepted(s, r, p);
     const read = s.rec("tfshow", u);
     const offer = s.wizard ? planOffer(p, r.applyLine, (u.data && u.data.planFile) || "", at(read && (read.endedAt ?? read.startedAt)), u) : undefined;
@@ -4878,7 +5150,7 @@ async function keepAccepted(s: Session, r: Any, p: Any): Promise<void> {
   const over = new Set<string>(s.state.overwrites && s.state.overwrites[r.key] && s.state.overwrites[r.key].at === r.planAt ? s.state.overwrites[r.key].keys : []);
   const changes = [
     ...(keys.has("unread") ? (p.unread || []).map((x: Any) => ({ address: x.address, attributes: x.attrs, kind: "unread", ...(x.values ? { values: x.values } : {}) })) : []),
-    ...(p.quiet || []).map((x: Any) => ({ address: x.address, attributes: x.attrs, kind: "quiet", why: x.effect })),
+    ...(p.quiet || []).map((x: Any) => ({ address: x.address, attributes: x.attrs, kind: "quiet", quietKind: G.quietKindOf(x), why: x.effect })),
     ...(p.computed || []).map((x: Any) => ({ address: x.address, attributes: x.attrs, kind: "computed", why: x.effect })),
     ...(p.real || []).filter((x: Any) => keys.has(x.address)).map((x: Any) => ({ address: x.address, attributes: x.attrs, kind: "real", ...(x.values ? { values: x.values } : {}) })),
     ...(p.overwrites || []).filter((x: Any) => over.has(x.address)).map((x: Any) => ({ address: x.address, attributes: x.attrs, kind: "overwrite" })),
@@ -5321,6 +5593,9 @@ async function decideStateless(s: Session): Promise<Action | undefined> {
     }
     const u = r.unit;
     if (r.nameProblem) return { kind: "hold", holds: [estateNameHold(s, r, r.nameProblem)] };
+    // Left out at Match: taken out of the folder's plan before its dry run, so the plan makes none of them.
+    const leftOut = await leftOutBatchHold(s, r);
+    if (leftOut) return { kind: "hold", holds: [leftOut] };
     if (!r.written && r.ownsFile) {
       const gate = gateHold(s, s.F.gitGate);
       if (gate) return gate;
@@ -5427,7 +5702,7 @@ async function decideStateless(s: Session): Promise<Action | undefined> {
       s.save();
     }
     const tags = Number(r.dry.carriers && r.dry.carriers.tags) || 0;
-    const offer: Offer | undefined = s.wizard && tags ? { kind: "tags", line: r.approveLine, effect: `This writes ownership tags on ${tags} resource${tags === 1 ? "" : "s"} in your account.`, unit: u } : undefined;
+    const offer: Offer | undefined = s.wizard && tags ? { kind: "tags", line: r.approveLine, effect: `This writes ownership tags on ${tags} resource${tags === 1 ? "" : "s"} in your ${G.nouns().scope}.`, unit: u } : undefined;
     // Before the first write of tags: whether the old backend can still run terraform here.
     const ob = oldBackendHold(s);
     if (ob) return { kind: "hold", holds: [ob] };
@@ -5465,7 +5740,7 @@ async function decideTagged(s: Session, f: Any, r: Any): Promise<Action | undefi
   if (shown && readBy && read && at(read.startedAt) < at(shown) && !s.tried.has(`outputs@${r.key}`)) return runOrFail(s, "outputs", u);
   if (t.status === "changes" && !s.tried.has(`outputsplan@${r.key}`)) return runOrFail(s, "outputsplan", u);
   if (t.status === "changes") return { kind: "fix", unit: u, text: [t.text] };
-  // The engine classifies this very plan before any of its updates is asked or applied: one it proves writes nothing is said, never asked.
+  // The engine classifies this very plan before any of its updates is asked or applied: one that changes no value is said, never asked.
   if ((t.status === "accept" || t.status === "apply") && (await classifyTagged(s, u))) {
     const again = G.statelessFacts(s.state, s.F);
     const row = again.rows.find((x: Any) => x.key === r.key);
@@ -5511,8 +5786,9 @@ async function classifyTagged(s: Session, u: Unit): Promise<boolean> {
 
 /**
  * A tagged unit's saved plan, offered to run at a typed yes: the resources it
- * changes in the account are named, and the updates the engine proves write
- * nothing are said apart. None without a saved plan this process holds.
+ * changes in the account are named, and the updates that change no value
+ * (state-only, or no value changed while the provider's update runs) are said
+ * apart. None without a saved plan this process holds.
  */
 function taggedOffer(s: Session, u: Unit, t: Any): Offer | undefined {
   const d = u.data as Any;
@@ -5524,7 +5800,7 @@ function taggedOffer(s: Session, u: Unit, t: Any): Offer | undefined {
   const said = writes.length
     ? `This changes ${writes.length} resource${writes.length === 1 ? "" : "s"} in your ${scope}: ${writes.join(", ")}.`
     : quiet.length
-      ? `This applies the plan. Its ${quiet.length === 1 ? "update writes" : `${quiet.length} updates write`} nothing to your ${scope}.`
+      ? `This applies the plan. ${t.quietSaid || G.quietLine(quiet.map((address) => ({ address })))}`
       : `This applies the plan. Nothing in your ${scope} changes.`;
   return { kind: "changes", line: savedPlanLine(u.dir, s.F.runs, u, d.planFile), effect: said, planFile: d.planFile, readAt: at(plan.endedAt ?? plan.at), unit: u, planRun: "outputsplan" };
 }
@@ -5592,9 +5868,7 @@ async function decideOutputs(s: Session, f: Any, r: Any): Promise<Action | undef
               const res = await s.post("/api/cold-start/outputs-edit", { root: r.dir, name: x.address.split(".").pop(), upstream: x.upstream, sha: now.edit.sha });
               if (res.status !== 200) return res.body.error || "The edit was refused.";
               s.io.stderr(`Edited ${res.body.files.join(" and ")}: ${x.address} now reads ${x.upstream}'s published outputs.\n`);
-              // Its import ids may render now: the folder is matched again before anything else of it.
-              s.kept.repointed = { ...(s.kept.repointed ?? {}), [r.dir]: new Date(s.now()).toISOString() };
-              s.save();
+              readerRepointed(s, r.dir);
               await s.refresh(true);
               return undefined;
             },
@@ -5757,7 +6031,7 @@ export async function decideDone(s: Session): Promise<Action | undefined> {
   const lastShown = stateless ? Math.max(0, ...Object.values(s.kept.shown).map((x) => at(x))) : 0;
   if (stateless) {
     for (const r of G.statelessFacts(s.state, s.F).rows) {
-      if (!r.done) continue;
+      if (!r.done || s.aside.has(r.key)) continue;
       for (const run of ["releasedry", "outputsplan"] as const) {
         const rec = s.rec(run, r.unit);
         if ((!rec || rec.state !== "succeeded" || at(rec.startedAt) < lastShown) && !s.tried.has(`${run}@${r.key}`)) return runOrFail(s, run, r.unit);
@@ -5775,7 +6049,7 @@ export async function decideDone(s: Session): Promise<Action | undefined> {
   const d = G.doneFacts(s.state, { ...s.F, run: facts });
   const line = d.terminalLine || d.line;
   // The facts as they are now: a second listing run just above (another family's, inline) changed them since this step began.
-  if (!G.completed({ ...s.F, cut: s.state.cut }, "done", s.state)) return { kind: "fix", text: [line, ...d.open, ...(d.notes || [])] };
+  if (!G.completed({ ...s.F, cut: s.state.cut }, "done", s.state)) return { kind: "fix", text: [line, ...d.open, ...(d.notes || [])], end: true };
   // The rest is recovered; each folder that waits is the person's: fixed, or set aside, each with why.
   const waiting = (s.held ?? []).filter((h) => !(s.kept.heldAside ?? {})[h.dir]);
   if (waiting.length) return { kind: "hold", holds: waiting.map((h) => heldHold(s, h, line)) };
@@ -6048,14 +6322,82 @@ export function withRecommend(h: Hold): Hold {
 
 async function decide(s: Session): Promise<Action> {
   let a = await decideInner(s);
-  // The folders set aside by a skip come back once the rest has nothing more to do: their questions are asked again.
-  if (s.aside.size && (a.kind === "recovered" || a.kind === "fix")) {
-    s.clearAside();
+  // The folders set aside by a skip of their questions come back once the rest has nothing more to do: their questions are asked again.
+  const skipped = [...s.aside].filter((k) => !s.asideHeld(k));
+  if (skipped.length && (a.kind === "recovered" || a.kind === "fix")) {
+    for (const k of skipped) s.pickAgain(k, false);
     await s.refresh(true);
     a = await decideInner(s);
   }
+  // A set-aside the person chose holds while another folder stops: that stop is said, and the folder set aside stays out of the walk.
+  // Once the rest has nothing more to do, each one set aside is the person's: picked again, or left set aside for Done to name.
+  if (s.aside.size && (a.kind === "recovered" || (a.kind === "fix" && (a.end || (!!a.unit && asideHas(s, a.unit)))))) {
+    const asked = asideEndHolds(s);
+    if (asked.length) a = { kind: "hold", holds: asked };
+    else if (a.kind === "recovered") a = { ...a, text: [...a.text, ...asideDoneLines(s)] };
+    else a = { kind: "recovered", text: [...a.text.slice(0, 1), ...asideDoneLines(s)] };
+  }
   if (a.kind === "hold") for (const h of a.holds) withRecommend(h);
   return a;
+}
+
+/** Whether a unit is out of the walk by a set-aside: itself, or its whole folder. */
+function asideHas(s: Session, u: Unit): boolean {
+  return s.aside.has(String(u.key)) || s.aside.has(String(u.dir));
+}
+
+/** The label of a set-aside key: a deployment's own, else its folder's. */
+function asideLabel(s: Session, key: string): string {
+  const u = (s.units() as Any[]).find((x) => x.key === key && x.deployment);
+  return u ? String(u.label) : G.folderLabel(key, s.F);
+}
+
+/**
+ * At the walk's end, each unit set aside that the person has not yet kept
+ * aside for Done: pick it again (it rejoins the walk), or leave it set aside
+ * (Done names it). It stays set aside until one of these, or until its own
+ * inputs change.
+ */
+function asideEndHolds(s: Session): Hold[] {
+  const kept = s.kept.asideDone ?? {};
+  return [...s.aside]
+    .filter((k) => kept[k] !== s.asidePrint(k))
+    .map((k): Hold => {
+      const label = asideLabel(s, k);
+      const code = `aside.${k}`;
+      return {
+        code,
+        unit: k,
+        text: `${label} is set aside, and the rest of the estate has nothing more to do.`,
+        screen: { ask: `${label} is set aside, and the rest of the estate has nothing more to do.`, body: ["Pick it again to go on with it now, or leave it set aside: Done names it as waiting for you."] },
+        choices: [
+          { value: "keep", text: "Leave it set aside: Done names it as waiting for you", label: "leave it set aside" },
+          { value: "again", text: "Pick it again: behold goes on with it now", label: "pick it again" },
+        ],
+        recommend: "keep",
+        flag: answerFlag(code, "keep|again"),
+        apply: async (choice) => {
+          if (choice === "again") {
+            s.pickAgain(k);
+            await s.refresh(true);
+            return undefined;
+          }
+          if (choice !== "keep") return `${choice} is not a choice here: keep or again.`;
+          s.kept.asideDone = { ...(s.kept.asideDone ?? {}), [k]: s.asidePrint(k) };
+          s.save();
+          return undefined;
+        },
+      };
+    });
+}
+
+/** Done's lines for the units the person left set aside, and the line that picks one again. */
+function asideDoneLines(s: Session): string[] {
+  const keys = [...s.aside];
+  if (!keys.length) return [];
+  const labels = keys.map((k) => asideLabel(s, k));
+  const waits = [...s.asideWaiting.entries()].map(([d, up]) => `${G.folderLabel(d, s.F)} (reads ${G.folderLabel(up, s.F)})`);
+  return [`Set aside by you, ${keys.length === 1 ? "1 waits" : `${keys.length} wait`}: ${labels.join(", ")}.${waits.length ? ` Waiting with ${keys.length === 1 ? "it" : "them"}: ${waits.join(", ")}.` : ""} To pick ${keys.length === 1 ? "it" : "one"} again: ${againLine(s)} ${answerFlag(`aside.${keys[0]}`, "again")}`];
 }
 
 async function decideInner(s: Session): Promise<Action> {
@@ -6077,7 +6419,7 @@ async function decideInner(s: Session): Promise<Action> {
   if (!G.completed(F, "choose", s.state)) {
     const order = G.orderFacts(s.state, s.F);
     const held = Object.values(order.holds).map((h: Any) => h.line);
-    return { kind: "fix", text: held.length ? held : ["Choose is not done yet."] };
+    return { kind: "fix", text: held.length ? held : ["Choose is not done yet."], ...(held.length ? {} : { end: true }) };
   }
   return (await decideDone(s)) ?? { kind: "recovered", text: [] };
 }
@@ -6120,8 +6462,10 @@ function folderRows(s: Session): FolderRow[] {
     .map((u, i) => {
       const h = s.held.find((x) => x.dir === u.dir);
       const first = h ? (h.text[0] ?? "") : "";
-      const why = h && first.startsWith(`${h.label}:`) ? first.slice(h.label.length + 1).trim() : first;
-      return { unit: u.key, folder: u.dir, label: u.label, ...(u.deployment ? { deployment: u.deployment } : {}), order: mine.size + i + 1, state: (s.kept.heldAside ?? {})[u.dir] ? "set aside by you" : "waiting", done: false, ...(why ? { hold: why } : {}) };
+      const up = s.asideWaiting.get(u.dir);
+      const why = h && first.startsWith(`${h.label}:`) ? first.slice(h.label.length + 1).trim() : up !== undefined ? `It reads ${G.folderLabel(up, s.F)}, which is set aside.` : first;
+      const mineAside = (s.kept.heldAside ?? {})[u.dir] || (!h && up === undefined && asideHas(s, u));
+      return { unit: u.key, folder: u.dir, label: u.label, ...(u.deployment ? { deployment: u.deployment } : {}), order: mine.size + i + 1, state: mineAside ? "set aside by you" : up !== undefined ? `waiting on ${G.folderLabel(up, s.F)}` : "waiting", done: false, ...(why ? { hold: why } : {}) };
     });
   return [...G.inOrder(s.units(), order).map((u: Any) => {
     const c = checked.find((x: Any) => x.key === u.key);
@@ -6152,6 +6496,8 @@ function folderRows(s: Session): FolderRow[] {
     const reads = upstreams.length && upstreams.every(back) ? "" : reading.per[u.dir] && reading.per[u.dir].line;
     // The table says what the folder waits for, never an edit asked later: the repoint is said when it is asked.
     const wait = done ? "" : h ? (h.kind === "repoint" ? "" : h.line) : reads || "";
+    // A deployment the person set aside says so, whatever its own state.
+    if (s.aside.has(String(u.key)) && u.deployment) word = `set aside by you, ${word}`;
     return { unit: u.key, folder: u.dir, label: u.label, ...(u.deployment ? { deployment: u.deployment } : {}), order: order.indexOf(u.dir) + 1, state: word, ...(plan ? { plan } : {}), done, ...(wait ? { hold: wait } : {}) };
   }), ...waiting];
 }
@@ -7415,7 +7761,26 @@ function asideFolder(s: Session, unitKey: string, again = false): string {
   if (!u) return "";
   // A deployment of a folder deployed more than once waits on its own: the folder's other deployments go on.
   const key = u.deployment ? String(u.key) : String(u.dir);
-  return asideOf(s, units, new Set([key]), again)[0] ?? "";
+  // The person sets it aside: the folders that read it wait with it.
+  return asideOf(s, units, new Set([key]), again, true)[0] ?? "";
+}
+
+/** The folders that read one of `dirs`, at any depth, each with the folder it waits on. */
+function readersOf(s: Session, dirs: Iterable<string>): Map<string, string> {
+  const per = G.readsFacts(s.F).per || {};
+  const out = new Map<string, string>();
+  const from = new Set(dirs);
+  for (let grew = true; grew; ) {
+    grew = false;
+    for (const [dir, v] of Object.entries(per) as [string, Any][]) {
+      if (from.has(dir) || out.has(dir)) continue;
+      const up = ((v && v.reads) || []).map((x: Any) => x.upstream).find((x: Any) => x !== undefined && (from.has(x) || out.has(x)));
+      if (up === undefined) continue;
+      out.set(dir, from.has(up) ? up : out.get(up)!);
+      grew = true;
+    }
+  }
+  return out;
 }
 
 /**
@@ -7424,12 +7789,16 @@ function asideFolder(s: Session, unitKey: string, again = false): string {
  * `again` (a stop the person cannot answer here), and only while another
  * unit is left to go on with.
  */
-function asideOf(s: Session, units: Any[], keys: Set<string>, again = false): string[] {
+function asideOf(s: Session, units: Any[], keys: Set<string>, again = false, readers = false): string[] {
   const per = G.readsFacts(s.F).per || {};
   const readBy = (dir: string) => Object.entries(per).some(([other, v]: [string, Any]) => other !== dir && ((v && v.reads) || []).some((x: Any) => x.upstream === dir));
   const dirOf = (k: string) => k.split("#")[0]!;
-  if ([...keys].some((k) => (!again && s.asideOnce.has(k)) || readBy(dirOf(k)))) return [];
-  const out = (u: Any) => keys.has(String(u.key)) || keys.has(String(u.dir)) || s.aside.has(String(u.key)) || s.aside.has(String(u.dir));
+  // A skip sets aside only a folder no other reads; one the person sets aside takes its readers with it.
+  if ([...keys].some((k) => (!again && s.asideOnce.has(k)) || (!readers && readBy(dirOf(k))))) return [];
+  // A folder set aside whole takes its readers out of the walk; one deployment of several leaves them in it.
+  const whole = [...keys].filter((k) => !k.includes("#"));
+  const waits = readersOf(s, whole);
+  const out = (u: Any) => keys.has(String(u.key)) || keys.has(String(u.dir)) || s.aside.has(String(u.key)) || s.aside.has(String(u.dir)) || waits.has(String(u.dir));
   const rest = units.filter((u) => !out(u));
   return rest.length ? [...keys] : [];
 }
@@ -7814,7 +8183,8 @@ async function applyScreen(s: Session, t: Term, out: Outcome, same: boolean): Pr
   let note = same ? (offer && offer.planRun === "outputsplan" ? "The folder's plan has not changed yet." : "The state has not changed yet.") : "";
   const shownHash = offer && offer.planFile ? fileHash(offer.planFile) : "";
   // A folder this apply belongs to may wait while the others go on: s sets it aside, and the line is on screen from the start.
-  const asideDir = out.aside && out.unit ? asideFolder(s, out.unit) : "";
+  // On every showing: a deployment set aside once and back (picked again, or its inputs changed) may be set aside again.
+  const asideDir = out.aside && out.unit ? asideFolder(s, out.unit, true) : "";
   let showLine = !offer || !!asideDir;
   const bk = beholdKey(s, out.unit ?? "", offer && offer.kind !== "imports" ? "[v] shows this folder and what changes" : "");
   const copy = () => {
@@ -8057,12 +8427,12 @@ async function wizardSteps(s: Session, t: Term, drive: () => Promise<Outcome>): 
     if (go.startsWith("aside:")) {
       // The folder waits for this process: the other folders go on, and it comes back once they have nothing left to do.
       const d = go.slice("aside:".length);
-      s.setAside(d);
+      s.setAside(d, true);
       // The folder comes back as a new screen: nothing about it is "unchanged" then.
       lastApply = "";
       lastFix = "";
       const named = (s.units() as Any[]).find((x) => x.key === d && x.deployment);
-      t.write(`\n${named ? named.label : G.folderLabel(d, s.F)} waits. behold goes on with the other folders and comes back to it after them.\n`);
+      t.write(`\n${named ? named.label : G.folderLabel(d, s.F)} is set aside. behold goes on with the other folders. It stays set aside until you pick it again at the end, or its code, variables file or answers change.\n`);
       await s.refresh(true);
       continue;
     }

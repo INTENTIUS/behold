@@ -1260,11 +1260,42 @@ function maskAll(text: string, masked: ReadonlySet<string>): string {
   return out;
 }
 
-/** A resource's block in the folder's own files: `type.name`, an index or key dropped. */
+/** A resource's block in the folder's own files: `type.name`, an index or key dropped. A module call's block for `module.name`. */
 export function resourceBlock(dir: string, address: string): { file: string; src: string; start: number; open: number; close: number } | undefined {
+  const mod = /^module\.([A-Za-z0-9_-]+)(\[.*\])?$/.exec(address);
+  if (mod) return blockIn(dir, new RegExp(`^[ \\t]*module\\s+"${mod[1]}"\\s*\\{`, "gm"));
   const m = /^([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]+)(\[.*\])?$/.exec(address);
   if (!m) return undefined;
   return blockIn(dir, new RegExp(`^[ \\t]*resource\\s+"${m[1]}"\\s+"${m[2]}"\\s*\\{`, "gm"));
+}
+
+/**
+ * The module calls of a folder, as `module.name`, each with the blocks that
+ * read it: resource blocks by address, and outputs, other module calls and
+ * data blocks by file and line, as outsideResources gives them.
+ */
+export function moduleCalls(dir: string): Array<{ address: string; file: string; line: number; referencedBy: string[] }> {
+  const calls = blocksOf(dir, "module").filter((b) => b.labels.length >= 1);
+  const resources = blocksOf(dir, "resource").filter((b) => b.labels.length >= 2);
+  return calls.map((c) => {
+    const address = `module.${c.labels[0]}`;
+    const re = new RegExp(`(^|[^A-Za-z0-9_.])${address.replace(/\./g, "\\.")}(?![A-Za-z0-9_-])`);
+    const referencedBy = [
+      ...resources.filter((b) => re.test(b.body)).map((b) => `${b.labels[0]}.${b.labels[1]}`),
+      ...[...blocksOf(dir, "output"), ...calls.filter((x) => x !== c), ...blocksOf(dir, "data")].filter((b) => re.test(b.body)).map((b) => `${b.file}:${b.line}`),
+    ];
+    return { address, file: c.file, line: c.line, referencedBy };
+  });
+}
+
+/**
+ * The module call instance a resource of a module belongs to, as the code
+ * names it: `module.name` or `module.name["key"]`. Undefined for a resource
+ * of the folder's own code.
+ */
+export function moduleInstanceOf(address: string): string | undefined {
+  const m = /^module\.[A-Za-z0-9_-]+(\[(?:"(?:[^"\\]|\\.)*"|\d+)\])?(?=\.)/.exec(address);
+  return m ? m[0] : undefined;
 }
 
 /** The first block whose head `re` (global, multiline, from the line's start) matches in code, not in a string, heredoc or comment. `start` is its line's start. */

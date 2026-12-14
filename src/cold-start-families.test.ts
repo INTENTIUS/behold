@@ -5,7 +5,7 @@
 // way src/cold-start-cli.test.ts stubs them; nothing here reads a cloud or a
 // cluster.
 import { EventEmitter } from "node:events";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
@@ -432,6 +432,10 @@ describe("matching a folder against each listing its code reaches", () => {
     const pair = h.calls.find((c) => c.args.some((x) => x.startsWith("-pair-out=")));
     expect(pair?.args).toContain("-index-scope=kubernetes/kind-qfl");
     expect(readFileSync(join(h.dir, "apps", "pairs.jsonl"), "utf8")).toContain("kubernetes_namespace.apps");
+    // The match's log names the listing it read, under the line the table shows.
+    const logs = readdirSync(h.cache, { recursive: true, encoding: "utf8" }).filter((f) => /(^|\/)pair--[^/]*\.log$/.test(f));
+    expect(logs.length).toBeGreaterThan(0);
+    expect(logs.map((f) => readFileSync(join(h.cache, f), "utf8")).join("\n")).toContain("behold: this match reads the listing kubernetes/kind-qfl (-index-scope=kubernetes/kind-qfl).");
   });
 
   it("a mixed folder: AWS as before, then the cluster into behold's cache, merged into one pairs file and one report", async () => {
