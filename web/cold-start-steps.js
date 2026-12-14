@@ -867,12 +867,38 @@ export function credentialsAccount(checks) {
   return c && typeof c.account === "string" && ACCOUNT.test(c.account) ? c.account : "";
 }
 
+/** A resource address's type: `module.a["x"].aws_iam_role.r[0]` is aws_iam_role. */
+export function typeOfAddress(a) {
+  const parts = String(a).replace(/^(module\.[^.[]+(\[[^\]]*\])?\.)+/, "").split(".");
+  return parts[0] === "data" ? "" : parts[0] || "";
+}
+
+/**
+ * The types each of whose declared resources the engine paired (by tag, by
+ * configuration or from its parents), in every pairing report the graph
+ * holds: none of them is open in any folder. A type outside the listing that
+ * is in this set is recovered, and is no work left.
+ */
+export function pairedTypes(graph, more = []) {
+  const paired = new Set();
+  const open = new Set();
+  for (const sec of (graph && graph.pairing) || []) {
+    const rep = (sec && sec.report) || {};
+    for (const x of rep.paired || []) if (x && x.address) paired.add(typeOfAddress(x.address));
+    for (const k of ["ambiguous", "unmatched", "undetermined", "unpaired"]) for (const x of rep[k] || []) if (x && x.address) open.add(typeOfAddress(x.address));
+  }
+  for (const x of more) (x.paired ? paired : open).add(typeOfAddress(x.address));
+  return new Set([...paired].filter((t) => t && !open.has(t)));
+}
+
 /** Step 2: the listing, once a version loads, beside the declared count. `matched`: matching has run for some folder. */
 export function listFacts(inputs, files, graph, matched = false) {
   const src = scopeFor(indexSources(graph), given(inputs, "account", ACCOUNT));
   const declared = (files && files.declared) || { blocks: 0, unmapped: [], types: [] };
   const open = [];
-  const notCovered = src && src.coverage && src.coverage.declaredUnlisted ? src.coverage.declaredUnlisted : declared.unmapped || [];
+  // A type outside the listing whose resources the engine paired all the same is recovered: no work left.
+  const recovered = matched ? pairedTypes(graph) : new Set();
+  const notCovered = (src && src.coverage && src.coverage.declaredUnlisted ? src.coverage.declaredUnlisted : declared.unmapped || []).filter((t) => !recovered.has(t));
   // Said once matching has run: before that the Match step may still find them.
   if (matched) for (const t of notCovered) open.push(`${t} is declared and outside the listing. Match its resources by hand in the Match step.`);
   if (src && src.coverage && src.coverage.notObserved) open.push(`${src.coverage.notObserved} kind${src.coverage.notObserved === 1 ? "" : "s"} of resource per region could not be read in the last listing.`);
@@ -1374,8 +1400,9 @@ export function planQuiet(d) {
  * unread_replace_paths), by address: each forcing path as the plan gives it
  * (`key`, as planPathKey makes it: a set element's step null), the reference the engine
  * names it by (`path`, as `access_config[0].enabled`), and whether the
- * provider is shown to keep it in state alone (`proven`). Null when the
- * engine gave none.
+ * provider is shown to keep it in state alone (`proven`), and the resources
+ * whose replace its planned value follows from (`follows`, from the engine's
+ * follows_from, when it names any). Null when the engine gave none.
  */
 export function replaceUnread(d) {
   const c = appliedClass(d);
@@ -1386,7 +1413,16 @@ export function replaceUnread(d) {
   return new Map(
     l
       .filter((x) => x && typeof x.address === "string" && Array.isArray(x.paths))
-      .map((x) => [x.address, x.paths.filter((p) => p && Array.isArray(p.steps) && typeof p.path === "string").map((p) => ({ key: key(p.steps), path: p.path, proven: p.proven === true }))]),
+      .map((x) => [
+        x.address,
+        x.paths
+          .filter((p) => p && Array.isArray(p.steps) && typeof p.path === "string")
+          .map((p) => {
+            // The resources the engine says this path follows from: its planned value waits on their replace.
+            const follows = Array.isArray(p.follows_from) ? p.follows_from.filter((a) => typeof a === "string" && a) : [];
+            return { key: key(p.steps), path: p.path, proven: p.proven === true, ...(follows.length ? { follows } : {}) };
+          }),
+      ]),
   );
 }
 
@@ -2225,6 +2261,14 @@ export function dryRunView(doc, reads = [], stateless = true, choices = {}) {
   return { creates, ready: ready && !lost.length && !unadmitted.length, unadmitted, recovered, waiting: blocked.length > 0, reason: doc.bar_reason || "", wouldWrite: would, carriers, counts: dryRunCounts(doc), todo, waits, generated: lost, line: ready && !lost.length ? `ready with 0 to add and 0 to destroy: ${dryRunCounts(doc)}` : blocked.length ? "waiting for another folder" : "not ready yet" };
 }
 
+/** What a dry run's approve would write: the tags plus the records, by the engine's counts, else by its carriers. */
+export function dryWrites(doc) {
+  const c = doc && doc.counts;
+  if (c) return (Number(c.would_write) || 0) + (Number(c.would_record) || 0);
+  const k = carriersOf(doc);
+  return k.tags + k.records;
+}
+
 /** What carries each resource's ownership in a dry run, in the engine's carriers: tags, the configuration, or a record. */
 export function carriersOf(doc) {
   const out = { tags: 0, configuration: 0, records: 0 };
@@ -2445,7 +2489,9 @@ export function statelessFacts(state, facts) {
     const taggedNow = last ? last.stamped + last.already : 0;
     // The release dry run finding every object marked since (the person ran the write again themselves) settles it.
     const partial = last && (last.failed > 0 || taggedNow < last.total) && !(found && found.resources >= last.total) ? { tagged: taggedNow, total: last.total, failed: last.failed, failedAddresses: last.failedAddresses || [], line: `${taggedNow} of ${last.total} tagged${last.failed ? `, ${last.failed} failed` : ""}` } : null;
-    const done = !partial && !!(listed || (found && found.resources + found.records > 0));
+    // A ready dry run with nothing to tag and no record to write: the folder has no tag write, and goes on to its outputs and its plan.
+    const empty = !!(dry && dry.ready && !last && dryWrites(d.dryRun) === 0);
+    const done = !partial && !!(listed || (found && found.resources + found.records > 0) || empty);
     const ownsFile = !firstOfFolder.has(u.dir);
     firstOfFolder.add(u.dir);
     return {
@@ -2467,6 +2513,11 @@ export function statelessFacts(state, facts) {
       ready: !!(dry && dry.ready),
       done,
       partial,
+      // The engine's last tagging write in its own counts: what it stamped (now or before), and the addresses it named so.
+      tagWrite: last ? { tagged: taggedNow, addresses: last.stampedAddresses || [] } : null,
+      empty,
+      // What the person left out of this folder's code, as the wizard kept it.
+      leftOut: (facts.matchOut && Array.isArray(facts.matchOut[u.key]) && facts.matchOut[u.key]) || [],
       marked: done ? Math.max(listed, found ? found.resources : 0) : 0,
       found,
       approveLine: approveLine(u.dir, runs, u, name),
@@ -2496,7 +2547,7 @@ export function statelessFacts(state, facts) {
     order: reads.order,
     orderLine: reads.line,
     terms: STATELESS_TERMS,
-    statement: "The line below is the one cloud write. You run it yourself. It checks the matches again and writes the tags at 0 to add and 0 to destroy.",
+    statement: `The line below is the one write to your ${NOUNS.scope}. You run it yourself. It checks the matches again and writes the tags at 0 to add and 0 to destroy.`,
   };
 }
 

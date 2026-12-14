@@ -127,7 +127,19 @@ describe("statelessDone: the end of moving to a new backend, from the tool's rea
     const d = statelessDone([row("net"), row("app")], listing);
     expect(d.ready).toBe(true);
     expect(d.line).toBe("The tool reads its tags on 6 resources in 2 folders, with 8 records in the records bucket. Each folder's plan adds and destroys nothing.");
-    expect(d.listing).toBe("The second listing shows the tags on 1 of them. It shows none on the other 5 (aws_iam_role 2, aws_vpc 2, aws_sqs_queue 1). A listing does not return tags for every type, so the tool's own reading is the count.");
+    expect(d.listing).toBe("The second listing shows the tags on 1 of them. It shows none on the other 5 (aws_iam_role 2, aws_vpc 2, aws_sqs_queue 1): the listing holds no tags for 3 kinds, so the tool's own reading is the count.");
+  });
+
+  it("says the engine's tagging write, the release dry run's reading and the second listing each as its own number, never could-not-read for an object the write stamped", () => {
+    const unread = [{ address: "aws_eks_access_entry.admin", reason: "its identity could not be settled, so it was not read." }, { address: "aws_s3_bucket.u", reason: "not settled" }];
+    const d = statelessDone([row("net", { tagWrite: { tagged: 5, addresses: ["aws_eks_access_entry.admin", "aws_iam_role.r"] } }, { release: { resources: row("net").unit.data.release.resources, unread } })], listing);
+    expect(d.line).toBe("The engine tagged 5 resources in 1 folder, with 4 records in the records bucket. The release dry run reads the tags on 3 of them. Each folder's plan adds and destroys nothing.");
+    expect(d.count).toMatchObject({ tagged: 5, read: 3 });
+    expect(d.listing).toBe("The second listing shows the tags on 1 of those. It shows none on the other 2 (aws_iam_role 1, aws_vpc 1): the listing holds no tags for 2 kinds, so the tool's own reading is the count.");
+    expect(d.notes[0]).toBe("net: the tag write stamped aws_eks_access_entry.admin, and the release dry run settles no identity for it. The tool says: its identity could not be settled, so it was not read. Before any release, take its tofu-* tags off with the cloud's own tools.");
+    expect(d.notes[0]).not.toMatch(/could not read/);
+    // One the write did not name keeps the way back's own words.
+    expect(d.notes[1]).toBe("net: aws_s3_bucket.u: the way back could not read its tags. The tool says: not settled");
   });
 
   it("names each address a plan would create, with what to do", () => {

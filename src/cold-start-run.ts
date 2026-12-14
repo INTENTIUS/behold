@@ -5805,7 +5805,7 @@ export interface ColdStartRunFacts {
      * says whether the code and the account agree; its outputs read names
      * what it has published. Read-only, all of it.
      */
-    engine?: { estate?: string; bucket?: string; tagged: number; records: number; unread: Array<{ address: string; why: string }>; plan?: { at: string; noChanges: boolean; add: number; change: number; destroy: number; outputsOnly: boolean }; published: string[] };
+    engine?: { estate?: string; bucket?: string; tagged: number; stamped?: number; records: number; unread: Array<{ address: string; why: string; stamped?: boolean }>; plan?: { at: string; noChanges: boolean; add: number; change: number; destroy: number; outputsOnly: boolean }; published: string[] };
   }>;
   /** Every edit of the code the guide made or wrote from a button, with the commit that holds it once committed. */
   codeEdits?: Array<{ kind: Exclude<CodeEdit["kind"], "set_aside">; file: string; address?: string; attributes?: string[]; removed?: boolean; commit?: string }>;
@@ -6332,7 +6332,26 @@ function readWrittenLedger(path: string): Array<{ file: string; by: string }> {
 }
 
 /** A unit's engine reads, for the report: null before its release dry run. */
-function engineFacts(rootDir: string, relRec: RunRecord | undefined, relOut: string, planRec: RunRecord | undefined, planOut: string, outRec: RunRecord | undefined, outOut: string, deployment: string): NonNullable<ColdStartRunFacts["units"][number]["engine"]> | undefined {
+/**
+ * The engine's own counts of each unit's last tagging write, as the terminal
+ * guide kept them (`_cli.json` in the cache, kept.approved): what it stamped,
+ * now or before, and the addresses it named so. Empty when none is kept.
+ */
+function keptTagWrites(cache: string): Record<string, { tagged: number; addresses: string[] }> {
+  try {
+    const v = JSON.parse(readFileSync(join(cache, "_cli.json"), "utf8")) as { kept?: { approved?: Record<string, { stamped?: unknown; already?: unknown; stampedAddresses?: unknown }> } };
+    const out: Record<string, { tagged: number; addresses: string[] }> = {};
+    for (const [k, x] of Object.entries((v && v.kept && v.kept.approved) || {})) {
+      if (!x || !Number.isInteger(x.stamped) || !Number.isInteger(x.already)) continue;
+      out[k] = { tagged: Number(x.stamped) + Number(x.already), addresses: Array.isArray(x.stampedAddresses) ? x.stampedAddresses.filter((a): a is string => typeof a === "string") : [] };
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function engineFacts(rootDir: string, relRec: RunRecord | undefined, relOut: string, planRec: RunRecord | undefined, planOut: string, outRec: RunRecord | undefined, outOut: string, deployment: string, wrote?: { tagged: number; addresses: string[] }): NonNullable<ColdStartRunFacts["units"][number]["engine"]> | undefined {
   if (!relRec || relRec.state !== "succeeded") return undefined;
   const doc = jsonOf(relOut) as { resources?: unknown[]; unread?: Array<{ address?: string; reason?: string }>; records?: { objects?: unknown[] }; estate?: string } | undefined;
   if (!doc || typeof doc !== "object") return undefined;
@@ -6349,8 +6368,10 @@ function engineFacts(rootDir: string, relRec: RunRecord | undefined, relOut: str
     ...(estate ? { estate } : {}),
     ...(bucket ? { bucket } : {}),
     tagged: Array.isArray(doc.resources) ? doc.resources.length : 0,
+    // The engine's own count of its tagging write, beside the release dry run's reading.
+    ...(wrote ? { stamped: wrote.tagged } : {}),
     records: Array.isArray(doc.records?.objects) ? doc.records!.objects!.length : 0,
-    unread: (doc.unread ?? []).filter((u) => typeof u.address === "string").map((u) => ({ address: u.address!, why: u.reason ?? "" })),
+    unread: (doc.unread ?? []).filter((u) => typeof u.address === "string").map((u) => ({ address: u.address!, why: u.reason ?? "", ...(wrote && wrote.addresses.includes(u.address!) ? { stamped: true } : {}) })),
     ...(plan ? { plan } : {}),
     published: outRec && outRec.state === "succeeded" ? publishedOutputs(jsonOf(outOut)) : [],
   };
@@ -6360,6 +6381,7 @@ export async function readColdStartFacts(dir: string, env: NodeJS.ProcessEnv = p
   const project = resolve(dir);
   const cacheRoot = beholdCacheDir(project, env);
   const cache = join(cacheRoot, "cold-start", layoutKey(project));
+  const tagWrites = keptTagWrites(cache);
   const rec = (id: RunId, root?: string, deployment = "", family = ""): RunRecord | undefined => {
     try {
       return JSON.parse(readFileSync(join(cache, `${fileKey(id, root, deployment, family)}.json`), "utf8")) as RunRecord;
@@ -6536,7 +6558,7 @@ export async function readColdStartFacts(dir: string, env: NodeJS.ProcessEnv = p
       const unf = rec("logpairs", root.dir, d)?.unfinished;
       for (const r of [rec("pair", root.dir, d), rec("pairimports", root.dir, d), rec("imports", root.dir, d), rec("logpairs", root.dir, d), initRec, planRec]) if (r) writeTimes.push(Date.parse(r.startedAt));
       if (planRec?.endedAt) lastPlan = Math.max(lastPlan, Date.parse(planRec.endedAt));
-      const engine = engineFacts(rootDir, rec("releasedry", root.dir, d), out("releasedry", root.dir, d), rec("outputsplan", root.dir, d), out("outputsplan", root.dir, d), rec("outputs", root.dir, d), out("outputs", root.dir, d), d);
+      const engine = engineFacts(rootDir, rec("releasedry", root.dir, d), out("releasedry", root.dir, d), rec("outputsplan", root.dir, d), out("outputsplan", root.dir, d), rec("outputs", root.dir, d), out("outputs", root.dir, d), d, tagWrites[d ? `${root.dir}#${d}` : root.dir]);
       // The person's yes to an engine plan's in-place changes: applied once a later plan of the unit changes no resource.
       const engineAccepted = !!(engine?.plan && acc && acc.at.startsWith("engine-plan:") && (engine.plan.noChanges || engine.plan.outputsOnly));
       facts.units.push({

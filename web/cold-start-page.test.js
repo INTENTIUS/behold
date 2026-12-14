@@ -1157,6 +1157,41 @@ describe("the report when moving to a new backend reads the tool's own reading o
     expect(html).toContain("The records bucket recs holds 24 records: what the tags cannot carry.");
   });
 
+  it("counts the engine's tagging write where it is kept, says the release dry run's reading beside it, and says a stamped object it settles no identity for as stamped", () => {
+    const f = engineFacts();
+    f.run.units[0].engine = { ...f.run.units[0].engine, stamped: 7, unread: [{ address: "aws_eks_access_entry.admin", why: "not settled", stamped: true }, { address: "aws_s3_bucket.u", why: "not settled" }] };
+    const v = deckView(f);
+    expect(v.made.tags).toBe(22);
+    expect(v.made.tagsRead).toBe(20);
+    const html = text(coldStartPage(f));
+    expect(html).toContain("Tags on 22 resources.");
+    expect(html).toContain("The release dry run reads the tags on 20 of them. The second scan shows them on 9.");
+    expect(html).toContain(`${f.run.units[0].label || f.run.units[0].root}: the tag write stamped aws_eks_access_entry.admin, and the release line settles no identity for it.`);
+    expect(html).not.toContain("could not read aws_eks_access_entry.admin");
+    expect(html).toContain("could not read aws_s3_bucket.u");
+  });
+
+  it("puts a type outside the listing whose resources were paired by configuration in no list of work left; one still open stays", () => {
+    const f = engineFacts();
+    f.graph.sources[0].coverage = { declaredUnlisted: ["aws_policy_link", "aws_open_kind"] };
+    f.run.units[0] = { ...f.run.units[0], resources: [{ address: `aws_policy_link.${f.run.units[0].root}[0]`, how: "config" }, { address: `aws_policy_link.${f.run.units[0].root}[1]`, how: "config" }] };
+    f.run.units[1] = { ...f.run.units[1], resources: [{ address: "aws_open_kind.x", how: "config" }], left: [{ address: "aws_open_kind.y", why: "not matched" }] };
+    const v = deckView(f);
+    expect(v.left.map((l) => l.address)).not.toContain("aws_policy_link");
+    expect(v.left.map((l) => l.address)).toContain("aws_open_kind");
+    const html = text(coldStartPage(f));
+    expect(html).not.toMatch(/aws_policy_link Its type is outside the listing/);
+  });
+
+  it("shows the engine's note as given beside how a resource was matched when a value in it was read from another paired resource", () => {
+    const f = engineFacts();
+    const NOTE = 'its cidr_block "10.0.1.0/24" (read from paired aws_vpc.main) match a listed object\'s';
+    f.graph.pairing = [{ root: "net", file: "net/pairs.jsonl", report: { paired: [{ address: "aws_thing.net_1", id: "subnet-1", native_id: "subnet-1", on: NOTE }, { address: "aws_thing.net_2", id: "subnet-2", native_id: "subnet-2", on: "tags Name = two" }] } }];
+    const html = text(coldStartPage(f));
+    expect(html.replace(/&quot;/g, '"')).toContain(`aws_thing.net_1 net subnet-1 ${NOTE}`);
+    expect(html).toContain("aws_thing.net_2 net subnet-2 tags ");
+  });
+
   it("lists the outputs published, the reads moved onto them, the estate files and what the applies changed", () => {
     const html = text(coldStartPage(engineFacts()));
     expect(html).toContain("Outputs published: 1");

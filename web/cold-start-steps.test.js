@@ -241,6 +241,12 @@ describe("step 2, list", () => {
     expect(f.line).toBe("31 resources listed beside 10 declared");
     expect(f.open[0]).toMatch(/^aws_odd_thing is declared/);
     expect(f.open[0]).toMatch(/in the Match step\.$/);
+    // Every resource of the type paired all the same (by configuration): recovered, nothing to match by hand.
+    const paired = listFacts({}, files, { sources: [source()], pairing: [{ root: "net", report: { paired: [{ address: "aws_odd_thing.a" }, { address: 'module.m["x"].aws_odd_thing.b' }] } }] }, true);
+    expect(paired.open.some((t) => /aws_odd_thing/.test(t))).toBe(false);
+    // One of them still open: the type stays.
+    const open = listFacts({}, files, { sources: [source()], pairing: [{ root: "net", report: { paired: [{ address: "aws_odd_thing.a" }], unmatched: [{ address: "aws_odd_thing.c" }] } }] }, true);
+    expect(open.open[0]).toMatch(/^aws_odd_thing is declared/);
   });
 
   it("sends the account and regions as the line shows them", () => {
