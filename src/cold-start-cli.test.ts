@@ -883,6 +883,22 @@ describe("behold cold-start: a secret whose holder is left out", () => {
     expect(r.out).toContain(`set-aside.app.${HOLDER}=write`);
   });
 
+  it("the holder's would-create question says the secret in the present: the holder is left out, so the runs pass it empty and nothing reads it", async () => {
+    const h = harness({
+      needs: { app: [{ name: "token", secret: true }] },
+      planAdds: { app: [HOLDER] },
+      report: { app: () => ({ unmatched: [{ address: HOLDER, type: "aws_secretsmanager_secret_version", reason: "No listed secret version has this name.", candidates: [] }] }) },
+    });
+    // An output reads the holder's computed id, so its block stays and the plan makes it.
+    writeFileSync(join(h.dir, "app", "secret.tf"), `${CODE}output "v" {\n  value = ${HOLDER}.id\n}\n`);
+    await h.run(FIRST);
+    let r = await h.run(["--answer", `match.app.${HOLDER}=out`, "--answer", "backend.app=write", ...OLD]);
+    for (let i = 0; i < 3 && !r.out.includes(`add.app.${HOLDER}`); i++) r = await h.run(["--answer", "backend.app=write", ...OLD]);
+    expect(r.out).toContain(`--answer 'add.app.${HOLDER}=match|leave'`);
+    expect(r.out).toContain(`It holds the secret token. ${HOLDER} is left out, so app's runs pass token empty and nothing reads it.`);
+    expect(r.out).not.toContain("read an empty value");
+  });
+
   it("something that stays reads it: the question is asked, and s sets the folder aside with its readers, honoured", async () => {
     const h = setup();
     writeFileSync(join(h.dir, "app", "reader.tf"), 'resource "aws_ssm_parameter" "copy" {\n  value = var.token\n}\n');
@@ -2212,7 +2228,7 @@ describe("behold cold-start: a one-folder repository with nothing to decide", ()
     expect(r.out).toMatch(/^\s+terraform apply$/m);
   });
 
-  it("one folder: leave it for me at a would-create question whose block stays ends the walk on the person's word, never a check-again loop", async () => {
+  it("one folder: leave it for me at a would-create question whose block stays sets the folder aside and ends at Done with its matched resource and the reason, never a check-again loop or a bare stop", async () => {
     const h = harness({ rootOnly: true, planAdds: { small: ["aws_sqs_queue.x"] } });
     writeFileSync(join(h.dir, "q.tf"), 'resource "aws_sqs_queue" "x" {\n  name = "x"\n}\n\noutput "q" {\n  value = aws_sqs_queue.x.arn\n}\n');
     await h.run(FIRST);
@@ -2220,14 +2236,16 @@ describe("behold cold-start: a one-folder repository with nothing to decide", ()
     for (let i = 0; i < 3 && !r.out.includes("add.root.aws_sqs_queue.x"); i++) r = await h.run(["--answer", "backend.root=write", ...OLD]);
     expect(r.out, r.out).toContain("--answer 'add.root.aws_sqs_queue.x=match|leave'");
     const t = scriptedTerm(["enter", "enter", "enter"]);
-    const w = await h.run([], { term: t });
+    await h.run([], { term: t });
     const out = t.out.join("");
     expect(out).toContain("leave it for me (recommended)");
-    expect(out).toContain("Stopped: you chose to stop here.");
+    // The last folder: the screen says its matched resource waits with it, and leaving it ends at Done, which names it and why.
+    expect(out.replace(/\s+/g, " ")).toContain("terraform plans small as one configuration, so its 1 matched resource imports together with aws_sqs_queue.x. Leaving it for you sets small aside with it, and Done names it with the reason.");
+    expect(out).not.toContain("Stopped: you chose to stop here.");
     expect(out).not.toContain("check again");
-    expect(out.match(/The plan would make aws_sqs_queue\.x/g)).toHaveLength(1);
-    expect(w.code).toBe(EXIT.hold);
-    expect(t.left()).toBe(2);
+    expect(out).not.toContain("is set aside, and the rest of the estate has nothing more to do");
+    expect(out.replace(/\s+/g, " ")).toContain("small: its 1 matched resource is outside the state. The plan would make aws_sqs_queue.x. Match aws_sqs_queue.x by hand, then pick small again.");
+    expect(out.match(/The plan would make aws_sqs_queue\.x\.(?!\s+Match)/g)).toHaveLength(1);
   });
 
   it("still takes the older answer form for the repository root", async () => {
@@ -2604,7 +2622,7 @@ describe("behold cold-start: the wizard", () => {
     // Done: the head, the count, what the account saw and the report; the undo line only behind ?.
     const first = out.indexOf("Recovered.\n");
     const firstDone = out.slice(first, out.indexOf("[q] stop", first));
-    expect(firstDone).toMatch(/^Recovered\.\n2 of 2 resources in state\.\nNothing in your account changed\.\n\nThe report: file:\/\/\S+\n\n\[o\] open the report   \[v\] view in behold   \[Enter\] finish   \[\?\] more   $/);
+    expect(firstDone).toMatch(/^Recovered\.\n2 of 2 resources in state\.\nNothing in your account changed\.\nTo plan each one yourself, run its two lines\. terraform plan says No changes:\ncd app && terraform init -reconfigure\ncd app && terraform plan\ncd net && terraform init -reconfigure\ncd net && terraform plan\n\nThe report: file:\/\/\S+\n\n\[o\] open the report   \[v\] view in behold   \[Enter\] finish   \[\?\] more   $/);
     expect(out.slice(first + firstDone.length)).toContain("To see what undoes the guide's edits: behold cold-start");
     // No screen asks what behold read: the account and region are a fact line above the first question.
     expect(out).not.toContain("Recover these?");
@@ -5685,7 +5703,7 @@ describe("behold cold-start: a resource the plan would make", () => {
     expect(code).not.toMatch(/^resource /m);
     // The reader was matched: it leaves the match, its imports are written again, and the folder plans again.
     expect(imports()).toBeGreaterThan(i0);
-    expect(plans()).toBeGreaterThan(p0);
+    expect(plans(), r.out + r.err).toBeGreaterThan(p0);
     expect(r.out).not.toContain("add.app.aws_sqs_queue.x");
     expect(r.code).toBe(EXIT.apply);
   });
@@ -5787,8 +5805,22 @@ describe("behold cold-start: a resource the plan would make", () => {
     const q = await statusHold(h, "add.app.aws_sqs_queue.x");
     expect(q.choices.map((c: Any) => c.value)).toEqual(["match", "order", "out", "later", "leave"]);
     expect(q.choices.filter((c: Any) => /recommended/.test(c.text)).map((c: Any) => c.value)).toEqual(["order"]);
+    // The marked course's diff is the edit it writes: the reader keeps its block, only its depends_on line goes.
+    const shown: string = q.detail.join("\n");
+    const course = shown.slice(shown.indexOf("Keep its reader, drop the depends_on entry:"), shown.indexOf("Leave it out with its readers:"));
+    expect(course).toContain("aws_sns_topic.t (app/q.tf):\n  -   depends_on = [aws_sqs_queue.x]");
+    expect(course).not.toContain('# resource "aws_sns_topic" "t"');
+    expect(course).toContain('aws_sqs_queue.x (app/q.tf):\n  - resource "aws_sqs_queue" "x" {');
+    expect(shown.slice(shown.indexOf("Leave it out with its readers:"))).toContain('# resource "aws_sns_topic" "t"');
+    const before = readFileSync(join(h.dir, "app", "q.tf"), "utf8");
     r = await h.run(["--answer", "add.app.aws_sqs_queue.x=order"]);
     const code = readFileSync(join(h.dir, "app", "q.tf"), "utf8");
+    // Byte for byte: each - line shown left the file, each + line shown is in it.
+    for (const l of course.split("\n").filter((x: string) => /^ {2}[-+] /.test(x))) {
+      const text = l.slice(4);
+      if (l.startsWith("  +")) expect(code).toContain(text);
+      else if (text.trim()) expect(before).toContain(text);
+    }
     expect(code).toContain("# Set aside by the cold-start guide until after the import: aws_sqs_queue.x");
     expect(code).toContain('resource "aws_sns_topic" "t" {\n  name       = "t"\n}\n');
     expect(code).not.toContain("depends_on");
@@ -5849,6 +5881,27 @@ describe("behold cold-start: a resource the plan would make", () => {
     expect(r.out).not.toContain("add.app.aws_sqs_queue.x=match");
     r = await h.run(["--answer", "set-aside.app.aws_sqs_queue.x=write"]);
     expect(r.out).not.toContain("add.app.aws_sqs_queue.x=match");
+  });
+
+  it("in the wizard, the header shows the step of the question on screen: the would-create question at Choose, its match question back at Match", async () => {
+    const h = harness({ planAdds: { app: ["aws_sqs_queue.x"] } });
+    writeFileSync(join(h.dir, "app", "q.tf"), 'resource "aws_sqs_queue" "x" {}\n');
+    await toPlan(h);
+    const numberOf = (x: string, re: RegExp) => /(\d+)\s+(.*)/.exec(x.split("\n").find((l) => re.test(l)) ?? "")?.[1];
+    let matched = false;
+    const t = autoTerm(12, (x) => {
+      if (/Type its import id/.test(x)) return "q";
+      if (/The plan would make aws_sqs_queue\.x/.test(x) && /match it now/.test(x) && !matched) return (matched = true), numberOf(x, /^\W*\d+\s+match it now/i);
+      return undefined;
+    });
+    await h.run([], { term: t as never, runLine: async () => 0, openUrl: () => undefined, copy: () => true }).catch(() => undefined);
+    const screens = t.screens();
+    const add = screens.find((x) => /The plan would make aws_sqs_queue\.x\.\n/.test(x) && x.includes("match it now"));
+    expect(add, screens.join("\n=====\n")).toBeDefined();
+    expect(add!.split("\n")[0]).toContain("● Match ◉ Choose ○ Done");
+    const m = screens.find((x) => /Type its import id/.test(x));
+    expect(m, screens.join("\n=====\n")).toBeDefined();
+    expect(m!.split("\n")[0]).toContain("● Check ◉ Match ○ Choose ○ Done");
   });
 
   it("it is new: keep it for later sets its block aside with the same edit, said as one to put back", async () => {
@@ -5922,6 +5975,64 @@ describe("behold cold-start: a resource the plan would make", () => {
     expect(r.out).not.toContain('add.app.aws_sqs_queue.q["a"]');
     await h.run(["--answer", "add.app.aws_sqs_queue.q=out"]);
     expect(readFileSync(join(h.dir, "app", "q.tf"), "utf8")).toContain("# Set aside by the cold-start guide until after the import: aws_sqs_queue.q\n");
+  });
+
+  // The Azure walk's app: two secrets a function's settings read by their computed id, an output reading the function, and a for_each role grant both secrets order after.
+  const APP = [
+    'resource "aws_iam_role" "r" {\n  for_each = {\n    "a" = "x"\n    "b" = "y"\n  }\n  name = each.key\n}\n',
+    'resource "aws_ssm_parameter" "tok" {\n  name  = "tok"\n  value = "v"\n\n  depends_on = [aws_iam_role.r]\n}\n',
+    'resource "aws_ssm_parameter" "sig" {\n  name  = "sig"\n  value = "w"\n\n  depends_on = [\n    aws_vpc.main,\n    aws_iam_role.r,\n  ]\n}\n',
+    'resource "aws_lambda_function" "fn" {\n  function_name = "fn"\n  environment {\n    variables = {\n      TOK = aws_ssm_parameter.tok.arn\n      SIG = aws_ssm_parameter.sig.arn\n    }\n  }\n}\n',
+    'output "fn" {\n  value = aws_lambda_function.fn.arn\n}\n',
+  ].join("\n");
+
+  it("readers that only order after a for_each grant whose other readers chain to an output: dropping the depends_on entries is offered and marked", async () => {
+    const h = harness({ planAdds: { app: ["aws_iam_role.r"] } });
+    writeFileSync(join(h.dir, "app", "q.tf"), APP);
+    await toPlan(h);
+    const q = await statusHold(h, "add.app.aws_iam_role.r");
+    expect(q, JSON.stringify((await h.json(["--status"])).doc.holds.map((x: Any) => x.code))).toBeDefined();
+    expect(q.choices.map((c: Any) => c.value)).toEqual(["match", "order", "leave"]);
+    expect(q.choices.filter((c: Any) => /recommended/.test(c.text)).map((c: Any) => c.value)).toEqual(["order"]);
+    expect(q.text).toContain("aws_ssm_parameter.tok and aws_ssm_parameter.sig only order after it, through depends_on. Dropping that entry keeps them in app.");
+    expect(q.text).not.toContain("stays in the code");
+    await h.run(["--answer", "add.app.aws_iam_role.r=order"]);
+    const code = readFileSync(join(h.dir, "app", "q.tf"), "utf8");
+    expect(code).toContain("# Set aside by the cold-start guide until after the import: aws_iam_role.r\n");
+    expect(code).toContain('resource "aws_ssm_parameter" "tok" {\n  name  = "tok"\n  value = "v"\n\n}\n');
+    expect(code).toContain("  depends_on = [\n    aws_vpc.main,\n  ]\n");
+  });
+
+  it("an add a matched resource reads by a computed value, itself read by an output: the screen says why no leave-out is written, and leave it for me on the last folder ends at Done naming the folder's matched resources and the reason", async () => {
+    const report = { app: () => ({ pairs: [{ address: "aws_lambda_function.fn", id: "fn" }, { address: "aws_vpc.main", id: "vpc-1" }] }) };
+    const h = harness({ report, planAdds: { app: ["aws_ssm_parameter.tok"] } });
+    writeFileSync(join(h.dir, "app", "q.tf"), APP);
+    // net is recovered first, so app is the last folder with work.
+    const ran: string[] = [];
+    const runner = { runLine: async (line: string, _c: string, _e: NodeJS.ProcessEnv, on: (l: string) => void) => (ran.push(line), on("Apply complete! Resources: 1 imported, 0 added, 0 changed, 0 destroyed."), h.apply(/cd (\w+)/.exec(line)![1]!), 0), openUrl: () => undefined, copy: () => true };
+    await toPlan(h);
+    const q = await statusHold(h, "add.app.aws_ssm_parameter.tok");
+    expect(q.choices.map((c: Any) => c.value)).toEqual(["match", "leave"]);
+    const said = q.text.replace(/\s+/g, " ");
+    expect(said).toContain("aws_lambda_function.fn reads a value of aws_ssm_parameter.tok that the live object gives, so it leaves with aws_ssm_parameter.tok. q.tf:37 reads aws_lambda_function.fn.arn: a value the live object gives");
+    expect(said).not.toContain("leaves with it, 1 of them matched");
+    expect(said).toMatch(/terraform plans app as one configuration, so its (\d+) matched resources import together with aws_ssm_parameter\.tok\. Leaving it for you sets app aside with them/);
+    const n = /its (\d+) matched resources import/.exec(said)![1];
+    const t = autoTerm(60, (x) => (/The plan would make aws_ssm_parameter\.tok/.test(x) ? "enter" : undefined));
+    const w = await h.run(FIRST.slice(0, 0), { term: t as never, ...runner }).catch((e) => ({ code: -1, out: String(e), err: "" }));
+    const all = t.screens().join("\n=====\n");
+    expect(all, all).toContain("leave it for me (recommended)");
+    // Each screen's header shows the step of its own question.
+    const asked = t.screens().filter((x) => x.includes("The plan would make aws_ssm_parameter.tok") && x.includes("leave it for me"));
+    expect(asked.length).toBeGreaterThan(0);
+    for (const x of asked) expect(x.split("\n")[0]).toContain("● Match ◉ Choose ○ Done");
+    const end = t.screens().filter((x) => x.includes("is set aside, and the rest of the estate has nothing more to do"));
+    for (const x of end) expect(x.split("\n")[0]).toMatch(/● Choose [◉●] Done/);
+    expect(all).not.toContain("Stopped: you chose to stop here.");
+    const flat = all.replace(/\s+/g, " ");
+    expect(flat).toContain("Set aside by you, 1 waits: app.");
+    expect(flat).toContain(`app: its ${n} matched resources are outside the state. The plan would make aws_ssm_parameter.tok, which aws_lambda_function.fn reads by a value the live object gives. Match aws_ssm_parameter.tok by hand, then pick app again.`);
+    expect(w.code).not.toBe(EXIT.hold);
   });
 });
 
@@ -6027,6 +6138,24 @@ describe("behold cold-start: Done and --status after a real walk", () => {
     expect(t.out).not.toContain("not planned yet");
     expect(t.out).not.toMatch(/Get th(at|ose) states? back first/);
   });
+
+  it("Done prints each recovered folder's lines that plan no changes, the same lines as the report page's Re-check column", async () => {
+    const h = harness();
+    const outs = await walkToEnd(h);
+    const done = outs.at(-1)!;
+    expect(done).toContain("To plan each one yourself, run its two lines. terraform plan says No changes:");
+    for (const d of ["net", "app"]) {
+      expect(done).toMatch(new RegExp(`^ {2}cd ${d} && \\S*terraform init`, "m"));
+      expect(done).toMatch(new RegExp(`^ {2}cd ${d} && \\S*terraform plan`, "m"));
+    }
+    // The page's Re-check column holds the same lines.
+    const io = h.io();
+    const app = createApp({ projectDir: h.dir, port: 0, coldStartRun: { env: io.env, ...io.coldStartRun } });
+    const get = async (p: string) => (await app.request(`http://127.0.0.1${p}`)).json();
+    const html: string = coldStartPage({ files: await get("/api/cold-start"), graph: await get("/api/graphdb"), diff: await get("/api/graphdb/index-diff"), run: await get("/api/cold-start/facts"), ending: "state" }, "2026-01-02T00:00:00Z");
+    const page = html.replace(/&amp;/g, "&");
+    for (const l of done.split("\n").filter((x) => /^ {2}cd \w+ && \S*terraform (init|plan)/.test(x))) expect(page).toContain(`<code>${l.trim()}</code>`);
+  });
 });
 
 describe("behold cold-start: Done's put-back lines", () => {
@@ -6046,6 +6175,33 @@ describe("behold cold-start: Done's put-back lines", () => {
     // The resource Done names is put back by its own line, and it comes first.
     expect(backs[0]).toContain("put-back.app.aws_sqs_queue.x=write");
     for (const l of backs) expect(l).toMatch(/aws_sqs_queue\.(\w+): .*put-back\.app\.aws_sqs_queue\.\1=write|^To put it back and match it: .*put-back\.app\.aws_sqs_queue\.x=write/);
+  });
+
+  const leftOutDone = async (reason: string, unclaimed: Record<string, unknown>[]) => {
+    const h = harness({ report: { app: () => ({ unmatched: [{ address: "aws_iam_role.r", type: "aws_iam_role", reason, candidates: [] }], unclaimed }) } });
+    writeFileSync(join(h.dir, "app", "role.tf"), 'resource "aws_iam_role" "r" {\n  name = "r"\n}\n');
+    await h.run(FIRST);
+    const outs = await walkToEnd(h, ["--answer", "match.app.aws_iam_role.r=out"]);
+    return outs.at(-1)!.replace(/\s+/g, " ");
+  };
+  const ROLE = { node: `aws/${ACCT}/us-east-1/listed/r-1`, type: "aws_iam_role", id: "r-1", name: "r", tags: {} };
+
+  it("a left-out resource whose kind the listing holds live with no code is said live and out of the state, with its put-back line, never listed nowhere", async () => {
+    const done = await leftOutDone("No listed role has name r.", [ROLE]);
+    expect(done).toContain("Left out of the state: app aws_iam_role.r (set aside in app/role.tf).");
+    expect(done).not.toContain("listed nowhere");
+    expect(done).toMatch(/It is in the \w+ and out of the state only\. Put it back and match it to import it\./);
+    expect(done).toContain("put-back.app.aws_iam_role.r=write");
+  });
+
+  it("a match the engine could not try (an argument not known) is never said listed nowhere", async () => {
+    const done = await leftOutDone("A role row is matched on its name, and its name argument is not known from configuration. Pair it from a log or by hand.", []);
+    expect(done).not.toContain("listed nowhere");
+  });
+
+  it("listed nowhere only when the listing holds no object of its kind", async () => {
+    const done = await leftOutDone("No listed role has name r.", []);
+    expect(done).toContain("It is listed nowhere.");
   });
 });
 
@@ -6112,6 +6268,57 @@ describe("behold cold-start: Done's list of changes someone else made", () => {
     expect(page).toContain("1 update kept every value your live resources report; the provider still ran its update, so the cloud may have recorded a new modification time.");
     expect(page).toContain("The two listings give no comparison for 1 resource, counted here apart from the list.");
     expect(page).not.toMatch(/(wrote|writes?) nothing|changed nothing/);
+  });
+
+  it("a provisioning state that reached success, a count the server keeps and an object the platform made are the cloud settling: one sentence, never someone else's change", async () => {
+    const SUB = "00000000-0000-0000-0000-000000000000";
+    const az = (type: string, id: string) => `azure/${SUB}/eastus2/${encodeURIComponent(type)}//subscriptions/${SUB}/resourceGroups/rg/providers/${id}`;
+    const settling = {
+      diff: {
+        unchanged: false,
+        nodes: {
+          added: [{ key: `azure/${SUB}/global/${encodeURIComponent("microsoft.insights/actiongroups")}//subscriptions/${SUB}/resourceGroups/rg/providers/microsoft.insights/actiongroups/Application Insights Smart Detection` }],
+          removed: [],
+          changed: [
+            { key: az("microsoft.keyvault/vaults", "Microsoft.KeyVault/vaults/kv"), properties: [{ path: "properties.provisioningState", before: "RegisteringDns", after: "Succeeded" }] },
+            { key: az("microsoft.web/serverfarms", "Microsoft.Web/serverFarms/plan"), properties: [{ path: "properties.numberOfSites", before: 0, after: 1 }] },
+            // A provisioning state that left success is someone's change.
+            { key: az("microsoft.storage/storageaccounts", "Microsoft.Storage/storageAccounts/st"), properties: [{ path: "properties.provisioningState", before: "Succeeded", after: "Failed" }] },
+          ],
+          notObserved: [],
+        },
+      },
+      tagChanges: [],
+    };
+    const h = harness({ classify: "quiet" });
+    const base = h.io().intercept!;
+    const intercept: ColdStartCliIO["intercept"] = (path, init) => (path.split("?")[0] === "/api/graphdb/index-diff" ? Response.json(settling) : base(path, init));
+    let argv = FIRST;
+    let out = "";
+    for (let i = 0; i < 30; i++) {
+      const r = await h.run(argv, { intercept });
+      out = r.out;
+      if (r.code === EXIT.recovered || (r.code !== EXIT.apply && !/^(Then run:|Answer them all|Once each line)/m.test(r.out))) break;
+      if (r.code === EXIT.apply) {
+        h.apply(/cd (\w+) && \S*terraform apply/m.exec(r.out)![1]!);
+        argv = [];
+        continue;
+      }
+      argv = pasted(r.out);
+    }
+    const flat = out.replace(/\s+/g, " ");
+    expect(flat).toContain("1 change in the account was not made by this recovery.");
+    expect(flat).toContain("3 more settled on their own after they were created.");
+    expect(flat).not.toContain("Smart Detection");
+    expect(flat).toMatch(/1 resource changed by someone else: \S*storageAccounts\/st\. /);
+    expect(flat).not.toMatch(/vaults\/kv|serverFarms\/plan/);
+    const io = h.io();
+    const app = createApp({ projectDir: h.dir, port: 0, coldStartRun: { env: io.env, ...io.coldStartRun } });
+    const get = async (p: string) => ((await intercept(p)) ?? (await app.request(`http://127.0.0.1${p}`))).json();
+    const html: string = coldStartPage({ files: await get("/api/cold-start"), graph: await get("/api/graphdb"), diff: await get("/api/graphdb/index-diff"), run: await get("/api/cold-start/facts"), ending: "state" }, "2026-01-02T00:00:00Z");
+    const page = html.replace(/<[^>]+>/g, " ").replace(/&#39;/g, "'").replace(/\s+/g, " ");
+    expect(page).toContain("3 more settled on their own after they were created.");
+    expect(page).not.toContain("Smart Detection");
   });
 });
 
@@ -6243,6 +6450,91 @@ describe("behold cold-start: moving to a new backend, a dry run that refuses a p
     // The replaces that follow are not questions of their own.
     expect(holds.some((x) => /aws_eks_cluster\.c$|aws_route_table_association\.x$/.test(x.code))).toBe(false);
     expect(flat).not.toContain("check again");
+  });
+});
+
+describe("behold cold-start: moving to a new backend, a folder some of whose blocks left the code", () => {
+  const STALE = "No resource block aws_sqs_queue.gone is declared in the root module. A marker at an address no block declares is one the next plan would act on as undeclared, so it is never written. Nothing is written for it.";
+  const LOST = { address: "tls_private_key.k", type: "tls_private_key", provider: "hashicorp/tls", consumers: [] };
+  const dryDoc = (entries: unknown[], plan: Record<string, unknown>) => ({ live_import_ids: "v1", estate: "acme-small", approve: false, bar_holds: false, bar_reason: "with every pair that would be written marked, the root's plan has 1 to create (tls_private_key.k).", wrote: false, counts: { pairs: 2, refused: entries.length - 1, missing: 0, would_write: 1, found_by_configuration: 0, record_carried: 0, would_record: 0, not_written: 0 }, entries: [{ address: "aws_vpc.main", status: "VERIFIED", carrier: "tags" }, ...entries], plan: { ran: true, error: "", creates: [], updates: [], deletes: [], replaces: [], ...plan }, imports: null });
+  const MOVE = ["--account", ACCT, "--regions", "us-east-1", "--ending", "stateless", "--bucket", "recs", "--bucket-region", "us-east-1", "--answer", "old-backend=off"];
+  const setup = (o: Parameters<typeof harness>[0]) => {
+    const h = harness(o);
+    const bin = join(h.base, "choudoufu");
+    writeFileSync(bin, "");
+    h.engine.bucketOk = true;
+    return { h, env: { PATH: "", XDG_DATA_HOME: join(h.base, "data"), CHOUDOUFU_BIN: bin } };
+  };
+  const toDry = async (h: ReturnType<typeof harness>, env: Record<string, string>) => {
+    let r = await h.run(MOVE, { env });
+    let err = r.err;
+    for (let i = 0; i < 6 && !/--answer '?(dry|add|lost)\.|not ready yet/.test(r.out) && /^(Then run:|Answer them all|Once each line)/m.test(r.out); i++) {
+      r = await h.run([...MOVE, ...pasted(r.out)], { env });
+      err += r.err;
+    }
+    return { ...r, err };
+  };
+  const GONE = '# Set aside by the cold-start guide until after the import: aws_sqs_queue.gone\n# resource "aws_sqs_queue" "gone" {\n#   name = "gone"\n# }\n';
+
+  it("takes a pair line out of the pairs an engine run is handed once its block is out of the code, says so, and puts it back with the block", async () => {
+    const { h, env } = setup({ rootOnly: true, report: { small: () => ({ pairs: [{ address: "aws_vpc.main", id: "vpc-1" }, { address: "aws_sqs_queue.gone", id: "q-1" }] }) } });
+    writeFileSync(join(h.dir, "q.tf"), GONE);
+    const r = await toDry(h, env);
+    const pairs = () => readFileSync(join(h.dir, "pairs.jsonl"), "utf8");
+    expect(pairs(), r.out + r.err).not.toContain("aws_sqs_queue.gone");
+    expect(pairs()).toContain("aws_vpc.main");
+    expect(r.err).toContain("pairs.jsonl no longer pairs aws_sqs_queue.gone: its block is out of the code. It goes back with it.");
+    // The block back in the code: its line is back too.
+    writeFileSync(join(h.dir, "q.tf"), 'resource "aws_sqs_queue" "gone" {\n  name = "gone"\n}\n');
+    const b = await h.run(MOVE, { env });
+    expect(pairs(), b.err).toContain("aws_sqs_queue.gone");
+  });
+
+  it("asks a value only the lost state had beside a refused pair: the lost value's question marks leaving it out, with no reader left, and the old-value sentence never stands alone", async () => {
+    const { h, env } = setup({ rootOnly: true, report: { small: () => ({ pairs: [{ address: "aws_vpc.main", id: "vpc-1" }], unpaired: [{ address: "tls_private_key.k", type: "tls_private_key", status: "not_listed", reason: "tls_private_key.k is a value terraform generated; no listing holds it." }] }) }, dry: () => dryDoc([{ address: "aws_sqs_queue.gone", status: "REFUSED", reason: STALE, ownership: "none" }], { creates: ["tls_private_key.k"], generated: [LOST] }) });
+    // Its one reader was left out earlier: the key's block stays, nothing reads it.
+    writeFileSync(join(h.dir, "q.tf"), `resource "tls_private_key" "k" {\n  algorithm = "RSA"\n}\n\n${GONE}`);
+    const r = await toDry(h, env);
+    expect(r.code, r.out).toBe(EXIT.hold);
+    expect(r.out).not.toContain("check again");
+    const holds = (await h.json([...MOVE, "--status"], { env })).doc.holds as Hq[];
+    const lost = holds.find((x) => /^lost\..*tls_private_key\.k$/.test(x.code))!;
+    expect(lost, JSON.stringify(holds.map((x) => x.code))).toBeDefined();
+    expect(lost.choices.map((c) => c.value), JSON.stringify(lost) + readFileSync(join(h.dir, "q.tf"), "utf8") + r.out).toEqual(["leave"]);
+    expect(lost.choices[0]!.text).toMatch(/\(recommended\)$/);
+    expect(lost.detail).toContain("Nothing that stays reads its computed value.");
+    expect(lost.detail.join("\n")).toContain('+ # resource "tls_private_key" "k" {');
+    // The refused pair of a block out of the code is out of the pairs file: no question of its own.
+    expect(holds.some((x) => /aws_sqs_queue\.gone$/.test(x.code))).toBe(false);
+    expect(r.out).not.toMatch(/asks for the old value/);
+    // Leaving it out comments the key out.
+    await h.run([...MOVE, "--answer", `${lost.code}=leave`], { env });
+    expect(readFileSync(join(h.dir, "q.tf"), "utf8")).toContain("# Set aside by the cold-start guide until after the import: tls_private_key.k");
+  });
+
+  it("in the wizard, a dry run no question covers stops with set-aside of the folder beside check again: the folder behind it goes on", async () => {
+    const { h, env } = setup({ dry: (root: string) => (root === "net" ? dryDoc([], { deletes: ["aws_vpc.old"] }) : undefined) });
+    const screens: string[] = [];
+    const term = autoTerm(40, (x) => (/still run terraform/.test(x) ? "1" : /not ready yet/.test(x) && /set this folder aside/.test(x) ? "s" : undefined));
+    const runLine = async (line: string, _c: string, _e: NodeJS.ProcessEnv, on: (l: string) => void) => {
+      const root = /^cd (\w+) /.exec(line)?.[1] ?? "";
+      if (line.includes("-approve")) {
+        h.engine.stamped.add(root);
+        on("1 resource(s) stamped, 0 refused");
+      } else if (/ apply /.test(line)) {
+        for (const n of h.engine.outputs[root] ?? ["vpc_id"]) h.engine.published.add(n);
+        on("Apply complete! Resources: 0 added, 0 changed, 0 destroyed.");
+      }
+      return 0;
+    };
+    const ended = await h.run(MOVE.slice(0, -2), { env, term: term as never, runLine, openUrl: () => undefined, copy: () => true }).catch((e) => ({ out: String(e), err: "", code: -1 }));
+    screens.push(...term.screens(), ended.out, ended.err);
+    const stop = screens.find((x) => /net: .*not ready|not ready yet/.test(x));
+    expect(stop, screens.join("\n=====\n")).toBeDefined();
+    expect(stop).toContain("[s] set this folder aside");
+    expect(stop).toContain("check again");
+    // Set aside, the walk goes on to the other folder and ends naming net as waiting.
+    expect(screens.join("\n")).toMatch(/Set aside by you, 1 waits: net\./);
   });
 });
 

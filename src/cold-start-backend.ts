@@ -1899,6 +1899,28 @@ export function outsideResources(dir: string, listed: readonly string[]): Array<
   return out;
 }
 
+/**
+ * The addresses of a pairs file a folder's code no longer declares: a
+ * resource block commented out or gone, a module call commented out or gone,
+ * or one for_each key the guide took out (its marker line names the key). A
+ * pair at such an address is one the engine refuses.
+ */
+export function undeclaredAddresses(dir: string, addresses: readonly string[]): string[] {
+  const resources = blocksOf(dir, "resource").filter((b) => b.labels.length >= 2);
+  const blocks = new Set(resources.map((b) => `${b.labels[0]}.${b.labels[1]}`));
+  const modules = new Set(blocksOf(dir, "module").map((b) => `module.${b.labels[0]}`));
+  const keysOut = new Set<string>();
+  const mark = new RegExp(`^[ \t]*${INSTANCE_ASIDE_MARK.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(.+?)\s*$`, "gm");
+  for (const b of resources) for (const m of b.body.matchAll(mark)) keysOut.add(`${b.labels[0]}.${b.labels[1]}[${m[1]}]`);
+  return addresses.filter((a) => {
+    if (a.startsWith("module.")) {
+      const call = /^module\.[^.[]+/.exec(a)![0];
+      return !modules.has(call) || keysOut.has(call);
+    }
+    return !blocks.has(a.replace(/\[[^\]]*\]$/, "")) || keysOut.has(a);
+  });
+}
+
 /** Where `depends_on = [ ... ]` sits at the top level of a block: the offsets of its line, its list's brackets, and its items. */
 function dependsOnOf(src: string, open: number, close: number): { lineStart: number; lineEnd: number; items: { start: number; end: number; text: string }[] } | undefined {
   const k = codeMask(src);
