@@ -275,12 +275,11 @@ export function statelessDone(rows, markers = null) {
   const ready = rows.length > 0 && !open.length;
   const folders = rows.length;
   const plural = (n, w) => `${n} ${w}${n === 1 ? "" : "s"}`;
-  const where = `in ${plural(folders, "folder")}, with ${plural(records, "record")} in the records bucket.`;
+  // A row is a deployment once any folder is deployed more than once: the count says what it counts.
+  const unit = rows.some((r) => r.deployment) ? "deployment" : "folder";
+  const where = `in ${plural(folders, unit)}, with ${plural(records, "record")} in the records bucket.`;
   // Each count as what it is: the engine's tagging write, the release dry run's reading, and (below) the second listing.
-  const line =
-    read < tagged
-      ? `The engine tagged ${plural(tagged, "resource")} ${where} The release dry run reads the tags on ${read} of them.${ready ? " Each folder's plan adds and destroys nothing." : ""}`
-      : `The tool reads its tags on ${plural(tagged, "resource")} ${where}${ready ? " Each folder's plan adds and destroys nothing." : ""}`;
+  const line = `The engine tagged ${plural(tagged, "resource")} ${where} The release dry run reads the tags on ${read} of them.${ready ? " Each folder's plan adds and destroys nothing." : ""}`;
   const missed = [...unlisted.values()].reduce((a, b) => a + b, 0);
   const types = [...unlisted.entries()].sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1)).map(([t, n]) => `${t} ${n}`);
   const listing = markers && markers.line && /gained/.test(markers.line) ? `The second listing shows the tags on ${read - missed} of ${read < tagged ? "those" : "them"}.${missed ? ` It shows none on the other ${missed} (${types.join(", ")}): the listing holds no tags for ${plural(unlisted.size, "kind")}, so the tool's own reading is the count.` : ""}` : "";

@@ -89,9 +89,9 @@ import type { Context, Hono } from "hono";
 import { hostedFindings, rootsOf } from "./cold-start.ts";
 import { KEPT_MARK, keptValueEdits, generatedBlocks, maskSecretImportIds, addValueImport, retireValueImports, valueSites, solveTemplate, siteWords, secretId, valueImportsFile } from "./cold-start-values.ts";
 import { valueProvider } from "./cold-start-backend.ts";
-import { applyBackendEdit, applyRemoteStateEdit, backendEdit, editSha, findBackendBlock, hostedJsonFile, lineDiff, ignoreChangesEdit, argumentValueEdit, ignoredNow, removeIgnoreEdit, unfinishedOps, commonStem, oldServiceHits, outputNames, outsideResources, moduleCalls, setAsideEdit, keepReadersPlan, instanceAsideEdit, instanceReaders, readsOnlyForOrder, dropDependsOnEdit, putBackEdit, SET_ASIDE_MARK, sensitiveVariables, tfvarsSetting, planSecrets, type OldServiceHit, moduleCopyTargets, moduleSubdir, moduleSourceEdit, registryName, remoteModules, valuesEdit, versionNotes, writeFileEdit, type FileEdit, cloudWorkspaceName, deploymentHint, findCloudBlock, localStatePath, planSummary, readPlanJson, remoteReads, sensitiveChanged, SENSITIVE_CHANGED, SENSITIVE_MASK, remoteStateEdit, stateKey, supportsLockfile, updatesFromText, upstreamCandidates, type StatePlace, type PlanValues } from "./cold-start-backend.ts";
+import { applyBackendEdit, applyRemoteStateEdit, backendEdit, editSha, findBackendBlock, hostedJsonFile, lineDiff, ignoreChangesEdit, argumentValueEdit, ignoredNow, removeIgnoreEdit, unfinishedOps, commonStem, oldServiceHits, outputNames, outsideResources, moduleCalls, localModuleDirs, setAsideEdit, keepReadersPlan, instanceAsideEdit, instanceReaders, readsOnlyForOrder, dropDependsOnEdit, putBackEdit, SET_ASIDE_MARK, sensitiveVariables, tfvarsSetting, planSecrets, type OldServiceHit, moduleCopyTargets, moduleSubdir, moduleSourceEdit, registryName, remoteModules, valuesEdit, versionNotes, writeFileEdit, type FileEdit, cloudWorkspaceName, deploymentHint, findCloudBlock, localStatePath, planSummary, readPlanJson, remoteReads, sensitiveChanged, SENSITIVE_CHANGED, SENSITIVE_MASK, remoteStateEdit, stateKey, supportsLockfile, updatesFromText, upstreamCandidates, type StatePlace, type PlanValues } from "./cold-start-backend.ts";
 // @ts-expect-error plain browser ESM: the old backend's follow-ups, the same words the guide says
-import { oldBackendSteps, ownershipOf } from "../web/cold-start-steps.js";
+import { CASE_BLIND_IDS, oldBackendSteps, ownershipOf } from "../web/cold-start-steps.js";
 import { applyEstateOutputsEdit, enginePlanRead, estateOutputsEdit, publishedOutputs, publishedValues } from "./cold-start-outputs.ts";
 import { userIndexDir } from "./graph-db/sources.ts";
 import { awsCredentialSource, tfFiles } from "./index-defaults.ts";
@@ -144,6 +144,8 @@ export interface RunInputs {
   secrets: Record<string, string>;
   /** Of `secrets`, the names whose values are masked in output: absent, every one is. */
   masked?: string[];
+  /** Secret ids by the environment variable a pairs line's value_from names: an engine run's environment only, never a file. */
+  pairValues?: Record<string, string>;
   /** Variables given an empty value on purpose: every reader of them is left out of the recovery. Each goes to the run as TF_VAR_<name>="". */
   blank?: string[];
   /**
@@ -165,7 +167,7 @@ export interface RunInputs {
   records?: string;
 }
 
-export type InputField = "account" | "regions" | "bucket" | "bucketRegion" | "estate" | "log" | "stateWhere" | "stateBucket" | "statePrefix" | "stateRegion" | "deployment" | "varFile" | "vars" | "stateLayout" | "secrets" | "family" | "kubeconfig" | "context" | "scopeId" | "records";
+export type InputField = "account" | "regions" | "bucket" | "bucketRegion" | "estate" | "log" | "stateWhere" | "stateBucket" | "statePrefix" | "stateRegion" | "deployment" | "varFile" | "vars" | "stateLayout" | "secrets" | "family" | "kubeconfig" | "context" | "scopeId" | "records" | "pairValues";
 
 /** A kubeconfig context's name, and an Azure subscription or Google project id. */
 export const CONTEXT = /^[A-Za-z0-9@._:\/-]{1,253}$/;
@@ -315,6 +317,20 @@ export function parseInputs(raw: unknown, projectDir = "."): { inputs: RunInputs
       }
   }
   const masked = Array.isArray(r.masked) ? (r.masked as unknown[]).filter((x): x is string => typeof x === "string" && VAR_NAME.test(x)) : undefined;
+  // Secret ids a pairs line names by value_from env:<NAME>: handed to the engine's run in its environment, never written.
+  const pairValues: Record<string, string> = {};
+  if (r.pairValues !== undefined) {
+    const raw = r.pairValues;
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) problems.push({ field: "pairValues", text: "Secret ids go as name and value." });
+    else
+      for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+        if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(k) || typeof v !== "string" || !v || v.length > 4096) {
+          problems.push({ field: "pairValues", text: "A secret id is a text of up to 4096 characters under a name of letters, digits and underscores." });
+          break;
+        }
+        pairValues[k] = v;
+      }
+  }
   const blank = Array.isArray(r.blank) ? (r.blank as unknown[]).filter((x): x is string => typeof x === "string" && VAR_NAME.test(x)) : undefined;
   // Another family's listing: its family and scope, each of its shape.
   const familyRaw = str("family");
@@ -355,6 +371,7 @@ export function parseInputs(raw: unknown, projectDir = "."): { inputs: RunInputs
       secrets: bad.has("secrets") ? {} : secrets,
       ...(masked ? { masked } : {}),
       ...(blank && blank.length ? { blank } : {}),
+      ...(Object.keys(pairValues).length && !bad.has("pairValues") ? { pairValues } : {}),
     },
     problems,
   };
@@ -982,6 +999,7 @@ const MISSING_TEXT: Record<InputField, string> = {
   vars: "Type the deployment's values.",
   stateLayout: "Choose how each deployment keeps its own state.",
   secrets: "Give the secret values.",
+  pairValues: "Type the secret id again.",
   family: "Name the listing's family.",
   kubeconfig: "Name the kubeconfig the cluster is in.",
   context: "Name the kubeconfig context of the cluster.",
@@ -1346,6 +1364,14 @@ export function estateOfFile(text: string): string | undefined {
 }
 
 /** Whether `text` is one pairs v1 line: an object with a string address and id, and a known `from` when it has one. */
+/** A pairs line's reference to its id in place of the id: the paired object that holds it, or an environment variable of the engine's run. */
+export const VALUE_FROM = /^(holder|env:[A-Za-z_][A-Za-z0-9_]*)$/;
+
+/** The environment variable a typed secret id is handed to the engine in, derived from its address: letters, digits and underscores. */
+export function pairValueName(address: string): string {
+  return `BEHOLD_PAIR_${address.replace(/[^A-Za-z0-9]+/g, "_").replace(/^_+|_+$/g, "").toUpperCase()}`.slice(0, 200);
+}
+
 export function isPairsLine(text: string): boolean {
   let v: unknown;
   try {
@@ -1355,7 +1381,11 @@ export function isPairsLine(text: string): boolean {
   }
   if (!v || typeof v !== "object" || Array.isArray(v)) return false;
   const o = v as Record<string, unknown>;
-  if (typeof o.address !== "string" || !o.address || typeof o.id !== "string" || !o.id) return false;
+  if (typeof o.address !== "string" || !o.address) return false;
+  // A line gives its id, or names it by reference (value_from): one of the two.
+  const hasId = typeof o.id === "string" && !!o.id;
+  const ref = o.value_from === undefined ? undefined : typeof o.value_from === "string" && VALUE_FROM.test(o.value_from) ? o.value_from : null;
+  if (ref === null || hasId === (ref !== undefined)) return false;
   if (o.from !== undefined && !(typeof o.from === "string" && /^(hand|config|index:.+|log:.+|show-json:.+)$/.test(o.from))) return false;
   return true;
 }
@@ -1375,8 +1405,8 @@ export function pairedIds(text: string): Map<string, string> {
   const out = new Map<string, string>();
   for (const l of text.split(/\r?\n/)) {
     if (!isPairsLine(l)) continue;
-    const v = JSON.parse(l) as { address: string; id: string };
-    if (!out.has(v.address)) out.set(v.address, v.id);
+    const v = JSON.parse(l) as { address: string; id?: string };
+    if (!out.has(v.address)) out.set(v.address, v.id ?? "");
   }
   return out;
 }
@@ -1701,8 +1731,16 @@ export function unitEnv(tool: Tool, base: NodeJS.ProcessEnv, unitDir: string, v:
   if (tool === "terraform" || tool === "engine") for (const k of v.blank ?? []) if (env[`TF_VAR_${k}`] === undefined) env[`TF_VAR_${k}`] = "";
   // A value a variables file of the folder gives is the file's: never also in the environment, where another deployment's answer would collide with it.
   if ((tool === "terraform" || tool === "engine") && rootDir !== undefined) for (const n of fileGivenNames(rootDir, v)) delete env[`TF_VAR_${n}`];
+  // A secret id named by value_from env:<NAME>: in the engine's environment, with no log setting, since a provider's log can carry an import id.
+  if (tool === "engine" && v.pairValues && Object.keys(v.pairValues).length) {
+    Object.assign(env, v.pairValues);
+    for (const k of PROVIDER_LOG_VARS) delete env[k];
+  }
   return env;
 }
+
+/** The settings that turn a provider's log on: never set for a run handed a secret id. */
+export const PROVIDER_LOG_VARS = ["TF_LOG", "TF_LOG_CORE", "TF_LOG_PROVIDER", "TF_LOG_PATH"];
 
 /** The files terraform and the engine read variables from by themselves, beside any named one. */
 const AUTO_VAR_FILE = /^(terraform\.tfvars|terraform\.tfvars\.json|.+\.auto\.tfvars|.+\.auto\.tfvars\.json)$/;
@@ -1816,10 +1854,27 @@ export function personFiles(dir: string, created: ReadonlySet<string> = new Set(
   }
 }
 
-/** The content of a folder's person files, hashed: what the plan was of. A touch or a checkout of the same bytes changes nothing. */
+/**
+ * The .tf files of every local module a folder calls, transitively, as paths
+ * relative to the folder (`../modules/service/main.tf`): a plan of the folder
+ * reads them as much as its own. Read only, wherever the module lives.
+ */
+export function moduleInputFiles(dir: string): string[] {
+  const out: string[] = [];
+  for (const m of localModuleDirs(dir)) {
+    try {
+      for (const f of readdirSync(m).filter((x) => /\.tf(\.json)?$/.test(x)).sort()) out.push(relative(dir, join(m, f)));
+    } catch {
+      // a module folder that is not there: the plan fails on it, and says so
+    }
+  }
+  return out;
+}
+
+/** The content of a folder's person files and the local modules it calls, hashed: what the plan was of. A touch or a checkout of the same bytes changes nothing. */
 export function codePrint(dir: string, created: ReadonlySet<string> = new Set()): string {
   const h = createHash("sha256");
-  for (const f of personFiles(dir, created)) h.update(f).update("\0").update(readFileSafe(join(dir, f))).update("\0");
+  for (const f of [...personFiles(dir, created), ...moduleInputFiles(dir)]) h.update(f).update("\0").update(readFileSafe(join(dir, f))).update("\0");
   return h.digest("hex");
 }
 
@@ -1838,7 +1893,7 @@ export function codeEditedAfter(dir: string, at: string | undefined, print?: str
   if (print) return codePrint(dir, created) !== print;
   const t = at ? Date.parse(at) : NaN;
   if (!Number.isFinite(t)) return false;
-  return personFiles(dir, created).some((f) => {
+  return [...personFiles(dir, created), ...moduleInputFiles(dir)].some((f) => {
     try {
       return statSync(join(dir, f)).mtimeMs > t + 1000;
     } catch {
@@ -1857,11 +1912,13 @@ function importFileDeployment(f: string): string | undefined {
 /**
  * The files one deployment's plan reads: every .tf and variables file of the
  * folder, behold's own writes included, less the import files behold wrote
- * for another deployment.
+ * for another deployment, then the .tf files of every local module it calls
+ * (moduleInputFiles), relative to the folder.
  */
 export function planInputFiles(dir: string, deployment = ""): string[] {
+  let own: string[] = [];
   try {
-    return readdirSync(dir)
+    own = readdirSync(dir)
       .filter((f) => /\.(tf|tfvars|tfvars\.json)$/.test(f))
       .filter((f) => {
         const d = importFileDeployment(f);
@@ -1871,6 +1928,7 @@ export function planInputFiles(dir: string, deployment = ""): string[] {
   } catch {
     return [];
   }
+  return [...own, ...moduleInputFiles(dir)];
 }
 
 /** Held for this process only: never written, logged or reported. A print made with answers in it matches no other process's. */
@@ -2519,6 +2577,7 @@ export function notInCodeByScope(all: readonly UnclaimedObject[]): { where: stri
 export function unclaimedObjects(project: string, held: (root: string, deployment: string) => readonly string[] = () => [], projectCache = ""): { all: UnclaimedObject[]; batch: Map<string, string> } {
   const abs = resolve(project);
   const claimed = new Set<string>();
+  const claimedForms = new Map<string, Set<string>>();
   const batch = new Map<string, string>();
   const seen = new Map<string, UnclaimedObject>();
   const str = (v: unknown) => (typeof v === "string" ? v : "");
@@ -2534,6 +2593,8 @@ export function unclaimedObjects(project: string, held: (root: string, deploymen
         if (typeof id === "string") claimed.add(id);
       }
       const doc = jsonOf(readPairsReport(projectCache, dir, r.dir, d)) as Record<string, unknown> | undefined;
+      const pairLines = readFileSafe(join(dir, pairsFileOf(d))).split(/\r?\n/).filter(isPairsLine).map((l) => JSON.parse(l) as { address: string; id?: string });
+      for (const [t, f] of heldIdForms(join(dir, localStatePath(d) || "terraform.tfstate"), pairLines, doc && Array.isArray(doc.paired) ? (doc.paired as { type?: string; id?: string; native_id?: string }[]) : [])) claimedForms.set(t, new Set([...(claimedForms.get(t) ?? []), ...f]));
       if (!doc) continue;
       for (const k of ["paired", "owned"]) for (const p of Array.isArray(doc[k]) ? (doc[k] as Record<string, unknown>[]) : []) for (const f of ["id", "native_id"]) if (str(p[f])) claimed.add(str(p[f]));
       for (const u of Array.isArray(doc.unclaimed) ? (doc.unclaimed as Record<string, unknown>[]) : []) {
@@ -2548,7 +2609,11 @@ export function unclaimedObjects(project: string, held: (root: string, deploymen
       }
     }
   }
-  const all = [...seen.values()].filter((o) => !claimed.has(o.id) && !claimed.has(o.node.split("/").slice(4).join("/"))).sort((a, b) => a.type.localeCompare(b.type) || a.id.localeCompare(b.id));
+  // Held under any of its ids, of its own type: a name where the listing gives a number, a self link.
+  const heldAs = (o: UnclaimedObject) => {
+    return formsMeet(claimedForms.get(o.type), idForms(o.id, o.name, o.node.split("/").slice(4).join("/")), o.node);
+  };
+  const all = [...seen.values()].filter((o) => !claimed.has(o.id) && !claimed.has(o.node.split("/").slice(4).join("/")) && !heldAs(o)).sort((a, b) => a.type.localeCompare(b.type) || a.id.localeCompare(b.id));
   return { all, batch };
 }
 
@@ -3696,7 +3761,7 @@ export function coldStartRunner(deps: RunnerDeps) {
     const maskNames = inputs.masked ? new Set([...inputs.masked, ...sensitiveVariables(rootDir).map((x) => x.name), ...typedSecret]) : null;
     // A listing, or a folder's engine or terraform run, signs in with a token the family's own tool gives: asked now, held for this child only, masked in its output.
     const signIn = signInFor(e.tool, root !== undefined ? rootDir : undefined, inputs);
-    const maskValues = [...Object.entries(inputs.secrets ?? {}).filter(([k]) => !maskNames || maskNames.has(k)).map(([, v]) => v), ...Object.values(signIn.env).filter((x): x is string => !!x)];
+    const maskValues = [...Object.entries(inputs.secrets ?? {}).filter(([k]) => !maskNames || maskNames.has(k)).map(([, v]) => v), ...Object.values(inputs.pairValues ?? {}), ...Object.values(signIn.env).filter((x): x is string => !!x)];
     if (signIn.why) appendFileSync(logFile, `behold: ${signIn.why}\n`);
     const logMask = secretMasker(maskValues);
     const outMask = secretMasker(maskValues);
@@ -4342,19 +4407,32 @@ export function coldStartRunner(deps: RunnerDeps) {
   }
 
   /** Add one hand line to a unit's pairs file. */
-  function addPairLine(project: string, rawRoot: unknown, line: unknown, rawDeployment?: unknown): { ok: true; file: string } | { ok: false; status: 400 | 409; error: string } {
+  function addPairLine(project: string, rawRoot: unknown, line: unknown, rawDeployment?: unknown, rewriteByReference = false): { ok: true; file: string } | { ok: false; status: 400 | 409; error: string } {
     const root = rootOf(rawRoot, rootsFor(project));
     if (root === undefined) return { ok: false, status: 400, error: `${JSON.stringify(rawRoot ?? null)} is not a folder behold found in this repository` };
     const deployment = typeof rawDeployment === "string" ? rawDeployment : "";
     if (deployment && !DEPLOYMENT.test(deployment)) return { ok: false, status: 400, error: "a deployment's name is lowercase letters, digits, dashes and underscores" };
-    if (typeof line !== "string" || /[\r\n]/.test(line) || !isPairsLine(line)) return { ok: false, status: 400, error: "the line is not one pairs v1 line: an object with an address and an id" };
-    const v = JSON.parse(line) as { address: string; id: string; from?: string };
-    const clean = JSON.stringify({ address: v.address, id: v.id, from: "hand" });
+    if (typeof line !== "string" || /[\r\n]/.test(line) || !isPairsLine(line)) return { ok: false, status: 400, error: "the line is not one pairs v1 line: an object with an address and an id, or a value_from in place of the id" };
+    const v = JSON.parse(line) as { address: string; id?: string; value_from?: string; from?: string };
+    const clean = JSON.stringify(v.value_from ? { address: v.address, value_from: v.value_from, from: "hand" } : { address: v.address, id: v.id, from: "hand" });
     const name = pairsFileOf(deployment);
     const target = join(resolve(project), root, name);
+    const text = readFileSafe(target);
     // The same match again (an answer given before a stop, before its folder was matched again) is taken as given.
-    if (pairedIds(readFileSafe(target)).get(v.address) === v.id) return { ok: true, file: join(root, name) };
-    if (pairedAddresses(readFileSafe(target)).has(v.address)) return { ok: false, status: 409, error: `${join(root, name)} already has a line for ${v.address}. Edit that line in the file to change it.` };
+    if (text.split(/\r?\n/).some((l) => l.trim() === clean)) return { ok: true, file: join(root, name) };
+    if (!v.value_from && pairedIds(text).get(v.address) === v.id) return { ok: true, file: join(root, name) };
+    // A line naming its id by reference takes the place of one that held the id itself: the value leaves the file.
+    if (v.value_from && rewriteByReference) {
+      const lines = text.split(/\r?\n/);
+      const at = lines.findIndex((l) => isPairsLine(l) && (JSON.parse(l) as { address: string }).address === v.address);
+      if (at >= 0) {
+        lines[at] = clean;
+        writeFileSync(target, lines.join("\n"), { mode: 0o600 });
+        noteWrites(project, [{ file: rel(root, name), how: "edited", by: "a pair by hand" }]);
+        return { ok: true, file: join(root, name) };
+      }
+    }
+    if (pairedAddresses(text).has(v.address)) return { ok: false, status: 409, error: `${join(root, name)} already has a line for ${v.address}. Edit that line in the file to change it.` };
     const had = existsSync(target);
     appendPairs(target, [clean]);
     noteWrites(project, [{ file: rel(root, name), how: had ? "edited" : "created", by: "a pair by hand" }]);
@@ -4590,6 +4668,15 @@ export function coldStartRunner(deps: RunnerDeps) {
       if (o.out === true) have.add(o.address);
       else have.delete(o.address);
       now.outOfState = { ...(now.outOfState ?? {}), [unit]: [...have] };
+    }
+    if ("leftWhy" in patch) {
+      // {address, why}: why a resource was left out, as its question said it; why null forgets it (it was put back).
+      const o = patch.leftWhy as { address?: unknown; why?: unknown } | null;
+      if (!unit || !o || typeof o.address !== "string" || !/^[A-Za-z0-9_.[\]"-]+$/.test(o.address)) return { ok: false, error: "name the unit and the address left out" };
+      const m = { ...(now.leftWhy?.[unit] ?? {}) };
+      if (Array.isArray(o.why)) m[o.address] = o.why.filter((x): x is string => typeof x === "string" && x.length < 4000).slice(0, 8);
+      else delete m[o.address];
+      now.leftWhy = { ...(now.leftWhy ?? {}), [unit]: m };
     }
     if ("shared" in patch) {
       // The choices the page and the command both keep (web/cold-start-handoff.js), stamped when kept.
@@ -5256,7 +5343,7 @@ async function jsonBody(c: Context, keys: ReadonlySet<string>): Promise<{ ok: tr
 const RUN_KEYS = new Set(["run", "root", "inputs"]);
 const KEEP_KEYS = new Set(["root", "along", "file", "sha"]);
 const FILE_KEYS = new Set(["root", "inputs"]);
-const LINE_KEYS = new Set(["root", "line", "deployment"]);
+const LINE_KEYS = new Set(["root", "line", "deployment", "replace"]);
 const REMOTE_KEYS = new Set(["root", "name", "upstream", "inputs", "sha"]);
 const EDIT_KEYS = new Set(["root", "inputs", "sha", "replace"]);
 const VALUES_KEYS = new Set(["root", "file", "values", "secret", "sha"]);
@@ -5418,7 +5505,7 @@ export function mountColdStartRuns(app: Hono, runner: ColdStartRunner, deps: Pic
     if (no) return no;
     const b = await jsonBody(c, LINE_KEYS);
     if (!b.ok) return b.res;
-    const r = runner.addPairLine(deps.projectDir(), b.body.root, b.body.line, b.body.deployment);
+    const r = runner.addPairLine(deps.projectDir(), b.body.root, b.body.line, b.body.deployment, b.body.replace === true);
     return r.ok ? c.json(r) : c.json({ error: r.error, code: "cold-start-pair-line" }, r.status);
   });
 
@@ -5440,7 +5527,7 @@ export function mountColdStartRuns(app: Hono, runner: ColdStartRunner, deps: Pic
   app.post("/api/cold-start/guide", async (c) => {
     const no = refused(c);
     if (no) return no;
-    const b = await jsonBody(c, new Set(["ending", "unit", "accepted", "target", "oldService", "outOfState", "shared", "stop"]));
+    const b = await jsonBody(c, new Set(["ending", "unit", "accepted", "target", "oldService", "outOfState", "leftWhy", "shared", "stop"]));
     if (!b.ok) return b.res;
     const r = runner.setGuide(deps.projectDir(), b.body);
     // Keeping a value out of the state takes its import block out of the imports file now; the next imports run writes it back otherwise.
@@ -5797,6 +5884,10 @@ export interface ColdStartRunFacts {
     appliedBy?: "behold" | "you";
     /** Resources of providers the listing does not cover, and what became of each. */
     outside?: Array<{ address: string; provider: string; course: "hand" | "set-aside" | "open"; file?: string }>;
+    /** Why each resource was left out, as the question that left it out said it, by address. */
+    leftWhy?: Record<string, string[]>;
+    /** The id the folder's local state holds for each resource in it, by address. */
+    stateIds?: Record<string, string>;
     /** The code edits in this unit's folder. */
     codeEdits?: Array<{ kind: Exclude<CodeEdit["kind"], "set_aside">; file: string; address?: string; attributes?: string[]; removed?: boolean; commit?: string }>;
     /**
@@ -5805,7 +5896,7 @@ export interface ColdStartRunFacts {
      * says whether the code and the account agree; its outputs read names
      * what it has published. Read-only, all of it.
      */
-    engine?: { estate?: string; bucket?: string; tagged: number; stamped?: number; records: number; unread: Array<{ address: string; why: string; stamped?: boolean }>; plan?: { at: string; noChanges: boolean; add: number; change: number; destroy: number; outputsOnly: boolean }; published: string[] };
+    engine?: { estate?: string; bucket?: string; tagged: number; addresses?: string[]; stamped?: number; records: number; unread: Array<{ address: string; why: string; stamped?: boolean }>; plan?: { at: string; noChanges: boolean; add: number; change: number; destroy: number; outputsOnly: boolean }; published: string[] };
   }>;
   /** Every edit of the code the guide made or wrote from a button, with the commit that holds it once committed. */
   codeEdits?: Array<{ kind: Exclude<CodeEdit["kind"], "set_aside">; file: string; address?: string; attributes?: string[]; removed?: boolean; commit?: string }>;
@@ -5895,6 +5986,8 @@ export interface GuideKept {
   applied?: Record<string, PlanCounts>;
   /** Per unit key: generated secrets the person keeps out of the state. Their import blocks are taken out of each imports file written. */
   outOfState?: Record<string, string[]>;
+  /** Per unit key, then address: why a resource was left out, as the question that left it out said it, kept at the answer. */
+  leftWhy?: Record<string, Record<string, string[]>>;
   /** The choices the page and the command both keep, in the panel's stored form, and when they were kept. */
   shared?: { at: string; form: string };
   /** Where the terminal command last stopped: its --json document (src/cold-start-cli.ts statusDocument). */
@@ -5948,6 +6041,13 @@ export function readGuideKeptFrom(v: Record<string, unknown>): GuideKept {
   if (obj(v.outOfState)) {
     out.outOfState = {};
     for (const [k, l] of Object.entries(v.outOfState)) if (Array.isArray(l)) out.outOfState[k] = l.filter((x): x is string => typeof x === "string" && /^[A-Za-z0-9_.[\]"-]+$/.test(x));
+  }
+  if (obj(v.leftWhy)) {
+    out.leftWhy = {};
+    for (const [k, m] of Object.entries(v.leftWhy)) {
+      if (!obj(m)) continue;
+      out.leftWhy[k] = Object.fromEntries(Object.entries(m).filter(([a, l]) => /^[A-Za-z0-9_.[\]"-]+$/.test(a) && Array.isArray(l)).map(([a, l]) => [a, (l as unknown[]).filter((x): x is string => typeof x === "string" && x.length < 4000).slice(0, 8)]));
+    }
   }
   if (obj(v.accepted))
     for (const [k, a] of Object.entries(v.accepted)) {
@@ -6017,6 +6117,80 @@ export function localStateMeta(path: string): { lineage?: string; serial?: numbe
     }
   } catch {
     // not a state file
+  }
+  return out;
+}
+
+/** Whether a listed object's ids meet a set of held forms: as they are, or in lower case where its family's ids are case-blind. */
+function formsMeet(held: Set<string> | undefined, forms: readonly string[], node: string): boolean {
+  if (!held) return false;
+  if (forms.some((f) => held.has(f))) return true;
+  if (!CASE_BLIND_IDS.has(node.split("/")[0] ?? "")) return false;
+  const low = new Set([...held].map((x) => x.toLowerCase()));
+  return forms.some((f) => low.has(f.toLowerCase()));
+}
+
+/** Every form an id goes by: itself and its last path segment. */
+function idForms(...ids: unknown[]): string[] {
+  const out = new Set<string>();
+  for (const x of ids) {
+    if (typeof x !== "string" && typeof x !== "number") continue;
+    const v = String(x);
+    if (!v) continue;
+    out.add(v);
+    const last = v.split("/").filter(Boolean).pop();
+    if (last) out.add(last);
+  }
+  return [...out];
+}
+
+/** An attribute of a state instance that names the object: its id, name, self link, or another id. */
+const ID_ATTR = /^(id|name|self_link|arn|.+_id|.+_link)$/;
+
+/**
+ * The ids a unit holds, by resource type, in every form: its pairs lines'
+ * ids, its pairs report's matched ids, and its local state's id, name and
+ * link attributes, each with its last path segment. A listed object of that
+ * type with any of these forms is managed.
+ */
+export function heldIdForms(stateFile: string, lines: readonly { address: string; id?: string }[], paired: readonly { type?: string; id?: string; native_id?: string }[]): Map<string, Set<string>> {
+  const out = new Map<string, Set<string>>();
+  const add = (type: string | undefined, forms: string[]) => {
+    if (!type || !forms.length) return;
+    const set = out.get(type) ?? new Set<string>();
+    for (const f of forms) set.add(f);
+    out.set(type, set);
+  };
+  for (const l of lines) add(l.address.replace(/^(module\.[^.]+\.)*/, "").split(".")[0], idForms(l.id));
+  for (const p of paired) add(p.type, idForms(p.id, p.native_id));
+  try {
+    const doc = JSON.parse(readFileSync(stateFile, "utf8")) as { resources?: { mode?: string; type?: string; instances?: { attributes?: Record<string, unknown> }[] }[] };
+    for (const r of doc.resources ?? []) {
+      if (r.mode !== "managed" || !r.type) continue;
+      for (const i of r.instances ?? []) add(r.type, idForms(...Object.entries(i.attributes ?? {}).filter(([k]) => ID_ATTR.test(k)).map(([, v]) => v)));
+    }
+  } catch {
+    // no state file
+  }
+  return out;
+}
+
+/** Each managed resource's id in a local state file, by its full address (module path and index included). {} without one. */
+export function stateIdsByAddress(stateFile: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  try {
+    const doc = JSON.parse(readFileSync(stateFile, "utf8")) as { resources?: { mode?: string; module?: string; type?: string; name?: string; instances?: { index_key?: string | number; attributes?: Record<string, unknown> }[] }[] };
+    for (const r of doc.resources ?? []) {
+      if (r.mode !== "managed" || !r.type || !r.name) continue;
+      for (const i of r.instances ?? []) {
+        const id = i.attributes?.id;
+        if (typeof id !== "string" || !id) continue;
+        const key = i.index_key === undefined ? "" : typeof i.index_key === "number" ? `[${i.index_key}]` : `[${JSON.stringify(i.index_key)}]`;
+        out[`${r.module ? `${r.module}.` : ""}${r.type}.${r.name}${key}`] = id;
+      }
+    }
+  } catch {
+    // no state file
   }
   return out;
 }
@@ -6368,12 +6542,15 @@ function engineFacts(rootDir: string, relRec: RunRecord | undefined, relOut: str
     ...(estate ? { estate } : {}),
     ...(bucket ? { bucket } : {}),
     tagged: Array.isArray(doc.resources) ? doc.resources.length : 0,
+    // The addresses the release dry run reads tags on: an apply's write to one of them is the same resource, counted once.
+    addresses: (Array.isArray(doc.resources) ? doc.resources : []).map((r) => (r && typeof r === "object" ? (r as { address?: unknown }).address : undefined)).filter((a): a is string => typeof a === "string"),
     // The engine's own count of its tagging write, beside the release dry run's reading.
     ...(wrote ? { stamped: wrote.tagged } : {}),
     records: Array.isArray(doc.records?.objects) ? doc.records!.objects!.length : 0,
     unread: (doc.unread ?? []).filter((u) => typeof u.address === "string").map((u) => ({ address: u.address!, why: u.reason ?? "", ...(wrote && wrote.addresses.includes(u.address!) ? { stamped: true } : {}) })),
     ...(plan ? { plan } : {}),
-    published: outRec && outRec.state === "succeeded" ? publishedOutputs(jsonOf(outOut)) : [],
+    // What the engine read back as published, and every output the code declares once the folder's plan has none left to publish.
+    published: [...new Set([...(outRec && outRec.state === "succeeded" ? publishedOutputs(jsonOf(outOut)) : []), ...(plan && plan.noChanges ? outputNames(rootDir) : [])])],
   };
 }
 
@@ -6416,7 +6593,9 @@ export async function readColdStartFacts(dir: string, env: NodeJS.ProcessEnv = p
   }
   const pairedIds = new Set<string>();
   const notListed = new Set<string>();
-  const unclaimed: { type: string; id: string; name: string }[] = [];
+  const unclaimed: { type: string; id: string; name: string; forms: string[]; node: string }[] = [];
+  // Every id form each type is held under, across the units: a listed object named by any of them is managed.
+  const heldForms = new Map<string, Set<string>>();
   const readers: NonNullable<ColdStartRunFacts["generatedReaders"]> = [];
   const advice: Advice[] = [];
   const writeTimes: number[] = [];
@@ -6499,7 +6678,10 @@ export async function readColdStartFacts(dir: string, env: NodeJS.ProcessEnv = p
       }
       const resources = (lines as { address: string; from?: string }[]).map((l) => ({ address: l.address, how: matchHow(l.from, onOf.get(l.address), generatedAddrs.has(l.address) || genTypes.has(l.address.replace(/^(module\.[^.]+\.)*/, "").split(".")[0]!)) }));
       const how = Object.fromEntries(MATCH_HOWS.map((h) => [h, resources.filter((r) => r.how === h).length])) as Record<MatchHow, number>;
-      for (const u of Array.isArray(report.unclaimed) ? (report.unclaimed as { type?: string; native_id?: string; id?: string; name?: string }[]) : []) unclaimed.push({ type: u.type ?? "", id: u.native_id ?? u.id ?? "", name: u.name ?? "" });
+      for (const u of Array.isArray(report.unclaimed) ? (report.unclaimed as { type?: string; native_id?: string; id?: string; name?: string; node?: string }[]) : []) unclaimed.push({ type: u.type ?? "", id: u.native_id ?? u.id ?? "", name: u.name ?? "", forms: idForms(u.native_id, u.id, u.name), node: u.node ?? "" });
+      for (const [t, f] of heldIdForms(join(rootDir, localStatePath(d) || "terraform.tfstate"), lines as { address: string; id?: string }[], Array.isArray(report.paired) ? (report.paired as { type?: string; id?: string; native_id?: string }[]) : [])) heldForms.set(t, new Set([...(heldForms.get(t) ?? []), ...f]));
+      // The id the state holds for each resource in it: the report shows that spelling, not the listing's.
+      const stateIdOf = stateIdsByAddress(join(rootDir, localStatePath(d) || "terraform.tfstate"));
       // The lines that init and plan this unit, as the guide ran them, less what only behold needs.
       const person = (r: RunRecord | undefined) => (r?.line ?? "").replace(/\s+-(?:out=\S+|no-color|input=false|lock=false)/g, "").trim();
       const cd = root.dir === "." ? "" : `cd ${root.dir} && `;
@@ -6599,6 +6781,8 @@ export async function readColdStartFacts(dir: string, env: NodeJS.ProcessEnv = p
         ...(appliedAt ? { appliedAt } : {}),
         ...(wizardApplied.has(key) ? { appliedBy: "behold" as const } : appliedAt || (sum?.noChanges && paired.size > 0 && (state?.resources ?? 0) > 0) ? { appliedBy: "you" as const } : {}),
         ...(outside.length ? { outside: outside.map((o) => ({ address: o.address, provider: o.provider, course: o.course, ...(o.file ? { file: root.dir === "." ? o.file : `${root.dir}/${o.file}` } : {}) })) } : {}),
+        ...(kept.leftWhy?.[key] && Object.keys(kept.leftWhy[key]!).length ? { leftWhy: kept.leftWhy[key] } : {}),
+        ...(Object.keys(stateIdOf).length ? { stateIds: stateIdOf } : {}),
         ...(engine ? { engine } : {}),
         ...(owned.length ? { ownership: owned } : {}),
       });
@@ -6626,6 +6810,8 @@ export async function readColdStartFacts(dir: string, env: NodeJS.ProcessEnv = p
   const look: { type: string; id: string; why: string }[] = [];
   for (const u of unclaimed) {
     if (!u.id || pairedIds.has(u.id) || seen.has(u.id)) continue;
+    // Held under another of its ids (a name where the listing gives a number, a self link): managed.
+    if (formsMeet(heldForms.get(u.type), u.forms, u.node)) continue;
     seen.add(u.id);
     const last = u.id.split(/[/:]/).filter(Boolean).pop() ?? "";
     const parent = parents.find((p) => u.id.startsWith(`${p}:`) || u.id.startsWith(`${p}/`));
@@ -6661,7 +6847,7 @@ export async function readColdStartFacts(dir: string, env: NodeJS.ProcessEnv = p
     const host = kept.oldService?.host ?? "";
     facts.oldService = {
       cutOff: false,
-      checks: (oldBackendSteps(host) as string[]).map((text) => ({ text, done: false })),
+      checks: (oldBackendSteps(host, estateFamilies([...new Set(facts.units.map((u) => u.root))].map((r) => join(dir, r)))) as string[]).map((text) => ({ text, done: false })),
       ...(host ? { host } : {}),
       remaining: o.hits.map((h) => `${h.file}:${h.line}: ${h.text}`),
       outputs: o.folders.filter((f) => f.outputs.length).map((f) => `${f.dir}${f.workspace ? ` (workspace ${f.workspace})` : ""}: ${f.outputs.join(", ")}`),

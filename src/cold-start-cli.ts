@@ -44,8 +44,8 @@ import { userIndexDir } from "./graph-db/sources.ts";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { createApp, type ServerOptions } from "./server.ts";
-import { dropCachedPlans, dropHeldPlan, dropHeldPlans, estateFileText, RECORD_DIR, codeEditedAfter, createdIn, planStale as planInputsStale, COLD_START_RUN_TABLE, type RunId, type RunRecord, type RunnerDeps, ACCOUNT, REGION, BUCKET, VAR_NAME, DEPLOYMENT, VAR_FILE, GENERATED_IMPORTS_FILE, openBatch, dropTypedSecrets, ENGINE_VERSION, findEngine, dataDir, pairsReportAt, readPairsReport, personFiles, unitEnv, unitFiles, planAnswers, answerEnv, codePrint, parseInputs, fileGivenNames, planInputFiles } from "./cold-start-run.ts";
-import { localStatePath, moduleInstanceOf, oldBackendHost, outsideResources, sensitiveVariables, undeclaredAddresses, variableReaders } from "./cold-start-backend.ts";
+import { planInputPrint, dropCachedPlans, dropHeldPlan, dropHeldPlans, estateFileText, RECORD_DIR, codeEditedAfter, createdIn, planStale as planInputsStale, COLD_START_RUN_TABLE, type RunId, type RunRecord, type RunnerDeps, ACCOUNT, REGION, BUCKET, VAR_NAME, DEPLOYMENT, VAR_FILE, GENERATED_IMPORTS_FILE, openBatch, dropTypedSecrets, ENGINE_VERSION, PROVIDER_LOG_VARS, pairValueName, findEngine, dataDir, pairsReportAt, readPairsReport, personFiles, unitEnv, unitFiles, planAnswers, answerEnv, codePrint, parseInputs, fileGivenNames, planInputFiles } from "./cold-start-run.ts";
+import { declaredVariables, localStatePath, moduleInstanceOf, oldBackendHost, outsideResources, sensitiveVariables, undeclaredAddresses, variableReaders } from "./cold-start-backend.ts";
 import { unreadStop, familyOfType, READ_PERMISSION, heldFolders, candidateFilter, untakenFilter, decideFamilyLists, decideFamilyRelists, estateScopes, familyPairs, familyScopeLines, listedFamilyNames, rootUpstream, usesAws, type EnvNeed, type VarNeed } from "./cold-start-families.ts";
 import { ACCOUNT_SCOPED, estateFamilies, estateNouns, FAMILY_WORDS, folderFamilies, kubeContextsFor, namedFamilies, PUBLIC_FAMILIES, providerSignInEnv, providerSignInLines, providersOfFamily } from "./cold-start-providers.ts";
 import { checksBucket, chosenStore, localStoreReads, parseRecordsUrl, recordsGiven, recordsUrl, storesHold, type StoreSplit } from "./cold-start-records.ts";
@@ -586,9 +586,11 @@ export function planOffer(p: Any, line: string, planFile: string, readAt: number
     // The count is of the names: an update that changes no value is said apart, neither counted nor named.
     const names: string[] = G.applyNames(p);
     // Every update keeps its values, and the provider's update still runs: the person's apply at a typed yes, said so.
-    if (!names.length && (p.quiet || []).length) return { kind: "changes", line, effect: `This writes the state. ${p.quietLine}`, planFile, readAt, unit };
+    const unnamed: string[] = G.unnamedUpdates(p);
+    const rest = [G.unnamedLine(unnamed), p.quietLine].filter(Boolean).join(" ");
+    if (!names.length && ((p.quiet || []).length || unnamed.length)) return { kind: "changes", line, effect: `This writes the state. ${rest}`, planFile, readAt, unit };
     const n = names.length || c.change;
-    return { kind: "changes", line, effect: `This writes the state. It also changes ${n} resource${n === 1 ? "" : "s"} in your ${G.nouns().scope}${names.length ? `: ${names.join(", ")}` : ""}.`, planFile, readAt, unit };
+    return { kind: "changes", line, effect: `This writes the state. It also changes ${n} resource${n === 1 ? "" : "s"} in your ${G.nouns().scope}${names.length ? `: ${names.join(", ")}` : ""}.${unnamed.length ? ` ${G.unnamedLine(unnamed)}` : ""}`, planFile, readAt, unit };
   }
   return { kind: "imports", line, effect: `This writes the state file. Nothing in your ${G.nouns().scope} changes.`, planFile, readAt, unit };
 }
@@ -737,6 +739,8 @@ export interface ColdStartCliIO {
   copy?: (text: string) => boolean;
   /** The engine's path and the version it reports ("" for a local build), or undefined when none is in place (tests stand in). */
   engineVersion?: (env: NodeJS.ProcessEnv) => { path: string; version: string; from?: "CHOUDOUFU_BIN" | "path" | "installed" } | undefined;
+  /** Whether the engine reads a pairs line that names its id by value_from. Default: its live-import help says so. */
+  engineValueFrom?: (env: NodeJS.ProcessEnv) => boolean;
   /** Whether a serve behold started still runs (tests stand in). */
   alive?: (pid: number) => boolean;
   /** What the environment implies for a scope variable: the active project, the default subscription, the account (tests stand in). */
@@ -803,6 +807,78 @@ function defaultEngineVersion(env: NodeJS.ProcessEnv): { path: string; version: 
   } catch {
     return { path: e.path, version: "", from: e.from };
   }
+}
+
+/**
+ * A pairs line written before behold named secret values by reference: its id
+ * is a generated secret's value, in clear in the file. Said once per line, with
+ * the rewrite offered: the value moves into this process's memory, and the
+ * line names it as env:<NAME>. Nothing is migrated unasked.
+ */
+function literalSecretHold(s: Session, r: Any, u: Unit): Hold | undefined {
+  if (!s.engineValueFrom()) return undefined;
+  const name = (r.unit && r.unit.data && r.unit.data.pairs) || (r.deployment ? `${r.deployment}.pairs.jsonl` : "pairs.jsonl");
+  const file = join(s.project, r.dir, name);
+  const asked = new Set(s.kept.byRefAsked ?? []);
+  for (const l of readFileSafeCli(file).split("\n")) {
+    let v: Any;
+    try {
+      v = JSON.parse(l);
+    } catch {
+      continue;
+    }
+    if (!v || typeof v.address !== "string" || typeof v.id !== "string" || !v.id || v.value_from !== undefined) continue;
+    const type = v.address.replace(/^(module\.[^.]+(\[[^\]]*\])?\.)*/, "").split(".")[0];
+    if (!G.SECRET_TYPES.has(type) || asked.has(`${r.key} ${v.address}`)) continue;
+    const address: string = v.address;
+    const envName = pairValueName(address);
+    const rel = join(r.dir, name);
+    const code = `byref.${r.key}.${address}`;
+    const ask = `${rel} holds the value of ${address} as its id, in clear.`;
+    const body = [`behold can rewrite that line to name the value by reference (value_from env:${envName}): the value moves out of the file into this run's memory, and the engine gets it in its run's environment. A later run of behold asks for it again.`];
+    const said = () => {
+      s.kept.byRefAsked = [...new Set([...(s.kept.byRefAsked ?? []), `${r.key} ${address}`])];
+      s.save();
+    };
+    return {
+      code,
+      unit: r.key,
+      text: `${ask} ${body[0]}`,
+      detail: body,
+      screen: { ask, body },
+      choices: [
+        { value: "rewrite", text: "Rewrite the line by reference (recommended)", label: "rewrite the line by reference (recommended)" },
+        { value: "keep", text: "Keep the line as it is", label: "keep the line as it is" },
+      ],
+      recommend: "rewrite",
+      flag: answerFlag(code, "rewrite|keep"),
+      apply: async (answer: string) => {
+        if (answer === "keep") {
+          said();
+          return undefined;
+        }
+        if (answer !== "rewrite") return `${answer} is not a choice here.`;
+        s.pairValues.set(r.key, { ...(s.pairValues.get(r.key) ?? {}), [envName]: v.id });
+        const line = JSON.stringify({ address, value_from: `env:${envName}`, from: "hand" });
+        const res = await s.post("/api/cold-start/pair-line", { root: r.dir, line, replace: true, ...(r.deployment ? { deployment: r.deployment } : {}) });
+        if (res.status !== 200) return res.body.error || "The line was not rewritten.";
+        said();
+        s.tried.delete(`dryrun@${r.key}`);
+        s.pairsMovedAt.set(r.key, new Date(s.now()).toISOString());
+        s.dirty.set(r.key, u);
+        return undefined;
+      },
+    } as Hold;
+  }
+  return undefined;
+}
+
+/** Whether the engine's live-import help names value_from: an engine that reads a secret id by reference. */
+function defaultEngineValueFrom(env: NodeJS.ProcessEnv): boolean {
+  const e = findEngine(env);
+  if (!e) return false;
+  const r = spawnSync(e.path, ["live-import", "-help"], { encoding: "utf8", env, timeout: 15_000 });
+  return /\bvalue_from\b/.test(`${r.stdout || ""}${r.stderr || ""}`);
 }
 
 /** The ids old state files held for an address: each instance's id attribute. */
@@ -969,6 +1045,8 @@ interface Kept {
   varNames: string[];
   /** Variables whose value is read back from the cloud on each run of this command, never kept. */
   readBack: Record<string, string>;
+  /** Per secret variable, the live resource its value was read from: where the value lives, never the value. */
+  holders?: Record<string, string>;
   logs: string[];
   logsRead: Record<string, string[]>;
   /** The approve line shown per unit (move to a new backend), to look for its markers after it. */
@@ -981,6 +1059,8 @@ interface Kept {
   secretNames: string[];
   /** Per unit, the open matches answered out: left out of the imports. */
   matchOut: Record<string, string[]>;
+  /** Pairs lines holding a secret value as their id that the wizard has said so of, as "<unit> <address>": said once. */
+  byRefAsked?: string[];
   /** Per unit, the adds of its plan the person chose to match now: each is asked at Match until a pairs line names it or it is left out. */
   matchNow?: Record<string, string[]>;
   /** Per unit, the resources whose Match question was asked again by "match it now" and answered "leave it out": not offered for matching again. */
@@ -1017,6 +1097,8 @@ interface Kept {
   pairRead?: Record<string, { runId: string; print: string }>;
   /** The shell settings this recovery answered (a sign-in's scope, say): names only. */
   envSet?: string[];
+  /** Of envSet, the ones behold took from a signed-in tool, with where from: "from your az sign-in". */
+  envFrom?: Record<string, string>;
   /** Per unit, the addresses open at Match when the folder's open matches were left out: the leave-out stands for those. */
   leftOutAt?: Record<string, string[]>;
   /** Per folder, when its read of another folder's state moved onto that folder's published outputs: it is matched again after. */
@@ -1037,6 +1119,12 @@ interface Kept {
   valueUnits?: Record<string, string[]>;
   /** Per deployment of a folder deployed more than once, the plain values answered for it alone. */
   unitValues?: Record<string, Record<string, string>>;
+  /**
+   * The recovery's end as Done said it, with the print of each unit's plan
+   * inputs after Done's own writes: --status in any later process says the
+   * same while no print moved.
+   */
+  finished?: { prints: Record<string, string>; exit: number; head?: string; text: string[]; after?: string[]; report?: string };
 }
 
 const FOLDER_FILE = /\.(tf|tfvars|tfvars\.json|tfstate)$/;
@@ -1154,6 +1242,8 @@ class Session {
   beholdSaid = false;
   /** Units to plan once more before an unchanged screen is shown again ("*" for every unit not applied). */
   readonly forcePlan = new Set<string>();
+  /** Each set-aside this process wrote, in order: the folder and the address. A question that wrote one left it out. */
+  readonly asideWrites: { dir: string; address: string }[] = [];
   /**
    * Per unit, a tagging write the wizard ran that the engine answered with
    * nothing written: its reason, the log, and the print of the code and values
@@ -1204,6 +1294,15 @@ class Session {
   readonly used = new Set<string>();
   /** Units with a hand match added in this pass: matched again once, after every answer. */
   readonly dirty = new Map<string, Unit>();
+  /** Per unit, the secret ids typed in this process, by the environment variable their pairs line names. Memory only. */
+  readonly pairValues = new Map<string, Record<string, string>>();
+  private valueFromKnown?: boolean;
+
+  /** Whether the engine takes a pairs line that names its id by value_from: asked once per process. */
+  engineValueFrom(): boolean {
+    if (this.valueFromKnown === undefined) this.valueFromKnown = (this.io.engineValueFrom ?? defaultEngineValueFrom)(this.io.env);
+    return this.valueFromKnown;
+  }
   /** The last wait on another command's run said on stderr: each once. */
   waitSaid = "";
   /** A hold's answer that cannot go on from the question: the stop said in its place, with its fix. Taken once. */
@@ -1254,6 +1353,7 @@ class Session {
           values: obj(k.values) ? (Object.fromEntries(Object.entries(k.values).filter(([n, x]) => VAR_NAME.test(n) && typeof x === "string")) as Record<string, string>) : {},
           secretNames: Array.isArray(k.secretNames) ? k.secretNames.filter((x) => typeof x === "string") : [],
           ...(k.cacheSaid === true ? { cacheSaid: true } : {}),
+          ...(Array.isArray(k.byRefAsked) ? { byRefAsked: (k.byRefAsked as unknown[]).filter((x): x is string => typeof x === "string") } : {}),
           matchOut: obj(k.matchOut) ? (Object.fromEntries(Object.entries(k.matchOut).filter(([, x]) => Array.isArray(x)).map(([u, x]) => [u, (x as unknown[]).filter((a) => typeof a === "string")])) as Record<string, string[]>) : {},
           ...(typeof k.sharedAt === "string" ? { sharedAt: k.sharedAt } : {}),
           ...(Array.isArray(k.backendKept) ? { backendKept: k.backendKept.filter((x) => typeof x === "string") } : {}),
@@ -1289,6 +1389,16 @@ class Session {
           ...(obj(k.heldAside) ? { heldAside: Object.fromEntries(Object.entries(k.heldAside).filter(([key, x]) => typeof x === "string" && /^[^\0]{1,300}$/.test(key))) as Record<string, string> } : {}),
           ...(obj(k.valueUnits) ? { valueUnits: Object.fromEntries(Object.entries(k.valueUnits).filter(([n, x]) => VAR_NAME.test(n) && Array.isArray(x)).map(([n, x]) => [n, (x as unknown[]).filter((a): a is string => typeof a === "string")])) } : {}),
           ...(obj(k.unitValues) ? { unitValues: Object.fromEntries(Object.entries(k.unitValues).filter(([, x]) => obj(x)).map(([u, x]) => [u, Object.fromEntries(Object.entries(x as Record<string, unknown>).filter(([n, v]) => VAR_NAME.test(n) && typeof v === "string")) as Record<string, string>])) } : {}),
+          ...(obj(k.holders) ? { holders: Object.fromEntries(Object.entries(k.holders).filter(([n, x]) => VAR_NAME.test(n) && typeof x === "string" && x.length < 500)) as Record<string, string> } : {}),
+          ...(obj(k.finished) && obj((k.finished as Any).prints) && Number.isInteger((k.finished as Any).exit) && Array.isArray((k.finished as Any).text)
+            ? {
+                finished: (() => {
+                  const f = k.finished as Any;
+                  const strs = (x: unknown): string[] => (Array.isArray(x) ? x.filter((l): l is string => typeof l === "string") : []);
+                  return { prints: Object.fromEntries(Object.entries(f.prints as Record<string, unknown>).filter(([, x]) => typeof x === "string")) as Record<string, string>, exit: f.exit, text: strs(f.text), ...(typeof f.head === "string" ? { head: f.head } : {}), ...(Array.isArray(f.after) ? { after: strs(f.after) } : {}), ...(typeof f.report === "string" ? { report: f.report } : {}) };
+                })(),
+              }
+            : {}),
           ...(Array.isArray(k.asideHeld) ? { asideHeld: k.asideHeld.filter((x): x is string => typeof x === "string") } : {}),
           ...(obj(k.pairsOut) ? { pairsOut: Object.fromEntries(Object.entries(k.pairsOut).filter(([f, x]) => Array.isArray(x) && /^[^\0]{1,500}$/.test(f)).map(([f, x]) => [f, (x as unknown[]).filter((l): l is string => typeof l === "string" && l.length < 20_000)])) } : {}),
           ...(obj(k.asideWhy) ? { asideWhy: Object.fromEntries(Object.entries(k.asideWhy).filter(([key, x]) => typeof x === "string" && x.length < 4000 && /^[^\0]{1,300}$/.test(key))) as Record<string, string> } : {}),
@@ -1306,6 +1416,7 @@ class Session {
           ...(k.readUpstream && typeof k.readUpstream === "object" ? { readUpstream: Object.fromEntries(Object.entries(k.readUpstream).filter(([, v]) => typeof v === "string")) as Record<string, string> } : {}),
           ...(obj(k.pairRead) ? { pairRead: Object.fromEntries(Object.entries(k.pairRead).filter(([, x]) => obj(x) && typeof (x as Any).runId === "string" && typeof (x as Any).print === "string")) as Record<string, { runId: string; print: string }> } : {}),
           ...(Array.isArray(k.envSet) ? { envSet: k.envSet.filter((x) => typeof x === "string") } : {}),
+          ...(obj(k.envFrom) ? { envFrom: Object.fromEntries(Object.entries(k.envFrom).filter(([n, x]) => /^[A-Z_][A-Z0-9_]*$/.test(n) && typeof x === "string" && x.length < 80)) as Record<string, string> } : {}),
           ...(obj(k.plainRead)
             ? {
                 plainRead: Object.fromEntries(
@@ -1697,6 +1808,8 @@ class Session {
     if (o.records) i.records = o.records;
     if (o.ending && this.state.choice && this.state.choice !== o.ending) said.push(`The ending was ${this.state.choice}; it is ${o.ending} now.`);
     if (o.ending) this.state.choice = o.ending;
+    // A scope variable set in the shell at start is the shell's: it no longer comes from the signed-in tool.
+    if (this.kept.envFrom) this.kept.envFrom = Object.fromEntries(Object.entries(this.kept.envFrom).filter(([n]) => this.io.env[n] === undefined));
     // Values kept from an earlier run, and secrets set in the environment as TF_VAR_<name>, first; a --var wins.
     for (const n of this.kept.varNames) {
       const env = this.io.env[`TF_VAR_${n}`];
@@ -1742,7 +1855,15 @@ class Session {
   async post(path: string, body: unknown): Promise<{ status: number; body: Any }> {
     if (this.o.status) throw new Error(`--status changes nothing (${path})`);
     const r = await this.request(path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
-    return { status: r.status, body: await r.json().catch(() => ({})) };
+    const out = { status: r.status, body: await r.json().catch(() => ({})) };
+    const b = (body || {}) as Any;
+    if (path === "/api/cold-start/set-aside" && out.status === 200 && typeof b.root === "string" && typeof b.address === "string" && b.drop === undefined) {
+      if (b.back) {
+        // Put back: why it was left out is no longer said.
+        for (const u of (this.units() as Any[]).filter((x) => x.dir === b.root)) if ((this.F.guide?.leftWhy?.[u.key] ?? {})[b.address]) await this.post("/api/cold-start/guide", { unit: u.key, leftWhy: { address: b.address, why: null } }).catch(() => undefined);
+      } else this.asideWrites.push({ dir: b.root, address: b.address });
+    }
+    return out;
   }
 
   units(): Unit[] {
@@ -1911,13 +2032,24 @@ class Session {
     const given = this.fileGiven(unit);
     const several = this.deployedSeveral(unit);
     const scope = this.kept.valueUnits ?? {};
+    // A value goes to the folders whose code declares its variable: a secret answered for one folder never reaches another's runs.
+    const declaring = this.declaringFolders();
+    const own = declaredVariables(join(this.project, unit.dir));
     const out: Record<string, string> = {};
     for (const [k, v] of Object.entries(this.memory)) {
       if (given.has(k)) continue;
+      if (declaring.has(k) && !own.has(k)) continue;
       if (several && scope[k] && !scope[k]!.includes(String(unit.key))) continue;
       out[k] = v;
     }
     for (const [k, v] of Object.entries(this.unitMemory[unit.key] ?? {})) if (!given.has(k)) out[k] = v;
+    return out;
+  }
+
+  /** The variable names some folder of the estate declares: a value of one goes to those folders only. */
+  private declaringFolders(): Set<string> {
+    const out = new Set<string>();
+    for (const r of (this.F.files && this.F.files.roots) || []) for (const n of declaredVariables(join(this.project, r.dir))) out.add(n);
     return out;
   }
 
@@ -1966,6 +2098,10 @@ class Session {
       this.state.gitAck = true;
       this.save();
     }
+    // A reader the one rule says waits (an upstream is back, its read edit still to write): no pairing run, from any caller. A pairing now is of the old read and would overwrite its pairs file.
+    if (run === "pair" && unit && readerPairing(this, { key: unit.key, dir: unit.dir, unit }) === "wait") {
+      return { check: { checks: [{ key: "reader-waits", status: "pass", text: `${unit.label} waits for its read edit before it is matched.` }] } };
+    }
     const key = unit ? `${run}@${unit.key}` : extra.family ? `${run}:${extra.family}` : run;
     this.tried.set(key, (this.tried.get(key) ?? 0) + 1);
     // A --from file is an old state, read as a log is: the label says which it reads.
@@ -1976,7 +2112,9 @@ class Session {
     this.io.stderr(`${label}...\n`);
     const started = this.now();
     const readPrint = run === "pair" && unit ? pairReadPrint(this, unit) : "";
-    const res = await this.post("/api/cold-start/run", { run, ...(unit ? { root: unit.dir } : {}), inputs: { ...this.inputs(unit), ...extra } });
+    // A secret id typed for this folder goes to the engine runs that read its pairs file, in their environment only.
+    const typed = unit && (run === "dryrun" || run === "imports") ? this.pairValues.get(unit.key) : undefined;
+    const res = await this.post("/api/cold-start/run", { run, ...(unit ? { root: unit.dir } : {}), inputs: { ...this.inputs(unit), ...extra, ...(typed && Object.keys(typed).length ? { pairValues: typed } : {}) } });
     if (res.status === 422 && res.body.check) return { check: res.body.check };
     if (res.status !== 202) return { error: res.body.error || `behold refused the run (${res.status})` };
     const where = unit ? `&root=${encodeURIComponent(unit.dir)}${unit.deployment ? `&deployment=${encodeURIComponent(unit.deployment)}` : ""}` : extra.family ? `&family=${encodeURIComponent(extra.family)}` : "";
@@ -2279,10 +2417,13 @@ function takeScope(s: Session, a: Action | undefined): Action | undefined | "aga
   // A scope picked in an earlier run of this recovery, still one the tool lists: taken again.
   const before = (s.kept.scopes ?? {})[need.name];
   const kept = before && list.some((x) => x.value === before) ? before : g && list.length <= 1 ? g.value : "";
+  const from = `from your ${kind === "subscription" ? "az" : "gcloud"} sign-in`;
   if (kept) {
     // --status reads the scope as the walk takes it, and keeps nothing and says nothing.
     if (s.o.status) s.io.env[need.name] = kept;
     else s.setForSession(need.name, kept);
+    s.kept.envFrom = { ...(s.kept.envFrom ?? {}), [need.name]: from };
+    if (!s.o.status) s.save();
     return "again";
   }
   if (list.length < 2 || s.o.status) return a;
@@ -2301,6 +2442,7 @@ function takeScope(s: Session, a: Action | undefined): Action | undefined | "aga
         apply: async (choice: string) => {
           if (!list.some((x) => x.value === choice)) return `${choice} is not a ${kind} the signed-in tool lists.`;
           s.setForSession(need.name, choice);
+          s.kept.envFrom = { ...(s.kept.envFrom ?? {}), [need.name]: from };
           s.kept.scopes = { ...(s.kept.scopes ?? {}), [need.name]: choice };
           s.save();
           return undefined;
@@ -2384,7 +2526,8 @@ function factTop(s: Session): string[] {
 /** The facts behold read and acts on: whose credentials, which regions. One line, said once. */
 function factLine(s: Session): string {
   const regions: string[] = G.listRegions(s.state.inputs, s.F.files);
-  const others = familyScopeLines(s);
+  // A scope variable behold set from the signed-in tool, not the shell: said as where it came from.
+  const others = familyScopeLines(s).map((l) => Object.entries(s.kept.envFrom ?? {}).reduce((x, [n, from]) => x.replace(`(${n}).`, `(${from}).`), l));
   if (!usesAws(s)) return others.join(" ");
   return [`Account ${s.state.inputs.account}${s.o.account ? "" : " (your credentials)"}, region${regions.length === 1 ? "" : "s"} ${regions.join(", ")}${s.o.regions ? "" : " (your code)"}.`, ...others].join(" ");
 }
@@ -2639,6 +2782,7 @@ function valueHold(s: Session, r: Any, x: Any, found: (Found & { pick?: boolean 
         if (res.status !== 200 || typeof res.body.value !== "string") return readBackFailed(s, r, x.name, res.body);
         give(res.body.value);
         s.kept.readBack[x.name] = r.dir;
+        if (typeof res.body.address === "string" && res.body.address) s.kept.holders = { ...(s.kept.holders ?? {}), [x.name]: res.body.address };
         s.save();
         s.io.stderr(`Filled ${x.name} from ${res.body.address || "the matched resource"}. Runs from here get it.\n`);
         return undefined;
@@ -2695,10 +2839,10 @@ function valueHold(s: Session, r: Any, x: Any, found: (Found & { pick?: boolean 
 export function readBackFailed(s: { project: string; halt: Action | undefined }, r: Any, name: string, body: Any): string {
   const reason = typeof body.reason === "string" ? body.reason : "";
   const holder = typeof body.address === "string" && body.address ? body.address : "the resource that holds it";
-  const said = reason ? `The engine could not read ${holder}: ${reason.replace(/\s+/g, " ").trim()}` : body.error || "The value could not be read back.";
+  const said = reason ? `The engine could not read ${holder}. Its words:\n  ${G.engineQuote(reason)}` : body.error || "The value could not be read back.";
   if (reason && environmentCause(reason)) {
     const signIn = folderFamilies(join(s.project, r.dir)).map((f) => PUBLIC_FAMILIES[f.family].signIn);
-    s.halt = { kind: "fix", unit: r.unit, text: [`${r.label}: ${name} could not be read back from ${holder}.`, said, `Fix the sign-in it names in this shell, then check again.${signIn.length ? ` Sign-in: ${signIn.join(" ")}` : ""}`] };
+    s.halt = { kind: "fix", unit: r.unit, text: [`${r.label}: ${name} could not be read back from ${holder}.`, ...said.split("\n"), `Fix the sign-in it names in this shell, then check again.${signIn.length ? ` Sign-in: ${signIn.join(" ")}` : ""}`] };
   }
   return said;
 }
@@ -3091,7 +3235,16 @@ function pairReadStale(s: Session, unit: Unit): boolean {
   const since = at(rec.startedAt);
   const written = [s.rec("imports", unit), s.rec("pairimports", unit)].some((x) => !!x && x.state === "succeeded" && at(x.startedAt) >= since);
   if (written) return false;
+  // --status in another process holds no secret the walk was given: its print cannot match, and that alone says nothing changed. The walk's own next step is the answer.
+  if (s.o.status && secretsAbsent(s, unit)) return false;
   return was.print !== pairReadPrint(s, unit);
+}
+
+/** Whether a secret variable this unit's code declares has no value in this process: the walk had it in memory only. */
+function secretsAbsent(s: Session, unit: Unit): boolean {
+  const declared = declaredVariables(join(s.project, unit.dir));
+  const given = s.secrets(unit);
+  return [...s.secretNames()].some((n) => declared.has(n) && given[n] === undefined && s.io.env[`TF_VAR_${n}`] === undefined);
 }
 
 /** A reader's read edit was written (pointed at its upstream's recovered state, or at its published outputs): it is matched again before anything else of it. */
@@ -4125,14 +4278,31 @@ function narrowLeftOut(s: Session): boolean {
 
 /** Whether the match report holds nothing a left-out resource could be: then it may be gone from the cloud. */
 function nothingListed(s: Session, key: string, address: string): boolean {
-  const row = (G.pairFacts(s.state, s.F).rows as Any[]).find((x) => x.key === key);
+  return listedWhere(s, key, address) === "nowhere";
+}
+
+/**
+ * What the listing says of a left-out resource: "live" when it holds a
+ * candidate or an unclaimed object of its kind; "nowhere" only when the
+ * listing covered its kind (the engine's match was of the listing's rows of
+ * it, or another resource of its kind was matched to a listed row) and holds
+ * no such object; "" when the listing says nothing either way.
+ */
+function listedWhere(s: Session, key: string, address: string): "live" | "nowhere" | "" {
+  const rows = G.pairFacts(s.state, s.F).rows as Any[];
+  const row = rows.find((x) => x.key === key);
   const report = (row && row.section && row.section.report) || {};
   const raw = [...(report.ambiguous || []), ...(report.unmatched || [])].find((x: Any) => x && x.address === address);
-  // An id the engine could not read (its provider could not be set up), or a match it could not try (an argument not known, a kind the listing does not hold), says nothing about what the listing holds.
-  if (!raw || (raw.candidates || []).length || /could not be (read|configured)|not known|does not hold this kind|no ARM resource type|no listed row/i.test(String(raw.reason || ""))) return false;
+  const type = String((raw && raw.type) || address.replace(/^(module\.[^.]+\.)*/, "").split(".")[0]);
+  const reports = rows.map((x) => (x.section && x.section.report) || {});
   // A live object of its kind that no code claims, in any folder's listing: it may be this one.
-  const type = String(raw.type || address.replace(/^(module\.[^.]+\.)*/, "").split(".")[0]);
-  return !(G.pairFacts(s.state, s.F).rows as Any[]).some((x) => (((x.section && x.section.report && x.section.report.unclaimed) || []) as Any[]).some((o) => o && o.type === type));
+  if ((raw && (raw.candidates || []).length) || reports.some((r) => ((r.unclaimed || []) as Any[]).some((o) => o && o.type === type))) return "live";
+  // An id the engine could not read (its provider could not be set up), or a match it could not try (an argument not known, a kind the listing does not hold), says nothing about what the listing holds.
+  if (!raw || /could not be (read|configured)|not known|does not hold this kind|no ARM resource type|no listed row/i.test(String(raw.reason || ""))) return "";
+  // Covered: the engine compared it with the listing's rows of its kind, or matched another of its kind to a listed row.
+  const compared = /\bno listed\b|matches nothing listed|no counterpart in the listing/i.test(String(raw.reason || ""));
+  const matchedListed = reports.some((r) => ((r.paired || []) as Any[]).some((p) => p && p.type === type && (p.node || p.listed_type || p.listedType)));
+  return compared || matchedListed ? "nowhere" : "";
 }
 
 /** The addresses an open match's import id is built from, as the engine names them. */
@@ -4767,13 +4937,14 @@ async function decideState(s: Session): Promise<Action | undefined> {
           kind: "fix",
           unit: u,
           text: [
-            `behold could not read the value of ${addr} back${row.foundIn ? ` from ${row.foundIn}` : ""}. The tool said: ${typeof res.body.reason === "string" && res.body.reason ? res.body.reason.replace(/\s+/g, " ").trim() : res.body.error || "no value came back."}`,
+            ...(typeof res.body.reason === "string" && res.body.reason ? [`behold could not read the value of ${addr} back${row.foundIn ? ` from ${row.foundIn}` : ""}. The tool said:`, `  ${G.engineQuote(res.body.reason)}`] : [`behold could not read the value of ${addr} back${row.foundIn ? ` from ${row.foundIn}` : ""}. ${res.body.error || "No value came back."}`]),
             `Run behold cold-start again without --answer generated.${r.key}.${addr}=import: it asks how to keep ${addr} once more. Leave it out of the state (--answer generated.${r.key}.${addr}=out), or give its value with ${varFlag(name)}.`,
           ],
         };
       }
       s.memory[name] = res.body.value;
       s.kept.readBack[name] = r.dir;
+      if (typeof res.body.address === "string" && res.body.address) s.kept.holders = { ...(s.kept.holders ?? {}), [name]: res.body.address };
       s.save();
       s.io.stderr(`Filled ${name} from ${res.body.address || "the matched resource"}. Runs from here get it.\n`);
     }
@@ -5265,15 +5436,17 @@ function refusedAction(s: Session, r: Any, entries: { address: string; reason?: 
         const pair = pairedOn(report, x.address);
         const verdict = pair && dry ? dry.get(x.address) : undefined;
         const mark = !pair || (!!verdict && verdict.status === "REFUSED");
-        const said = pair ? `${x.address} does not line up. The engine paired it with "${pair.id}": ${pair.on.replace(/\.$/, "")}. The configuration renders "${x.code}".` : `${x.address} does not line up. The code names ${idName(x.code)}. The live one is ${idName(x.live)}.`;
-        const dryWords = !pair ? [] : !verdict ? ["The engine's dry run gave no verdict on this pair."] : verdict.status === "REFUSED" ? [`The engine's dry run refuses the pair too.${verdict.reason ? ` ${verdict.reason}` : ""}`] : [`The engine's dry run takes the pair (${String(verdict.status).toLowerCase()}).`];
+        const said = pair ? `${x.address} does not line up. The engine paired it with "${pair.id}". The configuration renders "${x.code}".` : `${x.address} does not line up. The code names ${idName(x.code)}. The live one is ${idName(x.live)}.`;
+        // The engine's own words go on lines of their own: how it paired, and why its dry run refuses.
+        const onWords = pair && pair.on ? ["How the engine paired it:", `  ${G.engineQuote(pair.on)}`] : [];
+        const dryWords = !pair ? [] : !verdict ? ["The engine's dry run gave no verdict on this pair."] : verdict.status === "REFUSED" ? ["The engine's dry run refuses the pair too.", ...(verdict.reason ? [`  ${G.engineQuote(verdict.reason)}`] : [])] : [`The engine's dry run takes the pair (${String(verdict.status).toLowerCase()}).`];
         const outLabel = `take it out of the recovery${mark ? " (recommended)" : ""}`;
         holds.push({
           code: one,
           unit: r.key,
-          text: [said, ...dryWords].join(" "),
-          detail: [x.reason, ...dryWords],
-          ...(mark ? {} : { screen: { ask: said, body: [...dryWords, x.reason], noDefault: true } }),
+          text: said,
+          detail: [x.reason, ...onWords, ...dryWords],
+          ...(mark ? {} : { screen: { ask: said, body: [...onWords, ...dryWords, x.reason], noDefault: true } }),
           choices: [
             ...others.map((c) => ({ value: `id:${c.id}`, text: `${c.name || c.id}: listed, not taken by another block`, label: String(c.name || c.id), source: "listed, no block took it" })),
             { value: "out", text: outLabel, label: outLabel },
@@ -5327,7 +5500,7 @@ function refusedAction(s: Session, r: Any, entries: { address: string; reason?: 
     // The logged id already given as the person's own and still refused: the engine rejected it. Its words, and typing the id.
     const rejected = !!logged && (logged as Any).from === "hand";
     const ask = rejected
-      ? `${x.address}: the engine did not take the logged id ${logged!.id}. ${engineWordsOf(x.reason)}`.trim()
+      ? `${x.address}: the engine did not take the logged id ${logged!.id}.`
       : logged
         ? `${x.address}: the CI log gives the id ${logged.id}, but a log cannot prove that is the id this kind of resource imports by.`
         : `${x.address}: a log gave its id, but a log cannot prove that is the id this kind of resource imports by.`;
@@ -5336,7 +5509,8 @@ function refusedAction(s: Session, r: Any, entries: { address: string; reason?: 
       code,
       unit: r.key,
       text: ask,
-      screen: { ask, allLabel: "use all the logged ids" },
+      ...(rejected && engineWordsOf(x.reason) ? { detail: ["The engine's words:", `  ${G.engineQuote(engineWordsOf(x.reason))}`] } : {}),
+      screen: { ask, allLabel: "use all the logged ids", ...(rejected && engineWordsOf(x.reason) ? { body: ["The engine's words:", `  ${G.engineQuote(engineWordsOf(x.reason))}`] } : {}) },
       choices: [
         ...(useIt ? [{ value: "use", text: `use ${logged!.id}: behold checks it by reading the resource (recommended)`, label: `use ${logged!.id} (recommended)`, source: "behold checks it by reading the resource" }] : []),
         { value: "id:<import id>", text: `Type its import id: a match by hand${rejected ? " (recommended)" : ""}`, label: `type its import id${rejected ? " (recommended)" : ""}` },
@@ -5362,7 +5536,7 @@ function refusedAction(s: Session, r: Any, entries: { address: string; reason?: 
         await s.run("imports", u);
         // The plan that follows reads it from the cloud: a resource the provider cannot find stops there, with take-out offered.
         const still = (s.rec("imports", u)?.leftOut || []).find((y: Any) => y.address === x.address);
-        return still ? `The engine did not take ${logged!.id}. ${engineWordsOf(still.reason) || "It gave no reason."} Type its import id, or take it out.` : undefined;
+        return still ? `The engine did not take ${logged!.id}. ${engineWordsOf(still.reason) ? `Its words:\n  ${G.engineQuote(engineWordsOf(still.reason))}\n` : "It gave no reason. "}Type its import id, or take it out.` : undefined;
       },
     });
   }
@@ -5379,9 +5553,9 @@ function refusedAction(s: Session, r: Any, entries: { address: string; reason?: 
     holds.push({
       code,
       unit: r.key,
-      text: `${r.label}: ${what} ${reason || "The engine gave no reason."}`,
-      ...(one ? {} : { detail: group.map((x) => `  ${x.address}`) }),
-      screen: { ask: `${r.label}: ${what}`, body: [reason || "The engine gave no reason.", ...(one ? [] : group.map((x) => `  ${x.address}`))] },
+      text: `${r.label}: ${what}${reason ? "" : " The engine gave no reason."}`,
+      detail: [...(reason ? ["The engine's words:", `  ${G.engineQuote(reason)}`] : []), ...(one ? [] : group.map((x) => `  ${x.address}`))],
+      screen: { ask: `${r.label}: ${what}`, body: [...(reason ? ["The engine's words:", `  ${G.engineQuote(reason)}`] : ["The engine gave no reason."]), ...(one ? [] : group.map((x) => `  ${x.address}`))] },
       choices: env
         ? [
             { value: "again", text: "write the import blocks again: the cause is fixed (recommended)", label: "write the import blocks again (recommended)" },
@@ -5859,6 +6033,11 @@ async function keepAccepted(s: Session, r: Any, p: Any): Promise<void> {
  * endings use it: terraform's plan in the first, the tool's plan of a tagged
  * folder in the second.
  */
+/** A writing update's screen, before its two courses: the plan names the change and the pick is the person's. */
+const WRITING_PICK = "The plan names the settings this apply writes. Whether the code's value or the live one is the wanted one is yours to say.";
+/** What accept does beyond sending the value: the provider's update runs, and a resource built or deployed from the setting is built or deployed again. */
+const WRITING_ACCEPT = "The provider runs its update, so a resource built or deployed from this setting is built or deployed again.";
+
 /** A setting whose change is the code uploaded again: a content hash or a local file path (the report's own test). */
 const UPLOAD_SETTING = /(_hash|^filename|^source_code_\w+)$/;
 
@@ -5875,7 +6054,8 @@ export function changeAsk(address: string, c: Any): string {
     const n = shown(v.after);
     return b && n && b.length <= 60 && n.length <= 60 ? `${a} from ${b} to ${n}` : a;
   });
-  return `terraform apply changes ${address}: ${words.length ? words.join(", ") : "settings the plan does not name"}.`;
+  if (!words.length) return `terraform's plan updates ${address} and names no attribute of it.`;
+  return `terraform apply changes ${address}: ${words.join(", ")}.`;
 }
 
 async function planChoiceHolds(s: Session, r: Any, p: Any): Promise<Hold[]> {
@@ -5942,7 +6122,7 @@ async function planChoiceHolds(s: Session, r: Any, p: Any): Promise<Hold[]> {
       detail,
       ...(screen ? { screen } : {}),
       choices: [{ value: "accept", text: G.UPDATE_COURSES.accept.label, label: "accept" }, ...(keep ? [{ value: "keep", text: G.UPDATE_COURSES.keep.label, label: "keep the live value" }] : [])],
-      ...(keep ? { recommend: "accept" } : {}),
+      // A writing update with keep: the classify output names the attributes it writes and no reason the code's value is the wanted one, so neither course is marked.
       flag: answerFlag(codePart, keep ? "accept|keep" : "accept"),
       apply: async (choice) => {
         if (choice === "keep" && keep) return writeKeep(s, r, key, keep.attrs, keep.e);
@@ -5978,7 +6158,7 @@ async function planChoiceHolds(s: Session, r: Any, p: Any): Promise<Hold[]> {
         const dead = attrs.length ? deadKeep(s, r, key, attrs) : undefined;
         const e = attrs.length && dead === undefined ? await s.get(`/api/cold-start/lifecycle-edit?root=${encodeURIComponent(r.dir)}&address=${encodeURIComponent(key)}&attrs=${encodeURIComponent(attrs.join(","))}`).catch(() => null) : null;
         const keep = e && e.edit ? { attrs, e } : undefined;
-        const detail = [...(dead !== undefined ? [dead] : []), ...(keep ? [`accept: ${G.UPDATE_COURSES.accept.cost}`, `keep: ${G.UPDATE_COURSES.keep.cost}`, "The edit for keep:", ...e.edit.diff] : [])];
+        const detail = [...(dead !== undefined ? [dead] : []), ...(keep ? [WRITING_PICK, `accept: ${G.UPDATE_COURSES.accept.cost} ${WRITING_ACCEPT}`, `keep: ${G.UPDATE_COURSES.keep.cost}`, "The edit for keep:", ...e.edit.diff] : [])];
         // Only what the plan shows: an attribute it names, never a difference it does not show.
         // An update the code asks for in part or not at all says so; the provider plans the rest.
         const unasked: string[] = (c && c.unasked) || [];
@@ -5988,7 +6168,7 @@ async function planChoiceHolds(s: Session, r: Any, p: Any): Promise<Hold[]> {
           : asked.length
             ? `The plan updates ${key}. Your code sets ${asked.join(", ")}; the provider plans ${unasked.join(", ")}.`
             : `The plan updates ${key} (${unasked.join(", ")}). ${G.UNASKED_WORDS[0].toUpperCase()}${G.UNASKED_WORDS.slice(1)}.`;
-        holds.push(tick(key, says, detail, `changes.${r.key}.${key}`, { ask: `${r.label ? `${r.label}: ` : ""}${changeAsk(key, c)}`, ...(detail.length ? { body: detail } : {}) }, keep));
+        holds.push(tick(key, says, detail, `changes.${r.key}.${key}`, { ask: `${r.label ? `${r.label}: ` : ""}${changeAsk(key, c)}`, ...(detail.length ? { body: detail } : {}), ...(keep ? { noDefault: true } : {}) }, keep));
       }
     }
     return holds;
@@ -6308,6 +6488,8 @@ async function decideStateless(s: Session): Promise<Action | undefined> {
       const a = runOrFail(s, "dryrun", u);
       if (a.kind !== "failed" || !r.dry) return a;
     }
+    const byRef = literalSecretHold(s, r, u);
+    if (byRef) return { kind: "hold", holds: [byRef] };
     if (!r.ready) {
       // A resource of a type the tool cannot mark stops the folder before its tag write: the engine's reason, the two courses, and leaving it out for now.
       const unadmitted: Any[] = (r.dry && r.dry.unadmitted) || [];
@@ -6320,7 +6502,7 @@ async function decideStateless(s: Session): Promise<Action | undefined> {
           const h = await addHold(s, r, x.address, report, stop, (r.dry && r.dry.creates) || [], {
             code: `unmarked.${r.key}.${x.address}`,
             ask: `${x.address} is of a type the tool cannot mark. Leave it out for now?`,
-            lead: [`The engine says: ${x.reason || "its type is outside the marker subset."}`, ...UNMARKED_COURSES],
+            lead: [...(x.reason ? ["The engine says:", `  ${G.engineQuote(x.reason)}`] : ["The engine says its type is outside the marker subset."]), ...UNMARKED_COURSES],
             noMatch: true,
             unmarked: true,
           });
@@ -6344,28 +6526,37 @@ async function decideStateless(s: Session): Promise<Action | undefined> {
             // The engine read the value back from the matched resource that holds it: that is its match, as for a generated secret in the first ending.
             const back: Any = ((r.dry && r.dry.recovered) || []).find((v: Any) => v.address === g.address);
             const where = back ? `${back.foundIn}${back.attribute ? ` (${back.attribute})` : ""}` : "";
+            // A secret's value never passes through behold to a file: the pairs line names it by reference (value_from), which the engine must read.
+            const secret = !!(back ? back.secret : G.SECRET_TYPES.has(String(g.type || g.address.replace(/^(module\.[^.]+\.)*/, "").split(".")[0])));
+            const byRef = s.engineValueFrom();
+            const canRead = !!back && (!secret || byRef);
+            // Typing the old value: only where the import id is the value itself, and only by reference, so the value stays in memory.
+            const canType = byRef && g.importId === "the value itself";
             // Leaving it out: its block and every reader that needs its computed value, readers that read an argument keeping that expression.
             const plan = await leavePlan(s, r, g.address);
             const writable = !plan.error && plan.order.length > 0;
             const readers = plan.order.filter((x) => x !== g.address);
             const paired = pairsAddressesOf(join(s.project, r.dir, (r.unit && r.unit.data && r.unit.data.pairs) || "pairs.jsonl"));
             const leaveWords = `Leave it${readers.length ? " and its readers" : ""} out for now: behold comments out ${listWords(plan.order)}, then runs the dry run again`;
-            const mark = !back && writable;
-            const body = [readers.length ? readerWords(readers, paired) : `Nothing that stays reads its computed value.`, ...(plan.error ? [plan.error] : []), ...leaveDiffs(plan)];
+            const mark = !canRead && writable;
+            const why = canType ? [] : [byRef ? `Typing its old value is no course here: the engine does not import ${g.address} by its value.` : `Typing its old value is no course here: this engine reads a secret id only from the pairs file, and behold keeps secret values out of files.`];
+            const body = [readers.length ? readerWords(readers, paired) : `Nothing that stays reads its computed value.`, ...(plan.error ? [plan.error] : []), ...why, ...leaveDiffs(plan)];
+            const typeWords = canType ? ` Or type the old value: behold keeps it in memory and hands it to the engine's runs of ${r.label}.` : "";
+            const ask = canRead ? `${g.address} held a value that only the lost state had. Its live value is in ${where}.` : `${g.address} held a value that only the lost state had. ${canType ? "Type its old value, or leave it out." : "Leave it out for now."}`;
+            const name = pairValueName(g.address);
             return {
               code,
               unit: r.key,
-              text: back ? `${g.address} held a value that only the lost state had. Its live value is in ${where}. behold reads it back from there and matches it with that value as its id. Approving keeps the value in the records bucket. Or type the old value.` : `${g.text} Type its old value: behold matches it with that value as its id. Approving keeps the value in the records bucket.${writable ? ` Or ${leaveWords.charAt(0).toLowerCase()}${leaveWords.slice(1)}.` : ""}`,
+              text: canRead ? `${ask} The engine reads it back from there on each run and matches it with that value as its id. Approving keeps the value in the records bucket.${typeWords}` : `${g.text}${typeWords}${writable ? ` ${leaveWords}.` : ""}`,
               detail: body,
-              screen: { ask: back ? `${g.address} held a value that only the lost state had. Its live value is in ${where}.` : `${g.address} held a value that only the lost state had. Type its old value, or leave it out.`, typeLabel: "type the old value (echo off)", body },
+              screen: { ask, ...(canType ? { typeLabel: "type the old value (echo off)" } : {}), body },
               choices: [
-                ...(back ? [{ value: "read", text: `Read it back from ${where} (recommended)`, label: `read it back from ${where} (recommended)` }] : []),
+                ...(canRead ? [{ value: "read", text: `Read it back from ${where} (recommended)`, label: `read it back from ${where} (recommended)` }] : []),
                 ...(writable ? [{ value: "leave", text: `${leaveWords}${mark ? " (recommended)" : ""}`, label: `leave it${readers.length ? " and its readers" : ""} out${mark ? " (recommended)" : ""}` }] : []),
               ],
-              ...(back ? { recommend: "read" } : mark ? { recommend: "leave" } : {}),
-              free: true,
-              secret: true,
-              flag: answerFlag(code, [...(back ? ["read"] : []), ...(writable ? ["leave"] : []), "<old value>"].join("|")),
+              ...(canRead ? { recommend: "read" } : mark ? { recommend: "leave" } : {}),
+              ...(canType ? { free: true, secret: true } : {}),
+              flag: answerFlag(code, [...(canRead ? ["read"] : []), ...(writable ? ["leave"] : []), ...(canType ? ["<old value>"] : [])].join("|")),
               apply: async (answer: string) => {
                 if (answer === "leave" && writable) {
                   const now = await leavePlan(s, r, g.address);
@@ -6378,19 +6569,21 @@ async function decideStateless(s: Session): Promise<Action | undefined> {
                   await s.refresh(true);
                   return undefined;
                 }
-                let value = answer;
-                if (back && answer === "read") {
-                  if (!back.secret) value = back.importId;
-                  else {
-                    const res = await s.post("/api/cold-start/read-value", { root: r.dir, variable: back.variable, inputs: s.inputs(u) });
-                    if (res.status !== 200 || typeof res.body.value !== "string") return `behold could not read it back from ${where}: ${(res.body && (res.body.reason || res.body.error)) || "the engine gave no value"}. Type the old value.`;
-                    value = res.body.value;
-                  }
-                }
-                if (!value) return "Type the old value.";
-                const res = await s.post("/api/cold-start/pair-line", { root: r.dir, line: G.handPairLine(g.address, value), ...(r.deployment ? { deployment: r.deployment } : {}) });
+                let line: string | undefined;
+                if (answer === "read" && canRead) {
+                  // A secret is named by its holder: the engine reads it on every run, and no value passes through behold.
+                  line = secret ? JSON.stringify({ address: g.address, value_from: "holder", from: "hand" }) : G.handPairLine(g.address, back.importId);
+                } else if (canType && answer && answer !== "read" && answer !== "leave") {
+                  s.pairValues.set(r.key, { ...(s.pairValues.get(r.key) ?? {}), [name]: answer });
+                  line = JSON.stringify({ address: g.address, value_from: `env:${name}`, from: "hand" });
+                } else return canType ? "Type the old value." : `${answer} is not a choice here.`;
+                if (!line) return "Type the old value.";
+                const res = await s.post("/api/cold-start/pair-line", { root: r.dir, line, ...(r.deployment ? { deployment: r.deployment } : {}) });
                 if (res.status !== 200) return res.body.error || "The match was refused.";
                 s.dirty.set(r.key, u);
+                // The folder's dry run reads the new line: it runs again.
+                s.tried.delete(`dryrun@${r.key}`);
+                s.pairsMovedAt.set(r.key, new Date(s.now()).toISOString());
                 return undefined;
               },
             } as Hold;
@@ -6429,7 +6622,7 @@ async function decideStateless(s: Session): Promise<Action | undefined> {
     // Before the first write of tags: whether the old backend can still run terraform here.
     const ob = oldBackendHold(s);
     if (ob) return { kind: "hold", holds: [ob] };
-    return { kind: "apply", unit: u, command: r.approveLine, ...(offer ? { offer } : {}), text: [`${r.label}: ${r.dry.line}`, ...needsText(s, u), ...(s.wizard ? [] : signInText(s, r.dir)), f.statement, G.STOCK_TERRAFORM_WARNING, "It exits with status 2 when a resource was denied. Each is named. Fix it and run the line again. Then run behold cold-start again: the engine's release dry run looks for the tags."] };
+    return { kind: "apply", unit: u, command: r.approveLine, ...(offer ? { offer } : {}), ...(s.wizard ? { aside: true } : {}), text: [`${r.label}: ${r.dry.line}`, ...needsText(s, u), ...(s.wizard ? [] : signInText(s, r.dir)), f.statement, G.STOCK_TERRAFORM_WARNING, "It exits with status 2 when a resource was denied. Each is named. Fix it and run the line again. Then run behold cold-start again: the engine's release dry run looks for the tags."] };
   }
   return undefined;
 }
@@ -6568,9 +6761,9 @@ async function decideOutputs(s: Session, f: Any, r: Any): Promise<Action | undef
       const stopped = s.wizard ? stoppedApply(s, up) : undefined;
       if (stopped) return stopped;
       const saved = s.wizard ? taggedOffer(s, up, x) : undefined;
-      if (saved) return { kind: "apply", unit: up, command: saved.line, offer: { ...saved, effect: `This publishes the outputs of ${upRow.label}. ${saved.effect}` }, text: [`${r.label}: ${x.text.replace(/ You run it yourself\.$/, "")}`] };
+      if (saved) return { kind: "apply", unit: up, command: saved.line, offer: { ...saved, effect: `This publishes the outputs of ${upRow.label}. ${saved.effect}` }, aside: true, text: [`${r.label}: ${x.text.replace(/ You run it yourself\.$/, "")}`] };
       const offer: Offer | undefined = s.wizard ? { kind: "tags", line: x.publish, effect: `This publishes the outputs of ${upRow.label}. ${x.text}`, unit: up } : undefined;
-      return { kind: "apply", unit: up, command: x.publish, ...(offer ? { offer } : {}), text: [`${r.label}: ${x.text}`, ...needsText(s, up), ...(s.wizard ? [] : signInText(s, up.dir)), x.note || PUBLISH_NOTE] };
+      return { kind: "apply", unit: up, command: x.publish, ...(offer ? { offer } : {}), ...(s.wizard ? { aside: true } : {}), text: [`${r.label}: ${x.text}`, ...needsText(s, up), ...(s.wizard ? [] : signInText(s, up.dir)), x.note || PUBLISH_NOTE] };
     }
     if (x.status === "repoint") {
       const e = x.edit;
@@ -6653,10 +6846,17 @@ function stoppedApply(s: Session, u: Unit): Action | undefined {
 }
 
 /** The environment a unit's runs get from its answers, worked out as the runner does (planAnswers), on top of `env`. */
-function offerEnv(s: Session, u: Unit, env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+function offerEnv(s: Session, u: Unit, env: NodeJS.ProcessEnv, readsPairs = false): NodeJS.ProcessEnv {
   const dir = join(s.project, u.dir);
   // The line signs in as the runner's own runs do, and gets the same answers.
-  return answerEnv({ ...env, ...providerSignInEnv(dir, env).env }, dir, parseInputs(s.inputs(u), s.project).inputs);
+  const out = answerEnv({ ...env, ...providerSignInEnv(dir, env).env }, dir, parseInputs(s.inputs(u), s.project).inputs);
+  // An engine line that reads the pairs file (the approve) gets the secret ids typed for this folder, and no log setting.
+  const typed = readsPairs ? s.pairValues.get(u.key) : undefined;
+  if (typed && Object.keys(typed).length) {
+    Object.assign(out, typed);
+    for (const k of PROVIDER_LOG_VARS) delete out[k];
+  }
+  return out;
 }
 
 /**
@@ -6784,7 +6984,7 @@ export async function decideDone(s: Session): Promise<Action | undefined> {
   const tfvars = stateless ? [] : await tfvarsHolds(s);
   if (tfvars.length) return { kind: "hold", holds: tfvars };
   // The result first; the undo line and the account's other resources sit behind ? in the wizard, one line each in plain output.
-  return { kind: "recovered", text: [line, ...(d.notes || []), ...leftOutLines(s, facts), ...asideLines, ...planYourself(s, facts)].filter(Boolean), after: (s.F.written || []).length ? [`To see what undoes the guide's edits: ${againLine(s)} --undo`] : [] };
+  return { kind: "recovered", text: [line, ...(d.notes || []), ...leftOutLines(s, facts), ...asideLines, ...(stateless ? enginePlanYourself(s, d) : planYourself(s, facts))].filter(Boolean), after: (s.F.written || []).length ? [`To see what undoes the guide's edits: ${againLine(s)} --undo`] : [] };
 }
 
 /** Done's lines that plan each recovered unit, the report page's Re-check lines: its init, then its plan, which says no changes. */
@@ -6797,7 +6997,37 @@ function planYourself(s: Session, facts: Any): string[] {
     return [];
   }
   if (!lines.length) return [];
-  return [`To plan ${lines.length === 1 ? "it" : "each one"} yourself, run its two lines. terraform plan says No changes:`, ...lines.flatMap((x) => [`  ${x.init}`, `  ${x.plan}`])];
+  return [`To plan ${lines.length === 1 ? "it" : "each one"} yourself, run its two lines. terraform plan says No changes:`, ...lines.flatMap((x) => [...secretSetLines(s, x.label).map((l) => `  ${l}`), `  ${x.init}`, `  ${x.plan}`])];
+}
+
+/** Moving to a new backend, Done's line per recovered unit that plans it: the engine's own plan, from its folder, named by its estate. */
+function enginePlanYourself(s: Session, d: Any): string[] {
+  const plans: Any[] = ((d && d.plans) || []).filter((p: Any) => !s.aside.has(p.key) && p.line);
+  if (!plans.length) return [];
+  const label = (p: Any) => ((s.units() as Any[]).find((u) => u.key === p.key) || {}).label || p.dir;
+  return [`To plan ${plans.length === 1 ? "it" : "each one"} yourself, run its line. The plan says No changes:`, ...plans.flatMap((p) => [...secretSetLines(s, label(p)).map((l) => `  ${l}`), `  ${p.line}`])];
+}
+
+/**
+ * Before a folder's plan line: each secret variable its plan needs that no
+ * variables file gives, with where its value lives (the live resource it was
+ * read from), never the value. [] for a folder with none.
+ */
+function secretSetLines(s: Session, label: string): string[] {
+  const u = (s.units() as Any[]).find((x) => x.label === label);
+  if (!u) return [];
+  const dir = join(s.project, u.dir);
+  const given = s.fileGiven(u);
+  const declared = declaredVariables(dir);
+  const secret = s.secretNames();
+  // A secret with a literal default plans without it.
+  const sens = sensitiveVariables(dir);
+  const defaulted = new Set(sens.filter((v) => v.defaultLine > 0).map((v) => v.name));
+  const names = [...new Set([...sens.map((v) => v.name), ...[...secret].filter((n) => declared.has(n))])].filter((n) => declared.has(n) && !defaulted.has(n) && !given.has(n) && s.io.env[`TF_VAR_${n}`] === undefined).sort();
+  return names.flatMap((n) => {
+    const holder = (s.kept.holders ?? {})[n] || ((s.kept.siteRead ?? {})[n] || {}).address;
+    return [holder ? `Set TF_VAR_${n} to the value in ${holder} first:` : `Set TF_VAR_${n} to its value first:`, `  ${exportLine(n)}`];
+  });
 }
 
 /** The sentence for a unit whose reads wait on folders not back yet: "tracker waits for cluster's outputs. ...", or "" when it waits on none. */
@@ -7027,8 +7257,11 @@ export function leftOutLines(s: Session, facts?: Any): string[] {
   const finds: string[] = [];
   const gone: string[] = [];
   const live: string[] = [];
+  const whys: string[] = [];
   const backs: { u: Any; a: string }[] = [];
   for (const u of s.units()) {
+    // Why each was left out, as the question that left it out said it at the answer.
+    const keptWhy: Record<string, string[]> = (s.F.guide && s.F.guide.leftWhy && s.F.guide.leftWhy[u.key]) || {};
     const ru = runUnits.find((x: Any) => (x.root || ".") === u.dir && (x.deployment || "") === (u.deployment || ""));
     const tbl = ru ? G.addressTable(ru) : null;
     const prefix = u.dir === "." ? "" : `${u.dir}/`;
@@ -7038,8 +7271,12 @@ export function leftOutLines(s: Session, facts?: Any): string[] {
       const file = fileOf(a);
       named.push(`${u.label} ${a}${file ? ` (set aside in ${file})` : ""}`);
       if (file && !finds.some((f) => f.includes(shellWord(a.replace(/\[.*$/, ""))))) finds.push(`  grep -n ${shellWord(a.replace(/\[.*$/, ""))} ${shellWord(join(s.project, file))}`);
-      // What is true of each: listed nowhere (it may be gone), or still in the cloud and only out of the state.
-      (nothingListed(s, u.key, a) ? gone : live).push(a);
+      // What is true of each: listed nowhere (it may be gone), still in the cloud and only out of the state, or neither said.
+      const where = listedWhere(s, u.key, a);
+      if (where === "nowhere") gone.push(a);
+      else if (where === "live") live.push(a);
+      const why = keptWhy[a] || keptWhy[a.replace(/\[[^\]]*\]$/, "")];
+      if (why && why.length) whys.push(`  ${u.label} ${a}: ${why[0]}`, ...why.slice(1).map((l) => `    ${l}`));
     }
     // Each resource named above is put back by its own block's line, first; then any other block set aside in the folder.
     const block = (a: string) => a.replace(/\[[^\]]*\]$/, "");
@@ -7048,33 +7285,61 @@ export function leftOutLines(s: Session, facts?: Any): string[] {
   }
   if (!named.length) return [];
   const say: string[] = [];
-  if (live.length) say.push(`${live.length === 1 ? "It is" : `${live.length} are`} in the ${G.nouns().scope} and out of the state only${gone.length ? `: ${live.join(", ")}` : ""}. Put ${live.length === 1 ? "it" : "each"} back and match ${live.length === 1 ? "it" : "them"} to import ${live.length === 1 ? "it" : "them"}.`);
-  if (gone.length) say.push(`${gone.length === 1 ? "It is" : `${gone.length} are`} listed nowhere${live.length ? `: ${gone.join(", ")}` : ""}. Once you are sure ${gone.length === 1 ? "it is" : "they are"} gone, delete ${gone.length === 1 ? "its" : "each"} commented block.`);
+  const several = named.length > 1;
+  if (live.length) say.push(`${live.length === 1 ? (several ? "One is" : "It is") : `${live.length} are`} in the ${G.nouns().scope} and out of the state only${several ? `: ${live.join(", ")}` : ""}. Put ${live.length === 1 ? "it" : "each"} back and match ${live.length === 1 ? "it" : "them"} to import ${live.length === 1 ? "it" : "them"}.`);
+  if (gone.length) say.push(`${gone.length === 1 ? (several ? "One is" : "It is") : `${gone.length} are`} listed nowhere${several ? `: ${gone.join(", ")}` : ""}. Once you are sure ${gone.length === 1 ? "it is" : "they are"} gone, delete ${gone.length === 1 ? "its" : "each"} commented block.`);
   const backLine = (b: { u: Any; a: string }) => `${againLine(s)} ${answerFlag(`put-back.${readableCode(`x.${b.u.key}`).slice(2)}.${b.a}`, "write")}`;
   return [
     `Left out of the state: ${named.join(", ")}.`,
+    ...(whys.length ? ["Why each was left out, as its question said it:", ...whys] : []),
     ...say,
     ...(finds.length ? [`${finds.length === 1 ? "This line finds it" : "These lines find each one"}:`, ...finds] : []),
     ...(backs.length === 1 ? [`To put it back and match it: ${backLine(backs[0]!)}`] : backs.length ? ["To put one back and match it, its line:", ...backs.map((b) => `  ${b.u.label} ${b.a}: ${backLine(b)}`)] : []),
   ];
 }
 
-/** Moving to a new backend: each resource of a kind that takes no import, left out, with where its block is and what its apply does. */
+/**
+ * Moving to a new backend: every resource a leave-out took out of a folder
+ * (a match taken out, or a block set aside, readers included), with where its
+ * block is, why it was left out as its question said it (a kind that takes no
+ * import says what its apply does), and the line that puts each block back.
+ */
 function patchLeftOut(s: Session): string[] {
   const asideIn = new Map<string, string>();
-  for (const c of (s.F.guide && s.F.guide.codeEdits) || []) if (c.kind === "set_aside" && c.address) asideIn.set(String(c.address), c.removed ? "" : String(c.file));
-  const out: string[] = [];
+  for (const c of (s.F.guide && s.F.guide.codeEdits) || []) if (c.kind === "set_aside" && c.address) asideIn.set(`${c.file}\u0000${c.address}`, c.removed ? "" : String(c.file));
+  const named: string[] = [];
+  const whys: string[] = [];
+  const backs: { u: Any; a: string }[] = [];
   const seen = new Set<string>();
-  for (const u of s.units()) {
-    for (const a of leftOutOf(s, u.key)) {
+  const block = (a: string) => a.replace(/\[[^\]]*\]$/, "");
+  for (const u of s.units() as Any[]) {
+    const prefix = u.dir === "." ? "" : `${u.dir}/`;
+    const fileOf = (a: string) => [...asideIn.entries()].find(([k, f]) => f && k.endsWith(`\u0000${block(a)}`) && (prefix === "" ? !f.includes("/") : f.startsWith(prefix) && !f.slice(prefix.length).includes("/")))?.[1];
+    const keptWhy: Record<string, string[]> = (s.F.guide && s.F.guide.leftWhy && s.F.guide.leftWhy[u.key]) || {};
+    const addrs = [...new Set([...leftOutOf(s, u.key), ...(G.asideBlocksIn(s.F, u.dir) as string[])])].sort();
+    for (const a of addrs) {
+      // A folder deployed more than once shares its code: each block is said once, by the folder.
+      const id = `${u.dir}\u0000${a}`;
+      if (seen.has(id)) continue;
+      seen.add(id);
+      const label = u.deployment ? G.folderLabel(u.dir, s.F) : u.label;
+      const file = fileOf(a);
+      named.push(`${label} ${a}${file ? ` (set aside in ${file})` : ""}`);
+      // A kind that takes no import also says what an apply of its block does.
       const words = G.noImportWords(a);
-      if (!words || seen.has(`${u.dir}\u0000${a}`)) continue;
-      seen.add(`${u.dir}\u0000${a}`);
-      const file = asideIn.get(a.replace(/\[[^\]]*\]$/, ""));
-      out.push(`  ${u.label} ${a}${file ? ` (set aside in ${file})` : ""}: ${words.charAt(0).toLowerCase()}${words.slice(1)}`);
+      const said: string[] = keptWhy[a] || keptWhy[block(a)] || [];
+      const why: string[] = words && !said.join(" ").includes(words) ? [...said, words] : said;
+      if (why.length) whys.push(`  ${label} ${a}: ${why[0]}`, ...why.slice(1).map((l) => `    ${l}`));
+      if (file && !backs.some((b) => b.u.dir === u.dir && b.a === block(a))) backs.push({ u, a: block(a) });
     }
   }
-  return out.length ? [`Left out, ${out.length === 1 ? "a kind" : "kinds"} that ${out.length === 1 ? "takes" : "take"} no import:`, ...out] : [];
+  if (!named.length) return [];
+  const backLine = (b: { u: Any; a: string }) => `${againLine(s)} ${answerFlag(`put-back.${readableCode(`x.${b.u.key}`).slice(2)}.${b.a}`, "write")}`;
+  return [
+    `Left out: ${named.join(", ")}.`,
+    ...(whys.length ? ["Why each was left out, as its question said it:", ...whys] : []),
+    ...(backs.length === 1 ? [`To put it back: ${backLine(backs[0]!)}`] : backs.length ? ["To put one back, its line:", ...backs.map((b) => `  ${b.u.label} ${b.a}: ${backLine(b)}`)] : []),
+  ];
 }
 
 /** A value given on an earlier run and not on this one: behold kept its name only, so it asks again before a run needs it. */
@@ -7150,8 +7415,44 @@ async function decide(s: Session): Promise<Action> {
     else a = { kind: "recovered", text: [...a.text.slice(0, 1), ...asideDoneLines(s)] };
   }
   if (a.kind === "hold") a = loneLeaveStop(s, a);
-  if (a.kind === "hold") for (const h of a.holds) withRecommend(h);
+  if (a.kind === "hold") for (const h of a.holds) keepLeaveWhy(s, withRecommend(h));
   return a;
+}
+
+/** Why a question leaves a resource out, as its screen says it: its question, and the engine's words quoted on a line of their own. */
+function holdWhy(h: Hold): string[] {
+  const ask = String((h.screen && h.screen.ask) || h.text || "").replace(/\s+/g, " ").trim();
+  const quote = h.engine ? G.engineQuote(h.engine) : "";
+  return [ask, ...(quote && !ask.includes(String(h.engine).replace(/\s+/g, " ").trim()) ? [quote] : [])].filter(Boolean);
+}
+
+const keptWhy = new WeakSet<Hold>();
+/**
+ * A question of a folder, answered: each resource its answer left out (out of
+ * the imports, or its block set aside) keeps why, as this question said it,
+ * unless an earlier question already left it out. Done and the report say it.
+ */
+function keepLeaveWhy(s: Session, h: Hold): void {
+  if (!h.unit || !h.apply || keptWhy.has(h)) return;
+  keptWhy.add(h);
+  const apply = h.apply;
+  h.apply = async (choice) => {
+    const unit = (s.units() as Any[]).find((u) => u.key === h.unit);
+    const before = new Set(s.kept.matchOut[h.unit!] || []);
+    const from = s.asideWrites.length;
+    const err = await apply(choice);
+    if (err || !unit || s.o.status) return err;
+    const block = (a: string) => a.replace(/\[[^\]]*\]$/, "");
+    const left = [...(s.kept.matchOut[h.unit!] || []).filter((a) => !before.has(a)), ...s.asideWrites.slice(from).filter((w) => w.dir === unit.dir).map((w) => w.address)];
+    const have = (s.F.guide && s.F.guide.leftWhy && s.F.guide.leftWhy[h.unit!]) || {};
+    const why = holdWhy(h);
+    for (const a of new Set(left.map(block))) {
+      if (have[a] || !why.length) continue;
+      have[a] = why;
+      await s.post("/api/cold-start/guide", { unit: h.unit, leftWhy: { address: a, why } }).catch(() => undefined);
+    }
+    return err;
+  };
 }
 
 /**
@@ -7793,6 +8094,21 @@ function toOutcome(a: Action, status: boolean): Outcome {
   }
 }
 
+/** Each unit's plan inputs (its .tf and variables files) as they are now, by unit key. */
+function finishPrints(s: Session): Record<string, string> {
+  return Object.fromEntries((s.units() as Any[]).map((u) => [String(u.key), planInputPrint(join(s.project, u.dir), u.deployment || "")]));
+}
+
+/** The kept end of a finished recovery, when every unit's plan inputs are as Done left them. */
+function finishedOutcome(s: Session): Outcome | undefined {
+  const f = s.kept.finished;
+  if (!f) return undefined;
+  const now = finishPrints(s);
+  const keys = Object.keys(f.prints);
+  if (!keys.length || keys.length !== Object.keys(now).length || keys.some((k) => now[k] !== f.prints[k])) return undefined;
+  return { exit: f.exit, kind: "recovered", text: [...f.text], ...(f.head ? { head: f.head } : {}), ...(f.after ? { after: [...f.after] } : {}), ...(f.report && existsSync(f.report) ? { report: f.report } : {}) };
+}
+
 /** The command: answers its exit status. */
 export async function runColdStartCli(argv: string[], io: ColdStartCliIO = defaultIO()): Promise<number> {
   const parsed = parseOptions(argv);
@@ -7946,6 +8262,9 @@ async function runBody(s: Session, o: Options, io: ColdStartCliIO, wiz: boolean)
   }
   /** One pass: decide and run until a stop is left for a person. */
   const drive = async (): Promise<Outcome> => {
+    // --status after a finished recovery: Done's own result, while no folder's code moved since.
+    const fin = o.status ? finishedOutcome(s) : undefined;
+    if (fin) return fin;
     let stop = false;
     const onInt = () => {
       stop = true;
@@ -8115,6 +8434,14 @@ async function runBody(s: Session, o: Options, io: ColdStartCliIO, wiz: boolean)
     } else if (out.kind === "recovered") {
       const report = join(s.cache, "report", "cold-start.html");
       if (existsSync(report)) out.report = report;
+    }
+    // A finished recovery is kept as Done said it: a later --status says the same until the code changes.
+    if (out.kind === "recovered" && !o.status) {
+      s.kept.finished = { prints: finishPrints(s), exit: out.exit, text: out.text, ...(out.head ? { head: out.head } : {}), ...(out.after ? { after: out.after } : {}), ...(out.report ? { report: out.report } : {}) };
+      s.save();
+    } else if (!o.status && s.kept.finished && out.kind !== "recovered") {
+      delete s.kept.finished;
+      s.save();
     }
     return out;
   };
@@ -8443,9 +8770,9 @@ const QUIT_TYPED = "\u0000quit";
 /** The [?] hint for an old state file, on the first screen only. */
 export const FROM_HINT = "I have an old state file: run behold cold-start again with --from <file.tfstate>. behold reads matches from it.";
 
-/** A screen's [?] lines: the session's first screen also names --from, once, unless a log or state was given. */
+/** A screen's [?] lines: the session's first screen also names --from, once, unless a log or state was given or a folder is recovered already. */
 function firstHelp(s: Session, help: string[]): string[] {
-  const out = !s.fromHinted && !s.kept.logs.length ? [...help, FROM_HINT] : help;
+  const out = !s.fromHinted && !s.kept.logs.length && where(s).folders.done === 0 ? [...help, FROM_HINT] : help;
   s.fromHinted = true;
   return out;
 }
@@ -9059,7 +9386,7 @@ async function runOffer(s: Session, offer: Offer, shownHash: string): Promise<{ 
   writeFileSync(log, `$ ${offer.line}\n`, { mode: 0o600 });
   const label = `${u ? `[${u.label}] ` : ""}${offer.kind === "tags" ? "Write the tags" : "terraform apply"}`;
   // Secrets never reach the log or the screen: the values in memory are masked where the output shows them.
-  const secrets = [...s.secretNames()].map((n) => s.memory[n]).filter((v): v is string => !!v && v.length > 3);
+  const secrets = [...[...s.secretNames()].map((n) => s.memory[n]), ...[...s.pairValues.values()].flatMap((m) => Object.values(m))].filter((v): v is string => !!v && v.length > 3);
   const mask = (l: string) => secrets.reduce((acc, v) => acc.split(v).join("<sensitive>"), l);
   const tail: string[] = [];
   // The engine's summary lines, kept whole: whether its approve wrote anything is read from them.
@@ -9070,7 +9397,7 @@ async function runOffer(s: Session, offer: Offer, shownHash: string): Promise<{ 
   s.io.stderr(`${label}...\n`);
   const started = s.now();
   // The line gets the answers the folder's dry run and plan were handed, each as TF_VAR_<name>: an engine approve has no saved plan to carry them.
-  const env = u ? offerEnv(s, u, { ...s.io.env }) : { ...s.io.env };
+  const env = u ? offerEnv(s, u, { ...s.io.env }, offer.kind === "tags") : { ...s.io.env };
   const exit = await (s.io.runLine ?? runLineInShell)(offer.line, s.project, env, (l) => {
     const m = mask(l);
     appendFileSync(log, `${m}\n`);
@@ -9144,7 +9471,7 @@ async function runOffer(s: Session, offer: Offer, shownHash: string): Promise<{ 
     s.approveRefused.set(u.key, {
       at: s.now(),
       print: approvePrint(s, u),
-      text: [`${u.label}: the engine wrote no tags.${refusedWords} Its reason: ${none.reason}`, ...(quoted.length ? ["The engine's lines:", ...quoted.map((l) => `  ${l}`)] : []), "Fix that, then check again: behold runs the folder's dry run again before it offers the write.", `The whole output: ${log}`],
+      text: [`${u.label}: the engine wrote no tags.${refusedWords} Its reason:`, `  ${G.engineQuote(none.reason)}`, ...(quoted.length ? ["The engine's lines:", ...quoted.map((l) => `  ${l}`)] : []), "Fix that, then check again: behold runs the folder's dry run again before it offers the write.", `The whole output: ${log}`],
     });
     await s.refresh(true);
     return { ok: true };
@@ -9180,10 +9507,11 @@ async function applyScreen(s: Session, t: Term, out: Outcome, same: boolean): Pr
   // The tool's own plan of a tagged folder: no state file is written, so the screen says the plan is unchanged.
   let note = same ? (offer && offer.planRun === "outputsplan" ? "The folder's plan has not changed yet." : "The state has not changed yet.") : "";
   const shownHash = offer && offer.planFile ? fileHash(offer.planFile) : "";
-  // A folder this apply belongs to may wait while the others go on: s sets it aside, and the line is on screen from the start.
+  // A folder this apply belongs to may wait while the others go on: s sets it aside, and l shows the line.
   // On every showing: a deployment set aside once and back (picked again, or its inputs changed) may be set aside again.
   const asideDir = out.aside && out.unit ? asideFolder(s, out.unit, true) : "";
-  let showLine = !offer || !!asideDir;
+  // The imports menu keeps the line on screen beside its set-aside; at a typed yes the line waits behind a key.
+  let showLine = !offer || (!!asideDir && offer.kind === "imports");
   const bk = beholdKey(s, out.unit ?? "", offer && offer.kind !== "imports" ? "[v] shows this folder and what changes" : "");
   const copy = () => {
     const ok = (s.io.copy ?? copyLine)(out.command ?? "");
@@ -9227,7 +9555,7 @@ async function applyScreen(s: Session, t: Term, out: Outcome, same: boolean): Pr
       say(t, text[0] ?? "Your apply.", offer.effect, ...oldLine);
       if (showLine) {
         t.write("\n");
-        say(t, ...line, ...needs, "", "Or run the line in another terminal: type done once the apply has finished.");
+        say(t, ...line, ...needs);
       }
       if (note) {
         t.write("\n");
@@ -9237,7 +9565,8 @@ async function applyScreen(s: Session, t: Term, out: Outcome, same: boolean): Pr
       // One line of keys: b names what it shows here.
       t.write("\n");
       // One line, never wrapped: the keys of this screen read together.
-      say(t, asIs(dim(t, `Type yes to run the apply. ${showLine ? "c copies the line" : "s shows the line"}.${asideDir ? " s sets this folder aside." : ""} v shows this folder and what changes.${old ? " ? shows how." : ""} q then Enter stops.`)));
+      // Running the line in another terminal stays a key beside the others: done, once the line is on screen.
+      say(t, asIs(dim(t, `Type yes to run the apply. ${showLine ? "c copies the line" : `${asideDir ? "l" : "s"} shows the line`}.${asideDir ? " s sets this folder aside." : ""} v shows this folder and what changes.${old ? " ? shows how." : ""}${showLine ? " done after you run the line yourself." : ""} q then Enter stops.`)));
       let v: string;
       try {
         v = (await t.line("> ")).trim();
@@ -9252,7 +9581,7 @@ async function applyScreen(s: Session, t: Term, out: Outcome, same: boolean): Pr
         const r = await run();
         if (r) return r;
       } else if (v === "s" && asideDir) return `aside:${asideDir}`;
-      else if (v === "s") showLine = true;
+      else if (v === "s" || v === "l") showLine = true;
       else if (v === "c") copy();
       else if (v === "v") note = await bk.b();
       else if (v === "?" && old) note = steps.join("\n");

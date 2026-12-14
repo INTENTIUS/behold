@@ -2,6 +2,8 @@
 import { describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
 import {
+  asideBlocksIn,
+  oldBackendSteps,
   ownChange,
   appliedNames,
   unpairedAddresses,
@@ -42,6 +44,7 @@ import {
   UPDATE_COURSES,
   valuesFacts,
   strangerItem,
+  someoneElses,
   liveValues,
   regionsHint,
   gitBlock,
@@ -727,7 +730,8 @@ describe("an imports run that left a match out", () => {
     const v = runView("imports", null, record, null);
     expect(v).toMatchObject({ status: "left-out", action: { kind: "go", step: 3, label: "Go to step 4" } });
     expect(v.headline).toBe("Done, and 1 match got no import block: aws_s3_bucket.uploads. The plan shows it as to add.");
-    expect(v.detail).toContain("aws_s3_bucket.uploads: Its identity cannot be evaluated.");
+    // The engine's words on a line of their own, after the address.
+    expect(v.detail).toContain("aws_s3_bucket.uploads:\n  \"Its identity cannot be evaluated.\"");
     expect(runView("imports", null, { state: "succeeded", endedAt: "2026-12-12T12:00:00Z" }, null).status).toBe("done");
   });
 });
@@ -869,7 +873,7 @@ describe("the engine's ownership rungs", () => {
     expect(ownershipLine(ownershipOf({ entries }))).toBe("Ownership of the 5 resources: 1 by tag, 1 by label, 1 by configuration, 2 with no marker.");
     expect(ownershipLine(ownershipOf({ entries: [{ address: "a.b" }] }))).toBe("");
     // The engine's words are quoted on lines of their own, never run into the sentence.
-    expect(ownershipReasons(ownershipOf({ entries }))).toEqual(["The engine's reason for each one with no marker:", '  aws_x.y, aws_x.z: "the type carries no tags"']);
+    expect(ownershipReasons(ownershipOf({ entries }))).toEqual(["The engine's reason for each one with no marker:", "  aws_x.y, aws_x.z:", '    "the type carries no tags"']);
     expect(ownershipReasons(ownershipOf({ entries: entries.slice(0, 3) }))).toEqual([]);
   });
 
@@ -1853,5 +1857,77 @@ describe("keep for a live secret: only where ignoring it removes the whole updat
     expect(secretUpdates([u({ attrs: ["version"], unknown: ["version"] })]).overwrites[0].keepRemoves).toBe(true);
     expect(secretUpdates([u({ attrs: ["description"], unknown: [] })]).overwrites[0].keepRemoves).toBe(false);
     expect(secretUpdates([u({ attrs: [], unknown: [] })]).overwrites[0].keepRemoves).toBe(true);
+  });
+});
+
+describe("a resource with several candidates of the same name, on each family", () => {
+  const FAMS = {
+    aws: { node: (i) => `aws/123456789012/us-east-1/AWS::CloudWatch::Alarm/a-${i}`, listedType: "AWS::CloudWatch::Alarm", nouns: { scope: "account", place: "region" } },
+    gcp: { node: (i) => `gcp/example-project/global/monitoring.googleapis.com%2FAlertPolicy///monitoring.googleapis.com/projects/0/alertPolicies/${i}`, listedType: "monitoring.googleapis.com/AlertPolicy", nouns: { scope: "project", place: "location" } },
+    azure: { node: (i) => `azure/00000000-0000-0000-0000-000000000000/eastus/microsoft.insights%2Fmetricalerts//subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg/providers/microsoft.insights/metricalerts/a-${i}`, listedType: "microsoft.insights/metricalerts", nouns: { scope: "subscription", place: "location" } },
+    kubernetes: { node: (i) => `kubernetes/kind-example/default/ConfigMap/a-${i}`, listedType: "ConfigMap", nouns: { scope: "cluster", place: "namespace" } },
+    cloudflare: { node: (i) => `cloudflare/00000000000000000000000000000000/global/dns_record/a-${i}`, listedType: "dns_record", nouns: { scope: "account", place: "zone" } },
+  };
+  const NAMES = { aws: /\bAWS\b/, gcp: /\bGoogle\b|\bGCP\b/, azure: /\bAzure\b/, kubernetes: /\bKubernetes\b/, cloudflare: /\bCloudflare\b/ };
+  const CONSOLES = { aws: "The AWS console", gcp: "The Google Cloud console", azure: "The Azure portal", cloudflare: "The Cloudflare dashboard" };
+  for (const [fam, f] of Object.entries(FAMS)) {
+    it(`${fam}: each candidate shows the engine's id and its creation time; the screen names no other family`, () => {
+      setNouns({ ...f.nouns, family: fam });
+      try {
+        // Four objects of one name: only the engine's ids, and the time each was made, tell them apart.
+        const cands = [1, 2, 3, 4].map((i) => ({ node: f.node(i), listedType: f.listedType, name: "example rejected ssh", tags: {}, id: `example/alerts/${1000 + i}`, line: JSON.stringify({ address: "x.y", id: `example/alerts/${1000 + i}`, from: "hand" }) }));
+        const v = strangerItem({ address: "x.y", candidates: cands });
+        expect(v.candidates.map((c) => c.text)).toEqual([1, 2, 3, 4].map((i) => `example rejected ssh, id example/alerts/${1000 + i}`));
+        // The console sentence names the family's own console, or none.
+        if (CONSOLES[fam]) expect(v.reason).toContain(`${CONSOLES[fam]} shows more about each one.`);
+        else expect(v.reason).not.toMatch(/console|portal|dashboard/);
+        const said = [v.text, v.reason, ...v.candidates.map((c) => c.text)].join("\n");
+        for (const [other, re] of Object.entries(NAMES)) if (other !== fam) expect(said, other).not.toMatch(re);
+        // A creation time the rows carry, when it differs, tells them apart.
+        const timed = strangerItem({ address: "x.y", candidates: cands.map((c, i) => ({ ...c, createTime: `2026-01-0${i + 1}T00:00:00Z` })) });
+        expect(timed.candidates[0].text).toBe("example rejected ssh, id example/alerts/1001, created 2026-01-01T00:00:00Z");
+      } finally {
+        setNouns({ scope: "account", place: "region", family: "aws" });
+      }
+    });
+  }
+});
+
+describe("one object listed under two spellings of its id", () => {
+  const SUB = "00000000-0000-0000-0000-000000000000";
+  const farm = (spelling) => ({ key: `azure/${SUB}/eastus/Microsoft.Web%2FserverFarms//subscriptions/${SUB}/resourceGroups/rg/providers/Microsoft.Web/${spelling}/example-plan`, kind: "azure", listedType: "Microsoft.Web/serverFarms", location: "eastus" });
+  it("is neither created nor deleted where the family's ids are case-blind, and stays both where they are not", () => {
+    const diff = { diff: { nodes: { added: [farm("serverFarms")], removed: [farm("serverfarms")], changed: [] } } };
+    const r = someoneElses(diff);
+    expect(r.added).toEqual([]);
+    expect(r.removed).toEqual([]);
+    // An AWS key differing only in case is two objects.
+    const aws = (id) => ({ key: `aws/123456789012/us-east-1/AWS::S3::Bucket/${id}`, kind: "aws", listedType: "AWS::S3::Bucket", location: "us-east-1" });
+    const r2 = someoneElses({ diff: { nodes: { added: [aws("Example")], removed: [aws("example")], changed: [] } } });
+    expect(r2.added.length).toBe(1);
+    expect(r2.removed.length).toBe(1);
+  });
+});
+
+describe("the blocks a folder's leave-outs set aside, and the old backend's follow-ups on a cluster", () => {
+  it("lists each block set aside in the folder's own files and not put back, readers included", () => {
+    const facts = { guide: { codeEdits: [
+      { kind: "set_aside", file: "edge/main.tf", address: "helm_release.web" },
+      { kind: "set_aside", file: "edge/main.tf", address: "tls_private_key.k" },
+      { kind: "set_aside", file: "edge/main.tf", address: "kubernetes_secret_v1.tls" },
+      { kind: "set_aside", file: "edge/main.tf", address: "kubernetes_secret_v1.old", removed: true },
+      { kind: "set_aside", file: "edge/sub/x.tf", address: "aws_vpc.v" },
+      { kind: "ignore_changes", file: "edge/main.tf", address: "aws_vpc.w" },
+      { kind: "set_aside", file: "main.tf", address: "aws_vpc.root" },
+    ] } };
+    expect(asideBlocksIn(facts, "edge")).toEqual(["helm_release.web", "tls_private_key.k", "kubernetes_secret_v1.tls"]);
+    expect(asideBlocksIn(facts, ".")).toEqual(["aws_vpc.root"]);
+    expect(asideBlocksIn({}, "edge")).toEqual([]);
+  });
+  it("names the cluster's credentials on an estate of clusters only, the cloud's role or keys elsewhere", () => {
+    expect(oldBackendSteps("h", ["kubernetes"])).toContain("Remove the cluster credentials it used.");
+    expect(oldBackendSteps("h", ["kubernetes"]).join(" ")).not.toContain("cloud");
+    expect(oldBackendSteps("h", ["aws", "kubernetes"])).toContain("Remove the cloud role or keys it used.");
+    expect(oldBackendSteps("h", ["aws"])).toContain("Remove the cloud role or keys it used.");
   });
 });
