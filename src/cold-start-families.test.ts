@@ -678,7 +678,9 @@ describe("a folder behold cannot connect yet holds only itself and its readers",
     mkdirSync(join(h.dir, "reader"), { recursive: true });
     writeFileSync(join(h.dir, "reader", "main.tf"), 'provider "aws" {\n  region = "us-east-1"\n}\ndata "terraform_remote_state" "apps" {\n  backend = "local"\n  config = {\n    path = "../apps/terraform.tfstate"\n  }\n}\nresource "aws_sqs_queue" "q" {}\n');
     const r = await h.run(["--state", "local", "--plain"]);
-    expect(r.out + r.err).not.toMatch(/connects with host and credentials/);
+    // The folder and its reader stay in the table, waiting, each with why; the run goes on with net.
+    expect(r.out).toMatch(/apps\s+waiting\s+its kubernetes provider connects with host and credentials/);
+    expect(r.out).toMatch(/reader\s+waiting\s+reader reads the state of apps, which is held back\./);
     expect(h.calls.some((c) => c.args.includes("index") && c.args.includes("aws"))).toBe(true);
     expect(h.calls.some((c) => c.args.includes("index") && c.args.includes("kubernetes"))).toBe(false);
     const pairs = h.calls.filter((c) => c.args.some((a) => a.startsWith("-pair-out=")));

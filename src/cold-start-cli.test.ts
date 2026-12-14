@@ -1087,6 +1087,11 @@ describe("behold cold-start: move to a new backend", () => {
     expect(r.out).toMatch(/app\s+tagged/);
     expect(r.out).toContain(`cd net && CHOUDOUFU_DATA_HOME=${h.engine.dryEnv.find((d) => d.root === "net")!.home} ${bin} live-import -ids=pairs.jsonl -approve`);
     h.engine.stamped.add("net");
+    // net's plan changes its outputs only: the apply that publishes them is handed over, read by another folder or not.
+    const publish = await h.run(["--var", "token=s3cret", "--json"], { env });
+    expect(publish.code).toBe(EXIT.apply);
+    expect(JSON.parse(publish.out).next.text[0]).toBe("net is tagged. Its plan changes outputs only: vpc_id. The line below publishes it to the records bucket. You run it yourself.");
+    h.engine.published.add("vpc_id");
     const done = await h.run(["--var", "token=s3cret", "--json"], { env });
     const doc = JSON.parse(done.out);
     expect(doc.folders.map((f: { state: string }) => f.state)).toEqual(["tagged", "tagged"]);

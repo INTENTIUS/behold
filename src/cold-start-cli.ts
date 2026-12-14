@@ -6117,11 +6117,11 @@ function folderRows(s: Session): FolderRow[] {
   // A folder out of the walk (held back, or set aside) is still a row: it waits, and says why.
   const waiting: FolderRow[] = s.waitingUnits
     .filter((u) => !mine.has(u.key))
-    .map((u) => {
+    .map((u, i) => {
       const h = s.held.find((x) => x.dir === u.dir);
       const first = h ? (h.text[0] ?? "") : "";
       const why = h && first.startsWith(`${h.label}:`) ? first.slice(h.label.length + 1).trim() : first;
-      return { unit: u.key, folder: u.dir, label: u.label, ...(u.deployment ? { deployment: u.deployment } : {}), order: order.indexOf(u.dir) + 1, state: (s.kept.heldAside ?? {})[u.dir] ? "set aside by you" : "waiting", done: false, ...(why ? { hold: why } : {}) };
+      return { unit: u.key, folder: u.dir, label: u.label, ...(u.deployment ? { deployment: u.deployment } : {}), order: mine.size + i + 1, state: (s.kept.heldAside ?? {})[u.dir] ? "set aside by you" : "waiting", done: false, ...(why ? { hold: why } : {}) };
     });
   return [...G.inOrder(s.units(), order).map((u: Any) => {
     const c = checked.find((x: Any) => x.key === u.key);
