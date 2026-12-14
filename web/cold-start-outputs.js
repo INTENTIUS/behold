@@ -228,6 +228,10 @@ export function statelessDone(rows, markers = null) {
   for (const r of rows) {
     const doc = (r.unit && r.unit.data && r.unit.data.release) || null;
     const plan = (r.unit && r.unit.data && r.unit.data.outputsPlan) || null;
+    if (!r.done && r.partial) {
+      open.push(`${r.label}: ${r.partial.line}.${r.partial.failedAddresses.length ? ` Untagged: ${r.partial.failedAddresses.join(", ")}.` : ""}`);
+      continue;
+    }
     if (!r.done) {
       open.push(`${r.label}: not tagged yet. ${r.dry ? r.dry.line : "Dry run it first."}`);
       continue;

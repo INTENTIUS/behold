@@ -2428,7 +2428,12 @@ export function statelessFacts(state, facts) {
     // Tagged: the second listing shows its tofu-estate tag, or the engine's release dry run finds its markers (a listing does not read every type's tags).
     const found = markersFound(runs, u, d.release);
     const listed = name && marked[name] ? marked[name].length : 0;
-    const done = !!(listed || (found && found.resources + found.records > 0));
+    // The engine's last tagging write: tagged only when nothing failed and nothing was left unstamped.
+    const last = facts.approved && facts.approved[u.key];
+    const taggedNow = last ? last.stamped + last.already : 0;
+    // The release dry run finding every object marked since (the person ran the write again themselves) settles it.
+    const partial = last && (last.failed > 0 || taggedNow < last.total) && !(found && found.resources >= last.total) ? { tagged: taggedNow, total: last.total, failed: last.failed, failedAddresses: last.failedAddresses || [], line: `${taggedNow} of ${last.total} tagged${last.failed ? `, ${last.failed} failed` : ""}` } : null;
+    const done = !partial && !!(listed || (found && found.resources + found.records > 0));
     const ownsFile = !firstOfFolder.has(u.dir);
     firstOfFolder.add(u.dir);
     return {
@@ -2449,6 +2454,7 @@ export function statelessFacts(state, facts) {
       dry,
       ready: !!(dry && dry.ready),
       done,
+      partial,
       marked: done ? Math.max(listed, found ? found.resources : 0) : 0,
       found,
       approveLine: approveLine(u.dir, runs, u, name),

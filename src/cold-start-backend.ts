@@ -1777,6 +1777,31 @@ function blocksOf(dir: string, kind: string): Array<{ labels: string[]; body: st
   return out;
 }
 
+/**
+ * Every block of a folder's code that reads `var.<name>`, by address: a
+ * resource as `type.name`, a data source as `data.type.name`, a module call
+ * as `module.name`, an output as `output.name`, and `locals`, `provider.<name>`,
+ * `import` or `check.<name>` for the rest. A commented-out block or line reads
+ * nothing.
+ */
+export function variableReaders(dir: string, name: string): string[] {
+  const ref = new RegExp(`\\bvar\\.${name.replace(/[^A-Za-z0-9_-]/g, "")}(?![A-Za-z0-9_-])`);
+  const reads = (body: string) => ref.test(body.split("\n").filter((l) => !/^\s*(#|\/\/)/.test(l)).join("\n").replace(/\/\*[\s\S]*?\*\//g, ""));
+  const out = new Set<string>();
+  const kinds: Array<[string, (l: string[]) => string]> = [
+    ["resource", (l) => `${l[0]}.${l[1]}`],
+    ["data", (l) => `data.${l[0]}.${l[1]}`],
+    ["module", (l) => `module.${l[0]}`],
+    ["output", (l) => `output.${l[0]}`],
+    ["locals", () => "locals"],
+    ["provider", (l) => `provider.${l[0]}`],
+    ["import", () => "import"],
+    ["check", (l) => `check.${l[0]}`],
+  ];
+  for (const [kind, address] of kinds) for (const b of blocksOf(dir, kind)) if (reads(b.body)) out.add(address(b.labels));
+  return [...out].sort();
+}
+
 /** The line in a block body where `name = ` is set at its top level, as a line of the file; 0 when not set. */
 function argLine(b: { body: string; bodyLine: number }, name: string): number {
   const m = new RegExp(`^[ \\t]*${name.replace(/[^A-Za-z0-9_-]/g, "")}\\s*=`, "m").exec(b.body);
@@ -1872,6 +1897,84 @@ export function outsideResources(dir: string, listed: readonly string[]): Array<
     for (const b of [...blocksOf(dir, "output"), ...blocksOf(dir, "module"), ...blocksOf(dir, "data")]) if (re.test(b.body)) o.referencedBy.push(`${b.file}:${b.line}`);
   }
   return out;
+}
+
+/** Where `depends_on = [ ... ]` sits at the top level of a block: the offsets of its line, its list's brackets, and its items. */
+function dependsOnOf(src: string, open: number, close: number): { lineStart: number; lineEnd: number; items: { start: number; end: number; text: string }[] } | undefined {
+  const k = codeMask(src);
+  const re = /^[ \t]*depends_on\s*=\s*\[/gm;
+  re.lastIndex = open + 1;
+  for (let m = re.exec(k); m && m.index < close; m = re.exec(k)) {
+    // Top level of the block only: no brace opened between the block's and this line.
+    let depth = 0;
+    for (let i = open + 1; i < m.index; i++) depth += k[i] === "{" ? 1 : k[i] === "}" ? -1 : 0;
+    if (depth !== 0) continue;
+    const lb = m.index + m[0].length - 1;
+    let d = 0;
+    let rb = -1;
+    for (let i = lb; i < close; i++) {
+      if (k[i] === "[") d++;
+      else if (k[i] === "]" && --d === 0) {
+        rb = i;
+        break;
+      }
+    }
+    if (rb < 0) return undefined;
+    const items: { start: number; end: number; text: string }[] = [];
+    let from = lb + 1;
+    for (let i = lb + 1; i <= rb; i++) {
+      if (k[i] !== "," && i !== rb) continue;
+      let a = from;
+      let b = i;
+      while (a < b && /[\s@]/.test(k[a]!)) a++;
+      while (b > a && /[\s@]/.test(k[b - 1]!)) b--;
+      if (b > a) items.push({ start: a, end: b, text: src.slice(a, b) });
+      from = i + 1;
+    }
+    const nl = src.indexOf("\n", rb);
+    return { lineStart: m.index, lineEnd: nl < 0 ? src.length : nl + 1, items };
+  }
+  return undefined;
+}
+
+/**
+ * Whether `reader` names `address` only in its `depends_on`: it orders after
+ * the resource and reads no value of it. Then dropping that one entry keeps
+ * the reader in the folder.
+ */
+export function readsOnlyForOrder(dir: string, reader: string, address: string): boolean {
+  const b = resourceBlock(dir, reader);
+  if (!b) return false;
+  const dep = dependsOnOf(b.src, b.open, b.close);
+  if (!dep || !dep.items.some((x) => x.text === address)) return false;
+  const re = new RegExp(`(^|[^A-Za-z0-9_.])${address.replace(/\./g, "\\.")}(?![A-Za-z0-9_-])`);
+  const k = codeMask(b.src);
+  // The block's own code, its depends_on line taken out, comments and strings masked except where a template reads.
+  const body = b.src.slice(b.open + 1, dep.lineStart) + b.src.slice(dep.lineEnd, b.close);
+  const masked = k.slice(b.open + 1, dep.lineStart) + k.slice(dep.lineEnd, b.close);
+  // A reference inside a string is a template's: the raw text is read wherever the mask shows code or a string.
+  return !re.test(body.split("").map((c, i) => (masked[i] === "@" ? " " : c)).join(""));
+}
+
+/** The edit that takes `address` out of `reader`'s depends_on, and the whole line when it was the one entry. */
+export function dropDependsOnEdit(projectDir: string, root: string, reader: string, address: string): FileEdit | { none: string } {
+  const dir = join(projectDir, root);
+  const b = resourceBlock(dir, reader);
+  if (!b) return { none: `behold did not find the block of ${reader} in ${root}.` };
+  const dep = dependsOnOf(b.src, b.open, b.close);
+  const at = dep ? dep.items.findIndex((x) => x.text === address) : -1;
+  if (!dep || at < 0) return { none: `${reader} has no depends_on entry for ${address}.` };
+  let after: string;
+  if (dep.items.length === 1) after = b.src.slice(0, dep.lineStart) + b.src.slice(dep.lineEnd);
+  else {
+    const it = dep.items[at]!;
+    // The entry with the comma after it, or before it when it is the last.
+    const next = dep.items[at + 1];
+    const prev = dep.items[at - 1];
+    const [a, z] = next ? [it.start, next.start] : [prev!.end, it.end];
+    after = b.src.slice(0, a) + b.src.slice(z);
+  }
+  return fileEditOf(root, b.file, b.src, after);
 }
 
 /** The marker the guide writes above a resource it set aside, so the edit can be undone. */

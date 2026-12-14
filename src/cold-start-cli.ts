@@ -45,7 +45,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve } from "node:pat
 import { pathToFileURL } from "node:url";
 import { createApp, type ServerOptions } from "./server.ts";
 import { dropCachedPlans, dropHeldPlan, dropHeldPlans, estateFileText, RECORD_DIR, codeEditedAfter, createdIn, planStale as planInputsStale, COLD_START_RUN_TABLE, type RunId, type RunRecord, type RunnerDeps, ACCOUNT, REGION, BUCKET, VAR_NAME, DEPLOYMENT, VAR_FILE, GENERATED_IMPORTS_FILE, openBatch, dropTypedSecrets, ENGINE_VERSION, findEngine, dataDir, pairsReportAt, readPairsReport, personFiles, unitEnv, unitFiles, planAnswers, answerEnv, codePrint, parseInputs, fileGivenNames } from "./cold-start-run.ts";
-import { localStatePath, moduleInstanceOf, oldBackendHost, outsideResources, sensitiveVariables } from "./cold-start-backend.ts";
+import { localStatePath, moduleInstanceOf, oldBackendHost, outsideResources, sensitiveVariables, variableReaders } from "./cold-start-backend.ts";
 import { unreadStop, familyOfType, READ_PERMISSION, heldFolders, candidateFilter, untakenFilter, decideFamilyLists, decideFamilyRelists, estateScopes, familyPairs, familyScopeLines, listedFamilyNames, rootUpstream, usesAws, type EnvNeed, type VarNeed } from "./cold-start-families.ts";
 import { ACCOUNT_SCOPED, estateFamilies, estateNouns, FAMILY_WORDS, folderFamilies, kubeContextsFor, namedFamilies, PUBLIC_FAMILIES, providerSignInEnv, providerSignInLines, providersOfFamily } from "./cold-start-providers.ts";
 import { checksBucket, chosenStore, localStoreReads, parseRecordsUrl, recordsGiven, recordsUrl, storesHold, type StoreSplit } from "./cold-start-records.ts";
@@ -459,6 +459,8 @@ export interface Hold {
   free?: boolean;
   /** A secret: the terminal does not echo it. */
   secret?: boolean;
+  /** What [s] does on its screen, when it does more than skip: the answer it applies, and the key's words. */
+  skipAs?: { value: string; label: string };
   /** Apply a choice. Answers an error line when the choice is refused. */
   apply?: (choice: string) => Promise<string | undefined>;
   /** The choice the line that answers every question takes, when one is recommended. */
@@ -542,7 +544,8 @@ type Action =
   | { kind: "hold"; holds: Hold[]; note?: string[] }
   | { kind: "apply"; unit?: Unit; command: string; text: string[]; offer?: Offer; oldBackend?: { line: string; steps: string[] }; aside?: boolean }
   /** `end`: the walk's own stop at its end (Choose or Done not complete), with no other folder's work left. */
-  | { kind: "fix"; text: string[]; lines?: string[]; unit?: Unit; aside?: boolean; end?: boolean }
+  /** `chosen`: the person left it for themselves where nothing else goes on, so the wizard stops on it. */
+  | { kind: "fix"; text: string[]; lines?: string[]; unit?: Unit; aside?: boolean; end?: boolean; chosen?: boolean }
   | { kind: "failed"; text: string[]; tail?: string[]; lines?: string[]; unit?: Unit; run?: RunId }
   | { kind: "usage"; text: string[]; lines?: string[]; after?: string[]; need?: Need }
   | { kind: "recovered"; text: string[]; after?: string[] };
@@ -589,6 +592,64 @@ export function planOffer(p: Any, line: string, planFile: string, readAt: number
 /** What a usage stop needs, for the wizard to ask it on a screen. */
 export type Need = { what: "regions"; default?: string } | { what: "state" } | { what: "bucket" } | { what: "credentials" } | { what: "account"; account: string } | VarNeed | EnvNeed;
 
+/** A write that stopped: its words, the print of the inputs it ran on, when, and the objects the engine named as failed. */
+export interface Stuck {
+  kind: "tags" | "apply";
+  text: string[];
+  print: string;
+  at: number;
+  failed?: string[];
+}
+
+/** The counts of one tagging write, from the engine's summary line. */
+export interface ApproveCounts {
+  stamped: number;
+  already: number;
+  failed: number;
+  /** The pairs it set out to tag. */
+  total: number;
+  failedAddresses: string[];
+}
+
+/** The counts the engine's summary gives: "N resource(s) stamped, M already stamped, ..., K failed", with "P pair(s): ... T to tag". */
+export function approveCounts(lines: readonly string[]): ApproveCounts | undefined {
+  const st = lines.map((l) => /^\s*(\d+) resource\(s\) stamped, (\d+) already stamped\b.*?\b(\d+) failed\b/.exec(l)).find(Boolean);
+  if (!st) return undefined;
+  const pairs = lines.map((l) => /^\s*\d+ pair\(s\): .*?\b(\d+) to tag\b/.exec(l)).find(Boolean);
+  const [stamped, already, failed] = [Number(st[1]), Number(st[2]), Number(st[3])];
+  return { stamped, already, failed, total: pairs ? Math.max(Number(pairs[1]), stamped + already + failed) : stamped + already + failed, failedAddresses: [] };
+}
+
+/** The addresses the engine's approve log names FAILED: each entry's header line, then its `-approve: FAILED:` line. */
+export function failedAddresses(lines: readonly string[]): string[] {
+  const out: string[] = [];
+  let at = "";
+  for (const l of lines) {
+    const head = /^ {2}(\S+)\s{2,}\S+\s+id: /.exec(l);
+    if (head) at = head[1]!;
+    else if (/^\s*-approve: FAILED: /.test(l) && at && !out.includes(at)) out.push(at);
+  }
+  return out;
+}
+
+/** The addresses an apply's errors name: terraform's "with <address>," line under each error. */
+export function failedApplies(lines: readonly string[]): string[] {
+  const out: string[] = [];
+  for (const l of lines) {
+    const m = /^[\s│|]*with ((?:module\.[A-Za-z0-9_-]+(?:\[[^\]]*\])?\.)*(?:data\.)?[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+(?:\[[^\]]*\])?),?\s*$/.exec(l);
+    if (m && !m[1]!.startsWith("data.") && !out.includes(m[1]!)) out.push(m[1]!);
+  }
+  return out;
+}
+
+/** "5 of 6 tagged, 1 failed": a tagging write that left something untagged, or undefined when it tagged everything. */
+export function partialWords(c: ApproveCounts | undefined): string | undefined {
+  if (!c) return undefined;
+  const tagged = c.stamped + c.already;
+  if (!c.failed && tagged >= c.total) return undefined;
+  return `${tagged} of ${c.total} tagged${c.failed ? `, ${c.failed} failed` : ""}`;
+}
+
 export interface Outcome {
   /** The work stopped on a stop key or a signal: no result of its own. */
   stopped?: boolean;
@@ -614,6 +675,8 @@ export interface Outcome {
   offer?: Offer;
   /** The folder of this apply may be set aside with s in the wizard, while the other folders go on. */
   aside?: boolean;
+  /** The person left this stop for themselves and nothing else goes on: the wizard ends on it. */
+  chosen?: boolean;
   /** At the first apply: the old backend's one line, and its steps behind `?`. */
   oldBackend?: { line: string; steps: string[] };
   /** The wizard: the person pressed q. */
@@ -904,6 +967,12 @@ interface Kept {
   matchOut: Record<string, string[]>;
   /** Per unit, the adds of its plan the person chose to match now: each is asked at Match until a pairs line names it or it is left out. */
   matchNow?: Record<string, string[]>;
+  /** Per unit, the resources whose Match question was asked again by "match it now" and answered "leave it out": not offered for matching again. */
+  matchDeclined?: Record<string, string[]>;
+  /** Per unit, a tagging write or an apply the wizard ran that failed or was refused: its stop, for the inputs it ran on. A restart keeps it, so the same write is never offered again unchanged. */
+  stuck?: Record<string, Stuck>;
+  /** Per unit, the counts of the engine's last tagging write: a deployment is tagged only when nothing failed and nothing was left unstamped. */
+  approved?: Record<string, ApproveCounts>;
   /** Folders on a backend of their own whose state the person said is not the lost one: kept as they are. */
   backendKept?: string[];
   /** Kinds of edit the person said yes to in every folder: a later run writes them as they come up. */
@@ -1070,10 +1139,10 @@ class Session {
    * nothing written: its reason, the log, and the print of the code and values
    * it ran with. The stop stays until one of them changes.
    */
-  readonly approveRefused = new Map<string, { text: string[]; print: string; at: number }>();
+  readonly approveRefused = new Map<string, { text: string[]; print: string; at: number; failed?: string[] }>();
 
   /** A tagged unit's apply the wizard ran that stopped: the engine's lines, for the folder's inputs it stopped on. This process only. */
-  readonly applyStopped = new Map<string, { text: string[]; print: string }>();
+  readonly applyStopped = new Map<string, { text: string[]; print: string; failed?: string[] }>();
   /** Edits the person said yes to in every folder: each later one is written as it comes up. */
   readonly always = new Set<string>();
   /** The hints shown this run: each once. */
@@ -1098,6 +1167,14 @@ class Session {
   readonly memory: Record<string, string> = {};
   /** Values answered for one deployment of a folder deployed more than once, by unit key: that deployment's runs get them, no other's. */
   readonly unitMemory: Record<string, Record<string, string>> = {};
+  /**
+   * Per unit key, each secret variable left out with every resource that holds
+   * it and read by nothing else of the folder: its name to those resources.
+   * Not asked; its runs get an empty value, which nothing reads ({@link unneededSecrets}).
+   */
+  unneeded: Record<string, Record<string, string[]>> = {};
+  /** The empty values this process gave for {@link unneeded}, as `<unit key>\0<name>`: taken back once something reads the variable again. */
+  readonly emptyGiven = new Set<string>();
   /** Runs started by this process, by run key, to never loop on one that failed. */
   readonly tried = new Map<string, number>();
   readonly done: { run: RunId; unit?: string; state: string; ms: number }[] = [];
@@ -1128,6 +1205,11 @@ class Session {
     for (const f of this.kept.always ?? []) this.always.add(f);
     // A set-aside of an earlier run of this walk stands, while its folder's files are as they were (checked at the first read of the folders).
     for (const k of Object.keys(this.kept.aside ?? {})) this.aside.add(k);
+    // A write that stopped in an earlier run stays the stop, while the inputs it ran on are the same.
+    for (const [k, v] of Object.entries(this.kept.stuck ?? {})) {
+      if (v.kind === "tags") this.approveRefused.set(k, { text: v.text, print: v.print, at: v.at, ...(v.failed ? { failed: v.failed } : {}) });
+      else this.applyStopped.set(k, { text: v.text, print: v.print, ...(v.failed ? { failed: v.failed } : {}) });
+    }
     // An answer in the older form for the repository root (backend..=write) still counts.
     // old-service.N was the old backend's checklist: no longer asked, so an older line's answers are taken and ignored.
     this.answers = new Map(o.answers.map(([k, v]) => [readableCode(k), v] as [string, string]).filter(([k]) => !/^old-service\.\d+$/.test(k)));
@@ -1160,6 +1242,25 @@ class Session {
                 ),
               }
             : {}),
+          ...(obj(k.stuck)
+            ? {
+                stuck: Object.fromEntries(
+                  Object.entries(k.stuck)
+                    .filter(([, x]) => obj(x) && ((x as Any).kind === "tags" || (x as Any).kind === "apply") && Array.isArray((x as Any).text) && typeof (x as Any).print === "string")
+                    .map(([u, x]) => [u, { kind: (x as Any).kind, text: ((x as Any).text as unknown[]).filter((l): l is string => typeof l === "string"), print: (x as Any).print, at: Number((x as Any).at) || 0, ...(Array.isArray((x as Any).failed) ? { failed: ((x as Any).failed as unknown[]).filter((a): a is string => typeof a === "string") } : {}) }]),
+                ) as Record<string, Stuck>,
+              }
+            : {}),
+          ...(obj(k.approved)
+            ? {
+                approved: Object.fromEntries(
+                  Object.entries(k.approved)
+                    .filter(([, x]) => obj(x) && ["stamped", "already", "failed", "total"].every((n) => Number.isInteger((x as Any)[n])))
+                    .map(([u, x]) => [u, { stamped: (x as Any).stamped, already: (x as Any).already, failed: (x as Any).failed, total: (x as Any).total, failedAddresses: Array.isArray((x as Any).failedAddresses) ? ((x as Any).failedAddresses as unknown[]).filter((a): a is string => typeof a === "string") : [] }]),
+                ) as Record<string, ApproveCounts>,
+              }
+            : {}),
+          ...(obj(k.matchDeclined) ? { matchDeclined: Object.fromEntries(Object.entries(k.matchDeclined).filter(([, x]) => Array.isArray(x)).map(([u, x]) => [u, (x as unknown[]).filter((a) => typeof a === "string")])) as Record<string, string[]> } : {}),
           ...(obj(k.matchNow) ? { matchNow: Object.fromEntries(Object.entries(k.matchNow).filter(([, x]) => Array.isArray(x)).map(([u, x]) => [u, (x as unknown[]).filter((a) => typeof a === "string")])) as Record<string, string[]> } : {}),
           ...(obj(k.leftOutAt) ? { leftOutAt: Object.fromEntries(Object.entries(k.leftOutAt).filter(([, x]) => Array.isArray(x)).map(([u, x]) => [u, (x as unknown[]).filter((a) => typeof a === "string")])) as Record<string, string[]> } : {}),
           ...(obj(k.repointed) ? { repointed: Object.fromEntries(Object.entries(k.repointed).filter(([, x]) => typeof x === "string")) as Record<string, string> } : {}),
@@ -1203,6 +1304,11 @@ class Session {
     this.keepValues();
     if (this.always.size) this.kept.always = [...this.always];
     else delete this.kept.always;
+    const stuck: Record<string, Stuck> = {};
+    for (const [k, v] of this.applyStopped) stuck[k] = { kind: "apply", text: v.text, print: v.print, at: 0, ...(v.failed ? { failed: v.failed } : {}) };
+    for (const [k, v] of this.approveRefused) stuck[k] = { kind: "tags", text: v.text, print: v.print, at: v.at, ...(v.failed ? { failed: v.failed } : {}) };
+    if (Object.keys(stuck).length) this.kept.stuck = stuck;
+    else delete this.kept.stuck;
     mkdirSync(this.cache, { recursive: true, mode: 0o700 });
     writeFileSync(join(this.cache, "_cli.json"), JSON.stringify({ panel: dropTypedSecrets(G.serializeColdStart(true, this.state), this.project), kept: this.kept }, null, 2), { mode: 0o600 });
   }
@@ -1589,7 +1695,7 @@ class Session {
       this.get(`/api/cold-start/roots?${[...(units.length ? [`units=${encodeURIComponent(units.join(","))}`] : []), ...(this.o.status ? ["asOf=files"] : [])].join("&")}`),
       this.get("/api/cold-start/git"),
     ]);
-    Object.assign(this.F, { files, graph, runs, roots, git, written: (roots && roots.written) || [], edits: {}, remoteEdits: {}, targets: {}, outputsEdits: {} });
+    Object.assign(this.F, { files, graph, runs, roots, git, written: (roots && roots.written) || [], edits: {}, remoteEdits: {}, targets: {}, outputsEdits: {}, approved: this.kept.approved ?? {} });
     // The nouns sentences use come from the estate's provider family: account and region, subscription and location, and so on.
     G.setNouns(estateNouns(estateFamilies(((files && files.roots) || []).map((r: Any) => join(this.project, String(r.dir))))));
     // A copy of each code file as behold first saw it: --undo puts an edited file back from it where git cannot.
@@ -1636,6 +1742,8 @@ class Session {
     [this.F.guide, this.F.oldService] = await Promise.all([this.get("/api/cold-start/guide"), this.get("/api/cold-start/old-service")]);
     // A deployment's variables file is a file in the folder: the panel's runs pass it per unit.
     this.applyVarFiles();
+    // A secret left out with every resource that holds it is no question: its runs get an empty value.
+    unneededSecrets(this);
     // Variables only a matched resource can give: Check lets Match run without them, and they are asked after it.
     this.F.later = laterVars(this);
     if (this.state.choice === "state" && G.completed({ ...this.F, cut: this.state.cut }, "pair", this.state)) await this.readEdits();
@@ -1699,7 +1807,9 @@ class Session {
     // Every value goes to the run; only a sensitive one, or one typed with echo off, is masked in its output.
     const secret = this.secretNames();
     const given = this.secrets(unit);
-    return { ...G.runInputs(this.state, this.F.files, this.F.graph, unit), secrets: given, masked: Object.keys(given).filter((n) => secret.has(n)) };
+    // A secret every reader of which is left out goes as an empty value, on purpose.
+    const blank = Object.entries(given).filter(([, v]) => v === "").map(([n]) => n);
+    return { ...G.runInputs(this.state, this.F.files, this.F.graph, unit), secrets: given, masked: Object.keys(given).filter((n) => secret.has(n)), ...(blank.length ? { blank } : {}) };
   }
 
   /**
@@ -1884,7 +1994,7 @@ function retagAction(s: Session, unit: Unit, rec: RunRecord): Action | undefined
   const row = G.statelessFacts(s.state, s.F).rows.find((r: Any) => r.key === unit.key);
   if (!row || !row.approveLine) return undefined;
   const refused = s.approveRefused.get(unit.key);
-  if (refused && refused.print === approvePrint(s, unit)) return { kind: "fix", unit, text: refused.text };
+  if (refused && refused.print === approvePrint(s, unit)) return stuckAction(s, unit, "tags", refused);
   const addrs = [...new Set([...tail.replace(/\s+/g, " ").matchAll(/(\S+) declares, and carries no tofu-estate/g)].map((m) => m[1]!))];
   const what = addrs.length ? `${addrs.length} live object${addrs.length === 1 ? "" : "s"} the tagging write left untagged: ${addrs.join(", ")}` : "live objects the tagging write left untagged";
   const offer: Offer | undefined = s.wizard ? { kind: "tags", line: row.approveLine, effect: "This writes ownership tags on the objects of this folder still untagged. It checks every match again first.", unit } : undefined;
@@ -1895,6 +2005,95 @@ function retagAction(s: Session, unit: Unit, rec: RunRecord): Action | undefined
     ...(offer ? { offer } : {}),
     text: [`${row.label}: its plan stops at ${what}. Each holds the name its block declares. The engine names the tag as the fix, and the line below is the same tagging write.`, ...needsText(s, unit), ...(s.wizard ? [] : signInText(s, row.dir)), G.STOCK_TERRAFORM_WARNING],
   };
+}
+
+/**
+ * A tagging write or an apply that failed or was refused, for the inputs it
+ * ran on: never offered again unchanged. Its stop quotes the engine's lines
+ * once and offers four courses: set the folder aside (marked: its readers wait
+ * with it, the other folders go on), leave the failed objects out (each
+ * block commented out with its readers, the objects already written stay),
+ * check again (of use once something changed), or stop here.
+ */
+function stuckAction(s: Session, u: Unit, kind: "tags" | "apply", st: { text: string[]; failed?: string[] }): Action {
+  const r: Any = { key: u.key, dir: u.dir, label: u.label, unit: u };
+  const code = `stuck.${u.key}`;
+  const what = kind === "tags" ? "the tagging write" : "the apply";
+  const failed = [...new Set((st.failed ?? []).map((a) => a.replace(/\[[^\]]*\]$/, "")))];
+  // Each failed object's leave-out: its block with the blocks that read it, at any depth, readers first.
+  const paired = pairsAddressesOf(join(s.project, u.dir, ((u as Any).data && (u as Any).data.pairs) || "pairs.jsonl"));
+  const blocks = outsideResources(join(s.project, u.dir), [" every "]);
+  const seen = [...failed];
+  let blocked = failed.some((a) => !blocks.some((b) => b.address === a));
+  for (let i = 0; i < seen.length && i < 60; i++) {
+    const b = blocks.find((x) => x.address === seen[i]);
+    for (const y of b ? b.referencedBy : []) {
+      // An output, a module call or a data block reads it: its block stays, so it cannot leave this way.
+      if (y.includes(":")) blocked = true;
+      else if (!seen.includes(y)) seen.push(y);
+    }
+  }
+  const order = [...seen].reverse();
+  const writable = failed.length > 0 && !blocked;
+  const readers = order.filter((x) => !failed.includes(x));
+  const aside = asideFolder(s, u.key, true);
+  const waits = aside ? [...readersOf(s, aside.includes("#") ? [] : [aside]).keys()].map((x) => G.folderLabel(x, s.F)) : [];
+  const head = `${u.label}: ${what} failed. behold offers it again once the code or a value it ran on changes.`;
+  const leaveNote = writable ? [`Leaving ${listWords(failed)} out comments ${failed.length === 1 ? "its block" : "their blocks"} out of ${u.label}. ${readers.length ? (failed.length > 1 ? readerWords(readers, paired).replace(/^(\d+ blocks?) (reads?) it and (leaves?) with it/, "$1 $2 them and $3 with them") : readerWords(readers, paired)) : `Nothing else in ${u.label} reads ${failed.length === 1 ? "it" : "them"}.`}${kind === "tags" ? " The objects it tagged stay tagged." : ""}`] : [];
+  const choices: Hold["choices"] = [
+    {
+      value: "aside",
+      text: aside ? `Set ${asideLabel(s, aside)} aside: ${waits.length ? `${listWords(waits)} ${waits.length === 1 ? "waits" : "wait"} with it, ` : ""}the other folders go on, and Done names it (recommended)` : `Set ${u.label} aside: it is the last folder with work, so behold stops here and Done names it (recommended)`,
+      label: `set ${aside ? asideLabel(s, aside) : u.label} aside (recommended)`,
+    },
+    ...(writable ? [{ value: "out", text: `Leave ${listWords(failed)} out: behold comments out ${listWords(order)}, then checks ${u.label} again`, label: `leave the failed object${failed.length === 1 ? "" : "s"} out${readers.length ? " with its readers" : ""}` }] : []),
+    { value: "again", text: `Check again: of use once you changed something the lines above name. Unchanged, this stop comes back`, label: "check again (once you changed something)" },
+    { value: "stop", text: "Stop here: everything so far is kept", label: "stop here" },
+  ];
+  const hold: Hold = {
+    code,
+    unit: u.key,
+    text: [head, ...st.text].join(" "),
+    detail: [...st.text, ...leaveNote],
+    screen: { ask: head, body: [...st.text, ...leaveNote] },
+    choices,
+    flag: answerFlag(code, choices.map((c) => c.value).join("|")),
+    recommend: "aside",
+    apply: async (choice: string) => {
+      if (choice === "aside") return leaveForMe(s, r, code, [head, ...st.text]);
+      if (choice === "stop") {
+        s.halt = { kind: "fix", unit: u, text: [head, ...st.text, `Stopped here on your word. Run ${againLine(s)} to go on.`], chosen: true };
+        return "Stopped.";
+      }
+      if (choice === "again") {
+        // Of use only after a change: the stop stays for the same inputs, and the folder's runs read afresh.
+        s.tried.delete(`dryrun@${u.key}`);
+        s.tried.delete(`outputsplan@${u.key}`);
+        s.tried.delete(`tfplan@${u.key}`);
+        await s.refresh(true);
+        return undefined;
+      }
+      if (choice === "out" && writable) {
+        const err = await writeLeave(s, r, order, ` after ${what} failed on it`);
+        if (err) return err;
+        s.kept.matchOut[u.key] = [...new Set([...(s.kept.matchOut[u.key] || []), ...order.filter((x) => paired.includes(x) || failed.includes(x))])];
+        // The failed objects leave the count: what was tagged is the whole of the folder now.
+        const c = s.kept.approved?.[u.key];
+        if (c) s.kept.approved = { ...s.kept.approved, [u.key]: { ...c, total: Math.max(0, c.total - c.failed), failed: 0, failedAddresses: [] } };
+        s.F.approved = s.kept.approved ?? {};
+        if (kind === "tags") s.approveRefused.delete(u.key);
+        else s.applyStopped.delete(u.key);
+        s.save();
+        s.tried.delete(`dryrun@${u.key}`);
+        s.tried.delete(`outputsplan@${u.key}`);
+        s.tried.delete(`tfplan@${u.key}`);
+        await s.refresh(true);
+        return undefined;
+      }
+      return `${choice} is not a choice here: ${choices.map((c) => c.value).join(", ")}.`;
+    },
+  };
+  return { kind: "hold", holds: [hold] };
 }
 
 /** Run it unless it already ran and failed in this process: then say why it failed. */
@@ -2323,14 +2522,17 @@ function valueHold(s: Session, r: Any, x: Any, found: (Found & { pick?: boolean 
       unit: r.key,
       units,
       text: `${r.label} needs the secret value of ${x.name}.`,
-      detail: [x.readable ? x.where : paired ? `${holder} holds it, and ${r.label} is matched to it. behold can read it back from there, or set it in this shell. Either way behold keeps it in memory only.` : holder ? `${holder} holds it, and ${r.label} is matched without it, so the value is set in this shell. The wizard asks it with the echo off. behold keeps it in memory only.` : `Set it in this shell. The wizard asks it with the echo off. Either way behold keeps it in memory only.`],
+      detail: [x.readable ? x.where : paired ? `${holder} holds it, and ${r.label} is matched to it. behold can read it back from there, or set it in this shell. Either way behold keeps it in memory only.` : holder ? `${holder} holds it, and ${r.label} is matched without it, so the value is set in this shell. The wizard asks it with the echo off. behold keeps it in memory only.` : `Set it in this shell. The wizard asks it with the echo off. Either way behold keeps it in memory only.`, `${r.label} can also wait for it, set aside with the folders that read it: ${answerFlag(code, "aside")}, or [s] in the wizard ([Esc] at the prompt shows it).`],
       // Read back is offered only where a matched resource holds the value: else typing it is the one way, and nothing says otherwise.
       choices: read ? [{ value: "read", text: `Read it back from ${x.readable ? "the resource that holds it" : holder}.` }] : [],
       flag: read ? answerFlag(code, "read") : own ? answerFlag(code, "<value>") : exportLine(x.name),
       ...(read ? { recommend: "read" } : { exportLine: exportLine(x.name) }),
       secret: true,
       free: true,
+      // The folder can always wait for it: [s] sets it aside, with the folders that read it.
+      skipAs: { value: "aside", label: `set ${r.label} aside` },
       apply: async (choice) => {
+        if (choice === "aside") return leaveForMe(s, r, code, [`${r.label} needs the secret value of ${x.name}.`, `Set it in this shell: ${exportLine(x.name)}`, `Then run ${againLine(s)}.`]);
         if (!s.kept.secretNames.includes(x.name)) s.kept.secretNames.push(x.name);
         if (choice !== "read") {
           give(choice);
@@ -2559,6 +2761,56 @@ function cloudRead(s: Session): CloudRead {
  * and an id that renders from the variable pairs once the value is given
  * (decidePair asks it first for a folder whose match is still open).
  */
+/**
+ * The secret variables no remaining code reads: every block that reads one is
+ * a resource left out of the folder (at Match, or commented out), so nothing
+ * needs its value. Each is said once, never asked, and its folder's runs get
+ * an empty value for terraform's declaration. Once something reads it again
+ * (its holder matched or put back) the empty value is taken back and it is
+ * asked as before.
+ */
+export function unneededSecrets(s: Session): void {
+  let rows: Any[] = [];
+  try {
+    rows = G.checkFacts(s.state, { ...s.F, later: [] }).rows;
+  } catch {
+    return;
+  }
+  const now: Record<string, Record<string, string[]>> = {};
+  for (const r of rows) {
+    const names = new Set<string>([...(r.findings || []).filter((f: Any) => f.kind === "sensitive_variable" || f.kind === "unset_variable").map(varName), ...[...s.emptyGiven].filter((k) => k.startsWith(`${r.key}\0`)).map((k) => k.split("\0")[1]!)]);
+    for (const name of names) {
+      if (!name || !isSecret(s, name)) continue;
+      // Given by the person, for this unit or every one: theirs stands.
+      if (!s.emptyGiven.has(`${r.key}\0${name}`) && (s.memory[name] !== undefined || (s.unitMemory[r.key] ?? {})[name] !== undefined || s.io.env[`TF_VAR_${name}`] !== undefined)) continue;
+      const readers = variableReaders(join(s.project, r.dir), name);
+      const left = leftOutOf(s, r.key);
+      // Something must be left out that reads it: a variable nothing in the code reads is terraform's to ask about.
+      if (!readers.length || readers.some((a) => !left.has(a))) continue;
+      (now[r.key] ??= {})[name] = readers;
+    }
+  }
+  for (const k of [...s.emptyGiven]) {
+    const [key, name] = k.split("\0") as [string, string];
+    if (now[key]?.[name]) continue;
+    if (s.unitMemory[key]) delete s.unitMemory[key]![name];
+    s.emptyGiven.delete(k);
+    s.valuesAt = s.now();
+  }
+  for (const [key, names] of Object.entries(now)) {
+    for (const [name, holders] of Object.entries(names)) {
+      const k = `${key}\0${name}`;
+      if (s.emptyGiven.has(k)) continue;
+      s.unitMemory[key] = { ...(s.unitMemory[key] ?? {}), [name]: "" };
+      s.emptyGiven.add(k);
+      s.valuesAt = s.now();
+      const label = s.units().find((u: Any) => String(u.key) === key)?.label ?? key;
+      s.io.stderr(`${label}: ${name} is read only by ${listWords(holders)}, left out. behold gives ${label}'s runs an empty value for ${name} and goes on without asking it.\n`);
+    }
+  }
+  s.unneeded = now;
+}
+
 function laterVars(s: Session): string[] {
   const out: string[] = [];
   const have = s.secrets();
@@ -2571,6 +2823,7 @@ function laterVars(s: Session): string[] {
   const names = new Set<string>(rows.flatMap((r: Any) => (r.findings || []).filter((f: Any) => f.kind === "unset_variable").map(varName)));
   for (const name of names) {
     if (!name || have[name] !== undefined) continue;
+    if (needing(s, name).every((r) => s.unneeded[r.key]?.[name])) continue;
     if (!usesOf(s, name).some((x) => x.uses.length)) continue;
     if (findsFor(s, name, false).length) continue;
     out.push(name);
@@ -2579,7 +2832,7 @@ function laterVars(s: Session): string[] {
   for (const r of rows) {
     for (const f of r.findings || []) {
       const name = f.kind === "sensitive_variable" ? varName(f) : "";
-      if (!name || have[name] !== undefined || out.includes(name)) continue;
+      if (!name || have[name] !== undefined || out.includes(name) || s.unneeded[r.key]?.[name]) continue;
       if (codeHolder(join(s.project, r.dir), name)) out.push(name);
     }
   }
@@ -2906,6 +3159,8 @@ async function decidePair(s: Session): Promise<Action | undefined> {
       apply: async (choice) => {
         if (choice !== "yes") return `${choice} is not a choice here: yes.`;
         leaveOut(s, r);
+        unneededSecrets(s);
+        s.F.later = laterVars(s);
         return undefined;
       },
     });
@@ -3063,7 +3318,8 @@ async function leaveForMe(s: Session, r: Any, code: string, stop: string[]): Pro
     await s.refresh(true);
     return undefined;
   }
-  s.halt = { kind: "fix", unit: r.unit, text: stop };
+  // Nothing else goes on without it: the walk stops here, on the person's word, and the next run asks it again.
+  s.halt = { kind: "fix", unit: r.unit, text: [...stop, `Left for you: ${r.label} is the last folder with work, so behold stops here. Run ${againLine(s)} once it is done.`], chosen: true };
   return "Left for you.";
 }
 
@@ -3185,23 +3441,25 @@ function engineCandidates(report: Any, address: string): boolean {
 }
 
 /** A leave-out as the server answers it: the blocks that go, readers first, each with its edit; or why it cannot be written; or, for one instance, what its for_each reads. */
-type LeavePlan = { order: string[]; edits: Map<string, Any>; error?: string; wide?: string };
+type LeavePlan = { order: string[]; edits: Map<string, Any>; error?: string; wide?: string; orderOnly?: string[]; readers?: string[] };
 
 /** What leaving a resource out takes: its block, and every block that reads it, found reader by reader. */
 async function leavePlan(s: Session, r: Any, address: string): Promise<LeavePlan> {
   const seen = [address];
   const edits = new Map<string, Any>();
+  let firstOrderOnly: string[] = [];
   for (let i = 0; i < seen.length && i < 60; i++) {
     const a = seen[i]!;
     const q = new URLSearchParams({ root: r.dir, address: a });
     for (const x of seen) q.append("along", x);
     const res = await s.request(`/api/cold-start/set-aside?${q}`).then((x) => x.json()).catch(() => null);
     if (res && res.wide && a === address) return { order: [], edits, wide: String(res.expr || "") };
-    if (!res || !res.edit) return { order: [], edits, error: (res && (res.error || res.none)) || "behold could not ask its own server for the edit." };
+    if (!res || !res.edit) return { order: [], edits, error: (res && (res.error || res.none)) || "behold could not ask its own server for the edit.", ...(a === address && res && Array.isArray(res.readers) ? { readers: res.readers } : {}) };
     edits.set(a, res.edit);
+    if (a === address && Array.isArray(res.orderOnly)) firstOrderOnly = res.orderOnly.filter((x: unknown): x is string => typeof x === "string");
     for (const y of (res.readers || []) as string[]) if (!seen.includes(y)) seen.push(y);
   }
-  return { order: [...seen].reverse(), edits };
+  return { order: [...seen].reverse(), edits, orderOnly: firstOrderOnly };
 }
 
 /** Write a leave-out: each block commented out, readers first, the server checking that every reader leaves with it. */
@@ -3225,6 +3483,13 @@ function leaveDiffs(p: LeavePlan): string[] {
     const e = p.edits.get(a);
     return e ? [`${a} (${e.file}):`, ...(e.diff as string[]).map((l) => `  ${l}`)] : [];
   });
+}
+
+/** The blocks a leave-out takes with it, counted, each with whether it is matched: a matched one leaves the recovery too. */
+export function readerWords(readers: readonly string[], paired: readonly string[]): string {
+  const n = readers.length;
+  const m = readers.filter((x) => paired.includes(x)).length;
+  return `${n} block${n === 1 ? "" : "s"} ${n === 1 ? "reads" : "read"} it and ${n === 1 ? "leaves" : "leave"} with it${m ? `, ${m} of them matched` : ""}: ${readers.map((x) => `${x} (${paired.includes(x) ? "paired: will be left out too" : "not paired"})`).join(", ")}.`;
 }
 
 /**
@@ -3256,23 +3521,35 @@ async function addHold(s: Session, r: Any, address: string, report: Any, stop: s
   const takes = inModule ? known.filter((x) => under(x, whole ? block : target)).sort() : [];
   const takenMatched = takes.filter((x) => paired.includes(x));
   const writable = !plan.error && plan.order.length > 0;
+  // Every reader only orders after it: dropping each one's depends_on entry, then leaving it out alone, is the narrower edit.
+  const depsOnly = writable && !whole && !inModule && readers.length > 0 && readers.every((x) => (own.orderOnly ?? []).includes(x)) ? readers : undefined;
+  // A Match question answered "leave it out" again after "match it now": the match is declined, and not offered once more.
+  const declined = ((s.kept.matchDeclined ?? {})[r.key] ?? []).includes(address);
   // Recovery brings back what exists: with no candidate from the engine's pairing, leaving it out is marked.
   // A module's resource: its call's instance left out is marked; the whole block only when no other instance of it is matched. Otherwise it is left for the person.
   const noCandidate = !engineCandidates(report, address);
-  const recommend = inModule ? (noCandidate && writable && !takenMatched.length && !(whole && siblings.some((x) => paired.includes(x))) ? (whole ? "block" : "out") : "leave") : !plan.error && !whole && noCandidate ? "out" : undefined;
+  const recommend0 = inModule ? (noCandidate && writable && !takenMatched.length && !(whole && siblings.some((x) => paired.includes(x))) ? (whole ? "block" : "out") : "leave") : !plan.error && !whole && noCandidate ? "out" : undefined;
+  // One course is always marked: the narrower edit when every reader only orders after it, and leaving it for the person when nothing else can be.
+  const recommend = depsOnly && recommend0 === "out" ? "order" : (recommend0 ?? "leave");
   const rec = (v: string) => (recommend === v ? " (recommended)" : "");
   const ask = `The plan would make ${address}${left ? ", which was left out at Match" : ""}.`;
   const notes = [
     ...(inModule ? [`${address} is made by ${target}. Leaving it out takes ${takes.length === 1 ? "this resource" : `all ${takes.length} of its resources`} with it: ${listWords(takes)}.${takenMatched.length ? ` ${listWords(takenMatched)} ${takenMatched.length === 1 ? "is" : "are"} matched and leave${takenMatched.length === 1 ? "s" : ""} the match too.` : ""}`] : []),
-    ...(readers.length ? [`${listWords(readers)} ${readers.length === 1 ? "reads" : "read"} it, so ${readers.length === 1 ? "it leaves" : "they leave"} with it.`] : []),
+    ...(readers.length ? [readerWords(readers, paired)] : []),
+    ...(depsOnly ? [`${depsOnly.length === 1 ? `${depsOnly[0]} only orders` : `${listWords(depsOnly)} only order`} after it, through depends_on. Dropping that entry keeps ${depsOnly.length === 1 ? "it" : "them"} in ${r.label}.`] : []),
     ...(whole ? [`${target} is one instance of ${block}, whose for_each is ${own.wide}. The edit that takes it out covers the whole block${siblings.length ? `, with ${listWords(siblings)}` : ""}.`] : []),
     ...(plan.error ? [plan.error] : []),
+    // A secret only this resource holds was left out with it: the plan read an empty value for it.
+    ...Object.entries(s.unneeded[r.key] ?? {})
+      .filter(([, holders]) => holders.includes(address) || holders.includes(target))
+      .map(([name]) => `It holds the secret ${name}, which is left out with it: its plan read an empty value for ${name}. Leaving it out keeps that value out of your ${G.nouns().scope}.`),
   ];
   const body = [...notes, ...leaveDiffs(plan)];
   const outText = `behold comments out ${listWords(plan.order)}, then plans ${r.label} again`;
   const choices: Hold["choices"] = [
     // A module's resource already left out at Match: its Match question has nothing more to write, so it is not offered again.
-    ...(inModule && left ? [] : [{ value: "match", text: "Match it now: back to its Match question, to type its import id or leave it out", label: "match it now" }]),
+    ...((inModule && left) || declined ? [] : [{ value: "match", text: "Match it now: back to its Match question, to type its import id or leave it out", label: "match it now" }]),
+    ...(depsOnly ? [{ value: "order", text: `Keep ${listWords(depsOnly)}: drop ${depsOnly.length === 1 ? "its" : "their"} depends_on entry for ${address}, then leave ${address} out alone${rec("order")}`, label: `keep ${depsOnly.length === 1 ? "its reader" : "its readers"}, drop the depends_on entry${rec("order")}` }] : []),
     ...(writable && !whole ? [{ value: "out", text: `${inModule ? `Leave ${target} out` : "Leave it out"}: ${outText}${rec("out")}`, label: `${inModule ? `leave ${target} out` : "leave it out"}${readers.length ? " with its readers" : ""}${rec("out")}` }] : []),
     ...(writable && whole ? [{ value: "block", text: `Leave the whole block out: ${outText}${rec("block")}`, label: `leave the whole block ${block} out${rec("block")}` }] : []),
     ...(writable && !whole && !inModule ? [{ value: "later", text: "It is new: keep it for later. Its block is set aside in the code, for you to put back after the recovery", label: "it is new: keep it for later" }] : []),
@@ -3297,6 +3574,30 @@ async function addHold(s: Session, r: Any, address: string, report: Any, stop: s
         s.kept.matchNow = { ...(s.kept.matchNow ?? {}), [r.key]: [...new Set([...(s.kept.matchNow?.[r.key] || []), ...group])] };
         if (s.state.leftOut) delete s.state.leftOut[r.key];
         s.save();
+        // A fresh pairing of the folder first: the engine may find it now. Its Match question then shows what the engine found, or none.
+        s.tried.delete(`pair@${r.key}`);
+        await s.run("pair", r.unit);
+        await s.refresh(true);
+        return undefined;
+      }
+      if (choice === "order" && depsOnly) {
+        for (const reader of depsOnly) {
+          const q = new URLSearchParams({ root: r.dir, address: reader, drop: target });
+          const now = await s.request(`/api/cold-start/set-aside?${q}`).then((x) => x.json()).catch(() => null);
+          if (!now || !now.edit) return `${reader}: ${(now && (now.error || now.none)) || "there is no edit to write."}`;
+          const w = await s.post("/api/cold-start/set-aside", { root: r.dir, address: reader, sha: now.edit.sha, drop: target });
+          if (w.status !== 200) return w.body.error || "The edit was refused.";
+          s.noteEdit(w.body.file || now.edit.file);
+          s.io.stderr(`Edited ${w.body.file || now.edit.file}: ${reader} no longer orders after ${target}.\n`);
+        }
+        const alone = await leavePlan(s, r, target);
+        if (alone.error || !alone.order.length) return alone.error || `${address}: the edit changed since it was shown. Look at it again.`;
+        const err = await writeLeave(s, r, alone.order, "");
+        if (err) return err;
+        s.kept.matchOut[r.key] = [...new Set([...(s.kept.matchOut[r.key] || []), ...alone.order.filter((x) => x === address)])];
+        if (s.kept.matchNow?.[r.key]) s.kept.matchNow[r.key] = s.kept.matchNow[r.key]!.filter((x) => !alone.order.includes(x));
+        s.save();
+        s.replanned.delete(`failed:${r.key}`);
         await s.refresh(true);
         return undefined;
       }
@@ -3695,7 +3996,11 @@ function matchHold(s: Session, r: Any, report: Any, engineRaw: Any): Hold {
       if (foreign && choice === "how") return `In ${foreign.value}'s own folder, this dry run lists what it would release. behold never runs it:\n  ${G.engineCommand(s.F.runs)} live-release -estate=${foreign.value}\nThen run behold cold-start again.`;
       if (choice === "out") {
         s.kept.matchOut[r.key] = [...new Set([...(s.kept.matchOut[r.key] || []), raw.address])];
+        if ((s.kept.matchNow?.[r.key] || []).includes(raw.address)) s.kept.matchDeclined = { ...(s.kept.matchDeclined ?? {}), [r.key]: [...new Set([...((s.kept.matchDeclined ?? {})[r.key] || []), raw.address])] };
         s.save();
+        // A secret only this resource held is not asked now.
+        unneededSecrets(s);
+        s.F.later = laterVars(s);
         return undefined;
       }
       let line: string | undefined;
@@ -4174,7 +4479,9 @@ async function decideState(s: Session): Promise<Action | undefined> {
         }
         for (const a of now) {
           const type = a.replace(/^(module\.[^.]+\.)*/, "").split(".")[0];
-          const h = matchHold(s, r, report, { address: a, type, candidates: [], reason: "" });
+          // The fresh pairing's word on it, when it has one: its candidates, or none, with "Leave it out" marked.
+          const fresh = ((report.unmatched || []) as Any[]).find((x) => x && x.address === a);
+          const h = matchHold(s, r, report, fresh ? { ...fresh, address: a, type: fresh.type || type } : { address: a, type, candidates: [], reason: "" });
           h.text = `The plan would make ${a}. If it exists, give its import id. If it is new, take it out and set its block aside.`;
           holds.push(h);
         }
@@ -4315,6 +4622,9 @@ async function decideState(s: Session): Promise<Action | undefined> {
     text.push("Run it yourself in your terminal. Then run behold cold-start again: it plans again until the plan says no changes.");
     // Updates that change no value are kept for the report without a tick.
     if (((p.quiet || []).length || (p.computed || []).length) && !s.o.status) await keepAccepted(s, r, p);
+    // An apply of this folder that stopped is the stop, until the folder's inputs change: the same apply is not offered again.
+    const stopped = s.wizard ? stoppedApply(s, u) : undefined;
+    if (stopped) return stopped;
     const read = s.rec("tfshow", u);
     const offer = s.wizard ? planOffer(p, r.applyLine, (u.data && u.data.planFile) || "", at(read && (read.endedAt ?? read.startedAt)), u) : undefined;
     // The saved plan lives only as long as this session: a printed line, run after it ends, is terraform's own apply, which plans and asks for yes.
@@ -5686,7 +5996,7 @@ async function decideStateless(s: Session): Promise<Action | undefined> {
     if (refused && refused.print !== approvePrint(s, u)) s.approveRefused.delete(r.key);
     else if (refused) {
       if (at(dry && dry.startedAt) < refused.at && !s.tried.has(`dryrun@${r.key}`)) return runOrFail(s, "dryrun", u);
-      return { kind: "fix", unit: u, text: refused.text };
+      return stuckAction(s, u, "tags", refused);
     }
     // The line was shown before: the engine's release dry run (read-only) looks for the folder's markers, and the account is listed again for step 6.
     const shown = s.kept.shown[r.key];
@@ -5922,9 +6232,10 @@ function stoppedApply(s: Session, u: Unit): Action | undefined {
   if (!st) return undefined;
   if (st.print !== applyPrint(s, u)) {
     s.applyStopped.delete(u.key);
+    s.save();
     return undefined;
   }
-  return { kind: "fix", unit: u, text: st.text, aside: true };
+  return stuckAction(s, u, "apply", st);
 }
 
 /** The environment a unit's runs get from its answers, worked out as the runner does (planAnswers), on top of `env`. */
@@ -6481,7 +6792,7 @@ function folderRows(s: Session): FolderRow[] {
       word = r.done ? "in state" : r.plan ? (r.plan.status === "ready" ? "ready to apply" : r.plan.status === "accepted" ? "ready with new values you accepted" : r.plan.status === "read-changes" ? "read the changes" : r.plan.status === "secret" ? "a live secret would be overwritten" : r.plan.status === "hold" ? "values to decide" : "plan needs attention") : "not planned yet";
     } else if (l) {
       done = l.done;
-      word = l.done ? (l.afterTag && ["changes", "accept", "apply"].includes(l.afterTag.status) ? G.statelessWord(l) : "tagged") : l.ready ? "ready" : !l.written ? "no estate.chdf.hcl yet" : l.dry && l.dry.waiting ? "waiting for another folder" : "not ready yet";
+      word = l.partial ? l.partial.line : l.done ? (l.afterTag && ["changes", "accept", "apply"].includes(l.afterTag.status) ? G.statelessWord(l) : "tagged") : l.ready ? "ready" : !l.written ? "no estate.chdf.hcl yet" : l.dry && l.dry.waiting ? "waiting for another folder" : "not ready yet";
     } else if (done) word = s.state.choice === "stateless" ? "tagged" : "in state";
     else if (checkDone && p) word = G.pairWord(p);
     else word = G.checkWord(c ? [c] : []);
@@ -6906,7 +7217,7 @@ function toOutcome(a: Action, status: boolean): Outcome {
     case "apply":
       return { exit: EXIT.apply, kind: "apply", text: a.text, command: a.command, ...(a.unit ? { unit: a.unit.key } : {}), ...(a.offer ? { offer: a.offer } : {}), ...(a.oldBackend ? { oldBackend: a.oldBackend } : {}), ...(a.aside ? { aside: true } : {}) };
     case "fix":
-      return { exit: EXIT.fix, kind: "fix", text: a.text, ...(a.lines ? { lines: a.lines } : {}), ...(a.unit ? { unit: a.unit.key } : {}), ...(a.aside ? { aside: true } : {}) };
+      return { exit: EXIT.fix, kind: "fix", text: a.text, ...(a.lines ? { lines: a.lines } : {}), ...(a.unit ? { unit: a.unit.key } : {}), ...(a.aside ? { aside: true } : {}), ...(a.chosen ? { chosen: true } : {}) };
     case "failed":
       return { exit: EXIT.failed, kind: "failed", text: a.text, ...(a.lines ? { lines: a.lines } : {}), ...(a.tail ? { tail: a.tail } : {}), ...(a.run ? { run: a.run } : {}), ...(a.unit ? { unit: a.unit.key } : {}) };
     case "usage":
@@ -7544,17 +7855,21 @@ async function holdScreen(s: Session, t: Term, h: Hold, ctx: { same: number; top
   const body = holdBody(t, h);
   const w = where(s);
   const bk = beholdKey(s, h.unit ?? "", /^match\./.test(h.code) ? "[v] shows this folder's candidates" : "");
+  // A value with no choices beside it is typed at once; Esc there opens its screen, where [s] does more than skip.
+  let screenFirst = h.choices.length > 0;
   for (;;) {
     // A value to type, with or without choices beside it.
     if (h.free) {
       const options = [...h.choices.map((c) => ({ label: c.label || c.text || c.value, value: c.value, ...(c.source ? { source: c.source } : {}) })), { label: h.screen && h.screen.typeLabel ? h.screen.typeLabel : h.secret ? "Type it (echo off)" : "Type it", value: "\u0000type" }];
       const open = !!(h.screen && h.screen.noDefault);
-      const pick = h.choices.length ? await menu(t, w, { question, body, options, keys: [{ key: "s", label: "skip", value: "skip" }], help, top: ctx.top, note: ctx.note, noDefault: open, ...bk }) : "\u0000type";
+      // A question whose [s] does more than skip is a screen of its own first, so the key is there to press.
+      const pick = screenFirst ? await menu(t, w, { question, body, options, keys: [{ key: "s", label: h.skipAs ? h.skipAs.label : "skip", value: "skip" }], help, top: ctx.top, note: ctx.note, noDefault: open, ...bk }) : "\u0000type";
       if (pick === "quit" || pick === "skip") return pick;
       if (pick !== "\u0000type") return pick;
       const v = await askValue(s, t, h, question);
       if (v === undefined) {
-        if (!h.choices.length) return "skip";
+        if (!h.choices.length && !h.skipAs) return "skip";
+        screenFirst = true;
         continue;
       }
       return v;
@@ -7663,6 +7978,19 @@ async function wizardHolds(s: Session, holds: Hold[], note?: string[]): Promise<
       for (;;) {
         const v = await holdScreen(s, t, h, ctx);
         if (v === "quit") return quit();
+        if (v === "skip" && h.skipAs) {
+          // [s] answers it: the folder is set aside, or the stop that says how to give the value.
+          const err = await apply(h, h.skipAs.value);
+          if (!err) break;
+          if (s.halt) {
+            const a = s.halt;
+            s.halt = undefined;
+            await flushPairs(s);
+            return toOutcome(a, false);
+          }
+          ctx.note = err;
+          continue;
+        }
         if (v === "skip") {
           skipped++;
           skippedHolds.push(h);
@@ -7804,7 +8132,7 @@ function asideOf(s: Session, units: Any[], keys: Set<string>, again = false, rea
 }
 
 /** The first stop's screens: confirm the account and regions read, then where the state goes. Answers "again" or "quit". */
-async function usageScreens(s: Session, t: Term, out: Outcome): Promise<"again" | "quit"> {
+async function usageScreens(s: Session, t: Term, out: Outcome): Promise<string> {
   const n = out.need;
   const take = async () => {
     for (const x of s.takeFlags()) s.live?.feed(x);
@@ -7929,7 +8257,8 @@ async function usageScreens(s: Session, t: Term, out: Outcome): Promise<"again" 
     await take();
     return "again";
   }
-  return (await textScreen(s, t, out)) === "quit" ? "quit" : "again";
+  const go = await textScreen(s, t, out);
+  return go === "quit" || go === "stop" || go.startsWith("aside:") ? go : "again";
 }
 
 /**
@@ -8025,7 +8354,8 @@ async function textScreen(s: Session, t: Term, out: Outcome, repeat = false): Pr
   const needs = repeat ? [`This came back unchanged. behold goes on once what it names above is done. Until then ${again} shows this screen.`] : [];
   // A stop of one folder that others need not wait for: s sets it aside on every showing, while another folder is left to go on with.
   const asideKey = out.aside && out.unit ? asideFolder(s, out.unit, true) : "";
-  const keys = [{ key: "enter", label: again, value: "again" }, ...(asideKey ? [{ key: "s", label: "set this folder aside", value: `aside:${asideKey}` }] : repeat ? [{ key: "s", label: "stop here, keep everything", value: "stop" }] : [])];
+  // Every stop offers a way on that is honoured: the folder set aside while another goes on, else stopping here.
+  const keys = [{ key: "enter", label: again, value: "again" }, asideKey ? { key: "s", label: "set this folder aside", value: `aside:${asideKey}` } : { key: "s", label: "stop here, keep everything", value: "stop" }];
   return menu(t, where(s), { question: q || (out.kind === "failed" ? "A run failed." : "Something to fix first."), body: [...body, ...(needs.length ? ["", ...needs] : [])], keys, ...beholdKey(s, out.unit ?? "") });
 }
 
@@ -8117,13 +8447,23 @@ async function runOffer(s: Session, offer: Offer, shownHash: string): Promise<{ 
   if ((offer.kind === "tags" || offer.planRun === "outputsplan") && u) s.tried.delete(`outputsplan@${u.key}`);
   // A tagging write that stopped with the engine's own FAILED or refusal lines: those lines are the stop, never the same write offered again.
   const quoted = offer.kind === "tags" && u ? engineStopLines(all) : [];
-  if (exit !== 0 && quoted.length && u) {
+  // The counts of this write: a deployment is tagged only when nothing failed and nothing was left unstamped.
+  const counts = offer.kind === "tags" && u ? approveCounts(summary) : undefined;
+  const failed = offer.kind === "tags" ? failedAddresses(all) : [];
+  if (counts && u) {
+    s.kept.approved = { ...(s.kept.approved ?? {}), [u.key]: { ...counts, failedAddresses: failed } };
+    s.F.approved = s.kept.approved;
+  }
+  if ((exit !== 0 || (counts && counts.failed > 0)) && quoted.length && u) {
     const stamped = summary.find((l) => /^\s*\d+ resource\(s\) stamped, /.test(l));
+    const part = partialWords(counts);
     s.approveRefused.set(u.key, {
       at: s.now(),
       print: approvePrint(s, u),
-      text: [`${u.label}: the tagging write stopped with exit ${exit}.${stamped ? ` ${stamped.trim()}` : ""} The engine's lines:`, ...quoted.map((l) => `  ${l}`), "Fix what they name, then check again.", `The whole output: ${log}`],
+      ...(failed.length ? { failed } : {}),
+      text: [`${u.label}: the tagging write stopped with exit ${exit}${part ? `: ${part}` : ""}.${stamped ? ` ${stamped.trim()}` : ""} The engine's lines:`, ...quoted.map((l) => `  ${l}`), `The whole output: ${log}`],
     });
+    s.save();
     await s.refresh(true);
     return { ok: true };
   }
@@ -8135,13 +8475,29 @@ async function runOffer(s: Session, offer: Offer, shownHash: string): Promise<{ 
     const prompt = all.some((l) => /Enter a value:/.test(l)) || quoted.some((l) => /^Error: No value for required variable/.test(l));
     s.applyStopped.set(u.key, {
       print: applyPrint(s, u),
-      text: [`${u.label}: the apply stopped with exit ${exit}.${prompt ? ` The engine asked for ${asked.length ? asked.join(", ") : "a value"}, and the wizard's run takes no input.` : ""}${quoted.length ? " The engine's lines:" : ""}`, ...(quoted.length ? quoted : tail.filter((l) => l.trim()).slice(-8)).map((l) => `  ${l}`), "Fix what they name, then check again: behold plans the folder again before it offers the apply.", `The whole output: ${log}`],
+      ...(failedApplies(all).length ? { failed: failedApplies(all) } : {}),
+      text: [`${u.label}: the apply stopped with exit ${exit}.${prompt ? ` The engine asked for ${asked.length ? asked.join(", ") : "a value"}, and the wizard's run takes no input.` : ""}${quoted.length ? " The engine's lines:" : ""}`, ...(quoted.length ? quoted : tail.filter((l) => l.trim()).slice(-8)).map((l) => `  ${l}`), `The whole output: ${log}`],
     });
+    s.save();
+    await s.refresh(true);
+    return { ok: true };
+  }
+  // The state ending's apply of a saved plan that stopped: the same stop, never the same apply offered again unchanged.
+  if (exit !== 0 && offer.planFile && u) {
+    const quoted = engineErrorLines(all);
+    s.applyStopped.set(u.key, {
+      print: applyPrint(s, u),
+      ...(failedApplies(all).length ? { failed: failedApplies(all) } : {}),
+      text: [`${u.label}: the apply stopped with exit ${exit}.${quoted.length ? " terraform's lines:" : ""}`, ...(quoted.length ? quoted : tail.filter((l) => l.trim()).slice(-8)).map((l) => `  ${l}`), `The whole output: ${log}`],
+    });
+    // A saved plan that stopped is never applied again: the folder is planned anew once its inputs change.
+    dropHeldPlan(offer.planFile);
+    s.save();
     await s.refresh(true);
     return { ok: true };
   }
   if (exit !== 0) return { ok: false, lines: [...tail.filter((l) => l.trim()).slice(-8), "", `The whole output: ${log}`] };
-  if (u) s.applyStopped.delete(u.key);
+  if (u && s.applyStopped.delete(u.key)) s.save();
   // Exit 0 with the engine's own "Nothing was written": a stop with the engine's reason, never a success to offer again.
   const none = offer.kind === "tags" && u ? approveWroteNothing(summary) : undefined;
   if (none && u) {
@@ -8154,7 +8510,10 @@ async function runOffer(s: Session, offer: Offer, shownHash: string): Promise<{ 
     await s.refresh(true);
     return { ok: true };
   }
-  if (offer.kind === "tags" && u) s.approveRefused.delete(u.key);
+  if (offer.kind === "tags" && u) {
+    s.approveRefused.delete(u.key);
+    s.save();
+  }
   // An applied plan is never applied again, and it holds variable values: it goes now.
   if (offer.planFile) dropHeldPlan(offer.planFile);
   await s.refresh(true);
@@ -8394,9 +8753,16 @@ async function wizardSteps(s: Session, t: Term, drive: () => Promise<Outcome>): 
     await s.share();
     await s.tell(out);
     if (out.quit || s.stopAsked) return stopped(s, t, out);
+    // Left for the person where nothing else goes on: the stop is theirs, and the walk ends on it.
+    if (out.chosen) return stopped(s, t, { ...out, quit: true }, "you chose to stop here.");
     let go: string;
     if (out.kind === "usage") go = await usageScreens(s, t, out);
-    else if (out.kind === "hold") go = await menu(t, where(s), { question: out.skipped ? "Nothing moves on until the questions are answered." : firstSentence(wizWords(out.text[0] ?? ""))[0], body: (out.holds ?? []).map((h) => `  ${firstSentence(wizWords(h.text))[0]}`), keys: [{ key: "enter", label: "ask again", value: "again" }], ...beholdKey(s, out.unit ?? "") });
+    else if (out.kind === "hold") {
+      // Questions skipped where nothing else goes on: [s] sets their folder aside, with the folders that read it, when another folder is left.
+      const aside = out.skipped ? [...new Set((out.holds ?? []).map((h) => (h.unit ? asideFolder(s, h.unit, true) : "")))] : [];
+      const d = aside.length === 1 ? aside[0]! : "";
+      go = await menu(t, where(s), { question: out.skipped ? "Nothing moves on until the questions are answered." : firstSentence(wizWords(out.text[0] ?? ""))[0], body: (out.holds ?? []).map((h) => `  ${firstSentence(wizWords(h.text))[0]}`), keys: [{ key: "enter", label: "ask again", value: "again" }, d ? { key: "s", label: `set ${asideLabel(s, d)} aside`, value: `aside:${d}` } : { key: "s", label: "stop here, keep everything", value: "stop" }], ...beholdKey(s, out.unit ?? "") });
+    }
     else if (out.kind === "apply") {
       const key = `${out.unit}\u0000${out.command}`;
       go = await applyScreen(s, t, out, key === lastApply);
