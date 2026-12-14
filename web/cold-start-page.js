@@ -448,7 +448,7 @@ export function deckView(facts) {
         versions: obj(u.versions) ? { terraform: str(u.versions.terraform), providers: list(u.versions.providers).filter(obj).map((x) => ({ source: str(x.source), version: str(x.version) })), lockFileCommitted: typeof u.versions.lockFileCommitted === "boolean" ? u.versions.lockFileCommitted : null } : null,
         state: obj(u.state) && str(u.state.backend) ? { backend: str(u.state.backend), lineage: str(u.state.lineage), serial: typeof u.state.serial === "number" ? num(u.state.serial) : null, sha256: str(u.state.sha256), resources: typeof u.state.resources === "number" ? num(u.state.resources) : null, versioning: str(u.state.versioning), encryption: str(u.state.encryption), locking: str(u.state.locking) } : null,
         commands: obj(u.commands) && str(u.commands.init) && str(u.commands.plan) ? { init: str(u.commands.init), plan: str(u.commands.plan) } : null,
-        engine: engine ? { tagged: num(engine.tagged), ...(Number.isInteger(engine.stamped) ? { stamped: num(engine.stamped) } : {}), records: num(engine.records), bucket: str(engine.bucket), estate: str(engine.estate), published: list(engine.published).map(str).filter(Boolean), unread: list(engine.unread).filter(obj).map((x) => ({ address: str(x.address), why: str(x.why), ...(x.stamped === true ? { stamped: true } : {}) })) } : null,
+        engine: engine ? { tagged: num(engine.tagged), addresses: list(engine.addresses).map(str).filter(Boolean), ...(Number.isInteger(engine.stamped) ? { stamped: num(engine.stamped) } : {}), records: num(engine.records), bucket: str(engine.bucket), estate: str(engine.estate), published: list(engine.published).map(str).filter(Boolean), unread: list(engine.unread).filter(obj).map((x) => ({ address: str(x.address), why: str(x.why), ...(x.stamped === true ? { stamped: true } : {}) })) } : null,
         pairOf,
       };
     });
@@ -693,7 +693,7 @@ export function deckView(facts) {
     })(),
     listings: { first, second, latest: src && typeof src.nodes === "number" ? src.nodes : null, hasDiff, secondListed, bracketed, before, after },
     // Tags: the engine's own count of its tagging write where it was kept, else the release dry run's reading. tagsRead: that reading, said beside it.
-    made: { tags: stateless && engineRead ? sum((u) => (u.engine ? (u.engine.stamped ?? u.engine.tagged) : 0)) : stateless && hasDiff ? gained.length : 0, tagsRead: stateless && engineRead ? sum((u) => (u.engine ? u.engine.tagged : 0)) : 0, tagsListed: stateless && hasDiff ? gained.length : 0, tagNames: stateless ? tagNames : [], settings: settings.map(({ node: _n, ids: _i, ...s }) => s), touched: touched.map((t) => ({ ...t, settings: t.settings.map(({ node: _n, ids: _i, ...s }) => s) })), readers: readerWrites.map(({ node: _n, ...r }) => r), unrecorded: unrecordedChanges(units) },
+    made: { tags: stateless && engineRead ? sum((u) => (u.engine ? (u.engine.stamped ?? u.engine.tagged) : 0)) : stateless && hasDiff ? gained.length : 0, tagsRead: stateless && engineRead ? sum((u) => (u.engine ? u.engine.tagged : 0)) : 0, tagsListed: stateless && hasDiff ? gained.length : 0, tagNames: stateless ? tagNames : [], taggedAt: stateless ? units.flatMap((u) => (u.engine ? u.engine.addresses.map((x) => `${u.label}|${x}`) : [])) : [], settings: settings.map(({ node: _n, ids: _i, ...s }) => s), touched: touched.map((t) => ({ ...t, settings: t.settings.map(({ node: _n, ids: _i, ...s }) => s) })), readers: readerWrites.map(({ node: _n, ...r }) => r), unrecorded: unrecordedChanges(units) },
     localStates: stateless ? 0 : units.filter((u) => u.proven && u.state && u.state.backend === "local").length,
     records: stateless && engineRead ? 0 : stateless ? units.reduce((a, u) => a + (u.state && u.state.resources !== null ? u.state.resources : 0), 0) : 0,
     // The tool's own reading of each folder, when it ran: its tags, its records and the outputs it published.
@@ -1325,7 +1325,9 @@ function pageAccount(v) {
     const stillN = M.touched.length - wrote.length;
     // Each resource of quiet updates only, by its kind: state's sensitivity marks only, or every value kept while the provider's update ran.
     const stillState = M.touched.filter((t) => quietOnly(t) && t.settings.every((x) => x.quietKind === "state")).length;
-    const madeN = M.tags + wrote.length + M.readers.length + M.unrecorded.reduce((a, x) => a + x.n, 0);
+    // A resource the tag write stamped and an apply wrote to is one resource changed.
+    const tagged = new Set(M.taggedAt || []);
+    const madeN = M.tags + wrote.filter((t) => !tagged.has(`${t.folder}|${t.address}`)).length + M.readers.length + M.unrecorded.reduce((a, x) => a + x.n, 0);
     const scanCell = (t) => (t === "same" ? "No difference" : t === "changed" ? "Changed" : "Not compared");
     const scanCol = M.touched.length > 0;
     const row = (cls, res, what, scan) => `<tr${cls}><td data-h="Resource">${res}</td><td data-h="What this recovery did">${what}</td>${scanCol ? `<td data-h="Second scan">${scan}</td>` : ""}</tr>`;
@@ -1357,7 +1359,7 @@ function pageAccount(v) {
     for (const r of M.readers) madeRows.push(row("", `<code>${esc(r.address)}</code> <span class="sub">${esc(r.folder)}</span>`, `${r.effect === "replace" ? "Replaced" : "Updated in place"}: it reads ${esc(r.value)}, which is new.`, ""));
     const same = unchangedInScan(v);
     const why = same.length
-      ? `<p class="say" data-closing="scan-same">${esc(`The second scan shows no difference on ${same.length <= 3 ? andList(same.map((t) => t.address)) : `${same.length} of these resources`}. The scan reads only what the cloud reports for each resource. The cloud does not report ${same.length === 1 ? "this setting" : "these settings"}, or reports the same value as before.${same.some((t) => t.settings.some((x) => x.kind === "upload")) ? " The scan does not read uploaded code." : ""}`)}</p>`
+      ? `<p class="say" data-closing="scan-same">${esc(`The second scan shows no difference on ${same.length <= 3 ? andList(same.map((t) => t.address)) : `${same.length} of these resources`}. The scan reads only what the ${PN.scope === "cluster" ? "cluster" : "cloud"} reports for each ${PN.scope === "cluster" ? "object" : "resource"}. The ${PN.scope === "cluster" ? "cluster" : "cloud"} does not report ${same.length === 1 ? "this setting" : "these settings"}, or reports the same value as before.${same.some((t) => t.settings.some((x) => x.kind === "upload")) ? " The scan does not read uploaded code." : ""}`)}</p>`
       : "";
     const records = v.engine && v.engine.records ? `<p class="say" data-closing="records">The records bucket${v.engine.buckets.length ? ` ${esc(andList(v.engine.buckets))}` : ""} holds ${plural(v.engine.records, "record")}: what the tags cannot carry.</p>` : v.records ? `<p class="say" data-closing="records">${plural(v.records, "resource")} that cannot carry tags ${v.records === 1 ? "is" : "are"} recorded in the records bucket.</p>` : "";
     const created = v.units.reduce((a, u) => a + (u.applied ? u.applied.add : 0), 0) || M.readers.filter((r) => r.effect === "replace").length;

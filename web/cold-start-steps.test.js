@@ -2,6 +2,8 @@
 import { describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
 import {
+  asideBlocksIn,
+  oldBackendSteps,
   ownChange,
   appliedNames,
   unpairedAddresses,
@@ -1904,5 +1906,28 @@ describe("one object listed under two spellings of its id", () => {
     const r2 = someoneElses({ diff: { nodes: { added: [aws("Example")], removed: [aws("example")], changed: [] } } });
     expect(r2.added.length).toBe(1);
     expect(r2.removed.length).toBe(1);
+  });
+});
+
+describe("the blocks a folder's leave-outs set aside, and the old backend's follow-ups on a cluster", () => {
+  it("lists each block set aside in the folder's own files and not put back, readers included", () => {
+    const facts = { guide: { codeEdits: [
+      { kind: "set_aside", file: "edge/main.tf", address: "helm_release.web" },
+      { kind: "set_aside", file: "edge/main.tf", address: "tls_private_key.k" },
+      { kind: "set_aside", file: "edge/main.tf", address: "kubernetes_secret_v1.tls" },
+      { kind: "set_aside", file: "edge/main.tf", address: "kubernetes_secret_v1.old", removed: true },
+      { kind: "set_aside", file: "edge/sub/x.tf", address: "aws_vpc.v" },
+      { kind: "ignore_changes", file: "edge/main.tf", address: "aws_vpc.w" },
+      { kind: "set_aside", file: "main.tf", address: "aws_vpc.root" },
+    ] } };
+    expect(asideBlocksIn(facts, "edge")).toEqual(["helm_release.web", "tls_private_key.k", "kubernetes_secret_v1.tls"]);
+    expect(asideBlocksIn(facts, ".")).toEqual(["aws_vpc.root"]);
+    expect(asideBlocksIn({}, "edge")).toEqual([]);
+  });
+  it("names the cluster's credentials on an estate of clusters only, the cloud's role or keys elsewhere", () => {
+    expect(oldBackendSteps("h", ["kubernetes"])).toContain("Remove the cluster credentials it used.");
+    expect(oldBackendSteps("h", ["kubernetes"]).join(" ")).not.toContain("cloud");
+    expect(oldBackendSteps("h", ["aws", "kubernetes"])).toContain("Remove the cloud role or keys it used.");
+    expect(oldBackendSteps("h", ["aws"])).toContain("Remove the cloud role or keys it used.");
   });
 });

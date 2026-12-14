@@ -89,7 +89,7 @@ import type { Context, Hono } from "hono";
 import { hostedFindings, rootsOf } from "./cold-start.ts";
 import { KEPT_MARK, keptValueEdits, generatedBlocks, maskSecretImportIds, addValueImport, retireValueImports, valueSites, solveTemplate, siteWords, secretId, valueImportsFile } from "./cold-start-values.ts";
 import { valueProvider } from "./cold-start-backend.ts";
-import { applyBackendEdit, applyRemoteStateEdit, backendEdit, editSha, findBackendBlock, hostedJsonFile, lineDiff, ignoreChangesEdit, argumentValueEdit, ignoredNow, removeIgnoreEdit, unfinishedOps, commonStem, oldServiceHits, outputNames, outsideResources, moduleCalls, setAsideEdit, keepReadersPlan, instanceAsideEdit, instanceReaders, readsOnlyForOrder, dropDependsOnEdit, putBackEdit, SET_ASIDE_MARK, sensitiveVariables, tfvarsSetting, planSecrets, type OldServiceHit, moduleCopyTargets, moduleSubdir, moduleSourceEdit, registryName, remoteModules, valuesEdit, versionNotes, writeFileEdit, type FileEdit, cloudWorkspaceName, deploymentHint, findCloudBlock, localStatePath, planSummary, readPlanJson, remoteReads, sensitiveChanged, SENSITIVE_CHANGED, SENSITIVE_MASK, remoteStateEdit, stateKey, supportsLockfile, updatesFromText, upstreamCandidates, type StatePlace, type PlanValues } from "./cold-start-backend.ts";
+import { applyBackendEdit, applyRemoteStateEdit, backendEdit, editSha, findBackendBlock, hostedJsonFile, lineDiff, ignoreChangesEdit, argumentValueEdit, ignoredNow, removeIgnoreEdit, unfinishedOps, commonStem, oldServiceHits, outputNames, outsideResources, moduleCalls, localModuleDirs, setAsideEdit, keepReadersPlan, instanceAsideEdit, instanceReaders, readsOnlyForOrder, dropDependsOnEdit, putBackEdit, SET_ASIDE_MARK, sensitiveVariables, tfvarsSetting, planSecrets, type OldServiceHit, moduleCopyTargets, moduleSubdir, moduleSourceEdit, registryName, remoteModules, valuesEdit, versionNotes, writeFileEdit, type FileEdit, cloudWorkspaceName, deploymentHint, findCloudBlock, localStatePath, planSummary, readPlanJson, remoteReads, sensitiveChanged, SENSITIVE_CHANGED, SENSITIVE_MASK, remoteStateEdit, stateKey, supportsLockfile, updatesFromText, upstreamCandidates, type StatePlace, type PlanValues } from "./cold-start-backend.ts";
 // @ts-expect-error plain browser ESM: the old backend's follow-ups, the same words the guide says
 import { CASE_BLIND_IDS, oldBackendSteps, ownershipOf } from "../web/cold-start-steps.js";
 import { applyEstateOutputsEdit, enginePlanRead, estateOutputsEdit, publishedOutputs, publishedValues } from "./cold-start-outputs.ts";
@@ -1816,10 +1816,27 @@ export function personFiles(dir: string, created: ReadonlySet<string> = new Set(
   }
 }
 
-/** The content of a folder's person files, hashed: what the plan was of. A touch or a checkout of the same bytes changes nothing. */
+/**
+ * The .tf files of every local module a folder calls, transitively, as paths
+ * relative to the folder (`../modules/service/main.tf`): a plan of the folder
+ * reads them as much as its own. Read only, wherever the module lives.
+ */
+export function moduleInputFiles(dir: string): string[] {
+  const out: string[] = [];
+  for (const m of localModuleDirs(dir)) {
+    try {
+      for (const f of readdirSync(m).filter((x) => /\.tf(\.json)?$/.test(x)).sort()) out.push(relative(dir, join(m, f)));
+    } catch {
+      // a module folder that is not there: the plan fails on it, and says so
+    }
+  }
+  return out;
+}
+
+/** The content of a folder's person files and the local modules it calls, hashed: what the plan was of. A touch or a checkout of the same bytes changes nothing. */
 export function codePrint(dir: string, created: ReadonlySet<string> = new Set()): string {
   const h = createHash("sha256");
-  for (const f of personFiles(dir, created)) h.update(f).update("\0").update(readFileSafe(join(dir, f))).update("\0");
+  for (const f of [...personFiles(dir, created), ...moduleInputFiles(dir)]) h.update(f).update("\0").update(readFileSafe(join(dir, f))).update("\0");
   return h.digest("hex");
 }
 
@@ -1838,7 +1855,7 @@ export function codeEditedAfter(dir: string, at: string | undefined, print?: str
   if (print) return codePrint(dir, created) !== print;
   const t = at ? Date.parse(at) : NaN;
   if (!Number.isFinite(t)) return false;
-  return personFiles(dir, created).some((f) => {
+  return [...personFiles(dir, created), ...moduleInputFiles(dir)].some((f) => {
     try {
       return statSync(join(dir, f)).mtimeMs > t + 1000;
     } catch {
@@ -1857,11 +1874,13 @@ function importFileDeployment(f: string): string | undefined {
 /**
  * The files one deployment's plan reads: every .tf and variables file of the
  * folder, behold's own writes included, less the import files behold wrote
- * for another deployment.
+ * for another deployment, then the .tf files of every local module it calls
+ * (moduleInputFiles), relative to the folder.
  */
 export function planInputFiles(dir: string, deployment = ""): string[] {
+  let own: string[] = [];
   try {
-    return readdirSync(dir)
+    own = readdirSync(dir)
       .filter((f) => /\.(tf|tfvars|tfvars\.json)$/.test(f))
       .filter((f) => {
         const d = importFileDeployment(f);
@@ -1871,6 +1890,7 @@ export function planInputFiles(dir: string, deployment = ""): string[] {
   } catch {
     return [];
   }
+  return [...own, ...moduleInputFiles(dir)];
 }
 
 /** Held for this process only: never written, logged or reported. A print made with answers in it matches no other process's. */
@@ -5825,7 +5845,7 @@ export interface ColdStartRunFacts {
      * says whether the code and the account agree; its outputs read names
      * what it has published. Read-only, all of it.
      */
-    engine?: { estate?: string; bucket?: string; tagged: number; stamped?: number; records: number; unread: Array<{ address: string; why: string; stamped?: boolean }>; plan?: { at: string; noChanges: boolean; add: number; change: number; destroy: number; outputsOnly: boolean }; published: string[] };
+    engine?: { estate?: string; bucket?: string; tagged: number; addresses?: string[]; stamped?: number; records: number; unread: Array<{ address: string; why: string; stamped?: boolean }>; plan?: { at: string; noChanges: boolean; add: number; change: number; destroy: number; outputsOnly: boolean }; published: string[] };
   }>;
   /** Every edit of the code the guide made or wrote from a button, with the commit that holds it once committed. */
   codeEdits?: Array<{ kind: Exclude<CodeEdit["kind"], "set_aside">; file: string; address?: string; attributes?: string[]; removed?: boolean; commit?: string }>;
@@ -6471,12 +6491,15 @@ function engineFacts(rootDir: string, relRec: RunRecord | undefined, relOut: str
     ...(estate ? { estate } : {}),
     ...(bucket ? { bucket } : {}),
     tagged: Array.isArray(doc.resources) ? doc.resources.length : 0,
+    // The addresses the release dry run reads tags on: an apply's write to one of them is the same resource, counted once.
+    addresses: (Array.isArray(doc.resources) ? doc.resources : []).map((r) => (r && typeof r === "object" ? (r as { address?: unknown }).address : undefined)).filter((a): a is string => typeof a === "string"),
     // The engine's own count of its tagging write, beside the release dry run's reading.
     ...(wrote ? { stamped: wrote.tagged } : {}),
     records: Array.isArray(doc.records?.objects) ? doc.records!.objects!.length : 0,
     unread: (doc.unread ?? []).filter((u) => typeof u.address === "string").map((u) => ({ address: u.address!, why: u.reason ?? "", ...(wrote && wrote.addresses.includes(u.address!) ? { stamped: true } : {}) })),
     ...(plan ? { plan } : {}),
-    published: outRec && outRec.state === "succeeded" ? publishedOutputs(jsonOf(outOut)) : [],
+    // What the engine read back as published, and every output the code declares once the folder's plan has none left to publish.
+    published: [...new Set([...(outRec && outRec.state === "succeeded" ? publishedOutputs(jsonOf(outOut)) : []), ...(plan && plan.noChanges ? outputNames(rootDir) : [])])],
   };
 }
 
@@ -6773,7 +6796,7 @@ export async function readColdStartFacts(dir: string, env: NodeJS.ProcessEnv = p
     const host = kept.oldService?.host ?? "";
     facts.oldService = {
       cutOff: false,
-      checks: (oldBackendSteps(host) as string[]).map((text) => ({ text, done: false })),
+      checks: (oldBackendSteps(host, estateFamilies([...new Set(facts.units.map((u) => u.root))].map((r) => join(dir, r)))) as string[]).map((text) => ({ text, done: false })),
       ...(host ? { host } : {}),
       remaining: o.hits.map((h) => `${h.file}:${h.line}: ${h.text}`),
       outputs: o.folders.filter((f) => f.outputs.length).map((f) => `${f.dir}${f.workspace ? ` (workspace ${f.workspace})` : ""}: ${f.outputs.join(", ")}`),

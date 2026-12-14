@@ -1023,6 +1023,12 @@ describe("the recovery report a team signs: each claim backed", () => {
     expect(acct).toContain("aws_thing.app[0] app Written to the account: publish: false to true, db_password. Old value not kept. No difference");
     expect(acct).toContain("aws_thing.app[1] app Recorded in state only: confirmation_timeout_in_minutes. The import could not read it back. No difference");
     expect(acct).toContain("The second scan shows no difference on aws_thing.app[0] and aws_thing.app[1]. The scan reads only what the cloud reports for each resource.");
+    // On a cluster the same sentence says what the cluster reports for each object.
+    const onCluster = mixed();
+    onCluster.run.nouns = { scope: "cluster", place: "namespace" };
+    const cl = text(pageOf(coldStartPage(onCluster, WHEN), "account"));
+    expect(cl).toContain("The scan reads only what the cluster reports for each object. The cluster does not report");
+    expect(cl).not.toContain("what the cloud reports");
     const acc = text(pageOf(html, "accepted"));
     expect(acc).toContain("aws_thing.app[0] app publish false true");
     expect(acc).toContain("aws_thing.app[0] app db_password not kept not kept");
@@ -1171,6 +1177,15 @@ describe("the report when moving to a new backend reads the tool's own reading o
     expect(html).toContain(`${f.run.units[0].label || f.run.units[0].root}: the tag write stamped aws_eks_access_entry.admin, and the release line settles no identity for it.`);
     expect(html).not.toContain("could not read aws_eks_access_entry.admin");
     expect(html).toContain("could not read aws_s3_bucket.u");
+  });
+
+  it("counts a resource the tag write stamped and an apply wrote to as one resource changed", () => {
+    const f = engineFacts();
+    const html = text(pageOf(coldStartPage(f, WHEN), "account"));
+    const n = Number(/Changed by this recovery's applies: (\d+)/.exec(html)[1]);
+    f.run.units[0].engine = { ...f.run.units[0].engine, addresses: ["aws_sns_topic_subscription.s"] };
+    expect(deckView(f).made.taggedAt).toContain(`${f.run.units[0].label || f.run.units[0].root}|aws_sns_topic_subscription.s`);
+    expect(text(pageOf(coldStartPage(f, WHEN), "account"))).toContain(`Changed by this recovery's applies: ${n - 1} resources`);
   });
 
   it("puts a type outside the listing whose resources were paired by configuration in no list of work left; one still open stays", () => {

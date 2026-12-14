@@ -6521,7 +6521,7 @@ async function decideStateless(s: Session): Promise<Action | undefined> {
     // Before the first write of tags: whether the old backend can still run terraform here.
     const ob = oldBackendHold(s);
     if (ob) return { kind: "hold", holds: [ob] };
-    return { kind: "apply", unit: u, command: r.approveLine, ...(offer ? { offer } : {}), text: [`${r.label}: ${r.dry.line}`, ...needsText(s, u), ...(s.wizard ? [] : signInText(s, r.dir)), f.statement, G.STOCK_TERRAFORM_WARNING, "It exits with status 2 when a resource was denied. Each is named. Fix it and run the line again. Then run behold cold-start again: the engine's release dry run looks for the tags."] };
+    return { kind: "apply", unit: u, command: r.approveLine, ...(offer ? { offer } : {}), ...(s.wizard ? { aside: true } : {}), text: [`${r.label}: ${r.dry.line}`, ...needsText(s, u), ...(s.wizard ? [] : signInText(s, r.dir)), f.statement, G.STOCK_TERRAFORM_WARNING, "It exits with status 2 when a resource was denied. Each is named. Fix it and run the line again. Then run behold cold-start again: the engine's release dry run looks for the tags."] };
   }
   return undefined;
 }
@@ -6660,9 +6660,9 @@ async function decideOutputs(s: Session, f: Any, r: Any): Promise<Action | undef
       const stopped = s.wizard ? stoppedApply(s, up) : undefined;
       if (stopped) return stopped;
       const saved = s.wizard ? taggedOffer(s, up, x) : undefined;
-      if (saved) return { kind: "apply", unit: up, command: saved.line, offer: { ...saved, effect: `This publishes the outputs of ${upRow.label}. ${saved.effect}` }, text: [`${r.label}: ${x.text.replace(/ You run it yourself\.$/, "")}`] };
+      if (saved) return { kind: "apply", unit: up, command: saved.line, offer: { ...saved, effect: `This publishes the outputs of ${upRow.label}. ${saved.effect}` }, aside: true, text: [`${r.label}: ${x.text.replace(/ You run it yourself\.$/, "")}`] };
       const offer: Offer | undefined = s.wizard ? { kind: "tags", line: x.publish, effect: `This publishes the outputs of ${upRow.label}. ${x.text}`, unit: up } : undefined;
-      return { kind: "apply", unit: up, command: x.publish, ...(offer ? { offer } : {}), text: [`${r.label}: ${x.text}`, ...needsText(s, up), ...(s.wizard ? [] : signInText(s, up.dir)), x.note || PUBLISH_NOTE] };
+      return { kind: "apply", unit: up, command: x.publish, ...(offer ? { offer } : {}), ...(s.wizard ? { aside: true } : {}), text: [`${r.label}: ${x.text}`, ...needsText(s, up), ...(s.wizard ? [] : signInText(s, up.dir)), x.note || PUBLISH_NOTE] };
     }
     if (x.status === "repoint") {
       const e = x.edit;
@@ -6876,7 +6876,7 @@ export async function decideDone(s: Session): Promise<Action | undefined> {
   const tfvars = stateless ? [] : await tfvarsHolds(s);
   if (tfvars.length) return { kind: "hold", holds: tfvars };
   // The result first; the undo line and the account's other resources sit behind ? in the wizard, one line each in plain output.
-  return { kind: "recovered", text: [line, ...(d.notes || []), ...leftOutLines(s, facts), ...asideLines, ...planYourself(s, facts)].filter(Boolean), after: (s.F.written || []).length ? [`To see what undoes the guide's edits: ${againLine(s)} --undo`] : [] };
+  return { kind: "recovered", text: [line, ...(d.notes || []), ...leftOutLines(s, facts), ...asideLines, ...(stateless ? enginePlanYourself(s, d) : planYourself(s, facts))].filter(Boolean), after: (s.F.written || []).length ? [`To see what undoes the guide's edits: ${againLine(s)} --undo`] : [] };
 }
 
 /** Done's lines that plan each recovered unit, the report page's Re-check lines: its init, then its plan, which says no changes. */
@@ -6890,6 +6890,14 @@ function planYourself(s: Session, facts: Any): string[] {
   }
   if (!lines.length) return [];
   return [`To plan ${lines.length === 1 ? "it" : "each one"} yourself, run its two lines. terraform plan says No changes:`, ...lines.flatMap((x) => [...secretSetLines(s, x.label).map((l) => `  ${l}`), `  ${x.init}`, `  ${x.plan}`])];
+}
+
+/** Moving to a new backend, Done's line per recovered unit that plans it: the engine's own plan, from its folder, named by its estate. */
+function enginePlanYourself(s: Session, d: Any): string[] {
+  const plans: Any[] = ((d && d.plans) || []).filter((p: Any) => !s.aside.has(p.key) && p.line);
+  if (!plans.length) return [];
+  const label = (p: Any) => ((s.units() as Any[]).find((u) => u.key === p.key) || {}).label || p.dir;
+  return [`To plan ${plans.length === 1 ? "it" : "each one"} yourself, run its line. The plan says No changes:`, ...plans.flatMap((p) => [...secretSetLines(s, label(p)).map((l) => `  ${l}`), `  ${p.line}`])];
 }
 
 /**
@@ -7182,22 +7190,48 @@ export function leftOutLines(s: Session, facts?: Any): string[] {
   ];
 }
 
-/** Moving to a new backend: each resource of a kind that takes no import, left out, with where its block is and what its apply does. */
+/**
+ * Moving to a new backend: every resource a leave-out took out of a folder
+ * (a match taken out, or a block set aside, readers included), with where its
+ * block is, why it was left out as its question said it (a kind that takes no
+ * import says what its apply does), and the line that puts each block back.
+ */
 function patchLeftOut(s: Session): string[] {
   const asideIn = new Map<string, string>();
-  for (const c of (s.F.guide && s.F.guide.codeEdits) || []) if (c.kind === "set_aside" && c.address) asideIn.set(String(c.address), c.removed ? "" : String(c.file));
-  const out: string[] = [];
+  for (const c of (s.F.guide && s.F.guide.codeEdits) || []) if (c.kind === "set_aside" && c.address) asideIn.set(`${c.file}\u0000${c.address}`, c.removed ? "" : String(c.file));
+  const named: string[] = [];
+  const whys: string[] = [];
+  const backs: { u: Any; a: string }[] = [];
   const seen = new Set<string>();
-  for (const u of s.units()) {
-    for (const a of leftOutOf(s, u.key)) {
+  const block = (a: string) => a.replace(/\[[^\]]*\]$/, "");
+  for (const u of s.units() as Any[]) {
+    const prefix = u.dir === "." ? "" : `${u.dir}/`;
+    const fileOf = (a: string) => [...asideIn.entries()].find(([k, f]) => f && k.endsWith(`\u0000${block(a)}`) && (prefix === "" ? !f.includes("/") : f.startsWith(prefix) && !f.slice(prefix.length).includes("/")))?.[1];
+    const keptWhy: Record<string, string[]> = (s.F.guide && s.F.guide.leftWhy && s.F.guide.leftWhy[u.key]) || {};
+    const addrs = [...new Set([...leftOutOf(s, u.key), ...(G.asideBlocksIn(s.F, u.dir) as string[])])].sort();
+    for (const a of addrs) {
+      // A folder deployed more than once shares its code: each block is said once, by the folder.
+      const id = `${u.dir}\u0000${a}`;
+      if (seen.has(id)) continue;
+      seen.add(id);
+      const label = u.deployment ? G.folderLabel(u.dir, s.F) : u.label;
+      const file = fileOf(a);
+      named.push(`${label} ${a}${file ? ` (set aside in ${file})` : ""}`);
+      // A kind that takes no import also says what an apply of its block does.
       const words = G.noImportWords(a);
-      if (!words || seen.has(`${u.dir}\u0000${a}`)) continue;
-      seen.add(`${u.dir}\u0000${a}`);
-      const file = asideIn.get(a.replace(/\[[^\]]*\]$/, ""));
-      out.push(`  ${u.label} ${a}${file ? ` (set aside in ${file})` : ""}: ${words.charAt(0).toLowerCase()}${words.slice(1)}`);
+      const said: string[] = keptWhy[a] || keptWhy[block(a)] || [];
+      const why: string[] = words && !said.join(" ").includes(words) ? [...said, words] : said;
+      if (why.length) whys.push(`  ${label} ${a}: ${why[0]}`, ...why.slice(1).map((l) => `    ${l}`));
+      if (file && !backs.some((b) => b.u.dir === u.dir && b.a === block(a))) backs.push({ u, a: block(a) });
     }
   }
-  return out.length ? [`Left out, ${out.length === 1 ? "a kind" : "kinds"} that ${out.length === 1 ? "takes" : "take"} no import:`, ...out] : [];
+  if (!named.length) return [];
+  const backLine = (b: { u: Any; a: string }) => `${againLine(s)} ${answerFlag(`put-back.${readableCode(`x.${b.u.key}`).slice(2)}.${b.a}`, "write")}`;
+  return [
+    `Left out: ${named.join(", ")}.`,
+    ...(whys.length ? ["Why each was left out, as its question said it:", ...whys] : []),
+    ...(backs.length === 1 ? [`To put it back: ${backLine(backs[0]!)}`] : backs.length ? ["To put one back, its line:", ...backs.map((b) => `  ${b.u.label} ${b.a}: ${backLine(b)}`)] : []),
+  ];
 }
 
 /** A value given on an earlier run and not on this one: behold kept its name only, so it asks again before a run needs it. */
@@ -8628,9 +8662,9 @@ const QUIT_TYPED = "\u0000quit";
 /** The [?] hint for an old state file, on the first screen only. */
 export const FROM_HINT = "I have an old state file: run behold cold-start again with --from <file.tfstate>. behold reads matches from it.";
 
-/** A screen's [?] lines: the session's first screen also names --from, once, unless a log or state was given. */
+/** A screen's [?] lines: the session's first screen also names --from, once, unless a log or state was given or a folder is recovered already. */
 function firstHelp(s: Session, help: string[]): string[] {
-  const out = !s.fromHinted && !s.kept.logs.length ? [...help, FROM_HINT] : help;
+  const out = !s.fromHinted && !s.kept.logs.length && where(s).folders.done === 0 ? [...help, FROM_HINT] : help;
   s.fromHinted = true;
   return out;
 }
@@ -9365,10 +9399,11 @@ async function applyScreen(s: Session, t: Term, out: Outcome, same: boolean): Pr
   // The tool's own plan of a tagged folder: no state file is written, so the screen says the plan is unchanged.
   let note = same ? (offer && offer.planRun === "outputsplan" ? "The folder's plan has not changed yet." : "The state has not changed yet.") : "";
   const shownHash = offer && offer.planFile ? fileHash(offer.planFile) : "";
-  // A folder this apply belongs to may wait while the others go on: s sets it aside, and the line is on screen from the start.
+  // A folder this apply belongs to may wait while the others go on: s sets it aside, and l shows the line.
   // On every showing: a deployment set aside once and back (picked again, or its inputs changed) may be set aside again.
   const asideDir = out.aside && out.unit ? asideFolder(s, out.unit, true) : "";
-  let showLine = !offer || !!asideDir;
+  // The imports menu keeps the line on screen beside its set-aside; at a typed yes the line waits behind a key.
+  let showLine = !offer || (!!asideDir && offer.kind === "imports");
   const bk = beholdKey(s, out.unit ?? "", offer && offer.kind !== "imports" ? "[v] shows this folder and what changes" : "");
   const copy = () => {
     const ok = (s.io.copy ?? copyLine)(out.command ?? "");
@@ -9412,7 +9447,7 @@ async function applyScreen(s: Session, t: Term, out: Outcome, same: boolean): Pr
       say(t, text[0] ?? "Your apply.", offer.effect, ...oldLine);
       if (showLine) {
         t.write("\n");
-        say(t, ...line, ...needs, "", "Or run the line in another terminal: type done once the apply has finished.");
+        say(t, ...line, ...needs);
       }
       if (note) {
         t.write("\n");
@@ -9422,7 +9457,8 @@ async function applyScreen(s: Session, t: Term, out: Outcome, same: boolean): Pr
       // One line of keys: b names what it shows here.
       t.write("\n");
       // One line, never wrapped: the keys of this screen read together.
-      say(t, asIs(dim(t, `Type yes to run the apply. ${showLine ? "c copies the line" : "s shows the line"}.${asideDir ? " s sets this folder aside." : ""} v shows this folder and what changes.${old ? " ? shows how." : ""} q then Enter stops.`)));
+      // Running the line in another terminal stays a key beside the others: done, once the line is on screen.
+      say(t, asIs(dim(t, `Type yes to run the apply. ${showLine ? "c copies the line" : `${asideDir ? "l" : "s"} shows the line`}.${asideDir ? " s sets this folder aside." : ""} v shows this folder and what changes.${old ? " ? shows how." : ""}${showLine ? " done after you run the line yourself." : ""} q then Enter stops.`)));
       let v: string;
       try {
         v = (await t.line("> ")).trim();
@@ -9437,7 +9473,7 @@ async function applyScreen(s: Session, t: Term, out: Outcome, same: boolean): Pr
         const r = await run();
         if (r) return r;
       } else if (v === "s" && asideDir) return `aside:${asideDir}`;
-      else if (v === "s") showLine = true;
+      else if (v === "s" || v === "l") showLine = true;
       else if (v === "c") copy();
       else if (v === "v") note = await bk.b();
       else if (v === "?" && old) note = steps.join("\n");

@@ -126,7 +126,7 @@ describe("statelessDone: the end of moving to a new backend, from the tool's rea
   it("is ready when every folder is read and plans nothing, and counts from the tool", () => {
     const d = statelessDone([row("net"), row("app")], listing);
     expect(d.ready).toBe(true);
-    expect(d.line).toBe("The tool reads its tags on 6 resources in 2 folders, with 8 records in the records bucket. Each folder's plan adds and destroys nothing.");
+    expect(d.line).toBe("The engine tagged 6 resources in 2 folders, with 8 records in the records bucket. The release dry run reads the tags on 6 of them. Each folder's plan adds and destroys nothing.");
     expect(d.listing).toBe("The second listing shows the tags on 1 of them. It shows none on the other 5 (aws_iam_role 2, aws_vpc 2, aws_sqs_queue 1): the listing holds no tags for 3 kinds, so the tool's own reading is the count.");
   });
 
@@ -140,6 +140,13 @@ describe("statelessDone: the end of moving to a new backend, from the tool's rea
     expect(d.notes[0]).not.toMatch(/could not read/);
     // One the write did not name keeps the way back's own words.
     expect(d.notes[1]).toBe("net: aws_s3_bucket.u: the way back could not read its tags. The tool says: not settled");
+  });
+
+  it("counts deployments as deployments once a folder is deployed more than once, and a folder with nothing to tag by every resource its leave-outs took", () => {
+    const d = statelessDone([row("net"), row("app (prod)", { deployment: "prod" }), row("app (stage)", { deployment: "stage" })], listing);
+    expect(d.line).toMatch(/^The engine tagged 9 resources in 3 deployments, with 12 records in the records bucket\./);
+    const edge = row("edge", { empty: true, dry: { carriers: { configuration: 0 } }, leftOut: ["helm_release.web", "kubernetes_secret_v1.tls", "tls_private_key.k", "tls_self_signed_cert.c"], afterTag: null });
+    expect(statelessDone([row("net"), edge], listing).notes).toContain("edge: 0 recovered, 4 left out.");
   });
 
   it("names each address a plan would create, with what to do", () => {
