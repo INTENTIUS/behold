@@ -1257,7 +1257,7 @@ export function pairFacts(state, facts) {
     const rematch = hasReport && !waiting.length ? up.rematch : "";
     const ready = ((hasReport && !rematch && outsideOpen === 0 && (open === 0 || leftOut)) || (hasReport && waiting.length > 0)) && !cannotTell.length;
     const account = u.dep && ACCOUNT.test(u.dep.account || "") ? u.dep.account : "";
-    return { key: u.key, dir: u.dir, deployment: u.deployment, label: u.label, unit: u, pairs: u.data.pairs, hasPairs, stale, section, counts, groups, unproven: section && section.report ? unprovenLogged(section.report) : [], open, unpaired, cannotTell, outside: outsideView(outside), outsideOpen, leftOut, ready, waiting, rematch, account, accountListed: !account || listed.includes(account) };
+    return { key: u.key, dir: u.dir, deployment: u.deployment, label: u.label, unit: u, pairs: u.data.pairs, hasPairs, stale, section, counts, groups, unproven: section && section.report ? unprovenLogged(section.report) : [], open, unpaired, cannotTell, outside: outsideView(outside), outsideOpen, leftOut, ready, waiting, waitsOn: up.on || "state", rematch, account, accountListed: !account || listed.includes(account) };
   });
   const out = [];
   for (const r of rows) {
@@ -1267,7 +1267,7 @@ export function pairFacts(state, facts) {
     else if (r.stale) out.push(`${r.label}: its pairs file has fewer matches than when it was matched. Match it again.`);
     for (const x of r.cannotTell || []) out.push(x.text);
     if (r.waiting.length) {
-      out.push(`${r.label}: waiting on ${joinAnd(r.waiting)}. Its open matches are matched again once ${r.waiting.length === 1 ? "that state is" : "those states are"} back.`);
+      out.push(r.waitsOn === "outputs" ? waitsForLine(r.label, r.waiting, true) : `${r.label}: waiting on ${joinAnd(r.waiting)}. Its open matches are matched again once ${r.waiting.length === 1 ? "that state is" : "those states are"} back.`);
       continue;
     }
     if (r.rematch) out.push(`${r.label}: the state of ${r.rematch} is back. Match it again.`);
@@ -1293,7 +1293,7 @@ function upstreamWaits(state, facts) {
     const h = holds[u.key];
     // Moving to a new backend, a reader's Match waits until each folder it reads is tagged, its plan handled, its outputs
     // published, and the read moved onto them (the "outputs" hold): only then do its import ids render.
-    if (h && (h.kind === "upstream" || h.kind === "repoint" || h.kind === "outputs")) return { waiting: h.on.length ? h.on : ups, rematch: "" };
+    if (h && (h.kind === "upstream" || h.kind === "repoint" || h.kind === "outputs")) return { waiting: h.on.length ? h.on : ups, rematch: "", on: state.choice === "stateless" ? "outputs" : "state" };
     const matched = Date.parse((runs[`pair@${u.key}`] || {}).endedAt || "") || 0;
     // Its upstream came back since: its state planned, or (moving to a new backend) its outputs published and read back.
     const published = (x) => !!(x.data && x.data.outputs && (x.data.outputs.names || []).length && Date.parse(x.data.outputs.at) > matched);
@@ -2203,8 +2203,8 @@ export function dryRunView(doc, reads = [], stateless = true, choices = {}) {
   const unadmitted = (doc.entries || []).filter((e) => e && e.status === "UNADMITTED_TYPE" && typeof e.address === "string").map((e) => ({ address: e.address, reason: String(e.reason || "") }));
   // A generated value's add is said once, as the lost value below.
   const lostAddr = new Set(engineGenerated(doc).map((g) => g.address));
-  for (const a of creates) if (!lostAddr.has(a)) todo.push(`${a}: the plan would create it. behold cold-start offers to set its block aside when it is new.`);
-  for (const a of replaces) todo.push(`${a}: the plan would replace it. Change the code to match the live resource.`);
+  for (const a of creates) if (!lostAddr.has(a)) todo.push(`${a}: the plan would create it.`);
+  for (const a of replaces) todo.push(`${a}: the plan would replace it.`);
   for (const a of deletes) todo.push(`${a}: the plan would destroy it. Find out why before going on.`);
   const waits = blocked.map((b) => blockedText(b, reads, stateless));
   if (plan.error && !blocked.length) todo.push(`The folder could not be planned: ${plan.error}`);
@@ -3086,7 +3086,17 @@ export function chainLabel(hold) {
 export const checkWord = (rows, open = false) => (rows.every((r) => r.ready) && !open ? "checked" : rows.some((r) => r.checked) ? "needs an answer" : "not checked");
 /** Step 4: a pairFacts row. */
 /** One folder's place in Match, in a few plain words. */
-export const pairWord = (r) => (r.ready ? (r.open ? `matched, ${r.open} left out` : "matched") : r.hasPairs && r.open ? `${r.open} to answer` : "not matched");
+export const pairWord = (r) => (r.waiting && r.waiting.length ? waitsForWords(r.waiting, r.waitsOn === "outputs") : r.ready ? (r.open ? `matched, ${r.open} left out` : "matched") : r.hasPairs && r.open ? `${r.open} to answer` : "not matched");
+
+/** What a reader waits for, in a few words: "waits for cluster's outputs", or "waits for net's state". */
+export function waitsForWords(on, outputs) {
+  return `waits for ${joinAnd(on.map((x) => `${x}'s`))} ${outputs ? "outputs" : on.length === 1 ? "state" : "states"}`;
+}
+
+/** The same as a sentence about the folder: "tracker waits for cluster's outputs. It is matched again once that folder publishes them." */
+export function waitsForLine(label, on, outputs) {
+  return `${label} ${waitsForWords(on, outputs)}. It is matched again once ${outputs ? (on.length === 1 ? "that folder publishes them" : "those folders publish them") : on.length === 1 ? "that state is back" : "those states are back"}.`;
+}
 /** Get my state back: a stateFacts row. */
 export const stateWord = (r) =>
   r.done ? "in state" : r.plan ? (r.plan.status === "ready" ? "ready to apply" : r.plan.status === "accepted" ? "ready with new values you accepted" : r.plan.status === "read-changes" ? "read the changes" : r.plan.status === "secret" ? "a live secret would be overwritten" : r.plan.status === "hold" ? "values to decide" : "plan needs attention") : "not planned yet";

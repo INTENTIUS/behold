@@ -14,7 +14,7 @@
 // can disagree. The report names no product but its own maker, in the small
 // provenance line on page 1. The page has no script and loads nothing: its
 // style is inline and its pictures are inline SVG.
-import { MARKER_TAGS, addressTable, appliedNames, closingCount, indexSources, ownershipLine, OWNERSHIP_RUNGS, shellWord, someoneElses, uncomparedLine, appliedQuietLine } from "./cold-start-steps.js";
+import { MARKER_TAGS, addressTable, appliedNames, closingCount, indexSources, ownershipLine, ownershipReasons, OWNERSHIP_RUNGS, shellWord, someoneElses, uncomparedLine, appliedQuietLine } from "./cold-start-steps.js";
 
 /**
  * The nouns the page says the estate's cloud with: the run's own (one
@@ -953,6 +953,9 @@ export function reportView(facts) {
   // Counted on the table Done counts: the resources in state, the generated values apart.
   const owned = ownershipLine(v.units.flatMap((u) => u.ownership || []), { res: v.tracked, genIn: v.generated.filter((g) => g.course === "import" || g.course === "new").length });
   if (owned) notes.push(owned);
+  // The engine's own words for each one with no marker: quoted after the count, never inside its sentence.
+  const why = ownershipReasons(v.units.flatMap((u) => u.ownership || []));
+  if (why.length) notes.push(why.map((l) => l.trim()).join(" "));
   if (v.asideRows.length) notes.push(`${v.asideRows.length} set aside: ${v.asideRows.map((x) => `${x.address}${x.file ? ` (${x.file})` : ""}`).join(", ")}.`);
   if (v.unconfirmed) {
     if (stateless) notes.push(v.run ? `${v.unconfirmed} wait for their folder's release dry run and a clean plan.` : `${v.unconfirmed} wait for a second listing.`);

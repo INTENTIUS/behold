@@ -217,7 +217,9 @@ describe("the cold-start report deck", () => {
       { address: "aws_route.r", rung: "record", reason: "" },
       { address: "aws_iam_role_policy_attachment.x", rung: "none", reason: "the type carries no tags" },
     ];
-    expect(reportView(f).rows[1].note).toContain("2 by tag, 1 by record, 1 with no marker: the type carries no tags.");
+    const note = reportView(f).rows[1].note;
+    expect(note).toContain("2 by tag, 1 by record, 1 with no marker.");
+    expect(note).toContain(`The engine's reason for each one with no marker: aws_iam_role_policy_attachment.x: "the type carries no tags"`);
   });
 
   it("tags ending without a second listing: nothing is tracked yet, and the account sentence is neutral", () => {

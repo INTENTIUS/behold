@@ -70,7 +70,7 @@ interface Opts {
   /** A folder's match report, worked out from the hand lines its pairs file has: the open matches go once a hand line names them. */
   /** app calls module queue from a registry, and a copy of it is in modules/queue; "two" calls it twice in one file. */
   module?: boolean | "two";
-  report?: Record<string, (hand: { address: string; id: string }[], env: NodeJS.ProcessEnv) => { ambiguous?: unknown[]; unmatched?: unknown[]; unclaimed?: unknown[]; estate?: string; cannot_tell?: unknown[]; unobserved_kinds?: unknown[]; pairs?: { address: string; id: string; from?: string }[]; unpaired?: { address: string; type: string; status: string }[] }>;
+  report?: Record<string, (hand: { address: string; id: string }[], env: NodeJS.ProcessEnv) => { ambiguous?: unknown[]; unmatched?: unknown[]; unclaimed?: unknown[]; estate?: string; cannot_tell?: unknown[]; unobserved_kinds?: unknown[]; pairs?: { address: string; id: string; from?: string }[]; unpaired?: { address: string; type: string; status: string; reason?: string }[]; outside_listing?: { address: string; type: string; provider: string; reason: string }[] }>;
   /** More folders beside net and app, each one resource. */
   more?: string[];
   /** live-check before the folder's init: the engine has no provider schema, refuses its types as unadmitted-type, and exits 1 with the document. */
@@ -271,7 +271,7 @@ function harness(o: Opts = {}) {
           // A pair the configuration renders keeps its own source.
           writeFileSync(file, [JSON.stringify({ address: "aws_vpc.main", id: `vpc-${root}`, from: "index:v1" }), ...more.map((x) => JSON.stringify({ ...x, from: x.from ?? "index:v1" })), ...hand].map((l) => `${l}\n`).join(""));
           const unpaired = (rep.unpaired ?? []).filter((x) => !handPairs.some((h) => h.address === x.address));
-          const report = { estate: rep.estate ?? root, counts: { declared: 1 + more.length + handPairs.length + open.length + unpaired.length, paired: 1 + more.length, ambiguous: amb.length, unmatched: unm.length }, paired: [{ address: "aws_vpc.main", id: `vpc-${root}`, on: "tags Name", node: `aws/${ACCT}/us-east-1/AWS::EC2::VPC/vpc-${root}` }, ...more.map((x) => ({ ...x, on: "tags Name", node: `aws/${ACCT}/us-east-1/listed/${x.id}` }))], ambiguous: amb, unmatched: unm, unclaimed: rep.unclaimed ?? [], ...(rep.unpaired ? { unpaired } : {}), ...(rep.cannot_tell ? { cannot_tell: rep.cannot_tell, unobserved_kinds: rep.unobserved_kinds ?? [] } : {}) };
+          const report = { estate: rep.estate ?? root, counts: { declared: 1 + more.length + handPairs.length + open.length + unpaired.length, paired: 1 + more.length, ambiguous: amb.length, unmatched: unm.length }, paired: [{ address: "aws_vpc.main", id: `vpc-${root}`, on: "tags Name", node: `aws/${ACCT}/us-east-1/AWS::EC2::VPC/vpc-${root}` }, ...more.map((x) => ({ ...x, on: "tags Name", node: `aws/${ACCT}/us-east-1/listed/${x.id}` }))], ambiguous: amb, unmatched: unm, unclaimed: rep.unclaimed ?? [], ...(rep.unpaired ? { unpaired } : {}), ...(rep.outside_listing ? { outside_listing: rep.outside_listing } : {}), ...(rep.cannot_tell ? { cannot_tell: rep.cannot_tell, unobserved_kinds: rep.unobserved_kinds ?? [] } : {}) };
           writeFileSync(`${file}.report.json`, JSON.stringify(report));
           return out(c, JSON.stringify(report));
         }
@@ -6063,5 +6063,138 @@ describe("behold cold-start: Done's list of changes someone else made", () => {
     expect(page).toContain("1 update kept every value your live resources report; the provider still ran its update, so the cloud may have recorded a new modification time.");
     expect(page).toContain("The two listings give no comparison for 1 resource, counted here apart from the list.");
     expect(page).not.toMatch(/(wrote|writes?) nothing|changed nothing/);
+  });
+});
+
+describe("behold cold-start: Done's offer to write answered values, per deployment", () => {
+  it("offers each deployment's answered non-secret values for its own variables file, marked, as a diff; after it the plan line needs no other value", async () => {
+    const h = harness({ deploy: true, needs: { app: [{ name: "project" }] } });
+    writeFileSync(join(h.dir, "app", "main.tf"), `${readFileSync(join(h.dir, "app", "main.tf"), "utf8")}variable "project" {\n  type = string\n}\n`);
+    const outs = await walkToEnd(h, [...FIRST, "--var", "project=example-project"]);
+    const asked = outs.join("\n");
+    // Each deployment is offered its own file, marked, with the diff shown first.
+    for (const d of ["prod", "stage"]) {
+      expect(asked).toContain(`app (${d}): a plain terraform plan -var-file=${d}.tfvars needs project.`);
+      expect(asked).toMatch(new RegExp(`Write app/${d}\\.tfvars \\(recommended\\)`));
+      expect(readFileSync(join(h.dir, "app", `${d}.tfvars`), "utf8")).toBe(`env = "${d}"\nproject = "example-project"\n`);
+    }
+    expect(asked).toMatch(/\+ project = "example-project"/);
+    // The folder's shared file is untouched, and net (no variable) is offered nothing.
+    expect(existsSync(join(h.dir, "app", "terraform.tfvars"))).toBe(false);
+    expect(asked).not.toContain("tfvars.net");
+    // Each deployment's plan line, as the report gives it, now has every value it needs from its own file.
+    const io = h.io();
+    const app = createApp({ projectDir: h.dir, port: 0, coldStartRun: { env: io.env, ...io.coldStartRun } });
+    const facts = (await (await app.request("http://127.0.0.1/api/cold-start/facts")).json()) as { units: { root: string; deployment?: string; commands?: { plan: string } }[] };
+    for (const d of ["prod", "stage"]) expect(facts.units.find((u) => u.root === "app" && u.deployment === d)?.commands?.plan).toBe(`cd app && terraform plan -var-file=${d}.tfvars`);
+  });
+
+  it("counts a deployment's values against its own variables file and the folder's shared ones, never another deployment's, and never offers a secret", () => {
+    const dir = mkdtempSync(join(tmpdir(), "tfvars-dep-"));
+    writeFileSync(join(dir, "variables.tf"), 'variable "project" {}\nvariable "env" {}\nvariable "token" {\n  sensitive = true\n}\n');
+    writeFileSync(join(dir, "prod.tfvars"), 'env = "prod"\n');
+    // Counted against the deployment's own file and the shared ones only: another deployment's file sets nothing for it.
+    expect(tfvarsValues(dir, { project: "example-project", env: "prod", token: "x" }, ["token"], ["stage.tfvars"])).toEqual({ env: "prod", project: "example-project" });
+    expect(tfvarsValues(dir, { project: "example-project", env: "prod", token: "x" }, ["token"], ["prod.tfvars"])).toEqual({ project: "example-project" });
+  });
+});
+
+describe("behold cold-start: a reader that waits for its upstream's outputs, moving to a new backend", () => {
+  it("says it waits for that folder's outputs, never a count of matches or that its provider is outside the listing", async () => {
+    // The engine paired the reader before its upstream published: a resource came back outside the listing, 1 of 2 matched.
+    const why = "provider kubernetes is outside this listing";
+    const h = harness({ reads: true, report: { app: () => ({ unmatched: [{ address: "kubernetes_namespace_v1.t", type: "kubernetes_namespace_v1", reason: why, candidates: [] }] }) } });
+    const bin = join(h.base, "choudoufu");
+    writeFileSync(bin, "");
+    const env = { PATH: "", XDG_DATA_HOME: join(h.base, "data"), CHOUDOUFU_BIN: bin };
+    h.engine.bucketOk = true;
+    const MOVE = ["--account", ACCT, "--regions", "us-east-1", "--ending", "stateless", "--bucket", "recs", "--bucket-region", "us-east-1", "--answer", "estate-file.app=write", "--answer", "estate-file.net=write", "--answer", "old-backend=off"];
+    const r = await h.run(MOVE, { env });
+    const s = await h.run(["--status", ...MOVE], { env });
+    const st = await h.json(["--status", ...MOVE], { env });
+    if (process.env.DTR_SHOW) console.log(r.out, r.err, "\n=====\n", s.out, JSON.stringify(st.doc.folders), JSON.stringify(st.doc.holds));
+    expect(r.err).toContain("app waits for net's outputs. It is matched again once that folder publishes them.");
+    expect(r.err).not.toContain("matched app:");
+    const app = st.doc.folders.find((f: { unit: string }) => f.unit === "app");
+    expect(app.hold).toBe("app reads the outputs of net. Move net first.");
+    for (const t of [r.out, r.err, s.out, JSON.stringify(st.doc)]) {
+      expect(t).not.toContain("outside this listing");
+      expect(t).not.toContain("does not cover");
+    }
+  });
+});
+
+// A question as --status --json gives it.
+type Hq = { code: string; text: string; detail: string[]; choices: { value: string; text: string }[] };
+
+describe("behold cold-start: moving to a new backend, a dry run that refuses a pair and would create and replace", () => {
+  const REFUSAL = "aws_subnet.a's identity argument cidr_block cannot be evaluated from configuration: its cidr_block argument refers to aws_vpc, which is not known until the run is under way, so there is no configuration value to compare against. Nothing is written for it.";
+  const BAR = "with every pair that would be written marked, the root's plan has 2 to create, 3 to replace. The bar is no create, destroy or replace.";
+  const setup = () => {
+    const h = harness({
+      rootOnly: true,
+      dry: () => ({
+        live_import_ids: "v1",
+        estate: "acme-small",
+        approve: false,
+        bar_holds: false,
+        bar_reason: BAR,
+        wrote: false,
+        counts: { pairs: 2, refused: 1, missing: 0, would_write: 1, found_by_configuration: 0, record_carried: 0, would_record: 0, not_written: 0 },
+        entries: [
+          { address: "aws_vpc.main", status: "VERIFIED", carrier: "tags" },
+          { address: "aws_subnet.a", status: "REFUSED", reason: REFUSAL, ownership: "none" },
+        ],
+        plan: { ran: true, error: "", creates: ["aws_subnet.a", "aws_s3_bucket.new"], updates: [], deletes: [], replaces: ["aws_route_table_association.x", "aws_eks_cluster.c", "aws_sqs_queue.lone"] },
+        imports: null,
+      }),
+    });
+    writeFileSync(join(h.dir, "net.tf"), 'resource "aws_subnet" "a" {\n  vpc_id = aws_vpc.main.id\n}\n\nresource "aws_route_table_association" "x" {\n  subnet_id = aws_subnet.a.id\n}\n\nresource "aws_eks_cluster" "c" {\n  vpc_config {\n    subnet_ids = [aws_subnet.a.id]\n  }\n}\n\nresource "aws_sqs_queue" "lone" {}\n\nresource "aws_s3_bucket" "new" {}\n');
+    const bin = join(h.base, "choudoufu");
+    writeFileSync(bin, "");
+    const env = { PATH: "", XDG_DATA_HOME: join(h.base, "data"), CHOUDOUFU_BIN: bin };
+    h.engine.bucketOk = true;
+    return { h, env };
+  };
+  const MOVE = ["--account", ACCT, "--regions", "us-east-1", "--ending", "stateless", "--bucket", "recs", "--bucket-region", "us-east-1", "--answer", "old-backend=off"];
+
+  it("asks each create, refusal and replace with its courses; replaces that read a refused resource are said under it; never change the code with no course", async () => {
+    const { h, env } = setup();
+    let r = await h.run(MOVE, { env });
+    for (let i = 0; i < 6 && !/--answer '?(dry|add)\./.test(r.out); i++) r = await h.run([...MOVE, ...pasted(r.out)], { env });
+    const j = await h.json([...MOVE, "--status"], { env });
+    if (process.env.DTR_SHOW) console.log(r.code, r.out, JSON.stringify(j.doc.holds, null, 1));
+    expect(r.code, r.out).toBe(EXIT.hold);
+    const flat = r.out.replace(/\s+/g, " ");
+    expect(r.out).not.toContain("Change the code");
+    expect(r.out).not.toContain("offers to set its block aside");
+    const holds = j.doc.holds as Hq[];
+    const byCode = (re: RegExp): Hq => holds.find((x) => re.test(x.code)) as Hq;
+    // The refusal: quoted once, with its address, set-aside marked, and the two replaces that read it said under it.
+    const refused = byCode(/^dry\..*\.aws_subnet\.a$/);
+    expect(refused, JSON.stringify(holds.map((x) => x.code))).toBeDefined();
+    expect(refused.text).toBe("The engine refuses the pair of aws_subnet.a, so the dry run would create it.");
+    const said = [refused.text, ...refused.detail].join("\n");
+    expect(said.split(REFUSAL).length - 1).toBe(1);
+    expect(refused.detail).toContain(`  "${REFUSAL}"`);
+    expect(said).toMatch(/2 more follow from this: the dry run would replace (aws_eks_cluster\.c and aws_route_table_association\.x|aws_route_table_association\.x and aws_eks_cluster\.c), which read it\./);
+    // Its readers with their pair status, and the leave-out diff.
+    expect(said).toContain("2 blocks read it and leave with it: aws_eks_cluster.c (not paired), aws_route_table_association.x (not paired).");
+    expect(said).toContain("+ # resource \"aws_subnet\" \"a\" {");
+    expect(r.out.split(REFUSAL).length - 1).toBe(1);
+    expect(refused.choices.map((c: { value: string; text: string }) => c.value)).toEqual(["out", "later", "leave"]);
+    expect(refused.choices.find((c: { value: string; text: string }) => c.value === "later")?.text).toMatch(/\(recommended\)/);
+    // The plain create: the state ending's would-create question.
+    const made = byCode(/^add\..*\.aws_s3_bucket\.new$/);
+    expect(made.text).toContain("The plan would make aws_s3_bucket.new. If it exists, match it. If it is new, take it out and set its block aside.");
+    expect(made.choices.map((c: { value: string; text: string }) => c.value)).toEqual(["match", "out", "later", "leave"]);
+    // A replace nothing here explains: named with the engine's reason, set-aside marked.
+    const lone = byCode(/^dry\..*\.aws_sqs_queue\.lone$/);
+    expect(lone.text).toBe("The dry run would replace aws_sqs_queue.lone.");
+    expect(lone.detail).toContain(`  "${BAR}"`);
+    expect(lone.choices.find((c: { value: string; text: string }) => c.value === "later")?.text).toMatch(/\(recommended\)/);
+    // The replaces that follow are not questions of their own.
+    expect(holds.some((x) => /aws_eks_cluster\.c$|aws_route_table_association\.x$/.test(x.code))).toBe(false);
+    expect(flat).not.toContain("check again");
   });
 });
