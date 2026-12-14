@@ -331,6 +331,8 @@ export interface ExportOptions {
   coldStartEnding?: "state" | "stateless";
   /** Each variable's value and where it came from, from the cold-start command; sensitive ones carry no value. */
   coldStartValues?: { name: string; value?: string; source: string; sensitive?: boolean }[];
+  /** Per folder label, the lines the cold-start command prints before that folder's plan line (a secret to set first): the report's re-check says them too. */
+  coldStartCheckFirst?: Record<string, string[]>;
 }
 
 /** behold#1162: the web files only a `--graphdb` bundle carries. */
@@ -643,7 +645,7 @@ export async function runExport(cfg: ServerOptions, outDir: string, opts: Export
     const run = await readColdStartFacts(cfg.projectDir).catch(() => null);
     const roots = (await get("/api/cold-start/roots")) as { written?: unknown } | null;
     const git = roots ? await get("/api/cold-start/git") : null;
-    const facts = { files, graph, diff, run, ...(roots && roots.written ? { written: roots.written, git } : {}), ...(opts.coldStartEnding ? { ending: opts.coldStartEnding } : {}), ...(opts.coldStartValues && opts.coldStartValues.length ? { values: opts.coldStartValues } : {}) };
+    const facts = { files, graph, diff, run, ...(roots && roots.written ? { written: roots.written, git } : {}), ...(opts.coldStartEnding ? { ending: opts.coldStartEnding } : {}), ...(opts.coldStartValues && opts.coldStartValues.length ? { values: opts.coldStartValues } : {}), ...(opts.coldStartCheckFirst && Object.keys(opts.coldStartCheckFirst).length ? { checkFirst: opts.coldStartCheckFirst } : {}) };
     writeFileSync(join(outDir, COLD_START_PAGE_FILE), scrub(coldStartPage(facts, new Date().toISOString())));
     coldStartLine = `  Cold Start: ${join(outDir, COLD_START_PAGE_FILE)}\n`;
   }

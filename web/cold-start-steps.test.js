@@ -47,6 +47,7 @@ import {
   valuesFacts,
   strangerItem,
   someoneElses,
+  goneAtFirstRead,
   liveValues,
   regionsHint,
   gitBlock,
@@ -1509,6 +1510,19 @@ describe("listingDifferences: what differs between the listings, by name, for a 
 
   it("says nothing when the listings match", () => {
     expect(listingDifferences(diff({}), { lines: [] })).toEqual([]);
+  });
+
+  it("an object the first live read already found gone, and the last listing no longer holds, was deleted by nobody during the recovery", () => {
+    const stale = { key: "gcp/example-project/global/monitoring.googleapis.com%2FAlertPolicy///monitoring.googleapis.com/projects/000000000000/alertPolicies/1" };
+    const other = node("AWS::SQS::Queue", "really-deleted");
+    const graph = { pairing: [{ root: "obs", report: { unclaimed: [{ node: stale.key, native_id: "//monitoring.googleapis.com/projects/000000000000/alertPolicies/1", reason: "The provider's read of its import id found no object: the listing still held it, so no block pairs with it." }, { node: "x", reason: "No declared instance matches it." }] } }] };
+    const gone = goneAtFirstRead(graph);
+    expect(gone.has(stale.key)).toBe(true);
+    expect(gone.has("x")).toBe(false);
+    expect(someoneElses(diff({ removed: [stale, other] }), () => false, new Set(), new Map(), () => false, gone).removed).toEqual([other]);
+    // By its native id alone, as another listing spells the key.
+    expect(someoneElses(diff({ removed: [{ key: "other/scope///monitoring.googleapis.com/projects/000000000000/alertPolicies/1" }] }), () => false, new Set(), new Map(), () => false, new Set(["//monitoring.googleapis.com/projects/000000000000/alertPolicies/1"])).removed).toEqual([]);
+    expect(listingDifferences(diff({ removed: [stale] }), { lines: [] }, new Set(), () => false, new Map(), () => false, gone)).toEqual([]);
   });
 
   it("gives the terminal the names and keeps the browser's line on the drawing", () => {

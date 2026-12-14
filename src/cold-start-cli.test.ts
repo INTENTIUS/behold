@@ -21,7 +21,7 @@ import { coldStartPage } from "../web/cold-start-page.js";
 import { Live, asIs, doing, headerLine, keyRow, menu, realTerm, scriptedTerm, typed, wrapLine } from "./cold-start-wizard.ts";
 import { claim } from "./cold-start-lock.ts";
 import { hostname } from "node:os";
-import { IMPORT_READ_NOTE, IGNORE_UNREAD_NOTE, tfvarsValues, wizWords, valueDetail, keepValueHold, staleMatches, kindsCount, matchedListedTypes, importsStale, secretImportHold, stopLine, needsWhat, oldStateIds, defaultScopeValue, codeHolder, withRecommend, EXIT, JSON_VERSION, confirmHold, engineVersionWords, keepFirstCopies, logIds, logIdsAt, leftFilesLine, cannotTellWords, stateSummary, tagOnlyMatches, changeAsk, doneLines, planOffer, USAGE, answerFlag, engineWords, invokedAs, ownerWords, parseOptions, projectPrint, runColdStartCli, signInText, stepWords, varFlag, approveCounts, failedAddresses, failedApplies, partialWords, type ColdStartCliIO } from "./cold-start-cli.ts";
+import { IMPORT_READ_NOTE, IGNORE_UNREAD_NOTE, tfvarsValues, wizWords, valueDetail, keepValueHold, staleMatches, kindsCount, matchedListedTypes, importsStale, secretImportHold, stopLine, needsWhat, oldStateIds, defaultScopeValue, codeHolder, withRecommend, EXIT, JSON_VERSION, confirmHold, engineVersionWords, runOutcome, keepFirstCopies, logIds, logIdsAt, leftFilesLine, cannotTellWords, stateSummary, tagOnlyMatches, changeAsk, doneLines, planOffer, USAGE, answerFlag, engineWords, invokedAs, ownerWords, parseOptions, projectPrint, runColdStartCli, signInText, stepWords, varFlag, approveCounts, failedAddresses, failedApplies, partialWords, type ColdStartCliIO } from "./cold-start-cli.ts";
 import { findSecrets, zipOf } from "./secret-scan.ts";
 import { diffIndexVersions } from "@intentius/chant/lifecycle/index-diff";
 import { madeByOf } from "./graph-db/index-diff-routes.ts";
@@ -44,7 +44,7 @@ for (const m of src.matchAll(/variable\\s+"([^"]+)"\\s*\\{([^}]*)\\}/g)) if (!/d
 console.log("No changes. Your infrastructure matches the configuration.");
 `;
 import { estateNouns } from "./cold-start-providers.ts";
-import { forgetPlanAnswers } from "./cold-start-run.ts";
+import { forgetPlanAnswers, ENGINE_VERSION } from "./cold-start-run.ts";
 import { heldPlanFile, unitCacheDir, coldStartReportFor, COLD_START_RUN_TABLE, defaultGit, IMPORTS_HEADER, IMPORTS_NOTE, RUN_IDS, headerFirst, TERMINAL_DRIVES, type ReadIdentity, type ResolveTool, type SpawnRun } from "./cold-start-run.ts";
 
 const ACCT = "123456789012";
@@ -2721,7 +2721,7 @@ describe("behold cold-start: the wizard", () => {
     expect(b.reads()).toBe(1);
     expect(out).toContain("could not be read back from aws_secretsmanager_secret_version.tunnel.");
     expect(out.replace(/\s+/g, " ")).toContain("cannot configure provider: no valid credential sources found.");
-    expect(out).toContain("[Enter] check again");
+    expect(out).toMatch(/› 1  check again \(recommended\)/);
   });
 
   it("says beside a printed line the sign-in a Google Cloud folder's terraform takes, unless the shell signs it in already", () => {
@@ -3376,7 +3376,7 @@ describe("behold cold-start: the wizard", () => {
     const out = t.out.join("");
     expect(out).toContain("Sign in to AWS in this shell (aws sso login, or set AWS_PROFILE).\n");
     expect(out).not.toMatch(/, then\n/);
-    expect(out).toContain("[Enter] check again");
+    expect(out).toMatch(/› 1  check again \(recommended\)/);
     expect(out).toContain("Stopped: you pressed q.\nStill to do: behold could not read which account your credentials are for");
   });
 
@@ -4302,6 +4302,15 @@ describe("behold cold-start: this round's stops and lines", () => {
     expect(h.calls.some((c) => c.args.join(" ").includes("live-import"))).toBe(false);
   });
 
+  it("a local build of the engine: the expected version in the sentence is the pinned engine release's", async () => {
+    const h = harness();
+    const r = await h.run(FIRST, { engineVersion: () => ({ path: "/local/choudoufu", version: "" }) });
+    expect(r.err).toContain(`The engine at /local/choudoufu reports no version (a local build). This behold expects ${ENGINE_VERSION} or later.`);
+    // The sentence takes the version from the one constant: no other version is written into the command's source.
+    const src = readFileSync(join(dirname(new URL(import.meta.url).pathname), "cold-start-cli.ts"), "utf8");
+    expect(src.match(/expects \d+\.\d+\.\d+/g) ?? []).toEqual([]);
+  });
+
   it("BEHOLD_INVOKED_AS names the command in every printed line", () => {
     expect(invokedAs({ BEHOLD_INVOKED_AS: "docker run --rm behold" }, ["node", "/x/cli.js"])).toBe("docker run --rm behold");
   });
@@ -5205,8 +5214,8 @@ describe("behold cold-start: moving to a new backend, a folder others read, in t
     expect(edit).toBeGreaterThan(publish);
     expect(order.slice(0, 2)).toEqual(["tag net", "apply net"]);
     expect(repointed()).toBe(true);
-    // app was matched again after its edit, and that match paired the queue.
-    expect(pairsOfApp().length).toBeGreaterThanOrEqual(2);
+    // app was matched only after its edit, and that match paired the queue.
+    expect(pairsOfApp().length).toBeGreaterThanOrEqual(1);
     expect(readFileSync(join(h.dir, "app", "pairs.jsonl"), "utf8")).toContain('"q-app"');
   });
 });
@@ -5287,8 +5296,8 @@ describe("behold cold-start: moving to a new backend, readers whose kubernetes p
     const totals = [...all.matchAll(/ of (\d+) folders/g)].map((m) => Number(m[1]));
     expect(totals.length).toBeGreaterThan(0);
     expect(new Set(totals)).toEqual(new Set([4]));
-    // Each reader was matched again after its edit.
-    for (const r of ["kube", "edge"]) expect(pairsOf(r), r).toBeGreaterThanOrEqual(2);
+    // Each reader was matched after its edit, and only then.
+    for (const r of ["kube", "edge"]) expect(pairsOf(r), r).toBeGreaterThanOrEqual(1);
     // edge: the unmarked type's stop and the two-course screen, both before its tag write; the leave-out edits are in its code, and the rest of it is tagged.
     const unmarked = screens.findIndex((x) => /helm_release\.web is of a type the tool cannot mark/.test(x));
     const twoCourses = screens.findIndex((x) => /tls_private_key\.k held a value that only the lost state had/.test(x));
@@ -6393,7 +6402,9 @@ describe("behold cold-start: Done's put-back lines", () => {
     await h.run(["--answer", "set-aside.app.aws_sqs_queue.a=write"]);
     const outs = await walkToEnd(h, ["--answer", "match.app.aws_sqs_queue.x=out"]);
     const done = outs.at(-1)!;
-    expect(done).toContain("Left out of the state: app aws_sqs_queue.x (set aside in app/queue.tf).");
+    // Both blocks out of the state are named, each with its reason: the one left out at Match first.
+    expect(done).toContain("Left out of the state: app aws_sqs_queue.x (set aside in app/queue.tf), app aws_sqs_queue.a (set aside in app/a.tf).");
+    expect(done).toContain("app aws_sqs_queue.a: The plan would make aws_sqs_queue.a.");
     const backs = done.split("\n").filter((l) => l.includes("put-back."));
     expect(backs.length, done).toBeGreaterThan(0);
     // The resource Done names is put back by its own line, and it comes first.
@@ -6581,8 +6592,8 @@ describe("behold cold-start: Done's offer to write answered values, per deployme
 });
 
 describe("behold cold-start: a reader that waits for its upstream's outputs, moving to a new backend", () => {
-  it("says it waits for that folder's outputs in the progress, in its row and in --status, never a count of matches or that its provider is outside the listing", async () => {
-    // The engine paired the reader before its upstream published: a resource came back outside the listing, 1 of 2 matched.
+  it("is not matched before that folder publishes, says it waits for that folder's outputs in its row and in --status, never a count of matches or that its provider is outside the listing", async () => {
+    // A pairing of the reader before its upstream published would bring a resource back outside the listing, 1 of 2 matched.
     const why = "provider kubernetes is outside this listing";
     const h = harness({ reads: true, report: { app: () => ({ unmatched: [{ address: "kubernetes_namespace_v1.t", type: "kubernetes_namespace_v1", reason: why, candidates: [] }] }) } });
     const bin = join(h.base, "choudoufu");
@@ -6593,12 +6604,13 @@ describe("behold cold-start: a reader that waits for its upstream's outputs, mov
     const r = await h.run(MOVE, { env });
     const s = await h.run(["--status", ...MOVE], { env });
     const st = await h.json(["--status", ...MOVE], { env });
-    expect(r.err).toContain("app waits for net's outputs. It is matched again once that folder publishes them.");
+    expect(h.calls.some((c) => c.cwd.endsWith("/app") && c.args.some((x) => x.startsWith("-pair-out=")))).toBe(false);
     expect(r.err).not.toContain("matched app:");
     const app = st.doc.folders.find((f: { unit: string }) => f.unit === "app");
-    // The settled screens say it too, for as long as app waits: its row in the list and in --status.
-    expect(app.hold).toBe("app waits for net's outputs. It is matched again once that folder publishes them.");
-    expect(s.out.replace(/\s+/g, " ")).toContain("app waits for net's outputs. It is matched again once that folder publishes them.");
+    // The settled screens say it, for as long as app waits: its row in the list and in --status.
+    expect(app.state).toBe("waits for net's outputs");
+    expect(app.hold).toBe("app reads the outputs of net. Move net first.");
+    expect(s.out.replace(/\s+/g, " ")).toContain("app waits for net's outputs app reads the outputs of net. Move net first.");
     for (const t of [r.out, r.err, s.out, JSON.stringify(st.doc)]) {
       expect(t).not.toContain("outside this listing");
       expect(t).not.toContain("does not cover");
@@ -7216,6 +7228,164 @@ describe("behold cold-start: a finished recovery read back by --status, from the
     expect(count, done).toBeTruthy();
     expect(s.out).toContain(count.trim());
   });
+
+  it("a second wizard start with nothing changed opens on Done: no terraform, no engine run, no listing, and q there exits 0", async () => {
+    const h = harness({ needs: { app: [{ name: "project" }], net: [{ name: "project" }] } });
+    for (const d of ["app", "net"]) writeFileSync(join(h.dir, d, "main.tf"), `${readFileSync(join(h.dir, d, "main.tf"), "utf8")}variable "project" {\n  type = string\n}\n`);
+    const first = await h.run([...FIRST, "--var", "project=example-project"], { term: autoTerm(80) as never, ...applyRunner(h) });
+    expect(first.code).toBe(EXIT.recovered);
+    // A later process: the answers its plans were handed are gone, and the variables files Done wrote hold them.
+    forgetPlanAnswers();
+    const before = h.calls.length;
+    const t = autoTerm(5, () => "q");
+    const second = await h.run([], { term: t as never, ...applyRunner(h) });
+    const screens = t.screens();
+    expect(h.calls.slice(before).map((c) => c.args.join(" ")), screens.join("\n=====\n")).toEqual([]);
+    expect(second.code).toBe(EXIT.recovered);
+    // Every screen of it is Done: it never goes back to Choose.
+    for (const x of screens.filter((x) => x.startsWith("Cold Start"))) expect(x.split("\n")[0]).toMatch(/● Done/);
+    expect(screens.join("\n")).toMatch(/resources? in (the )?state/);
+    // Enter finishes the same way.
+    const again = await h.run([], { term: autoTerm(5) as never, ...applyRunner(h) });
+    expect(again.code).toBe(EXIT.recovered);
+    expect(h.calls.length).toBe(before);
+    // An edit to the code: planned again.
+    writeFileSync(join(h.dir, "net", "main.tf"), `${readFileSync(join(h.dir, "net", "main.tf"), "utf8")}# edited\n`);
+    await h.run([], { term: autoTerm(80) as never, ...applyRunner(h) });
+    expect(h.calls.slice(before).some((c) => c.args[0] === "plan" && c.cwd.endsWith("/net"))).toBe(true);
+  });
+});
+
+describe("behold cold-start: a question whose diff is taller than the terminal", () => {
+  it("in the wizard, 40 rows: the diff is cut to the rows left with a more line, the question, its choices and the keys are the last lines, and d pages the rest", async () => {
+    const h = harness({ planAdds: { app: ["aws_sqs_queue.big"] } });
+    const attrs = Array.from({ length: 70 }, (_, i) => `  tag_${i} = "v${i}"`).join("\n");
+    writeFileSync(join(h.dir, "app", "q.tf"), `resource "aws_sqs_queue" "big" {\n${attrs}\n}\n`);
+    let pressedD = 0;
+    const base = autoTerm(120, (screen) => (/The plan would make aws_sqs_queue\.big/.test(screen) && pressedD < 3 ? (pressedD++, "d") : undefined));
+    const t = Object.assign(base, { rows: 40 });
+    const r = await h.run(FIRST, { term: t as never, ...applyRunner(h) });
+    const asked = t.screens().filter((x) => x.includes("The plan would make aws_sqs_queue.big") && !/● Done/.test(x.split("\n")[0]!));
+    expect(asked.length, t.screens().slice(-2).join("\n=====\n")).toBeGreaterThanOrEqual(4);
+    for (const x of asked) {
+      // The screen as drawn: up to its keys line (progress lines after it belong to the next run).
+      const all = x.split("\n");
+      const lines = all.slice(0, all.findIndex((l) => /\[q\] stop$/.test(l)) + 1);
+      expect(lines.length, x).toBeGreaterThan(1);
+      expect(lines.length, x).toBeLessThanOrEqual(40);
+      // The question and its choices are just above the keys line, after the diff.
+      expect(lines.slice(-8).join("\n"), x).toContain("The plan would make aws_sqs_queue.big.");
+      expect(x.indexOf("The plan would make aws_sqs_queue.big"), x).toBeGreaterThan(x.indexOf("tag_"));
+      expect(x).toContain("[d] page the diff");
+    }
+    expect(asked[0]).toMatch(/… \d+ more lines; d shows the whole diff/);
+    // d shows the next lines, then the first page again.
+    expect(asked[1]).toMatch(/Lines \d+ to \d+ of \d+/);
+    expect(asked.some((x) => x.includes("tag_69"))).toBe(true);
+    expect(r.code, t.screens().slice(-2).join("\n=====\n")).toBe(EXIT.recovered);
+  });
+
+  it("a screen that fits keeps its order, question first, and no more line", async () => {
+    const t = scriptedTerm(["enter"], { rows: 40 });
+    await menu(t, { steps: [{ label: "Open", done: false }], folders: { done: 0, total: 1 } }, { question: "Write this edit?", body: ["+ a", "- b"], keys: [{ key: "enter", label: "yes", value: "yes" }] });
+    const out = t.out.join("");
+    expect(out.indexOf("Write this edit?")).toBeLessThan(out.indexOf("+ a"));
+    expect(out).not.toContain("more lines");
+  });
+});
+
+describe("behold cold-start: two runs end the same way only when their outcomes are the same", () => {
+  it("in the wizard: a generated secret's course, then three adds left out one by one, each plan succeeding with fewer adds, never stop as a run that ended the same way twice", async () => {
+    const adds = ["aws_sqs_queue.a", "aws_sqs_queue.b", "aws_sqs_queue.c"];
+    const h = harness({ planAdds: { app: adds }, secret: "s3cret-value" });
+    writeFileSync(join(h.dir, "app", "q.tf"), adds.map((a) => `resource "aws_sqs_queue" "${a.split(".")[1]}" {\n  name = "${a.split(".")[1]}"\n}\n`).join("\n"));
+    const t = autoTerm(120);
+    const r = await h.run(FIRST, { term: t as never, ...applyRunner(h) });
+    const screens = t.screens();
+    expect(screens.join("\n"), screens.slice(-2).join("\n=====\n")).not.toMatch(/ran twice|ended the same way/);
+    // Each leave-out was planned: three plans of app with adds before the apply, the last with none.
+    const plans = h.calls.filter((c) => c.args[0] === "plan" && c.cwd.endsWith("/app") && !c.args.some((x) => x.startsWith("-generate-config-out="))).length;
+    expect(plans).toBeGreaterThanOrEqual(4);
+    expect(r.code, screens.slice(-2).join("\n=====\n")).toBe(EXIT.recovered);
+    // Done gives each left-out block its reason and its put-back line, as the report does.
+    const done = screens.filter((x) => /● Done/.test(x)).at(-1)!.replace(/\s+/g, " ");
+    for (const a of adds) {
+      expect(done, done).toContain(`app ${a}: The plan would make ${a}.`);
+      expect(done).toContain(`--answer put-back.app.${a}=write`);
+    }
+  });
+
+  it("compares outcomes: a failure by its exit and diagnostic, a success never matching one of other files or output", () => {
+    const fail = (tail: string[], exit = 1) => runOutcome({ state: "failed", exit, tail });
+    expect(fail(["Refreshing...", "Error: No value for required variable x"])).toBe(fail(["Other progress", "Error: No value for required variable x"]));
+    expect(fail(["Error: No value for required variable x"])).not.toBe(fail(["Error: No value for required variable y"]));
+    expect(fail(["Error: a"], 1)).not.toBe(fail(["Error: a"], 2));
+    // Two plans that succeeded, whatever their last lines: never the same outcome.
+    const saved = "Saved the plan to: /tmp/p/plan.tfplan";
+    expect(runOutcome({ state: "succeeded", exit: 0, tail: ["Plan: 1 to import, 5 to add, 0 to change, 0 to destroy.", saved] })).not.toBe(runOutcome({ state: "succeeded", exit: 0, tail: ["Plan: 1 to import, 4 to add, 0 to change, 0 to destroy.", saved] }));
+    expect(runOutcome({ state: "succeeded", exit: 0, tail: [saved], runId: "1" })).not.toBe(runOutcome({ state: "succeeded", exit: 0, tail: [saved], runId: "1" }));
+  });
+});
+
+describe("behold cold-start: a reader is paired only once every folder it reads is back and its read points there", () => {
+  /** A read of another folder's state, as the harness's own read of net is written. */
+  const readOf = (up: string) => `data "terraform_remote_state" "${up}" {\n  backend = "remote"\n\n  config = {\n    organization = "acme"\n    workspaces = {\n      name = "${up}"\n    }\n  }\n}\n\nlocals {\n  from_${up} = data.terraform_remote_state.${up}.outputs.id\n}\n`;
+
+  it("a chain net <- data <- app and net <- obs: no pairing run of a reader before every apply it reads, across a stop, a second start and check again", async () => {
+    const h = harness({ more: ["data", "obs"] });
+    writeFileSync(join(h.dir, "data", "remote.tf"), readOf("net"));
+    writeFileSync(join(h.dir, "app", "remote.tf"), readOf("data"));
+    writeFileSync(join(h.dir, "obs", "remote.tf"), readOf("net"));
+    const ups: Record<string, string[]> = { data: ["net"], app: ["data"], obs: ["net"] };
+    // One timeline: every engine and terraform call, and each apply the person runs.
+    const runner = {
+      ...applyRunner(h),
+      runLine: async (line: string, _cwd: string, _env: NodeJS.ProcessEnv, on: (l: string) => void) => {
+        on("Apply complete! Resources: 1 imported, 0 added, 0 changed, 0 destroyed.");
+        const m = /cd (\w+) && \S*terraform apply(?: -var-file=(\w+)\.tfvars)?/.exec(line)!;
+        h.apply(m[1]!, m[2] ?? "");
+        h.calls.push({ cmd: "APPLY", args: [m[1]!], cwd: m[1]! });
+        return 0;
+      },
+    };
+    // The first start stops at its first apply screen: the second start goes on from there.
+    let stops = 1;
+    const first = autoTerm(200, (screen) => (/terraform apply/.test(screen) && stops-- > 0 ? "q" : undefined));
+    await h.run(FIRST, { term: first as never, ...runner });
+    const t = autoTerm(300);
+    const r = await h.run([], { term: t as never, ...runner });
+    expect(r.code, t.screens().slice(-2).join("\n=====\n")).toBe(EXIT.recovered);
+    // Then check again from the plain command: Done holds, nothing pairs.
+    await h.run([]);
+    const applied = new Set<string>();
+    const early: string[] = [];
+    const pairedAfter: Record<string, number> = {};
+    for (const c of h.calls) {
+      if (c.cmd === "APPLY") applied.add(c.args[0]!);
+      if (!c.args.some((x) => x.startsWith("-pair-out="))) continue;
+      const root = c.cwd.split("/").pop()!;
+      const missing = (ups[root] ?? []).filter((u) => !applied.has(u));
+      if (missing.length) early.push(`${root} paired before ${missing.join(", ")} was applied`);
+      pairedAfter[root] = (pairedAfter[root] ?? 0) + 1;
+    }
+    expect(early).toEqual([]);
+    for (const f of ["net", "data", "app", "obs"]) expect(pairedAfter[f], f).toBeGreaterThan(0);
+    for (const f of ["net", "data", "app", "obs"]) expect(applied.has(f), f).toBe(true);
+  });
+
+  it("the folders table says a waiting reader waits for the folder it reads, before it is ever matched", async () => {
+    const h = harness({ more: ["data", "obs"] });
+    writeFileSync(join(h.dir, "data", "remote.tf"), readOf("net"));
+    writeFileSync(join(h.dir, "app", "remote.tf"), readOf("data"));
+    writeFileSync(join(h.dir, "obs", "remote.tf"), readOf("net"));
+    await h.run(FIRST);
+    const j = await h.json(["--status"]);
+    const row = (u: string) => j.doc.folders.find((f: { unit: string }) => f.unit === u);
+    expect(h.calls.filter((c) => c.args.some((x) => x.startsWith("-pair-out="))).map((c) => c.cwd.split("/").pop()).sort()).toEqual(["net"]);
+    expect(row("data").state).toMatch(/waits for net/);
+    expect(row("obs").state).toMatch(/waits for net/);
+    expect(row("app").state).toMatch(/waits for data/);
+  });
 });
 
 describe("behold cold-start: Done counts what followed from this recovery's own writing applies", () => {
@@ -7433,11 +7603,14 @@ describe("behold cold-start: plan-it-yourself lines for a folder with a secret v
     const h = harness({ needs: { app: [{ name: "partner_api_token", secret: true }] }, held: { app: { name: "partner_api_token", address: "aws_ssm_parameter.partner", value: SECRET } }, report: { app: () => ({ pairs: [{ address: "aws_ssm_parameter.partner", id: "/partner", from: "config" }] }) } });
     writeFileSync(join(h.dir, "app", "vars.tf"), 'variable "partner_api_token" {\n  type      = string\n  sensitive = true\n}\n\nresource "aws_ssm_parameter" "partner" {\n  name  = "/partner"\n  type  = "SecureString"\n  value = var.partner_api_token\n}\n');
     const t = autoTerm(80);
-    const r = await h.run(FIRST, { term: t as never, ...applyRunner(h) });
+    // The report is handed the same lines for its re-check of app.
+    let first: Record<string, string[]> | undefined;
+    const r = await h.run(FIRST, { term: t as never, ...applyRunner(h), report: async (_p, outDir, _e, _v, checkFirst) => ((first = checkFirst), join(outDir, "cold-start.html")) });
     const screens = t.screens();
     const done = screens.filter((x) => /resources? in (the )?state/.test(x)).at(-1) ?? "";
     expect(r.code, screens.slice(-3).join("\n=====\n")).toBe(EXIT.recovered);
     expect(t.out.join("")).not.toContain(SECRET);
+    expect(first).toEqual({ app: ["Set TF_VAR_partner_api_token to the value in aws_ssm_parameter.partner first:", "  export TF_VAR_partner_api_token=<value>"] });
     const lines = done.split("\n").map((l) => l.trim());
     const plan = lines.findIndex((l) => /^cd app && \S*terraform plan/.test(l));
     expect(plan, done).toBeGreaterThan(0);

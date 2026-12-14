@@ -14,7 +14,7 @@
 // can disagree. The report names no product but its own maker, in the small
 // provenance line on page 1. The page has no script and loads nothing: its
 // style is inline and its pictures are inline SVG.
-import { MARKER_TAGS, pairedTypes, addressTable, appliedNames, closingCount, indexSources, ownershipLine, ownershipReasons, OWNERSHIP_RUNGS, shellWord, someoneElses, uncomparedLine, appliedQuietLine, stampWords, copiedLine, followedLine, settledLine, stampedKeys, diffOwners, markerChanges, noImportWords, bucketWords, putBackFlag, unitKeyOf } from "./cold-start-steps.js";
+import { MARKER_TAGS, pairedTypes, addressTable, appliedNames, closingCount, indexSources, ownershipLine, ownershipReasons, OWNERSHIP_RUNGS, shellWord, someoneElses, goneAtFirstRead, uncomparedLine, appliedQuietLine, stampWords, copiedLine, followedLine, settledLine, stampedKeys, diffOwners, markerChanges, noImportWords, bucketWords, putBackFlag, unitKeyOf } from "./cold-start-steps.js";
 
 /**
  * The nouns the page says the estate's cloud with: the run's own (one
@@ -454,7 +454,8 @@ export function deckView(facts) {
         ],
         versions: obj(u.versions) ? { terraform: str(u.versions.terraform), providers: list(u.versions.providers).filter(obj).map((x) => ({ source: str(x.source), version: str(x.version) })), lockFileCommitted: typeof u.versions.lockFileCommitted === "boolean" ? u.versions.lockFileCommitted : null } : null,
         state: obj(u.state) && str(u.state.backend) ? { backend: str(u.state.backend), lineage: str(u.state.lineage), serial: typeof u.state.serial === "number" ? num(u.state.serial) : null, sha256: str(u.state.sha256), resources: typeof u.state.resources === "number" ? num(u.state.resources) : null, versioning: str(u.state.versioning), encryption: str(u.state.encryption), locking: str(u.state.locking) } : null,
-        commands: obj(u.commands) && str(u.commands.init) && str(u.commands.plan) ? { init: str(u.commands.init), plan: str(u.commands.plan) } : null,
+        // The lines Done prints before the folder's plan line (a secret to set first, named by where its value lives): the report's re-check says them too.
+        commands: obj(u.commands) && str(u.commands.init) && str(u.commands.plan) ? { init: str(u.commands.init), plan: str(u.commands.plan), first: list(obj(f.checkFirst) ? f.checkFirst[deployment ? `${folder} (${deployment})` : folder] : []).map(str).filter(Boolean) } : null,
         engine: engine ? { tagged: num(engine.tagged), addresses: list(engine.addresses).map(str).filter(Boolean), ...(Number.isInteger(engine.stamped) ? { stamped: num(engine.stamped) } : {}), records: num(engine.records), outputs: num(engine.outputs), bucket: str(engine.bucket), estate: str(engine.estate), published: list(engine.published).map(str).filter(Boolean), unread: list(engine.unread).filter(obj).map((x) => ({ address: str(x.address), why: str(x.why), ...(x.stamped === true ? { stamped: true } : {}) })) } : null,
         pairOf,
       };
@@ -579,7 +580,7 @@ export function deckView(facts) {
       }
     const touched = (key) => touchedKeys.has(str(key)) || touchedIds.some((id) => str(key) === id || str(key).endsWith(`/${id}`));
     const wrote = (key) => wroteKeys.has(str(key)) || wroteIds.some((id) => str(key) === id || str(key).endsWith(`/${id}`));
-    const d = someoneElses(f.diff, touched, ownNames, diffOwners(f.diff), wrote);
+    const d = someoneElses(f.diff, touched, ownNames, diffOwners(f.diff), wrote, goneAtFirstRead(graph));
     uncompared = d.uncompared;
     copied = d.own.copied;
     settled = d.own.settled;
@@ -797,10 +798,23 @@ const UPLOAD_SETTING = /(_hash|^filename|^source_code_\w+)$/;
 /** What the report says of code uploaded again: the resources named, and how to tell whether it changed. */
 const uploadSay = (names) => `uploaded the code of ${andList(names)} again from this repository. The code is the same if the repository has not changed since the last deploy: compare the hash.`;
 
+/**
+ * The resources of some settings, one per deployment and address: a folder
+ * deployed twice has two resources of one address. Every count and table of
+ * the report's settings goes through this, so page 1, the account page and
+ * the changes page give one number.
+ */
+export function settingResources(settings) {
+  const by = new Map();
+  for (const s of settings) if (!by.has(`${s.folder}\0${s.address}`)) by.set(`${s.folder}\0${s.address}`, s);
+  return [...by.values()];
+}
+
 /** The resources of some settings: each address when three or fewer, else their count. */
 function resourcesNamed(settings) {
-  const names = [...new Set(settings.map((s) => s.address))];
-  return names.length <= 3 ? andList(names) : plural(names.length, "resource");
+  const rs = settingResources(settings);
+  const twice = new Set(rs.map((s) => s.address).filter((a, i, all) => all.indexOf(a) !== i));
+  return rs.length <= 3 ? andList(rs.map((s) => (twice.has(s.address) ? `${s.address} (${s.folder})` : s.address))) : plural(rs.length, "resource");
 }
 
 /** One scope's count of live resources no code claims: the sentence Done says too. */
@@ -1441,13 +1455,13 @@ ${costLine}`;
 /** The updates the engine said apart from the writing ones, one line for each kind, then each with its reason. */
 function quietGroup(v) {
   const rows = v.made.settings.filter((s) => s.kind === "quiet");
-  const by = [...new Map(rows.map((s) => [s.address, s])).values()];
+  const by = settingResources(rows);
   const st = by.filter(stateMark).length;
   const nv = by.length - st;
   const said = [st ? `${plural(st, "update")} ${st === 1 ? "changes" : "change"} how state marks a value's sensitivity; the apply records ${st === 1 ? "it" : "them"} in state and calls no provider.` : "", nv ? `${plural(nv, "update")} ${nv === 1 ? "keeps" : "keep"} every value your live ${pageThings()} report; the provider still runs its update, so ${stampWords(false, PN.scope)}.` : ""].filter(Boolean).join(" ");
   const quiet = by.length ? `<p class="say" data-closing="quiet">${esc(said)}</p>${table(["Resource", "Folder", "Why"], by.map((s) => `<tr><td><code>${esc(s.address)}</code></td><td>${esc(s.folder)}</td><td>${esc(s.why)}</td></tr>`))}` : "";
   // The engine's computed-only updates: planned on every run, never quiet, never counted against a clean plan.
-  const comp = [...new Map(v.made.settings.filter((s) => s.kind === "computed").map((s) => [s.address, s])).values()];
+  const comp = settingResources(v.made.settings.filter((s) => s.kind === "computed"));
   const computed = comp.length ? `<p class="say" data-closing="computed">${plural(comp.length, "update")}: the provider plans ${comp.length === 1 ? "this" : "these"} on every run; your code asks for no change.</p>${table(["Resource", "Folder", "Attributes"], comp.map((s) => `<tr><td><code>${esc(s.address)}</code></td><td>${esc(s.folder)}</td><td>${esc(s.attributes.join(", "))}</td></tr>`))}` : "";
   return quiet + computed;
 }
@@ -1511,7 +1525,7 @@ function pageWhere(v) {
     const bucket = st ? (st.backend === "local" ? "a local file" : [`versioning ${st.versioning || "unknown"}`, `encryption ${st.encryption || "none"}`, `locking ${st.locking || "none"}`].join(", ")) : "";
     const V = u.versions;
     const versions = V ? [V.terraform ? `Terraform ${V.terraform}` : "", ...V.providers.map((p) => `${p.source} ${p.version}`), V.lockFileCommitted === false ? "lock file not committed" : ""].filter(Boolean).join(", ") : "";
-    const check = u.commands ? `<code>${esc(u.commands.init)}</code><br><code>${esc(u.commands.plan)}</code>` : "";
+    const check = u.commands ? `${u.commands.first.map((l) => (/^\s/.test(l) ? `<code>${esc(l.trim())}</code><br>` : `${esc(l)}<br>`)).join("")}<code>${esc(u.commands.init)}</code><br><code>${esc(u.commands.plan)}</code>` : "";
     return `<tr><td class="name">${esc(u.label)}</td><td>${esc(state)}</td><td>${esc(bucket)}</td><td>${esc(versions)}</td><td>${check}</td></tr>`;
   });
   const secrets = proven

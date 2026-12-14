@@ -720,7 +720,7 @@ export interface ColdStartCliIO {
   /** Answer a request in front of the app (tests stand in for the graph pane here). */
   intercept?: (path: string, init?: RequestInit) => Promise<Response | undefined> | Response | undefined;
   /** Write the recovery report; answers its path. Default: `behold export --cold-start` into behold's cache. */
-  report?: (projectDir: string, outDir: string, ending: "state" | "stateless", values?: ValueRow[]) => Promise<string>;
+  report?: (projectDir: string, outDir: string, ending: "state" | "stateless", values?: ValueRow[], checkFirst?: Record<string, string[]>) => Promise<string>;
   pollMs?: number;
   now?: () => number;
   /** stdout is a terminal: only then does the command open behold. */
@@ -1289,6 +1289,8 @@ class Session {
   readonly emptyGiven = new Set<string>();
   /** Runs started by this process, by run key, to never loop on one that failed. */
   readonly tried = new Map<string, number>();
+  /** Per run and unit, how each of its runs in this process ended (runOutcome), oldest first. */
+  readonly outcomes = new Map<string, string[]>();
   readonly done: { run: RunId; unit?: string; state: string; ms: number }[] = [];
   readonly answers: Map<string, string>;
   readonly used = new Set<string>();
@@ -2115,7 +2117,11 @@ class Session {
     // A secret id typed for this folder goes to the engine runs that read its pairs file, in their environment only.
     const typed = unit && (run === "dryrun" || run === "imports") ? this.pairValues.get(unit.key) : undefined;
     const res = await this.post("/api/cold-start/run", { run, ...(unit ? { root: unit.dir } : {}), inputs: { ...this.inputs(unit), ...extra, ...(typed && Object.keys(typed).length ? { pairValues: typed } : {}) } });
-    if (res.status === 422 && res.body.check) return { check: res.body.check };
+    if (res.status === 422 && res.body.check) {
+      // A run refused by its check ended the same way as the last refusal with the same words.
+      this.outcomes.set(key, [...(this.outcomes.get(key) ?? []), `refused\0${JSON.stringify(res.body.check)}`]);
+      return { check: res.body.check };
+    }
     if (res.status !== 202) return { error: res.body.error || `behold refused the run (${res.status})` };
     const where = unit ? `&root=${encodeURIComponent(unit.dir)}${unit.deployment ? `&deployment=${encodeURIComponent(unit.deployment)}` : ""}` : extra.family ? `&family=${encodeURIComponent(extra.family)}` : "";
     let record: RunRecord = res.body.record;
@@ -2137,6 +2143,7 @@ class Session {
       this.save();
     }
     if (run !== "check") this.forceRereadIfOutside(run);
+    this.outcomes.set(key, [...(this.outcomes.get(key) ?? []), runOutcome(record)]);
     this.done.push({ run, ...(unit ? { unit: unit.key } : {}), state: record.state, ms });
     const word = record.state === "succeeded" ? "done" : record.state === "failed" ? `stopped${record.exit !== undefined && record.exit !== null ? ` with exit ${record.exit}` : ""}` : record.state;
     this.io.stderr(`${label}: ${word} in ${secs(ms)}\n`);
@@ -2321,16 +2328,42 @@ function stuckAction(s: Session, u: Unit, kind: "tags" | "apply", st: { text: st
   return { kind: "hold", holds: [hold] };
 }
 
+/**
+ * How a run ended, as two runs are compared: a failure by its exit and its
+ * diagnostic (the output from its first error line on, else its last lines),
+ * a refusal by its check's words. A run that succeeded is an outcome of its
+ * own: two runs that both succeeded never ended the same way.
+ */
+export function runOutcome(rec: { state: string; exit?: number | null; tail?: string[]; runId?: string }): string {
+  const tail = (rec.tail ?? []).map((l) => l.trimEnd());
+  if (rec.state !== "succeeded") {
+    const at = tail.findIndex((l) => /^\s*(│\s*)?Error\b/i.test(l));
+    return `failed\0${rec.exit ?? ""}\0${(at >= 0 ? tail.slice(at) : tail).join("\n")}`;
+  }
+  return `succeeded\0${rec.runId ?? ""}\0${++outcomeSeq}`;
+}
+let outcomeSeq = 0;
+
 /** Run it unless it already ran and failed in this process: then say why it failed. */
 function runOrFail(s: Session, run: RunId, unit: Unit | null, extra?: Record<string, string>): Action {
   const rec = s.rec(run, unit);
   const key = unit ? `${run}@${unit.key}` : run;
   if (rec && rec.state !== "succeeded" && rec.state !== "running" && (s.tried.get(key) ?? 0) > 0) return failedAction(s, run, rec, unit);
-  if ((s.tried.get(key) ?? 0) >= 2) return { kind: "failed", run, unit, text: twiceWords(s, `${G.RUN_LABELS[run] || run}${unit ? ` (${unit.label})` : ""}`) };
+  const n = s.tried.get(key) ?? 0;
+  if (n >= 2) {
+    const label = `${G.RUN_LABELS[run] || run}${unit ? ` (${unit.label})` : ""}`;
+    const [a, b] = (s.outcomes.get(key) ?? []).slice(-2);
+    // The same failure or refusal twice: nothing moved between them.
+    if (a !== undefined && a === b) return { kind: "failed", run, unit, text: twiceWords(s, label) };
+    if (n >= RUNS_PER_PASS) return { kind: "failed", run, unit, text: [`${label} ran ${n} times in this pass and the guide did not move on.`, `Run ${s.io.invoked || "behold"} cold-start again.`] };
+  }
   return { kind: "run", run, ...(unit ? { unit } : {}), ...(extra ? { extra } : {}) };
 }
 
-/** A run that ran twice with nothing moving: a second session when one holds the recovery, else what a person can do. */
+/** The most runs of one kind for one unit in one pass. */
+const RUNS_PER_PASS = 8;
+
+/** A run that ended the same way twice with nothing moving: a second session when one holds the recovery, else what a person can do. */
 function twiceWords(s: Session, label: string): string[] {
   const h = readHolder(join(s.cache, "session.json"));
   if (liveHolder(h, s.io.lock)) return [`${label} ran twice because another terminal is running this recovery too (pid ${h.pid}).`, "Finish or stop it there, then run behold cold-start again here."];
@@ -3263,7 +3296,7 @@ function readerRepointed(s: Session, dir: string): void {
  */
 export function readerPairing(s: Session, r: Any): "wait" | "again" | "" {
   const h = G.orderFacts(s.state, s.F).holds[r.key];
-  if (h && h.kind === "repoint") return "wait";
+  if (h && G.READER_HOLDS.includes(h.kind)) return "wait";
   const when = (s.kept.repointed ?? {})[r.dir];
   const rec = s.rec("pair", r.unit);
   if (when && (!rec || at(rec.startedAt) < at(when))) return "again";
@@ -3304,7 +3337,7 @@ async function decidePair(s: Session): Promise<Action | undefined> {
     const rec = s.rec("pair", r.unit);
     if (reread.has(r.key)) s.tried.delete(`pair@${r.key}`);
     // A reader whose upstream is back and whose read is not pointed at it yet: a pairing now would be of the old read, so it waits for the edit.
-    if (r.hasPairs && readerPairing(s, r) === "wait") continue;
+    if (readerPairing(s, r) === "wait") continue;
     const want = reread.has(r.key) || !r.hasPairs || (r.section && !r.section.report) || r.stale || r.rematch || (rec && rec.state !== "succeeded") || (!r.section && rec && rec.state === "succeeded" && !s.tried.has(`pair@${r.key}`)) || (r.cannotTell.length > 0 && rec && rec.state === "succeeded" && listedSince(s, at(rec.startedAt)) && !s.tried.has(`pair@${r.key}`));
     if (!want) continue;
     // A folder whose upstream state came back: matched again, its earlier tries forgotten.
@@ -4666,14 +4699,16 @@ async function decideState(s: Session): Promise<Action | undefined> {
     // Held by the order: another unit's state comes back first. Its own line says why.
     if (hold && hold.kind !== "repoint" && hold.runs.includes("imports")) continue;
     const stateBack = i.stateWhere === "local" && existsSync(join(s.project, r.dir, localStatePath(r.deployment) || "terraform.tfstate"));
+    // A reader not matched yet (what it reads is not back, or its read is still to point there) has no imports file to write: it is written after its match.
+    const unmatched = readerPairing(s, { key: r.key, dir: r.dir, unit: u }) === "wait";
     // The imports file.
-    if (!d.importsFile && !stateBack && !existsSync(join(s.project, r.dir, GENERATED_IMPORTS_FILE))) {
+    if (!unmatched && !d.importsFile && !stateBack && !existsSync(join(s.project, r.dir, GENERATED_IMPORTS_FILE))) {
       const gate = gateHold(s, s.F.gitGate);
       if (gate) return gate;
       return runOrFail(s, "imports", u);
     }
     // Matches newer than the imports file: it is written again, and the plan follows.
-    if (!stateBack && importsStale(s, u) && (s.tried.get(`imports@${r.key}`) ?? 0) === 0) {
+    if (!unmatched && !stateBack && importsStale(s, u) && (s.tried.get(`imports@${r.key}`) ?? 0) === 0) {
       const gate = gateHold(s, s.F.gitGate);
       if (gate) return gate;
       return runOrFail(s, "imports", u);
@@ -4683,13 +4718,13 @@ async function decideState(s: Session): Promise<Action | undefined> {
     const pairRec = s.rec("pair", u);
     const editedAt = Math.max(0, ...((s.F.guide && s.F.guide.codeEdits) || []).filter((c: Any) => String(c.file).startsWith(r.dir === "." ? "" : `${r.dir}/`)).map((c: Any) => at(c.at)));
     const leftOutBefore = impRec && impRec.state === "succeeded" && (impRec.leftOut || []).length > 0;
-    if (!stateBack && impRec && impRec.state === "succeeded" && ((pairRec && pairRec.state === "succeeded" && at(pairRec.endedAt) > at(impRec.startedAt)) || (leftOutBefore && editedAt > at(impRec.startedAt)))) {
+    if (!unmatched && !stateBack && impRec && impRec.state === "succeeded" && ((pairRec && pairRec.state === "succeeded" && at(pairRec.endedAt) > at(impRec.startedAt)) || (leftOutBefore && editedAt > at(impRec.startedAt)))) {
       s.tried.delete(`imports@${r.key}`);
       return runOrFail(s, "imports", u);
     }
     const refusedOpen = impRec && impRec.state === "succeeded" && !d.planAt ? (impRec.leftOut || []).filter((x: Any) => !(s.kept.matchOut[r.key] || []).includes(x.address)) : [];
     // A value given since the imports file was written: it is written again before anything is asked about it.
-    if (refusedOpen.length && at(impRec!.startedAt) < s.valuesAt && (s.tried.get(`imports@${r.key}`) ?? 0) === 0) return runOrFail(s, "imports", u);
+    if (!unmatched && refusedOpen.length && at(impRec!.startedAt) < s.valuesAt && (s.tried.get(`imports@${r.key}`) ?? 0) === 0) return runOrFail(s, "imports", u);
     // A read still to point at recovered state can be why the provider could not read: the read is pointed first.
     if (refusedOpen.length && !(hold && hold.kind === "repoint")) return refusedAction(s, r, refusedOpen, await pairVerdict(s, r, impRec, refusedOpen));
     // A read that fits several folders: the person says which one it names.
@@ -4848,7 +4883,9 @@ async function decideState(s: Session): Promise<Action | undefined> {
     // terraform init: once, and again after the backend changed.
     const init = s.rec("tfinit", u);
     const backendAt = Math.max(0, ...((s.F.guide && s.F.guide.codeEdits) || []).filter((c: Any) => c.kind === "backend" && String(c.file).startsWith(r.dir === "." ? "" : `${r.dir}/`)).map((c: Any) => at(c.at)));
-    if (!init || init.state !== "succeeded" || at(init.startedAt) < backendAt) return runOrFail(s, "tfinit", u);
+    // A reader not matched yet: its read is pointed first, when what it reads is back; nothing else of it runs before its match.
+    if (unmatched && !(hold && hold.kind === "repoint")) continue;
+    if (!unmatched && (!init || init.state !== "succeeded" || at(init.startedAt) < backendAt)) return runOrFail(s, "tfinit", u);
     // A read whose upstream is back: point it at the new state.
     if (hold && hold.kind === "repoint") {
       const holds: Hold[] = [];
@@ -4882,7 +4919,7 @@ async function decideState(s: Session): Promise<Action | undefined> {
       }
       if (holds.length) return { kind: "hold", holds };
     }
-    if (hold && hold.runs.includes("tfplan")) continue;
+    if (unmatched || !init || (hold && hold.runs.includes("tfplan"))) continue;
     // A generated secret found in a matched resource: the person chooses its course first; neither is taken silently.
     const courses = (s.state.generated && s.state.generated[r.key]) || {};
     const rv = G.recoveredView(G.recoveredValues(u.data && u.data.importsRun), s.secrets(u), courses);
@@ -7051,6 +7088,16 @@ function plainVarFlags(s: Session, u: Unit): string[] {
     .map((n) => `-var ${shellWord(`${n}=${answers[`TF_VAR_${n}`]}`)}`);
 }
 
+/** Per unit label, the lines Done prints before its plan line, for the report's re-check. */
+export function checkFirstLines(s: Session): Record<string, string[]> {
+  const out: Record<string, string[]> = {};
+  for (const u of s.units() as Any[]) {
+    const l = secretSetLines(s, u.label);
+    if (l.length) out[u.label] = l;
+  }
+  return out;
+}
+
 /**
  * Before a folder's plan line: each secret variable its plan needs that no
  * variables file gives, with where its value lives (the live resource it was
@@ -7309,9 +7356,13 @@ export function leftOutLines(s: Session, facts?: Any): string[] {
     const tbl = ru ? G.addressTable(ru) : null;
     const prefix = u.dir === "." ? "" : `${u.dir}/`;
     const fileOf = (a: string) => [...asideIn.entries()].find(([k, f]) => f && k.endsWith(`\u0000${a.replace(/\[[^\]]*\]$/, "")}`) && (prefix === "" || f.startsWith(prefix)))?.[1];
-    const addrs: string[] = tbl ? [...tbl.left, ...tbl.leftAside] : [...leftOutOf(s, u.key)];
+    const blockOf = (a: string) => a.replace(/\[[^\]]*\]$/, "");
+    const leftAddrs: string[] = tbl ? [...tbl.left, ...tbl.leftAside] : [...leftOutOf(s, u.key)];
+    // A block set aside whose code no longer declares it is left out too: named, with why and its put-back line, as the report does.
+    const asideOnly: string[] = tbl ? tbl.aside.filter((b: string) => !leftAddrs.some((a) => a === b || blockOf(a) === b)) : [];
+    const addrs: string[] = [...leftAddrs, ...asideOnly];
     for (const a of addrs) {
-      const file = fileOf(a);
+      const file = fileOf(a) || (asideOnly.includes(a) ? ((ru && (ru.outside || []).find((o: Any) => o && o.address === a && o.course === "set-aside")) || {}).file : undefined);
       named.push(`${u.label} ${a}${file ? ` (set aside in ${file})` : ""}`);
       if (file && !finds.some((f) => f.includes(shellWord(a.replace(/\[.*$/, ""))))) finds.push(`  grep -n ${shellWord(a.replace(/\[.*$/, ""))} ${shellWord(join(s.project, file))}`);
       // What is true of each: listed nowhere (it may be gone), still in the cloud and only out of the state, or neither said.
@@ -7715,8 +7766,10 @@ function folderRows(s: Session): FolderRow[] {
     const reads = upstreams.length && upstreams.every(back) ? "" : reading.per[u.dir] && reading.per[u.dir].line;
     // The table says what the folder waits for, never an edit asked later: the repoint is said when it is asked.
     // A reader whose open matches wait for another folder says so in its row for as long as it waits: the same sentence its matching said.
-    const matchWait = !done && p && Array.isArray(p.waiting) && p.waiting.length ? upstreamWait(s, u) : "";
+    const matchWait = !done && p && p.hasPairs && !p.stale && Array.isArray(p.waiting) && p.waiting.length ? upstreamWait(s, u) : "";
     const wait = done ? "" : matchWait || (h ? (h.kind === "repoint" ? "" : h.line) : reads || "");
+    // A reader whose upstream is not back is not matched yet: its row names the folders it waits for.
+    if (!done && h && h.kind === "upstream" && h.on.length) word = G.waitsForWords(h.on.map((d: string) => G.folderLabel(d, s.F)), s.state.choice === "stateless");
     // A deployment the person set aside says so, whatever its own state.
     if (s.aside.has(String(u.key)) && u.deployment) word = `set aside by you, ${word}`;
     return { unit: u.key, folder: u.dir, label: u.label, ...(u.deployment ? { deployment: u.deployment } : {}), order: order.indexOf(u.dir) + 1, state: word, ...(plan ? { plan } : {}), done, ...(wait ? { hold: wait } : {}) };
@@ -7770,11 +7823,11 @@ async function stateCounts(s: Session): Promise<{ lines: string[]; word: string 
 }
 
 /** The default report: `behold export --cold-start` into behold's cache; its own printing is kept out of this command's output. */
-async function exportReport(projectDir: string, outDir: string, ending: "state" | "stateless", values: ValueRow[] = []): Promise<string> {
+async function exportReport(projectDir: string, outDir: string, ending: "state" | "stateless", values: ValueRow[] = [], checkFirst: Record<string, string[]> = {}): Promise<string> {
   const write = process.stdout.write.bind(process.stdout);
   process.stdout.write = (() => true) as typeof process.stdout.write;
   try {
-    await runExport({ projectDir, port: 0 }, outDir, { coldStart: true, coldStartEnding: ending, coldStartValues: values });
+    await runExport({ projectDir, port: 0 }, outDir, { coldStart: true, coldStartEnding: ending, coldStartValues: values, coldStartCheckFirst: checkFirst });
   } finally {
     process.stdout.write = write;
   }
@@ -8137,9 +8190,21 @@ function toOutcome(a: Action, status: boolean): Outcome {
   }
 }
 
-/** Each unit's plan inputs (its .tf and variables files) as they are now, by unit key. */
+/** Each unit's plan inputs (its .tf and variables files) and its match (pairs file and report) as they are now, by unit key. */
 function finishPrints(s: Session): Record<string, string> {
-  return Object.fromEntries((s.units() as Any[]).map((u) => [String(u.key), planInputPrint(join(s.project, u.dir), u.deployment || "")]));
+  return Object.fromEntries(
+    (s.units() as Any[]).map((u) => {
+      const dir = join(s.project, u.dir);
+      let pairs = "";
+      try {
+        pairs = readFileSync(join(dir, u.deployment ? `${u.deployment}.pairs.jsonl` : "pairs.jsonl"), "utf8");
+      } catch {
+        // no pairs file
+      }
+      const h = createHash("sha256").update(planInputPrint(dir, u.deployment || "")).update("\0").update(pairs).update("\0").update(readPairsReport(s.cache, dir, u.dir, u.deployment || ""));
+      return [String(u.key), h.digest("hex")];
+    }),
+  );
 }
 
 /** The kept end of a finished recovery, when every unit's plan inputs are as Done left them. */
@@ -8288,8 +8353,12 @@ async function runBody(s: Session, o: Options, io: ColdStartCliIO, wiz: boolean)
   for (const t of said) io.stderr(`${t}\n`);
   s.save();
   await s.refresh();
+  // A start that gives nothing new (no answer, value, file, log or ending) after a finished recovery whose folders' code is as Done left it:
+  // Done again, as it was said, with no plan, engine run or listing. Plan prints made with answers match no later process, so they are not asked.
+  const givesNothing = !o.answers.length && !Object.keys(o.vars).length && !o.varFiles.length && !o.logs.length && !o.ending && !said.length;
+  const kept = o.status || givesNothing ? finishedOutcome(s) : undefined;
   // Values read back from the cloud are read again on each run of this command: they are never kept.
-  if (!o.status) {
+  if (!o.status && !kept) {
     for (const [name, dir] of Object.entries(s.kept.readBack)) {
       if (s.secrets()[name] !== undefined) continue;
       const unit = s.units().find((u: Any) => u.dir === dir) || null;
@@ -8305,8 +8374,8 @@ async function runBody(s: Session, o: Options, io: ColdStartCliIO, wiz: boolean)
   }
   /** One pass: decide and run until a stop is left for a person. */
   const drive = async (): Promise<Outcome> => {
-    // --status after a finished recovery: Done's own result, while no folder's code moved since.
-    const fin = o.status ? finishedOutcome(s) : undefined;
+    // After a finished recovery: Done's own result, while no folder's code moved since.
+    const fin = o.status || givesNothing ? finishedOutcome(s) : undefined;
     if (fin) return fin;
     let stop = false;
     const onInt = () => {
@@ -8469,7 +8538,7 @@ async function runBody(s: Session, o: Options, io: ColdStartCliIO, wiz: boolean)
     }
     if (out.kind === "recovered" && !o.status) {
       try {
-        const report = await (io.report ?? exportReport)(s.project, join(s.cache, "report"), s.state.choice === "stateless" ? "stateless" : "state", valueRows(s));
+        const report = await (io.report ?? exportReport)(s.project, join(s.cache, "report"), s.state.choice === "stateless" ? "stateless" : "state", valueRows(s), checkFirstLines(s));
         out.report = report;
       } catch (e) {
         out.text.push(`The report could not be written: ${(e as Error).message}`);
@@ -9364,8 +9433,10 @@ async function textScreen(s: Session, t: Term, out: Outcome, repeat = false): Pr
   // Any stop of one unit offers it: no stop strands the folders behind it.
   const asideKey = out.unit && (out.aside || out.kind === "fix" || out.kind === "failed") ? asideFolder(s, out.unit, true) : "";
   // Every stop offers a way on that is honoured: the folder set aside while another goes on, else stopping here.
-  const keys = [{ key: "enter", label: again, value: "again" }, asideKey ? { key: "s", label: "set this folder aside", value: `aside:${asideKey}` } : { key: "s", label: "stop here, keep everything", value: "stop" }];
-  return menu(t, where(s), { question: q || (out.kind === "failed" ? "A run failed." : "Something to fix first."), body: [...body, ...(needs.length ? ["", ...needs] : [])], keys, ...beholdKey(s, out.unit ?? "") });
+  // Both ways on are choices, the first marked and recommended: Enter takes the marked one; s is the second's key too.
+  const other = asideKey ? { key: "s", label: "set this folder aside", value: `aside:${asideKey}` } : { key: "s", label: "stop here, keep everything", value: "stop" };
+  const options = [{ label: `${again} (recommended)`, value: "again" }, { label: other.label, value: other.value }];
+  return menu(t, where(s), { question: q || (out.kind === "failed" ? "A run failed." : "Something to fix first."), body: [...body, ...(needs.length ? ["", ...needs] : [])], options, keys: [other], ...beholdKey(s, out.unit ?? "") });
 }
 
 /** A file's sha256, or "" when it cannot be read. */
