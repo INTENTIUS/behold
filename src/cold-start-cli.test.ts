@@ -6138,6 +6138,24 @@ describe("behold cold-start: Done and --status after a real walk", () => {
     expect(t.out).not.toContain("not planned yet");
     expect(t.out).not.toMatch(/Get th(at|ose) states? back first/);
   });
+
+  it("Done prints each recovered folder's lines that plan no changes, the same lines as the report page's Re-check column", async () => {
+    const h = harness();
+    const outs = await walkToEnd(h);
+    const done = outs.at(-1)!;
+    expect(done).toContain("To plan each one yourself, run its two lines. terraform plan says No changes:");
+    for (const d of ["net", "app"]) {
+      expect(done).toMatch(new RegExp(`^ {2}cd ${d} && \\S*terraform init`, "m"));
+      expect(done).toMatch(new RegExp(`^ {2}cd ${d} && \\S*terraform plan`, "m"));
+    }
+    // The page's Re-check column holds the same lines.
+    const io = h.io();
+    const app = createApp({ projectDir: h.dir, port: 0, coldStartRun: { env: io.env, ...io.coldStartRun } });
+    const get = async (p: string) => (await app.request(`http://127.0.0.1${p}`)).json();
+    const html: string = coldStartPage({ files: await get("/api/cold-start"), graph: await get("/api/graphdb"), diff: await get("/api/graphdb/index-diff"), run: await get("/api/cold-start/facts"), ending: "state" }, "2026-01-02T00:00:00Z");
+    const page = html.replace(/&amp;/g, "&");
+    for (const l of done.split("\n").filter((x) => /^ {2}cd \w+ && \S*terraform (init|plan)/.test(x))) expect(page).toContain(`<code>${l.trim()}</code>`);
+  });
 });
 
 describe("behold cold-start: Done's put-back lines", () => {

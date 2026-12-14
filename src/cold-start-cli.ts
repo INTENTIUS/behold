@@ -6589,7 +6589,20 @@ export async function decideDone(s: Session): Promise<Action | undefined> {
   const tfvars = stateless ? [] : await tfvarsHolds(s);
   if (tfvars.length) return { kind: "hold", holds: tfvars };
   // The result first; the undo line and the account's other resources sit behind ? in the wizard, one line each in plain output.
-  return { kind: "recovered", text: [line, ...(d.notes || []), ...leftOutLines(s, facts), ...asideLines].filter(Boolean), after: (s.F.written || []).length ? [`To see what undoes the guide's edits: ${againLine(s)} --undo`] : [] };
+  return { kind: "recovered", text: [line, ...(d.notes || []), ...leftOutLines(s, facts), ...asideLines, ...planYourself(s, facts)].filter(Boolean), after: (s.F.written || []).length ? [`To see what undoes the guide's edits: ${againLine(s)} --undo`] : [] };
+}
+
+/** Done's lines that plan each recovered unit, the report page's Re-check lines: its init, then its plan, which says no changes. */
+function planYourself(s: Session, facts: Any): string[] {
+  if (s.state.choice !== "state" || !facts) return [];
+  let lines: { label: string; init: string; plan: string }[] = [];
+  try {
+    lines = (Page as Any).planYourselfLines((Page as Any).deckView({ files: s.F.files, graph: s.F.graph, diff: s.F.diff, run: facts, ending: "state" }));
+  } catch {
+    return [];
+  }
+  if (!lines.length) return [];
+  return [`To plan ${lines.length === 1 ? "it" : "each one"} yourself, run its two lines. terraform plan says No changes:`, ...lines.flatMap((x) => [`  ${x.init}`, `  ${x.plan}`])];
 }
 
 /** The sentence for a unit whose reads wait on folders not back yet: "tracker waits for cluster's outputs. ...", or "" when it waits on none. */

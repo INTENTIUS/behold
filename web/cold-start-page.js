@@ -1646,6 +1646,13 @@ ${here ? `<h3 data-closing="other">Other providers: <span class="c">${v.otherRow
 const stateless = (v) => v.ending === "stateless";
 
 /** The deck as one HTML document. `when` is the time the export read the facts. */
+/** The lines that plan each recovered unit, as the guide ran them: its init and its plan, each plan said no changes. The page's Re-check column and Done print the same. */
+export function planYourselfLines(v) {
+  return list(v && v.units)
+    .filter((u) => u.proven && u.stateTarget && u.commands)
+    .map((u) => ({ label: u.label, init: u.commands.init, plan: u.commands.plan }));
+}
+
 export function coldStartPage(facts, when) {
   const v = deckView(facts);
   const stamp = whenText(when);
