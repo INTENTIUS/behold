@@ -1633,6 +1633,8 @@ export function generatedView(g, choice = "", stateless = false) {
     type: g.type,
     choice,
     noImport: !!g.noImport,
+    // The engine says the import id is the value itself: a typed old value can be its id.
+    importId: g.importId || "",
     consumers: g.consumers.map((c) => ({ ...c, text: `${c.address} ${actionWords(c)}` })),
     text: `${g.address} held a value that existed only in the lost state. The plan makes a new value.${g.consumers.length ? ` It is used by at least ${users}.` : ""}${replaced.length ? ` That replaces ${replaced.map(replacedWords).join(", ")}.` : ""}`,
     keptText: stateless

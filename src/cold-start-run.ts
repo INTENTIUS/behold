@@ -144,6 +144,8 @@ export interface RunInputs {
   secrets: Record<string, string>;
   /** Of `secrets`, the names whose values are masked in output: absent, every one is. */
   masked?: string[];
+  /** Secret ids by the environment variable a pairs line's value_from names: an engine run's environment only, never a file. */
+  pairValues?: Record<string, string>;
   /** Variables given an empty value on purpose: every reader of them is left out of the recovery. Each goes to the run as TF_VAR_<name>="". */
   blank?: string[];
   /**
@@ -165,7 +167,7 @@ export interface RunInputs {
   records?: string;
 }
 
-export type InputField = "account" | "regions" | "bucket" | "bucketRegion" | "estate" | "log" | "stateWhere" | "stateBucket" | "statePrefix" | "stateRegion" | "deployment" | "varFile" | "vars" | "stateLayout" | "secrets" | "family" | "kubeconfig" | "context" | "scopeId" | "records";
+export type InputField = "account" | "regions" | "bucket" | "bucketRegion" | "estate" | "log" | "stateWhere" | "stateBucket" | "statePrefix" | "stateRegion" | "deployment" | "varFile" | "vars" | "stateLayout" | "secrets" | "family" | "kubeconfig" | "context" | "scopeId" | "records" | "pairValues";
 
 /** A kubeconfig context's name, and an Azure subscription or Google project id. */
 export const CONTEXT = /^[A-Za-z0-9@._:\/-]{1,253}$/;
@@ -315,6 +317,20 @@ export function parseInputs(raw: unknown, projectDir = "."): { inputs: RunInputs
       }
   }
   const masked = Array.isArray(r.masked) ? (r.masked as unknown[]).filter((x): x is string => typeof x === "string" && VAR_NAME.test(x)) : undefined;
+  // Secret ids a pairs line names by value_from env:<NAME>: handed to the engine's run in its environment, never written.
+  const pairValues: Record<string, string> = {};
+  if (r.pairValues !== undefined) {
+    const raw = r.pairValues;
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) problems.push({ field: "pairValues", text: "Secret ids go as name and value." });
+    else
+      for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+        if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(k) || typeof v !== "string" || !v || v.length > 4096) {
+          problems.push({ field: "pairValues", text: "A secret id is a text of up to 4096 characters under a name of letters, digits and underscores." });
+          break;
+        }
+        pairValues[k] = v;
+      }
+  }
   const blank = Array.isArray(r.blank) ? (r.blank as unknown[]).filter((x): x is string => typeof x === "string" && VAR_NAME.test(x)) : undefined;
   // Another family's listing: its family and scope, each of its shape.
   const familyRaw = str("family");
@@ -355,6 +371,7 @@ export function parseInputs(raw: unknown, projectDir = "."): { inputs: RunInputs
       secrets: bad.has("secrets") ? {} : secrets,
       ...(masked ? { masked } : {}),
       ...(blank && blank.length ? { blank } : {}),
+      ...(Object.keys(pairValues).length && !bad.has("pairValues") ? { pairValues } : {}),
     },
     problems,
   };
@@ -982,6 +999,7 @@ const MISSING_TEXT: Record<InputField, string> = {
   vars: "Type the deployment's values.",
   stateLayout: "Choose how each deployment keeps its own state.",
   secrets: "Give the secret values.",
+  pairValues: "Type the secret id again.",
   family: "Name the listing's family.",
   kubeconfig: "Name the kubeconfig the cluster is in.",
   context: "Name the kubeconfig context of the cluster.",
@@ -1346,6 +1364,14 @@ export function estateOfFile(text: string): string | undefined {
 }
 
 /** Whether `text` is one pairs v1 line: an object with a string address and id, and a known `from` when it has one. */
+/** A pairs line's reference to its id in place of the id: the paired object that holds it, or an environment variable of the engine's run. */
+export const VALUE_FROM = /^(holder|env:[A-Za-z_][A-Za-z0-9_]*)$/;
+
+/** The environment variable a typed secret id is handed to the engine in, derived from its address: letters, digits and underscores. */
+export function pairValueName(address: string): string {
+  return `BEHOLD_PAIR_${address.replace(/[^A-Za-z0-9]+/g, "_").replace(/^_+|_+$/g, "").toUpperCase()}`.slice(0, 200);
+}
+
 export function isPairsLine(text: string): boolean {
   let v: unknown;
   try {
@@ -1355,7 +1381,11 @@ export function isPairsLine(text: string): boolean {
   }
   if (!v || typeof v !== "object" || Array.isArray(v)) return false;
   const o = v as Record<string, unknown>;
-  if (typeof o.address !== "string" || !o.address || typeof o.id !== "string" || !o.id) return false;
+  if (typeof o.address !== "string" || !o.address) return false;
+  // A line gives its id, or names it by reference (value_from): one of the two.
+  const hasId = typeof o.id === "string" && !!o.id;
+  const ref = o.value_from === undefined ? undefined : typeof o.value_from === "string" && VALUE_FROM.test(o.value_from) ? o.value_from : null;
+  if (ref === null || hasId === (ref !== undefined)) return false;
   if (o.from !== undefined && !(typeof o.from === "string" && /^(hand|config|index:.+|log:.+|show-json:.+)$/.test(o.from))) return false;
   return true;
 }
@@ -1375,8 +1405,8 @@ export function pairedIds(text: string): Map<string, string> {
   const out = new Map<string, string>();
   for (const l of text.split(/\r?\n/)) {
     if (!isPairsLine(l)) continue;
-    const v = JSON.parse(l) as { address: string; id: string };
-    if (!out.has(v.address)) out.set(v.address, v.id);
+    const v = JSON.parse(l) as { address: string; id?: string };
+    if (!out.has(v.address)) out.set(v.address, v.id ?? "");
   }
   return out;
 }
@@ -1701,8 +1731,16 @@ export function unitEnv(tool: Tool, base: NodeJS.ProcessEnv, unitDir: string, v:
   if (tool === "terraform" || tool === "engine") for (const k of v.blank ?? []) if (env[`TF_VAR_${k}`] === undefined) env[`TF_VAR_${k}`] = "";
   // A value a variables file of the folder gives is the file's: never also in the environment, where another deployment's answer would collide with it.
   if ((tool === "terraform" || tool === "engine") && rootDir !== undefined) for (const n of fileGivenNames(rootDir, v)) delete env[`TF_VAR_${n}`];
+  // A secret id named by value_from env:<NAME>: in the engine's environment, with no log setting, since a provider's log can carry an import id.
+  if (tool === "engine" && v.pairValues && Object.keys(v.pairValues).length) {
+    Object.assign(env, v.pairValues);
+    for (const k of PROVIDER_LOG_VARS) delete env[k];
+  }
   return env;
 }
+
+/** The settings that turn a provider's log on: never set for a run handed a secret id. */
+export const PROVIDER_LOG_VARS = ["TF_LOG", "TF_LOG_CORE", "TF_LOG_PROVIDER", "TF_LOG_PATH"];
 
 /** The files terraform and the engine read variables from by themselves, beside any named one. */
 const AUTO_VAR_FILE = /^(terraform\.tfvars|terraform\.tfvars\.json|.+\.auto\.tfvars|.+\.auto\.tfvars\.json)$/;
@@ -3723,7 +3761,7 @@ export function coldStartRunner(deps: RunnerDeps) {
     const maskNames = inputs.masked ? new Set([...inputs.masked, ...sensitiveVariables(rootDir).map((x) => x.name), ...typedSecret]) : null;
     // A listing, or a folder's engine or terraform run, signs in with a token the family's own tool gives: asked now, held for this child only, masked in its output.
     const signIn = signInFor(e.tool, root !== undefined ? rootDir : undefined, inputs);
-    const maskValues = [...Object.entries(inputs.secrets ?? {}).filter(([k]) => !maskNames || maskNames.has(k)).map(([, v]) => v), ...Object.values(signIn.env).filter((x): x is string => !!x)];
+    const maskValues = [...Object.entries(inputs.secrets ?? {}).filter(([k]) => !maskNames || maskNames.has(k)).map(([, v]) => v), ...Object.values(inputs.pairValues ?? {}), ...Object.values(signIn.env).filter((x): x is string => !!x)];
     if (signIn.why) appendFileSync(logFile, `behold: ${signIn.why}\n`);
     const logMask = secretMasker(maskValues);
     const outMask = secretMasker(maskValues);
@@ -4369,19 +4407,32 @@ export function coldStartRunner(deps: RunnerDeps) {
   }
 
   /** Add one hand line to a unit's pairs file. */
-  function addPairLine(project: string, rawRoot: unknown, line: unknown, rawDeployment?: unknown): { ok: true; file: string } | { ok: false; status: 400 | 409; error: string } {
+  function addPairLine(project: string, rawRoot: unknown, line: unknown, rawDeployment?: unknown, rewriteByReference = false): { ok: true; file: string } | { ok: false; status: 400 | 409; error: string } {
     const root = rootOf(rawRoot, rootsFor(project));
     if (root === undefined) return { ok: false, status: 400, error: `${JSON.stringify(rawRoot ?? null)} is not a folder behold found in this repository` };
     const deployment = typeof rawDeployment === "string" ? rawDeployment : "";
     if (deployment && !DEPLOYMENT.test(deployment)) return { ok: false, status: 400, error: "a deployment's name is lowercase letters, digits, dashes and underscores" };
-    if (typeof line !== "string" || /[\r\n]/.test(line) || !isPairsLine(line)) return { ok: false, status: 400, error: "the line is not one pairs v1 line: an object with an address and an id" };
-    const v = JSON.parse(line) as { address: string; id: string; from?: string };
-    const clean = JSON.stringify({ address: v.address, id: v.id, from: "hand" });
+    if (typeof line !== "string" || /[\r\n]/.test(line) || !isPairsLine(line)) return { ok: false, status: 400, error: "the line is not one pairs v1 line: an object with an address and an id, or a value_from in place of the id" };
+    const v = JSON.parse(line) as { address: string; id?: string; value_from?: string; from?: string };
+    const clean = JSON.stringify(v.value_from ? { address: v.address, value_from: v.value_from, from: "hand" } : { address: v.address, id: v.id, from: "hand" });
     const name = pairsFileOf(deployment);
     const target = join(resolve(project), root, name);
+    const text = readFileSafe(target);
     // The same match again (an answer given before a stop, before its folder was matched again) is taken as given.
-    if (pairedIds(readFileSafe(target)).get(v.address) === v.id) return { ok: true, file: join(root, name) };
-    if (pairedAddresses(readFileSafe(target)).has(v.address)) return { ok: false, status: 409, error: `${join(root, name)} already has a line for ${v.address}. Edit that line in the file to change it.` };
+    if (text.split(/\r?\n/).some((l) => l.trim() === clean)) return { ok: true, file: join(root, name) };
+    if (!v.value_from && pairedIds(text).get(v.address) === v.id) return { ok: true, file: join(root, name) };
+    // A line naming its id by reference takes the place of one that held the id itself: the value leaves the file.
+    if (v.value_from && rewriteByReference) {
+      const lines = text.split(/\r?\n/);
+      const at = lines.findIndex((l) => isPairsLine(l) && (JSON.parse(l) as { address: string }).address === v.address);
+      if (at >= 0) {
+        lines[at] = clean;
+        writeFileSync(target, lines.join("\n"), { mode: 0o600 });
+        noteWrites(project, [{ file: rel(root, name), how: "edited", by: "a pair by hand" }]);
+        return { ok: true, file: join(root, name) };
+      }
+    }
+    if (pairedAddresses(text).has(v.address)) return { ok: false, status: 409, error: `${join(root, name)} already has a line for ${v.address}. Edit that line in the file to change it.` };
     const had = existsSync(target);
     appendPairs(target, [clean]);
     noteWrites(project, [{ file: rel(root, name), how: had ? "edited" : "created", by: "a pair by hand" }]);
@@ -5292,7 +5343,7 @@ async function jsonBody(c: Context, keys: ReadonlySet<string>): Promise<{ ok: tr
 const RUN_KEYS = new Set(["run", "root", "inputs"]);
 const KEEP_KEYS = new Set(["root", "along", "file", "sha"]);
 const FILE_KEYS = new Set(["root", "inputs"]);
-const LINE_KEYS = new Set(["root", "line", "deployment"]);
+const LINE_KEYS = new Set(["root", "line", "deployment", "replace"]);
 const REMOTE_KEYS = new Set(["root", "name", "upstream", "inputs", "sha"]);
 const EDIT_KEYS = new Set(["root", "inputs", "sha", "replace"]);
 const VALUES_KEYS = new Set(["root", "file", "values", "secret", "sha"]);
@@ -5454,7 +5505,7 @@ export function mountColdStartRuns(app: Hono, runner: ColdStartRunner, deps: Pic
     if (no) return no;
     const b = await jsonBody(c, LINE_KEYS);
     if (!b.ok) return b.res;
-    const r = runner.addPairLine(deps.projectDir(), b.body.root, b.body.line, b.body.deployment);
+    const r = runner.addPairLine(deps.projectDir(), b.body.root, b.body.line, b.body.deployment, b.body.replace === true);
     return r.ok ? c.json(r) : c.json({ error: r.error, code: "cold-start-pair-line" }, r.status);
   });
 

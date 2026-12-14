@@ -276,6 +276,12 @@ describe("files behold writes", () => {
     expect(pairedAddresses(existing).has("aws_route_table_association.a")).toBe(true);
     expect(mergePairs(existing, ['{"address":"aws_route_table_association.a","id":"rtbassoc-1","from":"hand"}']).add).toEqual([]);
     expect(isPairsLine('{"address":"a.b"}')).toBe(false);
+    // A line may name its id by reference in place of the id: the holder, or an environment variable. Never both, never another source.
+    expect(isPairsLine('{"address":"a.b","value_from":"holder","from":"hand"}')).toBe(true);
+    expect(isPairsLine('{"address":"a.b","value_from":"env:BEHOLD_PAIR_A_B","from":"hand"}')).toBe(true);
+    expect(isPairsLine('{"address":"a.b","id":"x","value_from":"holder"}')).toBe(false);
+    expect(isPairsLine('{"address":"a.b","value_from":"file:/etc/passwd"}')).toBe(false);
+    expect(isPairsLine('{"address":"a.b","value_from":"env:1BAD"}')).toBe(false);
   });
 });
 
@@ -633,6 +639,22 @@ describe("the routes", () => {
     expect((await h.post("/api/cold-start/pair-line", { root: "net", line: "rm -rf /" })).status).toBe(400);
   });
 
+  it("adds a line that names its id by reference, and on replace takes the place of a line that held the id itself", async () => {
+    const h = harness();
+    const literal = '{"address":"random_password.w","id":"planted-0000","from":"hand"}';
+    expect((await h.post("/api/cold-start/pair-line", { root: "net", line: literal })).status).toBe(200);
+    const byRef = '{"address":"random_password.w","value_from":"env:BEHOLD_PAIR_RANDOM_PASSWORD_W","from":"hand"}';
+    // Without replace, a line for the address is there already.
+    expect((await h.post("/api/cold-start/pair-line", { root: "net", line: byRef })).status).toBe(409);
+    expect((await h.post("/api/cold-start/pair-line", { root: "net", line: byRef, replace: true })).status).toBe(200);
+    const text = readFileSync(join(h.dir, "net", "pairs.jsonl"), "utf8");
+    expect(text).not.toContain("planted-0000");
+    expect(text.match(/random_password\.w/g)).toHaveLength(1);
+    expect(text).toContain(byRef);
+    // The same line again is taken as given.
+    expect((await h.post("/api/cold-start/pair-line", { root: "net", line: byRef })).status).toBe(200);
+  });
+
   it("runs one at a time, and a cancel stops the run and says so", async () => {
     const h = harness();
     await estate(h, "net");
@@ -884,6 +906,17 @@ describe("the way back, deployments and the engine's own data", () => {
     expect(engineArgs("/p/net", ["live-check", "-json", "."])).toEqual(["-chdir=/p/net", "live-check", "-json", "."]);
     expect(unitEnv("terraform", {}, "/c/u", V)).toEqual({});
     expect(unitEnv("terraform", {}, "/c/u", { ...dev, stateLayout: "workspaces" })).toEqual({ TF_WORKSPACE: "dev" });
+  });
+
+  it("hands a secret id named by value_from env:<NAME> to the engine alone, with every provider log setting dropped", () => {
+    const v = { ...V, pairValues: { BEHOLD_PAIR_RANDOM_PASSWORD_W: "planted-0000" } };
+    const base = { TF_LOG: "debug", TF_LOG_PATH: "/tmp/x.log", TF_LOG_PROVIDER: "trace", A: "1" };
+    const e = unitEnv("engine", base, "/c/u", v);
+    expect(e.BEHOLD_PAIR_RANDOM_PASSWORD_W).toBe("planted-0000");
+    for (const k of ["TF_LOG", "TF_LOG_PATH", "TF_LOG_PROVIDER", "TF_LOG_CORE"]) expect(e[k]).toBeUndefined();
+    const t = unitEnv("terraform", base, "/c/u", v);
+    expect(t.BEHOLD_PAIR_RANDOM_PASSWORD_W).toBeUndefined();
+    expect(t.TF_LOG).toBe("debug");
   });
 
   it("refuses one deployment's terraform while another's import blocks are in the folder", async () => {

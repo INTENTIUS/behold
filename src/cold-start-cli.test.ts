@@ -103,7 +103,7 @@ interface Opts {
   /** The plan document -classify-plan answers with, in place of the stock one. */
   classifyPlan?: Record<string, unknown>;
   /** A folder's dry run document (live-import -ids without -approve), in place of the stock one; undefined falls through. */
-  dry?: (root: string, cwd: string) => object | undefined;
+  dry?: (root: string, cwd: string, env: NodeJS.ProcessEnv) => object | undefined;
   /** The engine pairs other families' listings (-index-scope), and a kubernetes listing writes its index under the cluster of the context it names. */
   k8s?: boolean;
   /** The imports run gives aws_vpc.main no ownership marker, with this reason in the engine's words. */
@@ -225,7 +225,7 @@ function harness(o: Opts = {}) {
       if (a.includes("live-import") && a.includes("-no-color -ids=") && !a.includes("-imports-out=") && !a.includes("-read-variable=")) {
         if (engine.dryFails) return out(c, "Error: Cannot open the record store\n", 1);
         engine.dryEnv.push({ root, home: String(opts.env.CHOUDOUFU_DATA_HOME), vars: Object.keys(opts.env).filter((k) => k.startsWith("TF_VAR_")) });
-        const own = o.dry?.(root, opts.cwd);
+        const own = o.dry?.(root, opts.cwd, opts.env);
         if (own) return out(c, JSON.stringify(own));
         return out(c, JSON.stringify({ live_import_ids: "v1", estate: `acme-${root}`, approve: false, bar_holds: true, bar_reason: "", wrote: false, counts: { pairs: 2, refused: 0, missing: 0, would_write: 1, found_by_configuration: 1, record_carried: 0, would_record: 0, not_written: 0 }, entries: [{ address: "aws_vpc.main", status: "VERIFIED", carrier: "tags" }, { address: "aws_route.r", status: "UNTAGGABLE", carrier: "configuration" }], plan: { ran: true, error: "", creates: [], updates: [], deletes: [], replaces: [] }, imports: null }));
       }
@@ -7402,5 +7402,148 @@ describe("behold cold-start: --status names the question the wizard is on", () =
     const st = await h.run(["--status"]);
     expect(st.out).not.toContain("Match the folder for app");
     expect(st.out).toContain("--answer backend.net=write");
+  });
+});
+
+describe("behold cold-start: moving to a new backend, a generated secret named by reference in the pairs file", () => {
+  const PLANT = "planted-signing-0000-example";
+  const ADDR = "random_password.w";
+  const NAME = "BEHOLD_PAIR_RANDOM_PASSWORD_W";
+  const REPORT = { net: () => ({ pairs: [{ address: "aws_vpc.main", id: "vpc-1" }, { address: "aws_secretsmanager_secret_version.s", id: "example|v1" }], unpaired: [{ address: ADDR, type: "random_password", status: "not_listed", reason: `${ADDR} is a value terraform generated; no listing holds it.` }] }) };
+  const STOCK = { live_import_ids: "v1", estate: "acme-net", approve: false, bar_holds: true, bar_reason: "", wrote: false, counts: { pairs: 2, refused: 0, missing: 0, would_write: 1, found_by_configuration: 0, record_carried: 0, would_record: 0, not_written: 0 }, plan: { ran: true, error: "", creates: [], updates: [], deletes: [], replaces: [] }, imports: null };
+  const ARGS = ["--account", ACCT, "--regions", "us-east-1", "--ending", "stateless", "--bucket", "recs", "--bucket-region", "us-east-1", "--var", "token=s3cret"];
+  const env = (h: { base: string }) => {
+    const bin = join(h.base, "choudoufu");
+    writeFileSync(bin, "");
+    // A log setting in the shell: never reaches a run handed a secret id.
+    return { PATH: "", XDG_DATA_HOME: join(h.base, "data"), CHOUDOUFU_BIN: bin, TF_LOG: "debug" };
+  };
+  const noOldBackend = (x: string) => (/still run terraform/.test(x) ? "1" : undefined);
+  /** net's dry run: the password lost until its pairs line names it, by holder or by env:<NAME>; each id the engine resolved is kept for the test. */
+  const setup = (o: { recovered: boolean }) => {
+    const resolved: string[] = [];
+    const h = harness({
+      report: REPORT as never,
+      dry: (root, cwd, runEnv) => {
+        if (root !== "net") return undefined;
+        const lines = readFileSync(join(cwd, "pairs.jsonl"), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l));
+        const mine = lines.find((l) => l.address === ADDR);
+        const base = [{ address: "aws_vpc.main", status: "VERIFIED", carrier: "tags" }];
+        if (mine && (mine.value_from === "holder" || typeof mine.id === "string")) return { ...STOCK, entries: [...base, { address: ADDR, status: "RECORD_CARRIED", carrier: "record" }] };
+        if (mine && mine.value_from === `env:${NAME}`) {
+          if (runEnv.TF_LOG) return { ...STOCK, bar_holds: false, entries: [...base, { address: ADDR, status: "REFUSED", reason: "TF_LOG is set" }] };
+          resolved.push(String(runEnv[NAME] ?? ""));
+          return { ...STOCK, entries: [...base, { address: ADDR, status: "RECORD_CARRIED", carrier: "record" }] };
+        }
+        return { ...STOCK, bar_holds: false, entries: base, plan: { ...STOCK.plan, creates: [ADDR], generated: [{ address: ADDR, type: "random_password", importable: true, consumers: [{ address: "aws_secretsmanager_secret_version.s", action: "update", attributes: ["secret_string"] }] }] }, ...(o.recovered ? { recovered: [{ address: ADDR, found_in: { address: "aws_secretsmanager_secret_version.s", attribute: 'data["signing_key"]' }, secret: true, import_id_variable: "import_random_password_w" }] } : {}) };
+      },
+    });
+    h.engine.bucketOk = true;
+    writeFileSync(join(h.dir, "net", "pw.tf"), 'resource "random_password" "w" {\n  length = 24\n}\n\nresource "aws_secretsmanager_secret_version" "s" {\n  secret_id     = "example"\n  secret_string = random_password.w.result\n}\n');
+    return { h, resolved };
+  };
+  const approves = (h: { engine: { stamped: Set<string> } }, seen: NodeJS.ProcessEnv[]) => async (line: string, _c: string, e: NodeJS.ProcessEnv, on: (l: string) => void) => {
+    const root = /^cd (\w+) /.exec(line)?.[1] ?? "";
+    if (line.includes("-approve")) {
+      if (root === "net") seen.push({ ...e });
+      h.engine.stamped.add(root);
+      on("1 resource(s) stamped, 0 refused");
+    }
+    return 0;
+  };
+
+  it("reads it back from its holder when the dry run found one: the marked course writes value_from holder, and no value passes through behold", async () => {
+    const { h } = setup({ recovered: true });
+    const t = autoTerm(60, (x) => noOldBackend(x));
+    const seen: NodeJS.ProcessEnv[] = [];
+    await h.run(ARGS, { env: env(h), term: t as never, runLine: approves(h, seen), openUrl: () => undefined, copy: () => true, engineValueFrom: () => true }).catch(() => undefined);
+    const screens = t.screens();
+    const ask = screens.find((x) => x.includes(`${ADDR} held a value that only the lost state had`)) ?? "";
+    expect(ask, screens.join("\n=====\n")).toMatch(/› 1 {2}read it back from aws_secretsmanager_secret_version\.s \(data\["signing_key"\]\) \(recommended\)/);
+    const line = readFileSync(join(h.dir, "net", "pairs.jsonl"), "utf8").split("\n").find((l) => l.includes(ADDR));
+    expect(JSON.parse(line!)).toEqual({ address: ADDR, value_from: "holder", from: "hand" });
+    expect(h.posts.some((p) => p.path === "/api/cold-start/read-value")).toBe(false);
+    // No run of behold was handed a value: the engine reads the holder itself.
+    for (const r of h.runEnvs) expect(Object.keys(r.env).filter((k) => k.startsWith("BEHOLD_PAIR_"))).toEqual([]);
+    expect(seen.length, t.out.join("")).toBeGreaterThan(0);
+  });
+
+  it("a typed old value stays in memory: the pairs line names env:<NAME>, the engine's dry run and approve of that folder alone get it, with no log setting, and it is in no file or screen", async () => {
+    const { h, resolved } = setup({ recovered: false });
+    let typing = false;
+    const numberOf = (x: string, re: RegExp) => /(\d+)\s+(.*)/.exec(x.split("\n").find((l) => re.test(l)) ?? "")?.[1];
+    const t = autoTerm(60, (x) => {
+      const o = noOldBackend(x);
+      if (o) return o;
+      if (!x.includes(`${ADDR} held a value that only the lost state had`)) return undefined;
+      if (!typing) {
+        typing = true;
+        return numberOf(x, /type the old value/);
+      }
+      return PLANT;
+    });
+    const seen: NodeJS.ProcessEnv[] = [];
+    await h.run(ARGS, { env: env(h), term: t as never, runLine: approves(h, seen), openUrl: () => undefined, copy: () => true, engineValueFrom: () => true }).catch(() => undefined);
+    const all = t.out.join("");
+    expect(typing, all).toBe(true);
+    const line = readFileSync(join(h.dir, "net", "pairs.jsonl"), "utf8").split("\n").find((l) => l.includes(ADDR));
+    expect(JSON.parse(line!)).toEqual({ address: ADDR, value_from: `env:${NAME}`, from: "hand" });
+    // The engine resolved the plant from its run's environment.
+    expect(resolved.length, all).toBeGreaterThan(0);
+    expect(resolved.every((v) => v === PLANT)).toBe(true);
+    // The approve of net got it, with no log setting; no run of another folder did.
+    expect(seen.length, all).toBeGreaterThan(0);
+    for (const e of seen) {
+      expect(e[NAME]).toBe(PLANT);
+      expect(e.TF_LOG).toBeUndefined();
+    }
+    for (const r of h.runEnvs) if (!r.cwd.endsWith("/net")) expect(r.env[NAME], r.args.join(" ")).toBeUndefined();
+    expect(all).not.toContain(PLANT);
+    expect(plantedHits(h, [PLANT])).toEqual([]);
+  });
+
+  it("says once that a pairs line holds a secret value as its id, and on the rewrite moves the value out of the file into the engine's run", async () => {
+    const { h, resolved } = setup({ recovered: false });
+    writeFileSync(join(h.dir, "net", "pairs.jsonl"), `${JSON.stringify({ address: ADDR, id: PLANT, from: "hand" })}\n`);
+    const t = autoTerm(60, (x) => noOldBackend(x));
+    const seen: NodeJS.ProcessEnv[] = [];
+    await h.run(ARGS, { env: env(h), term: t as never, runLine: approves(h, seen), openUrl: () => undefined, copy: () => true, engineValueFrom: () => true }).catch(() => undefined);
+    const all = t.out.join("");
+    const ask = t.screens().filter((x) => x.includes(`net/pairs.jsonl holds the value of ${ADDR} as its id, in clear.`));
+    expect(ask.length, all).toBeGreaterThan(0);
+    expect(ask[0]).toMatch(/› 1 {2}rewrite the line by reference \(recommended\)/);
+    const line = readFileSync(join(h.dir, "net", "pairs.jsonl"), "utf8").split("\n").find((l) => l.includes(ADDR));
+    expect(JSON.parse(line!)).toEqual({ address: ADDR, value_from: `env:${NAME}`, from: "hand" });
+    expect(resolved.length, all).toBeGreaterThan(0);
+    expect(resolved.every((v) => v === PLANT)).toBe(true);
+    expect(all).not.toContain(PLANT);
+    expect(plantedHits(h, [PLANT])).toEqual([]);
+  });
+
+  it("keeps a literal secret line on keep, and does not ask of it again", async () => {
+    const { h } = setup({ recovered: false });
+    const kept = `${JSON.stringify({ address: ADDR, id: PLANT, from: "hand" })}\n`;
+    writeFileSync(join(h.dir, "net", "pairs.jsonl"), kept);
+    const asks = (t: ReturnType<typeof autoTerm>) => t.screens().filter((x) => x.includes(`holds the value of ${ADDR} as its id`)).length;
+    const t1 = autoTerm(30, (x) => noOldBackend(x) ?? (x.includes(`holds the value of ${ADDR} as its id`) ? "2" : undefined));
+    await h.run(ARGS, { env: env(h), term: t1 as never, runLine: approves(h, []), openUrl: () => undefined, copy: () => true, engineValueFrom: () => true }).catch(() => undefined);
+    expect(asks(t1), t1.out.join("")).toBe(1);
+    // Nothing was rewritten: no line names a value by reference, and no pair-line was posted.
+    expect(readFileSync(join(h.dir, "net", "pairs.jsonl"), "utf8")).not.toContain("value_from");
+    expect(h.posts.filter((p) => p.path === "/api/cold-start/pair-line" && p.body.replace === true)).toEqual([]);
+    writeFileSync(join(h.dir, "net", "pairs.jsonl"), kept);
+    const t2 = autoTerm(30, (x) => noOldBackend(x));
+    await h.run(ARGS, { env: env(h), term: t2 as never, runLine: approves(h, []), openUrl: () => undefined, copy: () => true, engineValueFrom: () => true }).catch(() => undefined);
+    expect(asks(t2)).toBe(0);
+  });
+
+  it("with an engine that reads no value_from: leaving it out is marked, and no course reads or types the value", async () => {
+    const { h } = setup({ recovered: true });
+    const t = autoTerm(40, (x) => noOldBackend(x) ?? (x.includes(`${ADDR} held a value`) ? "q" : undefined));
+    await h.run(ARGS, { env: env(h), term: t as never, runLine: approves(h, []), openUrl: () => undefined, copy: () => true, engineValueFrom: () => false }).catch(() => undefined);
+    const ask = t.screens().find((x) => x.includes(`${ADDR} held a value that only the lost state had`)) ?? "";
+    expect(ask, t.screens().join("\n=====\n")).toContain("[Enter] leave it and its readers out (recommended)");
+    expect(ask).not.toMatch(/read it back|type the old value/);
+    expect(ask.replace(/\s+/g, " ")).toContain("Typing its old value is no course here: this engine reads a secret id only from the pairs file, and behold keeps secret values out of files.");
   });
 });

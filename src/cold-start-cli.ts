@@ -44,7 +44,7 @@ import { userIndexDir } from "./graph-db/sources.ts";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { createApp, type ServerOptions } from "./server.ts";
-import { planInputPrint, dropCachedPlans, dropHeldPlan, dropHeldPlans, estateFileText, RECORD_DIR, codeEditedAfter, createdIn, planStale as planInputsStale, COLD_START_RUN_TABLE, type RunId, type RunRecord, type RunnerDeps, ACCOUNT, REGION, BUCKET, VAR_NAME, DEPLOYMENT, VAR_FILE, GENERATED_IMPORTS_FILE, openBatch, dropTypedSecrets, ENGINE_VERSION, findEngine, dataDir, pairsReportAt, readPairsReport, personFiles, unitEnv, unitFiles, planAnswers, answerEnv, codePrint, parseInputs, fileGivenNames, planInputFiles } from "./cold-start-run.ts";
+import { planInputPrint, dropCachedPlans, dropHeldPlan, dropHeldPlans, estateFileText, RECORD_DIR, codeEditedAfter, createdIn, planStale as planInputsStale, COLD_START_RUN_TABLE, type RunId, type RunRecord, type RunnerDeps, ACCOUNT, REGION, BUCKET, VAR_NAME, DEPLOYMENT, VAR_FILE, GENERATED_IMPORTS_FILE, openBatch, dropTypedSecrets, ENGINE_VERSION, PROVIDER_LOG_VARS, pairValueName, findEngine, dataDir, pairsReportAt, readPairsReport, personFiles, unitEnv, unitFiles, planAnswers, answerEnv, codePrint, parseInputs, fileGivenNames, planInputFiles } from "./cold-start-run.ts";
 import { declaredVariables, localStatePath, moduleInstanceOf, oldBackendHost, outsideResources, sensitiveVariables, undeclaredAddresses, variableReaders } from "./cold-start-backend.ts";
 import { unreadStop, familyOfType, READ_PERMISSION, heldFolders, candidateFilter, untakenFilter, decideFamilyLists, decideFamilyRelists, estateScopes, familyPairs, familyScopeLines, listedFamilyNames, rootUpstream, usesAws, type EnvNeed, type VarNeed } from "./cold-start-families.ts";
 import { ACCOUNT_SCOPED, estateFamilies, estateNouns, FAMILY_WORDS, folderFamilies, kubeContextsFor, namedFamilies, PUBLIC_FAMILIES, providerSignInEnv, providerSignInLines, providersOfFamily } from "./cold-start-providers.ts";
@@ -739,6 +739,8 @@ export interface ColdStartCliIO {
   copy?: (text: string) => boolean;
   /** The engine's path and the version it reports ("" for a local build), or undefined when none is in place (tests stand in). */
   engineVersion?: (env: NodeJS.ProcessEnv) => { path: string; version: string; from?: "CHOUDOUFU_BIN" | "path" | "installed" } | undefined;
+  /** Whether the engine reads a pairs line that names its id by value_from. Default: its live-import help says so. */
+  engineValueFrom?: (env: NodeJS.ProcessEnv) => boolean;
   /** Whether a serve behold started still runs (tests stand in). */
   alive?: (pid: number) => boolean;
   /** What the environment implies for a scope variable: the active project, the default subscription, the account (tests stand in). */
@@ -805,6 +807,78 @@ function defaultEngineVersion(env: NodeJS.ProcessEnv): { path: string; version: 
   } catch {
     return { path: e.path, version: "", from: e.from };
   }
+}
+
+/**
+ * A pairs line written before behold named secret values by reference: its id
+ * is a generated secret's value, in clear in the file. Said once per line, with
+ * the rewrite offered: the value moves into this process's memory, and the
+ * line names it as env:<NAME>. Nothing is migrated unasked.
+ */
+function literalSecretHold(s: Session, r: Any, u: Unit): Hold | undefined {
+  if (!s.engineValueFrom()) return undefined;
+  const name = (r.unit && r.unit.data && r.unit.data.pairs) || (r.deployment ? `${r.deployment}.pairs.jsonl` : "pairs.jsonl");
+  const file = join(s.project, r.dir, name);
+  const asked = new Set(s.kept.byRefAsked ?? []);
+  for (const l of readFileSafeCli(file).split("\n")) {
+    let v: Any;
+    try {
+      v = JSON.parse(l);
+    } catch {
+      continue;
+    }
+    if (!v || typeof v.address !== "string" || typeof v.id !== "string" || !v.id || v.value_from !== undefined) continue;
+    const type = v.address.replace(/^(module\.[^.]+(\[[^\]]*\])?\.)*/, "").split(".")[0];
+    if (!G.SECRET_TYPES.has(type) || asked.has(`${r.key} ${v.address}`)) continue;
+    const address: string = v.address;
+    const envName = pairValueName(address);
+    const rel = join(r.dir, name);
+    const code = `byref.${r.key}.${address}`;
+    const ask = `${rel} holds the value of ${address} as its id, in clear.`;
+    const body = [`behold can rewrite that line to name the value by reference (value_from env:${envName}): the value moves out of the file into this run's memory, and the engine gets it in its run's environment. A later run of behold asks for it again.`];
+    const said = () => {
+      s.kept.byRefAsked = [...new Set([...(s.kept.byRefAsked ?? []), `${r.key} ${address}`])];
+      s.save();
+    };
+    return {
+      code,
+      unit: r.key,
+      text: `${ask} ${body[0]}`,
+      detail: body,
+      screen: { ask, body },
+      choices: [
+        { value: "rewrite", text: "Rewrite the line by reference (recommended)", label: "rewrite the line by reference (recommended)" },
+        { value: "keep", text: "Keep the line as it is", label: "keep the line as it is" },
+      ],
+      recommend: "rewrite",
+      flag: answerFlag(code, "rewrite|keep"),
+      apply: async (answer: string) => {
+        if (answer === "keep") {
+          said();
+          return undefined;
+        }
+        if (answer !== "rewrite") return `${answer} is not a choice here.`;
+        s.pairValues.set(r.key, { ...(s.pairValues.get(r.key) ?? {}), [envName]: v.id });
+        const line = JSON.stringify({ address, value_from: `env:${envName}`, from: "hand" });
+        const res = await s.post("/api/cold-start/pair-line", { root: r.dir, line, replace: true, ...(r.deployment ? { deployment: r.deployment } : {}) });
+        if (res.status !== 200) return res.body.error || "The line was not rewritten.";
+        said();
+        s.tried.delete(`dryrun@${r.key}`);
+        s.pairsMovedAt.set(r.key, new Date(s.now()).toISOString());
+        s.dirty.set(r.key, u);
+        return undefined;
+      },
+    } as Hold;
+  }
+  return undefined;
+}
+
+/** Whether the engine's live-import help names value_from: an engine that reads a secret id by reference. */
+function defaultEngineValueFrom(env: NodeJS.ProcessEnv): boolean {
+  const e = findEngine(env);
+  if (!e) return false;
+  const r = spawnSync(e.path, ["live-import", "-help"], { encoding: "utf8", env, timeout: 15_000 });
+  return /\bvalue_from\b/.test(`${r.stdout || ""}${r.stderr || ""}`);
 }
 
 /** The ids old state files held for an address: each instance's id attribute. */
@@ -985,6 +1059,8 @@ interface Kept {
   secretNames: string[];
   /** Per unit, the open matches answered out: left out of the imports. */
   matchOut: Record<string, string[]>;
+  /** Pairs lines holding a secret value as their id that the wizard has said so of, as "<unit> <address>": said once. */
+  byRefAsked?: string[];
   /** Per unit, the adds of its plan the person chose to match now: each is asked at Match until a pairs line names it or it is left out. */
   matchNow?: Record<string, string[]>;
   /** Per unit, the resources whose Match question was asked again by "match it now" and answered "leave it out": not offered for matching again. */
@@ -1218,6 +1294,15 @@ class Session {
   readonly used = new Set<string>();
   /** Units with a hand match added in this pass: matched again once, after every answer. */
   readonly dirty = new Map<string, Unit>();
+  /** Per unit, the secret ids typed in this process, by the environment variable their pairs line names. Memory only. */
+  readonly pairValues = new Map<string, Record<string, string>>();
+  private valueFromKnown?: boolean;
+
+  /** Whether the engine takes a pairs line that names its id by value_from: asked once per process. */
+  engineValueFrom(): boolean {
+    if (this.valueFromKnown === undefined) this.valueFromKnown = (this.io.engineValueFrom ?? defaultEngineValueFrom)(this.io.env);
+    return this.valueFromKnown;
+  }
   /** The last wait on another command's run said on stderr: each once. */
   waitSaid = "";
   /** A hold's answer that cannot go on from the question: the stop said in its place, with its fix. Taken once. */
@@ -1268,6 +1353,7 @@ class Session {
           values: obj(k.values) ? (Object.fromEntries(Object.entries(k.values).filter(([n, x]) => VAR_NAME.test(n) && typeof x === "string")) as Record<string, string>) : {},
           secretNames: Array.isArray(k.secretNames) ? k.secretNames.filter((x) => typeof x === "string") : [],
           ...(k.cacheSaid === true ? { cacheSaid: true } : {}),
+          ...(Array.isArray(k.byRefAsked) ? { byRefAsked: (k.byRefAsked as unknown[]).filter((x): x is string => typeof x === "string") } : {}),
           matchOut: obj(k.matchOut) ? (Object.fromEntries(Object.entries(k.matchOut).filter(([, x]) => Array.isArray(x)).map(([u, x]) => [u, (x as unknown[]).filter((a) => typeof a === "string")])) as Record<string, string[]>) : {},
           ...(typeof k.sharedAt === "string" ? { sharedAt: k.sharedAt } : {}),
           ...(Array.isArray(k.backendKept) ? { backendKept: k.backendKept.filter((x) => typeof x === "string") } : {}),
@@ -2026,7 +2112,9 @@ class Session {
     this.io.stderr(`${label}...\n`);
     const started = this.now();
     const readPrint = run === "pair" && unit ? pairReadPrint(this, unit) : "";
-    const res = await this.post("/api/cold-start/run", { run, ...(unit ? { root: unit.dir } : {}), inputs: { ...this.inputs(unit), ...extra } });
+    // A secret id typed for this folder goes to the engine runs that read its pairs file, in their environment only.
+    const typed = unit && (run === "dryrun" || run === "imports") ? this.pairValues.get(unit.key) : undefined;
+    const res = await this.post("/api/cold-start/run", { run, ...(unit ? { root: unit.dir } : {}), inputs: { ...this.inputs(unit), ...extra, ...(typed && Object.keys(typed).length ? { pairValues: typed } : {}) } });
     if (res.status === 422 && res.body.check) return { check: res.body.check };
     if (res.status !== 202) return { error: res.body.error || `behold refused the run (${res.status})` };
     const where = unit ? `&root=${encodeURIComponent(unit.dir)}${unit.deployment ? `&deployment=${encodeURIComponent(unit.deployment)}` : ""}` : extra.family ? `&family=${encodeURIComponent(extra.family)}` : "";
@@ -6400,6 +6488,8 @@ async function decideStateless(s: Session): Promise<Action | undefined> {
       const a = runOrFail(s, "dryrun", u);
       if (a.kind !== "failed" || !r.dry) return a;
     }
+    const byRef = literalSecretHold(s, r, u);
+    if (byRef) return { kind: "hold", holds: [byRef] };
     if (!r.ready) {
       // A resource of a type the tool cannot mark stops the folder before its tag write: the engine's reason, the two courses, and leaving it out for now.
       const unadmitted: Any[] = (r.dry && r.dry.unadmitted) || [];
@@ -6436,28 +6526,37 @@ async function decideStateless(s: Session): Promise<Action | undefined> {
             // The engine read the value back from the matched resource that holds it: that is its match, as for a generated secret in the first ending.
             const back: Any = ((r.dry && r.dry.recovered) || []).find((v: Any) => v.address === g.address);
             const where = back ? `${back.foundIn}${back.attribute ? ` (${back.attribute})` : ""}` : "";
+            // A secret's value never passes through behold to a file: the pairs line names it by reference (value_from), which the engine must read.
+            const secret = !!(back ? back.secret : G.SECRET_TYPES.has(String(g.type || g.address.replace(/^(module\.[^.]+\.)*/, "").split(".")[0])));
+            const byRef = s.engineValueFrom();
+            const canRead = !!back && (!secret || byRef);
+            // Typing the old value: only where the import id is the value itself, and only by reference, so the value stays in memory.
+            const canType = byRef && g.importId === "the value itself";
             // Leaving it out: its block and every reader that needs its computed value, readers that read an argument keeping that expression.
             const plan = await leavePlan(s, r, g.address);
             const writable = !plan.error && plan.order.length > 0;
             const readers = plan.order.filter((x) => x !== g.address);
             const paired = pairsAddressesOf(join(s.project, r.dir, (r.unit && r.unit.data && r.unit.data.pairs) || "pairs.jsonl"));
             const leaveWords = `Leave it${readers.length ? " and its readers" : ""} out for now: behold comments out ${listWords(plan.order)}, then runs the dry run again`;
-            const mark = !back && writable;
-            const body = [readers.length ? readerWords(readers, paired) : `Nothing that stays reads its computed value.`, ...(plan.error ? [plan.error] : []), ...leaveDiffs(plan)];
+            const mark = !canRead && writable;
+            const why = canType ? [] : [byRef ? `Typing its old value is no course here: the engine does not import ${g.address} by its value.` : `Typing its old value is no course here: this engine reads a secret id only from the pairs file, and behold keeps secret values out of files.`];
+            const body = [readers.length ? readerWords(readers, paired) : `Nothing that stays reads its computed value.`, ...(plan.error ? [plan.error] : []), ...why, ...leaveDiffs(plan)];
+            const typeWords = canType ? ` Or type the old value: behold keeps it in memory and hands it to the engine's runs of ${r.label}.` : "";
+            const ask = canRead ? `${g.address} held a value that only the lost state had. Its live value is in ${where}.` : `${g.address} held a value that only the lost state had. ${canType ? "Type its old value, or leave it out." : "Leave it out for now."}`;
+            const name = pairValueName(g.address);
             return {
               code,
               unit: r.key,
-              text: back ? `${g.address} held a value that only the lost state had. Its live value is in ${where}. behold reads it back from there and matches it with that value as its id. Approving keeps the value in the records bucket. Or type the old value.` : `${g.text} Type its old value: behold matches it with that value as its id. Approving keeps the value in the records bucket.${writable ? ` Or ${leaveWords.charAt(0).toLowerCase()}${leaveWords.slice(1)}.` : ""}`,
+              text: canRead ? `${ask} The engine reads it back from there on each run and matches it with that value as its id. Approving keeps the value in the records bucket.${typeWords}` : `${g.text}${typeWords}${writable ? ` ${leaveWords}.` : ""}`,
               detail: body,
-              screen: { ask: back ? `${g.address} held a value that only the lost state had. Its live value is in ${where}.` : `${g.address} held a value that only the lost state had. Type its old value, or leave it out.`, typeLabel: "type the old value (echo off)", body },
+              screen: { ask, ...(canType ? { typeLabel: "type the old value (echo off)" } : {}), body },
               choices: [
-                ...(back ? [{ value: "read", text: `Read it back from ${where} (recommended)`, label: `read it back from ${where} (recommended)` }] : []),
+                ...(canRead ? [{ value: "read", text: `Read it back from ${where} (recommended)`, label: `read it back from ${where} (recommended)` }] : []),
                 ...(writable ? [{ value: "leave", text: `${leaveWords}${mark ? " (recommended)" : ""}`, label: `leave it${readers.length ? " and its readers" : ""} out${mark ? " (recommended)" : ""}` }] : []),
               ],
-              ...(back ? { recommend: "read" } : mark ? { recommend: "leave" } : {}),
-              free: true,
-              secret: true,
-              flag: answerFlag(code, [...(back ? ["read"] : []), ...(writable ? ["leave"] : []), "<old value>"].join("|")),
+              ...(canRead ? { recommend: "read" } : mark ? { recommend: "leave" } : {}),
+              ...(canType ? { free: true, secret: true } : {}),
+              flag: answerFlag(code, [...(canRead ? ["read"] : []), ...(writable ? ["leave"] : []), ...(canType ? ["<old value>"] : [])].join("|")),
               apply: async (answer: string) => {
                 if (answer === "leave" && writable) {
                   const now = await leavePlan(s, r, g.address);
@@ -6470,19 +6569,21 @@ async function decideStateless(s: Session): Promise<Action | undefined> {
                   await s.refresh(true);
                   return undefined;
                 }
-                let value = answer;
-                if (back && answer === "read") {
-                  if (!back.secret) value = back.importId;
-                  else {
-                    const res = await s.post("/api/cold-start/read-value", { root: r.dir, variable: back.variable, inputs: s.inputs(u) });
-                    if (res.status !== 200 || typeof res.body.value !== "string") return res.body && res.body.reason ? `behold could not read it back from ${where}. The engine's words:\n  ${G.engineQuote(res.body.reason)}\nType the old value.` : `behold could not read it back from ${where}: ${(res.body && res.body.error) || "the engine gave no value"}. Type the old value.`;
-                    value = res.body.value;
-                  }
-                }
-                if (!value) return "Type the old value.";
-                const res = await s.post("/api/cold-start/pair-line", { root: r.dir, line: G.handPairLine(g.address, value), ...(r.deployment ? { deployment: r.deployment } : {}) });
+                let line: string | undefined;
+                if (answer === "read" && canRead) {
+                  // A secret is named by its holder: the engine reads it on every run, and no value passes through behold.
+                  line = secret ? JSON.stringify({ address: g.address, value_from: "holder", from: "hand" }) : G.handPairLine(g.address, back.importId);
+                } else if (canType && answer && answer !== "read" && answer !== "leave") {
+                  s.pairValues.set(r.key, { ...(s.pairValues.get(r.key) ?? {}), [name]: answer });
+                  line = JSON.stringify({ address: g.address, value_from: `env:${name}`, from: "hand" });
+                } else return canType ? "Type the old value." : `${answer} is not a choice here.`;
+                if (!line) return "Type the old value.";
+                const res = await s.post("/api/cold-start/pair-line", { root: r.dir, line, ...(r.deployment ? { deployment: r.deployment } : {}) });
                 if (res.status !== 200) return res.body.error || "The match was refused.";
                 s.dirty.set(r.key, u);
+                // The folder's dry run reads the new line: it runs again.
+                s.tried.delete(`dryrun@${r.key}`);
+                s.pairsMovedAt.set(r.key, new Date(s.now()).toISOString());
                 return undefined;
               },
             } as Hold;
@@ -6745,10 +6846,17 @@ function stoppedApply(s: Session, u: Unit): Action | undefined {
 }
 
 /** The environment a unit's runs get from its answers, worked out as the runner does (planAnswers), on top of `env`. */
-function offerEnv(s: Session, u: Unit, env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+function offerEnv(s: Session, u: Unit, env: NodeJS.ProcessEnv, readsPairs = false): NodeJS.ProcessEnv {
   const dir = join(s.project, u.dir);
   // The line signs in as the runner's own runs do, and gets the same answers.
-  return answerEnv({ ...env, ...providerSignInEnv(dir, env).env }, dir, parseInputs(s.inputs(u), s.project).inputs);
+  const out = answerEnv({ ...env, ...providerSignInEnv(dir, env).env }, dir, parseInputs(s.inputs(u), s.project).inputs);
+  // An engine line that reads the pairs file (the approve) gets the secret ids typed for this folder, and no log setting.
+  const typed = readsPairs ? s.pairValues.get(u.key) : undefined;
+  if (typed && Object.keys(typed).length) {
+    Object.assign(out, typed);
+    for (const k of PROVIDER_LOG_VARS) delete out[k];
+  }
+  return out;
 }
 
 /**
@@ -9278,7 +9386,7 @@ async function runOffer(s: Session, offer: Offer, shownHash: string): Promise<{ 
   writeFileSync(log, `$ ${offer.line}\n`, { mode: 0o600 });
   const label = `${u ? `[${u.label}] ` : ""}${offer.kind === "tags" ? "Write the tags" : "terraform apply"}`;
   // Secrets never reach the log or the screen: the values in memory are masked where the output shows them.
-  const secrets = [...s.secretNames()].map((n) => s.memory[n]).filter((v): v is string => !!v && v.length > 3);
+  const secrets = [...[...s.secretNames()].map((n) => s.memory[n]), ...[...s.pairValues.values()].flatMap((m) => Object.values(m))].filter((v): v is string => !!v && v.length > 3);
   const mask = (l: string) => secrets.reduce((acc, v) => acc.split(v).join("<sensitive>"), l);
   const tail: string[] = [];
   // The engine's summary lines, kept whole: whether its approve wrote anything is read from them.
@@ -9289,7 +9397,7 @@ async function runOffer(s: Session, offer: Offer, shownHash: string): Promise<{ 
   s.io.stderr(`${label}...\n`);
   const started = s.now();
   // The line gets the answers the folder's dry run and plan were handed, each as TF_VAR_<name>: an engine approve has no saved plan to carry them.
-  const env = u ? offerEnv(s, u, { ...s.io.env }) : { ...s.io.env };
+  const env = u ? offerEnv(s, u, { ...s.io.env }, offer.kind === "tags") : { ...s.io.env };
   const exit = await (s.io.runLine ?? runLineInShell)(offer.line, s.project, env, (l) => {
     const m = mask(l);
     appendFileSync(log, `${m}\n`);
