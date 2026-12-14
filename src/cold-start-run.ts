@@ -6496,7 +6496,8 @@ function engineFacts(rootDir: string, relRec: RunRecord | undefined, relOut: str
     records: Array.isArray(doc.records?.objects) ? doc.records!.objects!.length : 0,
     unread: (doc.unread ?? []).filter((u) => typeof u.address === "string").map((u) => ({ address: u.address!, why: u.reason ?? "", ...(wrote && wrote.addresses.includes(u.address!) ? { stamped: true } : {}) })),
     ...(plan ? { plan } : {}),
-    published: outRec && outRec.state === "succeeded" ? publishedOutputs(jsonOf(outOut)) : [],
+    // What the engine read back as published, and every output the code declares once the folder's plan has none left to publish.
+    published: [...new Set([...(outRec && outRec.state === "succeeded" ? publishedOutputs(jsonOf(outOut)) : []), ...(plan && plan.noChanges ? outputNames(rootDir) : [])])],
   };
 }
 

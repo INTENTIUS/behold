@@ -5290,10 +5290,10 @@ describe("behold cold-start: moving to a new backend, readers whose kubernetes p
     const kc = join(h.base, "kubeconfig");
     writeFileSync(kc, KUBECONFIG);
     writeFileSync(join(h.dir, "net", "outputs.tf"), 'variable "kube_context" {\n  type = string\n}\n\noutput "kube_context" {\n  value = var.kube_context\n}\n');
-    writeFileSync(join(h.dir, "kube", "main.tf"), `${cloud("kube")}${readNet}\nresource "kubernetes_namespace_v1" "apps" {\n  metadata {\n    name = "apps"\n  }\n}\n`);
+    writeFileSync(join(h.dir, "kube", "main.tf"), `${cloud("kube")}${readNet}\nresource "kubernetes_namespace_v1" "apps" {\n  metadata {\n    name = "apps"\n  }\n}\n\noutput "apps_namespace" {\n  value = "apps"\n}\n`);
     writeFileSync(join(h.dir, "edge", "main.tf"), `${cloud("edge")}${readNet}\nprovider "helm" {\n  kubernetes = {\n    config_context = data.terraform_remote_state.net.outputs.kube_context\n  }\n}\n\nresource "kubernetes_namespace_v1" "edge" {\n  metadata {\n    name = "edge"\n  }\n}\n\nresource "helm_release" "web" {\n  name  = "web"\n  chart = "web"\n}\n\nresource "tls_private_key" "k" {\n  algorithm = "RSA"\n}\n\nresource "kubernetes_secret_v1" "tls" {\n  data = {\n    key = tls_private_key.k.private_key_pem\n  }\n}\n`);
     h.engine.bucketOk = true;
-    h.engine.outputs = { net: ["vpc_id", "kube_context"] };
+    h.engine.outputs = { net: ["vpc_id", "kube_context"], kube: ["apps_namespace"] };
     h.engine.values = { kube_context: "kind-kind-qfl" };
     const bin = join(h.base, "choudoufu");
     writeFileSync(bin, "");
@@ -5337,6 +5337,9 @@ describe("behold cold-start: moving to a new backend, readers whose kubernetes p
     const page = html.replace(/<[^>]+>/g, " ").replace(/&#39;/g, "'").replace(/&quot;/g, '"').replace(/\s+/g, " ");
     expect(page).not.toContain("outside this guide");
     expect(page).toContain("helm_release.web is of a type the tool cannot mark.");
+    // Every folder that published is listed, the one no other folder reads too.
+    expect(page).toMatch(/Outputs published: 3 .* kube apps_namespace/);
+    expect(page).toMatch(/Outputs published: 3 .* net kube_context ?, vpc_id/);
   });
 });
 
