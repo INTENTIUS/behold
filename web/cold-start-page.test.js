@@ -270,8 +270,19 @@ describe("the cold-start report deck", () => {
     f.diff = { diff: { nodes: { added: [], removed: [], changed: [] } }, tagChanges: [] };
     const acct = text(pageOf(coldStartPage(f, WHEN), "account"));
     expect(acct).toContain("Changed by this recovery's applies: 1 resource");
-    expect(acct).toContain("1 update wrote nothing to the account.");
+    expect(acct).toContain("1 update kept every value your live resources report; the provider still ran its update, so the cloud may have recorded a new modification time.");
     expect(acct).not.toMatch(/aws_thing\.net_1 net Recorded in state only/);
+  });
+
+  it("says each kind of update that changes no value in its own sentence, and nowhere that an update wrote nothing", () => {
+    const f = stateFacts();
+    f.graph.pairing[0].report.paired.push({ address: "aws_thing.net_1", nativeId: "q-1", node: key("q-1") }, { address: "aws_thing.net_2", nativeId: "q-2", node: key("q-2") });
+    f.run.units[0] = unit("net", 3, { acceptedChanges: [{ address: "aws_thing.net_1", attributes: ["tags"], kind: "quiet", quietKind: "novalue", why: "tags.owner repeats the provider's default tags" }, { address: "aws_thing.net_2", attributes: ["password"], kind: "quiet", quietKind: "state", why: "only how state marks a value's sensitivity changes" }] });
+    f.diff = { diff: { nodes: { added: [], removed: [], changed: [] } }, tagChanges: [] };
+    const html = coldStartPage(f, WHEN);
+    const acct = text(pageOf(html, "account"));
+    expect(acct).toContain("1 update changed how state marks a value's sensitivity; the apply recorded it in state and called no provider. 1 update kept every value your live resources report; the provider still ran its update, so the cloud may have recorded a new modification time.");
+    expect(text(html)).not.toMatch(/(wrote|writes?) nothing|changed nothing/);
   });
 
   it("one source for change counts: page 1, Account changes and Changes in this recovery agree", () => {

@@ -114,6 +114,7 @@ import {
   stateCountLine,
   ownershipOf,
   ownershipLine,
+  ownershipReasons,
   appliedClass,
   COMPUTED_WORDS,
   UNASKED_WORDS,
@@ -859,8 +860,11 @@ describe("the engine's ownership rungs", () => {
     ];
     expect(ownershipOf({ entries }).length).toBe(5);
     expect(ownershipOf({ imports_out: { entries } }).length).toBe(5);
-    expect(ownershipLine(ownershipOf({ entries }))).toBe("Ownership of the 5 resources: 1 by tag, 1 by label, 1 by configuration, 2 with no marker: the type carries no tags.");
+    expect(ownershipLine(ownershipOf({ entries }))).toBe("Ownership of the 5 resources: 1 by tag, 1 by label, 1 by configuration, 2 with no marker.");
     expect(ownershipLine(ownershipOf({ entries: [{ address: "a.b" }] }))).toBe("");
+    // The engine's words are quoted on lines of their own, never run into the sentence.
+    expect(ownershipReasons(ownershipOf({ entries }))).toEqual(["The engine's reason for each one with no marker:", '  aws_x.y, aws_x.z: "the type carries no tags"']);
+    expect(ownershipReasons(ownershipOf({ entries: entries.slice(0, 3) }))).toEqual([]);
   });
 
   it("adds up to Done's count: generated values said apart, and each resource with no rung named as such", () => {
@@ -1653,7 +1657,7 @@ describe("changes at Done that are not someone else's", () => {
     expect(ownChange(diff.diff.nodes.changed[1], names)).toBe("status");
     expect(ownChange(diff.diff.nodes.changed[3], names)).toBe("");
     const lines = listingDifferences(diff, { lines: [] }, names);
-    expect(lines.join(" ")).toBe("Between the two listings someone else created 1 resource: stray. The applies did not make it. None were deleted. 1 resource changed: hand-edited. The applies changed nothing, so these are someone else's. The applies wrote 2 of their own release revision records. 2 resources changed only in what the platform reports: readings and status.");
+    expect(lines.join(" ")).toBe("Between the two listings someone else created 1 resource: stray. The applies did not make it. None were deleted. 1 resource changed by someone else: hand-edited. The applies wrote 2 of their own release revision records. 2 resources changed only in what the platform reports: readings and status.");
   });
 });
 

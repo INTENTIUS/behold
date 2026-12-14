@@ -14,7 +14,7 @@
 // can disagree. The report names no product but its own maker, in the small
 // provenance line on page 1. The page has no script and loads nothing: its
 // style is inline and its pictures are inline SVG.
-import { MARKER_TAGS, addressTable, appliedNames, closingCount, indexSources, ownChange, ownershipLine, OWNERSHIP_RUNGS, shellWord } from "./cold-start-steps.js";
+import { MARKER_TAGS, addressTable, appliedNames, closingCount, indexSources, ownershipLine, OWNERSHIP_RUNGS, shellWord, someoneElses, uncomparedLine, appliedQuietLine } from "./cold-start-steps.js";
 
 /**
  * The nouns the page says the estate's cloud with: the run's own (one
@@ -529,41 +529,46 @@ export function deckView(facts) {
   const ignored = edits.filter((e) => e.kind === "ignore_changes").reduce((a, e) => a + Math.max(1, e.attributes.length), 0);
 
   // What changed in the account that this recovery does not explain: one row per resource.
+  // Every object an apply of an update or a tag write of this recovery touched is its own; a time that moved alone is no change.
   const outside = [];
+  let uncompared = 0;
   if (hasDiff) {
-    const d = f.diff.diff.nodes || {};
-    const tagsOf = new Map(list(f.diff.tagChanges).map((c) => [c.key, c]));
-    // What the platform reports of itself, and the records an applied resource writes, are not someone else's.
     const ownNames = appliedNames(units.flatMap((u) => u.accepted.map((a) => a.address)), graph && graph.pairing);
-    const mine = (n) => !!ownChange(n, ownNames);
-    const explains = (key, attr) => readerWrites.some((r) => r.node === key) || settings.some((s) => (s.node ? s.node === key : s.ids.some((id) => key.endsWith(`/${id}`))) && flat(s.attribute) === flat(attr.split(/[.[]/)[0]));
-    for (const n of list(d.added)) if (!mine(n) && !readerWrites.some((r) => r.node === str(n.key))) outside.push({ key: str(n.key), name: resourceWords(n.key), what: ["Created"] });
-    for (const n of list(d.removed)) if (!mine(n) && !readerWrites.some((r) => r.node === str(n.key))) outside.push({ key: str(n.key), name: resourceWords(n.key), what: ["Deleted"] });
-    for (const n of list(d.changed)) {
-      if (mine(n)) continue;
-      const key = str(n.key);
-      const t = tagsOf.get(key);
+    // A tag write is the new backend's: in the state ending a marker tag is no write of this recovery.
+    const touchedKeys = new Set([...(stateless ? gained.map((g) => g.key) : []), ...readerWrites.map((r) => r.node).filter(Boolean)]);
+    const touchedIds = [];
+    for (const u of units)
+      for (const a of u.accepted) {
+        const p = u.pairOf(a.address) || u.pairOf(String(a.address).replace(/\[[^\]]*\]$/, ""));
+        if (!p) continue;
+        if (p.node) touchedKeys.add(p.node);
+        touchedIds.push(...p.ids);
+      }
+    const touched = (key) => touchedKeys.has(str(key)) || touchedIds.some((id) => str(key) === id || str(key).endsWith(`/${id}`));
+    const d = someoneElses(f.diff, touched, ownNames);
+    uncompared = d.uncompared;
+    for (const n of d.added) outside.push({ key: str(n.key), name: resourceWords(n.key), what: ["Created"] });
+    for (const n of d.removed) outside.push({ key: str(n.key), name: resourceWords(n.key), what: ["Deleted"] });
+    for (const c of d.changed) {
+      const key = str(c.node.key);
+      const t = c.tags;
       const what = [];
-      // Tags an apply of this recovery set (an accepted change of tags) are its own change, not someone else's.
-      const ownTags = explains(key, "tags");
-      if (t && !ownTags) {
-        for (const x of list(t.added)) if (stateless ? !MARKER_TAGS.test(x.tag) : true) what.push(changeWords(x.tag, undefined, x.after, true));
-        for (const x of list(t.changed)) if (stateless ? !MARKER_TAGS.test(x.tag) : true) what.push(changeWords(x.tag, x.before, x.after, true));
+      if (t) {
+        for (const x of list(t.added)) what.push(changeWords(x.tag, undefined, x.after, true));
+        for (const x of list(t.changed)) what.push(changeWords(x.tag, x.before, x.after, true));
         for (const x of list(t.removed)) what.push(changeWords(x.tag, x.before, undefined, true));
       }
-      for (const p of list(n.properties)) {
+      for (const p of c.properties) {
         const path = str(p.path);
         if (TAG_PATH.test(path)) {
           // A tag path the tag reading did not name is still a change.
-          if (!t && !ownTags) what.push("Tags changed");
+          if (!t) what.push("Tags changed");
           continue;
         }
-        const attr = path.replace(/^attrs\./, "");
-        if (explains(key, attr)) continue;
-        what.push(changeWords(attr, p.before, p.after));
+        what.push(changeWords(path.replace(/^attrs\./, ""), p.before, p.after));
       }
-      if (!t && !list(n.properties).length) what.push("Changed");
-      if (what.length) outside.push({ key, name: resourceWords(key), what: [...new Set(what)] });
+      if (!what.length) what.push("Changed");
+      outside.push({ key, name: resourceWords(key), what: [...new Set(what)] });
     }
     outside.sort(byKey);
   }
@@ -680,6 +685,7 @@ export function deckView(facts) {
     how: units.some((u) => u.how) ? Object.fromEntries(Object.keys(HOW).map((k) => [k, units.reduce((a, u) => a + (u.how ? u.how[k] : 0), 0)])) : null,
     bucketGaps: bucketGaps(units),
     outside,
+    uncompared,
     notInCode,
     notInCodeScopes,
     scopeListings: list(run && run.scopeListings).filter((x) => obj(x) && typeof x.where === "string").map((x) => ({ where: str(x.where), first: listing(x.first), second: listing(x.second) })),
@@ -1277,6 +1283,8 @@ function pageAccount(v) {
     const quietOnly = (t) => t.settings.length > 0 && t.settings.every((x) => x.kind === "quiet");
     const wrote = M.touched.filter((t) => !quietOnly(t));
     const stillN = M.touched.length - wrote.length;
+    // Each resource of quiet updates only, by its kind: state's sensitivity marks only, or every value kept while the provider's update ran.
+    const stillState = M.touched.filter((t) => quietOnly(t) && t.settings.every((x) => x.quietKind === "state")).length;
     const madeN = M.tags + wrote.length + M.readers.length + M.unrecorded.reduce((a, x) => a + x.n, 0);
     const scanCell = (t) => (t === "same" ? "No difference" : t === "changed" ? "Changed" : "Not compared");
     const scanCol = M.touched.length > 0;
@@ -1312,7 +1320,7 @@ function pageAccount(v) {
     const created = v.units.reduce((a, u) => a + (u.applied ? u.applied.add : 0), 0) || M.readers.filter((r) => r.effect === "replace").length;
     const deleted = v.units.reduce((a, u) => a + (u.applied ? u.applied.destroy : 0), 0) || M.readers.filter((r) => r.effect === "replace").length;
     const cd = `${created ? `${created} created.` : "None created."} ${deleted ? `${deleted} deleted.` : "None deleted."}`;
-    const still = stillN ? `<p class="say" data-closing="wrote-nothing">${plural(stillN, "update")} wrote nothing to the ${PN.scope}.</p>` : "";
+    const still = stillN ? `<p class="say" data-closing="quiet-updates">${esc(appliedQuietLine(stillState, stillN - stillState, pageThings()))}</p>` : "";
     const made = `<h3 data-closing="made">Changed by this recovery's applies: <span class="c">${plural(madeN, "resource")}</span>. ${cd}</h3>${madeN ? table(["Resource", "What this recovery did", ...(scanCol ? ["Second scan"] : [])], madeRows) : `<p class="say">None.</p>`}${still}${why}${records}`;
     const out = v.outside.length
       ? `<h3 class="bad" data-closing="outside">Not made by this recovery: <span class="c">${v.outside.length}</span></h3><p class="say bad strong">${esc(outsideSentence(v.outside.length))}</p>${table(
@@ -1320,7 +1328,8 @@ function pageAccount(v) {
           v.outside.map((x) => `<tr><td data-h="Resource">${esc(x.name)}</td><td data-h="What changed">${x.what.map(esc).join("<br>")}</td></tr>`),
         )}`
       : `<h3 data-closing="outside">Not made by this recovery: <span class="c">0</span></h3>`;
-    body = `${made}\n${out}\n<p class="say strong" data-closing="diff">Nothing else changed.</p>`;
+    const unc = v.uncompared ? `<p class="say warn" data-closing="uncompared">${esc(uncomparedLine(v.uncompared))}</p>` : "";
+    body = `${made}\n${out}\n${unc}${v.uncompared ? "" : `<p class="say strong" data-closing="diff">Nothing else changed.</p>`}`;
   }
   return `<h2>${esc(capWord(PN.scope))} changes</h2>
 <p class="lede">${esc([scope, ev].filter(Boolean).join(" "))}</p>

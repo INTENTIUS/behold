@@ -6562,19 +6562,21 @@ export function leftOutLines(s: Session, facts?: Any): string[] {
       // What is true of each: listed nowhere (it may be gone), or still in the cloud and only out of the state.
       (nothingListed(s, u.key, a) ? gone : live).push(a);
     }
-    const asideNow: string[] = tbl ? tbl.aside : [...new Set(addrs.filter((a) => fileOf(a)).map((a) => a.replace(/\[[^\]]*\]$/, "")))];
-    for (const a of asideNow) if (!backs.some((b) => b.a === a)) backs.push({ u, a });
+    // Each resource named above is put back by its own block's line, first; then any other block set aside in the folder.
+    const block = (a: string) => a.replace(/\[[^\]]*\]$/, "");
+    const asideNow: string[] = [...addrs.filter((a) => fileOf(a)).map(block), ...(tbl ? tbl.aside : [])];
+    for (const a of asideNow) if (!backs.some((b) => b.u.key === u.key && b.a === a)) backs.push({ u, a });
   }
   if (!named.length) return [];
   const say: string[] = [];
   if (live.length) say.push(`${live.length === 1 ? "It is" : `${live.length} are`} in the ${G.nouns().scope} and out of the state only${gone.length ? `: ${live.join(", ")}` : ""}. Put ${live.length === 1 ? "it" : "each"} back and match ${live.length === 1 ? "it" : "them"} to import ${live.length === 1 ? "it" : "them"}.`);
   if (gone.length) say.push(`${gone.length === 1 ? "It is" : `${gone.length} are`} listed nowhere${live.length ? `: ${gone.join(", ")}` : ""}. Once you are sure ${gone.length === 1 ? "it is" : "they are"} gone, delete ${gone.length === 1 ? "its" : "each"} commented block.`);
-  const first = backs[0];
+  const backLine = (b: { u: Any; a: string }) => `${againLine(s)} ${answerFlag(`put-back.${readableCode(`x.${b.u.key}`).slice(2)}.${b.a}`, "write")}`;
   return [
     `Left out of the state: ${named.join(", ")}.`,
     ...say,
     ...(finds.length ? [`${finds.length === 1 ? "This line finds it" : "These lines find each one"}:`, ...finds] : []),
-    ...(first ? [`To put one back and match it: ${againLine(s)} ${answerFlag(`put-back.${readableCode(`x.${first.u.key}`).slice(2)}.${first.a}`, "write")}`] : []),
+    ...(backs.length === 1 ? [`To put it back and match it: ${backLine(backs[0]!)}`] : backs.length ? ["To put one back and match it, its line:", ...backs.map((b) => `  ${b.u.label} ${b.a}: ${backLine(b)}`)] : []),
   ];
 }
 

@@ -1521,6 +1521,11 @@ export function noValueChangeLine(n) {
   return n ? `${n} update${n === 1 ? " keeps" : "s keep"} every value your live ${liveThings()} report; the provider still runs its update, so the cloud may record a new modification time.` : "";
 }
 
+/** The two kinds' sentences once the apply ran: `st` updates of state's sensitivity marks only, `nv` updates that kept every value. */
+export function appliedQuietLine(st, nv, things = liveThings()) {
+  return [st ? `${st} update${st === 1 ? " changed" : "s changed"} how state marks a value's sensitivity; the apply recorded ${st === 1 ? "it" : "them"} in state and called no provider.` : "", nv ? `${nv} update${nv === 1 ? " kept" : "s kept"} every value your live ${things} report; the provider still ran its update, so the cloud may have recorded a new modification time.` : ""].filter(Boolean).join(" ");
+}
+
 /** The kind of one update said apart from the writing ones: state, or novalue (behold's own reading included: the provider's update runs). */
 export const quietKindOf = (c) => (c && c.quietKind === "state" ? "state" : "novalue");
 
@@ -2122,7 +2127,8 @@ export function stateFacts(state, facts) {
     const d = u.data;
     const plan = planView(d.plan, { read: d.planRead, updates: d.planUpdates, readChanges: !!(d.planAt && state.readChanges && state.readChanges[u.key] === d.planAt), ticked: new Set(d.planAt && state.ticks && state.ticks[u.key] && state.ticks[u.key].at === d.planAt ? state.ticks[u.key].keys : []), choices: (state.generated && state.generated[u.key]) || {}, engine: engineGenerated(d.importsRun), quiet: planQuiet({ ...d, planClass: classOf(state, u) }), applied: appliedClass({ ...d, planClass: classOf(state, u) }), notRun: notRunOf(appliedClass({ ...d, planClass: classOf(state, u) })), overwrite: overwritesChosen(state, u.key, d.planAt), readBack: readBackOf(d.importsRun, (state.generated && state.generated[u.key]) || {}) });
     const edit = (facts.edits || {})[u.dir] || null;
-    const done = !!(plan && plan.applied);
+    // A folder with no plan of its present files is done when its state is back: a file Done wrote after the last plan changes nothing recovered.
+    const done = plan ? !!plan.applied : !!d.recovered;
     return {
       key: u.key,
       dir: u.dir,
@@ -2617,7 +2623,7 @@ export function appliedChanges(state, facts, rows) {
   const n = over.length + other.length;
   const st = quiet.filter((c) => c.quietKind === "state").length;
   const nv = quiet.length - st;
-  const still = [st ? `${st} update${st === 1 ? " changed" : "s changed"} how state marks a value's sensitivity; the apply recorded ${st === 1 ? "it" : "them"} in state and called no provider.` : "", nv ? `${nv} update${nv === 1 ? " kept" : "s kept"} every value your live ${liveThings()} report; the provider still ran its update, so the cloud may have recorded a new modification time.` : ""].filter(Boolean).join(" ");
+  const still = appliedQuietLine(st, nv);
   return { over, other, quiet, lines, still, changed: n ? `The applies changed ${n} resource${n === 1 ? "" : "s"}. ${lines.join(" ")}` : "", line: [n ? `The applies changed ${n} resource${n === 1 ? "" : "s"}. ${lines.join(" ")}` : "", still].filter(Boolean).join(" ") };
 }
 
@@ -2652,6 +2658,87 @@ export const OWN_CHANGES = {
   records: [{ name: /^sh\.helm\.release\.v1\.(.+)\.v\d+$/, what: "release revision records" }],
 };
 
+/**
+ * A listed path that is a creation or modification time. A time that moved
+ * alone is never a change: an update that keeps every value still moves it,
+ * and a listing may read it again at another value.
+ */
+const TIME_NAMES = new Set(["createtime", "creationtime", "creationtimestamp", "createdat", "createdtime", "createdon", "created", "creationdate", "createddate", "timecreated", "updatetime", "updatedat", "updatedtime", "updatedon", "updated", "timeupdated", "lastupdated", "lastupdatetime", "lastupdatedtime", "lastupdateddate", "lastmodified", "lastmodifiedtime", "lastmodifieddate", "lastmodifiedat", "modifiedtime", "modifiedat", "modificationtime", "modifytime", "timemodified", "lastchangedtime", "changetime"]);
+export function timePath(path) {
+  const last = String(path || "").split(".").pop() || "";
+  return TIME_NAMES.has(last.replace(/\[.*$/, "").toLowerCase().replace(/[^a-z0-9]/g, ""));
+}
+
+/**
+ * The listed objects this recovery touched: each one an apply of an update
+ * changed (every address of an accepted plan, of every kind, by its matched
+ * listing node or id), and each one a tag write marked. `accepted` is
+ * [{ unit, address }]; `pairing` the graph's sections; `gained` the keys that
+ * gained marker tags. Returns a test on a listing key.
+ */
+export function recoveryTouched(accepted, pairing, gained = []) {
+  const keys = new Set(gained);
+  const ids = new Set();
+  const block = (a) => String(a).replace(/\[[^\]]*\]$/, "");
+  for (const { unit, address } of accepted || []) {
+    for (const sec of pairing || []) {
+      if (!sec || !sec.report) continue;
+      // A unit's section: its folder's pairs file, or its deployment's.
+      if (unit && unit.dir !== undefined && sec.root !== unit.dir) continue;
+      if (unit && unit.deployment && String(sec.file || "").split("/").pop() !== pairsFileOf(unit.deployment)) continue;
+      for (const p of sec.report.paired || []) {
+        if (!p || (p.address !== address && block(p.address) !== address)) continue;
+        if (p.node) keys.add(String(p.node));
+        for (const id of [p.nativeId, p.native_id]) if (id) ids.add(String(id));
+      }
+    }
+  }
+  return (key) => {
+    const k = String(key || "");
+    return keys.has(k) || [...ids].some((id) => k === id || k.endsWith(`/${id}`));
+  };
+}
+
+/**
+ * The changes between the first listing and the last that nobody here
+ * explains: an object created or deleted, or one whose listed values differ
+ * (a time that moved alone is none), that no apply or tag write of this
+ * recovery touched. What the platform reports of itself is counted in `own`.
+ * An object the two listings cannot compare (one read did not observe it, or
+ * the diff gives no values for it) is counted in `uncompared`, never listed.
+ */
+export function someoneElses(diff, touched = () => false, appliedSet = new Set()) {
+  const all = (diff && diff.diff && diff.diff.nodes) || {};
+  const own = { reading: 0, status: 0, record: 0 };
+  const tagsOf = new Map(((diff && diff.tagChanges) || []).map((c) => [c.key, c]));
+  const list = (xs) => (Array.isArray(xs) ? xs : []);
+  const kept = (n) => {
+    const k = ownChange(n, appliedSet);
+    if (k) own[k]++;
+    return !k && !touched(n && n.key);
+  };
+  const changed = [];
+  let uncompared = list(all.notObserved).length;
+  for (const n of list(all.changed)) {
+    if (!kept(n)) continue;
+    const t = tagsOf.get(n.key);
+    const tagMoves = !!t && list(t.added).length + list(t.changed).length + list(t.removed).length > 0;
+    if (!Array.isArray(n.properties)) {
+      if (tagMoves) changed.push({ node: n, properties: [], tags: t });
+      else uncompared++;
+      continue;
+    }
+    const properties = n.properties.filter((p) => !timePath(p && p.path) && !OWN_CHANGES.statusPaths.test(String((p && p.path) || "")));
+    if (properties.length || tagMoves) changed.push({ node: n, properties, tags: t || null });
+  }
+  return { added: list(all.added).filter(kept), removed: list(all.removed).filter(kept), changed, uncompared, own };
+}
+
+/** The sentence for the objects the two listings cannot compare, or "". */
+export function uncomparedLine(n) {
+  return n ? `The two listings give no comparison for ${n} resource${n === 1 ? "" : "s"}, counted here apart from the list.` : "";
+}
+
 /** The names an applied resource goes by: its address's name and its matched object's id, each with - and _ alike. */
 export function appliedNames(addresses, pairing) {
   const norm = (x) => String(x).toLowerCase().replace(/_/g, "-");
@@ -2676,33 +2763,27 @@ export function ownChange(node, names) {
   return "";
 }
 
-export function listingDifferences(diff, applied, appliedSet = new Set()) {
-  const all = (diff && diff.diff && diff.diff.nodes) || {};
+export function listingDifferences(diff, applied, appliedSet = new Set(), touched = () => false) {
   // What the platform and the applies made of themselves is said apart, never as someone else's.
-  const own = { reading: 0, status: 0, record: 0 };
-  const keep = (xs) => (Array.isArray(xs) ? xs : []).filter((n) => {
-    const k = ownChange(n, appliedSet);
-    if (k) own[k]++;
-    return !k;
-  });
-  const nodes = { added: keep(all.added), removed: keep(all.removed), changed: keep(all.changed) };
-  const of = (k) => nodes[k];
+  const d = someoneElses(diff, touched, appliedSet);
+  const own = d.own;
   const names = (xs) => {
     const ns = xs.map(listedName);
     return `${ns.slice(0, DIFF_NAMES_SHOWN).join(", ")}${ns.length > DIFF_NAMES_SHOWN ? ` and ${ns.length - DIFF_NAMES_SHOWN} more` : ""}`;
   };
-  const added = of("added");
-  const removed = of("removed");
-  const changed = of("changed");
+  const added = d.added;
+  const removed = d.removed;
+  const changed = d.changed.map((c) => c.node);
   const res = (n) => `${n} resource${n === 1 ? "" : "s"}`;
-  const ownSay = [own.record ? `The applies wrote ${own.record} of their own ${OWN_CHANGES.records[0].what}.` : "", own.reading + own.status ? `${res(own.reading + own.status)} changed only in what the platform reports: readings and status.` : ""].filter(Boolean);
+  const ownSay = [own.record ? `The applies wrote ${own.record} of their own ${OWN_CHANGES.records[0].what}.` : "", own.reading + own.status ? `${res(own.reading + own.status)} changed only in what the platform reports: readings and status.` : "", uncomparedLine(d.uncompared)].filter(Boolean);
   if (!added.length && !removed.length && !changed.length) return ownSay;
   const out = [];
   const made = [added.length ? `created ${res(added.length)}: ${names(added)}` : "", removed.length ? `deleted ${res(removed.length)}: ${names(removed)}` : ""].filter(Boolean);
   if (made.length) out.push(`Between the two listings someone else ${made.join("; and ")}. The applies did not make ${added.length + removed.length === 1 ? "it" : "them"}.`);
   if (!added.length) out.push("None were created.");
   if (!removed.length) out.push("None were deleted.");
-  if (changed.length) out.push(`${res(changed.length)} changed: ${names(changed)}.${applied && applied.lines.length ? " The applies' own changes follow. Any other change is someone else's." : " The applies changed nothing, so these are someone else's."}`);
+  // Every object an apply or a tag write of this recovery touched is out of this list already: what is left is someone else's.
+  if (changed.length) out.push(`${res(changed.length)} changed by someone else: ${names(changed)}.${applied && applied.lines.length ? " The applies' own changes follow." : ""}`);
   else out.push("None changed.");
   return [...out, ...ownSay];
 }
@@ -2732,14 +2813,21 @@ export function ownershipLine(rows, counts) {
   const n = (r) => res.filter((x) => x.rung === r).length;
   const parts = [];
   for (const r of ["tag", "label", "record", "configuration"]) if (n(r)) parts.push(`${n(r)} by ${r}`);
-  if (n("none")) {
-    const why = [...new Set(res.filter((x) => x.rung === "none").map((x) => x.reason).filter(Boolean))];
-    parts.push(`${n("none")} with no marker${why.length ? `: ${why.join("; ")}` : ""}`);
-  }
+  // The engine's reasons are its own text: quoted on lines of their own (ownershipReasons), never run into this sentence.
+  if (n("none")) parts.push(`${n("none")} with no marker`);
   if (total > res.length) parts.push(`${total - res.length} no import run named`);
   const plural = (k, one) => `${k} ${one}${k === 1 ? "" : "s"}`;
   const genLine = genN ? ` ${genN === 1 ? "The generated value holds" : `The ${genN} generated values hold`} no cloud marker.` : "";
   return `${parts.length ? `Ownership of the ${plural(total, "resource")}: ${parts.join(", ")}.` : ""}${genLine}`.trim();
+}
+
+/** The engine's reason for each resource with no marker, quoted on a line of its own under one lead line: one line per reason, with the resources it names. [] when it gave none. */
+export function ownershipReasons(rows) {
+  const by = new Map();
+  for (const x of rows || []) if (x && x.rung === "none" && x.reason && !GENERATED_TYPE.test(String(x.address).replace(/^(module\.[^.]+\.)*/, ""))) by.set(x.reason, [...(by.get(x.reason) || []), x.address]);
+  if (!by.size) return [];
+  const named = (as) => `${as.slice(0, 3).join(", ")}${as.length > 3 ? ` and ${as.length - 3} more` : ""}`;
+  return ["The engine's reason for each one with no marker:", ...[...by].map(([why, as]) => `  ${named(as)}: "${String(why).replace(/\s+/g, " ").trim()}"`)];
 }
 
 /** The ownership rows of every unit, from its newest imports run, else its dry run. */
@@ -2749,6 +2837,14 @@ export function unitsOwnership(state, facts) {
     const a = ownershipOf(d.importsRun);
     return a.length ? a : ownershipOf(d.dryRun);
   });
+}
+
+/** The test for an object this recovery touched, from the facts Done reads: every accepted plan's addresses, by unit, and the keys that gained marker tags. */
+export function touchedOf(state, facts) {
+  const units = unitsOf(state, facts);
+  const accepted = Object.entries((facts.guide && facts.guide.accepted) || {}).flatMap(([key, a]) => ((a && a.changes) || []).map((c) => ({ unit: units.find((u) => u.key === key) || null, address: c.address })));
+  // A tag write is the new backend's: in the state ending a marker tag is no write of this recovery.
+  return recoveryTouched(accepted, facts.graph && facts.graph.pairing, state.choice === "stateless" ? markerChanges(facts.diff).gainedKeys.map((g) => g.key) : []);
 }
 
 export function doneFacts(state, facts) {
@@ -2769,13 +2865,13 @@ export function doneFacts(state, facts) {
       from: (facts.runs && facts.runs.engine && facts.runs.engine.path) || "",
       draw: facts.diff && facts.diff.draw,
       open: tagged.open,
-      notes: [...(tagged.listing ? [tagged.listing] : []), ...tagged.notes, ...[ownershipLine(unitsOwnership(state, facts), stateCounts(facts.run))].filter(Boolean)],
+      notes: [...(tagged.listing ? [tagged.listing] : []), ...tagged.notes, ...[ownershipLine(unitsOwnership(state, facts), stateCounts(facts.run))].filter(Boolean), ...ownershipReasons(unitsOwnership(state, facts))],
     };
   }
   const s = stateFacts(state, facts);
   const applied = appliedChanges(state, facts, s.rows);
   const names = appliedNames(Object.values((facts.guide && facts.guide.accepted) || {}).flatMap((a) => ((a && a.changes) || []).map((c) => c.address)), facts.graph && facts.graph.pairing);
-  const differs = facts.diff && facts.diff.diff && !markers.unchanged ? listingDifferences(facts.diff, applied, names) : [];
+  const differs = facts.diff && facts.diff.diff && !markers.unchanged ? listingDifferences(facts.diff, applied, names, touchedOf(state, facts)) : [];
   return {
     choice: "state",
     listed,
@@ -2789,12 +2885,14 @@ export function doneFacts(state, facts) {
       : applied.lines.length
         ? `${markers.unchanged ? "The second listing shows no change beyond the applies. " : "The two listings differ. Look at the drawing below before going on. "}${applied.line}`
         : markers.unchanged
-          ? `Nothing in your ${NOUNS.scope} changed.`
+          ? applied.still
+            ? `The second listing shows no change. ${applied.still}`
+            : `Nothing in your ${NOUNS.scope} changed.`
           : `The two listings differ. Look at the drawing below before going on.`,
     rows: s.rows,
     draw: facts.diff && facts.diff.draw,
     open: s.rows.filter((r) => !r.done).map((r) => `${r.label}: run terraform plan again after the apply; it should say no changes.`),
-    notes: [ownershipLine(unitsOwnership(state, facts), stateCounts(facts.run))].filter(Boolean),
+    notes: [ownershipLine(unitsOwnership(state, facts), stateCounts(facts.run)), ...ownershipReasons(unitsOwnership(state, facts))].filter(Boolean),
   };
 }
 

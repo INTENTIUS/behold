@@ -1941,6 +1941,21 @@ export function planInputPrint(dir: string, deployment = "", answers: Readonly<R
 }
 
 /**
+ * Whether a folder's local state is back: its state file (a deployment's own,
+ * or its workspace's) holds every address its imports file names, else every
+ * address its pairs file names. False with nothing to hold or no state file.
+ */
+export function stateHolds(dir: string, deployment: string, importsText: string | undefined, pairsText: string | undefined): boolean {
+  const want = importsText !== undefined ? [...importsText.matchAll(/^\s*to\s*=\s*(\S+)\s*$/gm)].map((m) => m[1]!) : pairsText !== undefined ? [...pairedAddresses(pairsText)] : [];
+  if (!want.length) return false;
+  for (const f of deployment ? [localStatePath(deployment), join("terraform.tfstate.d", deployment, "terraform.tfstate")] : ["terraform.tfstate"]) {
+    const have = localStateMeta(join(dir, f)).addresses;
+    if (have) return want.every((a) => have.includes(a));
+  }
+  return false;
+}
+
+/**
  * Whether a plan is of other inputs than the folder holds now: by the hash of
  * its inputs when it kept one, else by the person's edits as before.
  */
@@ -4156,6 +4171,8 @@ export function coldStartRunner(deps: RunnerDeps) {
       imports,
       pairsFile: pairsText === undefined ? null : { lines: [...pairedAddresses(pairsText)].length },
       importsFile: existsSync(join(dir, imports)),
+      /** Its state is back: a local state file holds every address it imports (or matched). Read from the files, so a later process says so whatever its kept plan's age. */
+      recovered: stateHolds(dir, deployment, existsSync(join(dir, imports)) ? readFileSafe(join(dir, imports)) : undefined, pairsText),
       // A plan that stopped on an error is no plan to apply: it carries the error, not ready counts.
       plan: planText ? (planRec!.state === "failed" ? { ...(planSummary(planText) ?? {}), failed: true, error: planError(readFileSafe(file(project, "tfplan", root, "log", deployment))) } : (planSummary(planText) ?? null)) : null,
       /** The in-place changes read off the plan's text, when no saved plan could be read. */
@@ -4248,6 +4265,7 @@ export function coldStartRunner(deps: RunnerDeps) {
         deploymentHint: hint ? hint.hint : null,
         tfvars: tfvars.sort(),
         importsFile: one.importsFile,
+        recovered: one.recovered,
         plan: one.plan,
         planUpdates: one.planUpdates,
         planRead: one.planRead,
