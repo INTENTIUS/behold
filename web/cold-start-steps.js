@@ -1337,10 +1337,11 @@ export function pairFacts(state, facts) {
     const reported = section && section.report ? new Set([...(section.report.paired || []), ...(section.report.kept || [])].map((x) => x && x.address).filter(Boolean)).size : 0;
     const stale = hasPairs && reported > 0 && typeof u.data.pairsFile.lines === "number" && u.data.pairsFile.lines < reported;
     const hasReport = hasPairs && !!section && !!section.report && !stale;
-    const up = open > 0 && !leftOut ? upstream(u) : { waiting: [], rematch: "" };
-    const waiting = hasReport ? up.waiting : [];
+    // A reader not matched yet waits too: it is matched only once what it reads is back and its read points there.
+    const up = (open > 0 || !hasReport) && !leftOut ? upstream(u) : { waiting: [], rematch: "" };
+    const waiting = up.waiting;
     const rematch = hasReport && !waiting.length ? up.rematch : "";
-    const ready = ((hasReport && !rematch && outsideOpen === 0 && (open === 0 || leftOut)) || (hasReport && waiting.length > 0)) && !cannotTell.length;
+    const ready = ((hasReport && !rematch && outsideOpen === 0 && (open === 0 || leftOut)) || waiting.length > 0) && !cannotTell.length;
     const account = u.dep && ACCOUNT.test(u.dep.account || "") ? u.dep.account : "";
     return { key: u.key, dir: u.dir, deployment: u.deployment, label: u.label, unit: u, pairs: u.data.pairs, hasPairs, stale, section, counts, groups, unproven: section && section.report ? unprovenLogged(section.report) : [], open, unpaired, cannotTell, outside: outsideView(outside), outsideOpen, leftOut, ready, waiting, waitsOn: up.on || "state", rematch, account, accountListed: !account || listed.includes(account) };
   });
@@ -1378,7 +1379,7 @@ function upstreamWaits(state, facts) {
     const h = holds[u.key];
     // Moving to a new backend, a reader's Match waits until each folder it reads is tagged, its plan handled, its outputs
     // published, and the read moved onto them (the "outputs" hold): only then do its import ids render.
-    if (h && (h.kind === "upstream" || h.kind === "repoint" || h.kind === "outputs")) return { waiting: h.on.length ? h.on : ups, rematch: "", on: state.choice === "stateless" ? "outputs" : "state" };
+    if (h && READER_HOLDS.includes(h.kind)) return { waiting: h.on.length ? h.on : ups, rematch: "", on: state.choice === "stateless" ? "outputs" : "state" };
     const matched = Date.parse((runs[`pair@${u.key}`] || {}).endedAt || "") || 0;
     // Its upstream came back since: its state planned, or (moving to a new backend) its outputs published and read back.
     const published = (x) => !!(x.data && x.data.outputs && (x.data.outputs.names || []).length && Date.parse(x.data.outputs.at) > matched);
@@ -1959,23 +1960,30 @@ export function resourceCount(state, facts) {
   const units = {};
   let resources = 0;
   let generated = 0;
+  let aside = 0;
   for (const r of rows) {
     const got = reportResources(r.section && r.section.report);
     if (!got) continue;
-    units[r.key] = got;
-    resources += got.resources.length;
+    // A block set aside by a leave-out is still declared: counted, and said as set aside, before and after its folder is matched again without it.
+    const block = (a) => String(a).replace(/\[[^\]]*\]$/, "");
+    const asideOf = ((r.unit && r.unit.data && r.unit.data.outside) || []).filter((o) => o && o.course === "set-aside" && !GENERATED_TYPE.test(String(o.address).replace(/^(module\.[^.]+\.)*/, ""))).map((o) => o.address);
+    const mine = [...got.resources, ...asideOf.filter((b) => !got.resources.some((a) => a === b || block(a) === b))];
+    units[r.key] = { resources: mine, generated: got.generated, aside: asideOf };
+    resources += mine.length;
     generated += got.generated.length;
+    aside += asideOf.length;
   }
   const declared = facts && facts.files && facts.files.declared;
   const blocks = declared && typeof declared.blocks === "number" ? declared.blocks : 0;
-  return { exact: rows.length > 0 && Object.keys(units).length === rows.length, resources, generated, blocks, units };
+  return { exact: rows.length > 0 && Object.keys(units).length === rows.length, resources, generated, aside, blocks, units };
 }
 
-/** The count in words: "96 resources and 2 generated values", or the code's blocks before every unit is matched. */
+/** The count in words: "96 resources, 3 of them set aside, and 2 generated values", or the code's blocks before every unit is matched. */
 export function resourceWords(count) {
   const n = (k, one, many = `${one}s`) => `${k} ${k === 1 ? one : many}`;
   if (!count.exact) return n(count.blocks, "resource block");
-  return `${n(count.resources, "resource")}${count.generated ? ` and ${n(count.generated, "generated value")}` : ""}`;
+  const aside = count.aside ? `, ${count.aside} of them set aside${count.generated ? "," : ""}` : "";
+  return `${n(count.resources, "resource")}${aside}${count.generated ? ` and ${n(count.generated, "generated value")}` : ""}`;
 }
 
 /**
@@ -2161,6 +2169,14 @@ export function inOrder(rows, order) {
 }
 
 const joinAnd = (xs) => (xs.length <= 1 ? xs.join("") : `${xs.slice(0, -1).join(", ")} and ${xs[xs.length - 1]}`);
+
+/**
+ * The holds of a folder that reads another folder: a folder it reads is not
+ * back yet ("upstream"), or is back and the read is still to point at it
+ * ("repoint", and "outputs" moving to a new backend). Under any of them the
+ * folder is not matched: a match then is of the old read.
+ */
+export const READER_HOLDS = ["upstream", "repoint", "outputs"];
 
 /** The runs a hold stops, by kind: a read of a folder not back yet stops the plan; a deployment waiting on another of its folder stops everything after the match. */
 const HOLD_RUNS = { upstream: ["tfplan"], repoint: ["tfplan"], sibling: ["imports", "pairimports", "tfinit", "tfplan"] };
@@ -3012,7 +3028,22 @@ function sameObjectSpelledTwice(all) {
   return { ...all, added: added.filter((n) => !both.has(idKey(n && n.key))), removed: removed.filter((n) => !both.has(idKey(n && n.key))) };
 }
 
-export function someoneElses(diff, touched = () => false, appliedSet = new Set(), owners = new Map(), wrote = () => false) {
+/**
+ * The listed objects this walk's first live read found absent: a pairing
+ * read each one's import id through its provider and found no object while
+ * the listing still held it (the engine's unclaimed entry says so). One the
+ * later listing no longer holds was gone before the recovery: it is no
+ * deletion by anyone during it. Keys and native ids, as the listings spell them.
+ */
+export function goneAtFirstRead(graph) {
+  const out = new Set();
+  for (const sec of (graph && graph.pairing) || [])
+    for (const u of (sec && sec.report && Array.isArray(sec.report.unclaimed) ? sec.report.unclaimed : []))
+      if (u && /found no object/.test(String(u.reason || ""))) for (const k of [u.node, u.native_id, u.nativeId]) if (k) out.add(String(k));
+  return out;
+}
+
+export function someoneElses(diff, touched = () => false, appliedSet = new Set(), owners = new Map(), wrote = () => false, goneBefore = new Set()) {
   const all = sameObjectSpelledTwice((diff && diff.diff && diff.diff.nodes) || {});
   const own = { reading: 0, status: 0, record: 0, copied: 0, settled: 0, followed: 0 };
   // Made, at any depth, by a resource an apply of this recovery wrote to: a new revision of a rebuilt function, read off the later listing.
@@ -3071,7 +3102,19 @@ export function someoneElses(diff, touched = () => false, appliedSet = new Set()
     own.settled++;
     return false;
   });
-  return { added, removed: list(all.removed).filter(kept), changed, uncompared, own };
+  // Absent at this walk's first live read and from the last listing: no change during the recovery.
+  const wasGone = (n) => {
+    const key = String((n && n.key) || "");
+    if (goneBefore.has(key)) return true;
+    let plain = key;
+    try {
+      plain = decodeURIComponent(key);
+    } catch {
+      // a key with a stray percent stays as it is
+    }
+    return [...goneBefore].some((id) => id.startsWith("//") && (key.endsWith(id) || plain.endsWith(id)));
+  };
+  return { added, removed: list(all.removed).filter((n) => !wasGone(n)).filter(kept), changed, uncompared, own };
 }
 
 /** The sentence for objects that carry the engine's marker because their controller copied it, or "". */
@@ -3113,9 +3156,9 @@ export function ownChange(node, names) {
   return "";
 }
 
-export function listingDifferences(diff, applied, appliedSet = new Set(), touched = () => false, owners = new Map(), wrote = () => false) {
+export function listingDifferences(diff, applied, appliedSet = new Set(), touched = () => false, owners = new Map(), wrote = () => false, goneBefore = new Set()) {
   // What the platform and the applies made of themselves is said apart, never as someone else's.
-  const d = someoneElses(diff, touched, appliedSet, owners, wrote);
+  const d = someoneElses(diff, touched, appliedSet, owners, wrote, goneBefore);
   const own = d.own;
   const names = (xs) => {
     const ns = xs.map(listedName);
@@ -3247,7 +3290,7 @@ export function doneFacts(state, facts) {
   const s = stateFacts(state, facts);
   const applied = appliedChanges(state, facts, s.rows);
   const names = appliedNames(Object.values((facts.guide && facts.guide.accepted) || {}).flatMap((a) => ((a && a.changes) || []).map((c) => c.address)), facts.graph && facts.graph.pairing);
-  const differs = facts.diff && facts.diff.diff && !markers.unchanged ? listingDifferences(facts.diff, applied, names, touchedOf(state, facts), diffOwners(facts.diff), wroteOf(state, facts)) : [];
+  const differs = facts.diff && facts.diff.diff && !markers.unchanged ? listingDifferences(facts.diff, applied, names, touchedOf(state, facts), diffOwners(facts.diff), wroteOf(state, facts), goneAtFirstRead(facts.graph)) : [];
   return {
     choice: "state",
     listed,

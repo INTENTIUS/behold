@@ -206,6 +206,14 @@ describe("the cold-start report deck", () => {
     expect(html).not.toContain('data-page="where"');
   });
 
+  it("a listed object the first live read found gone, absent from the last listing too, is not made by this recovery nor by anyone during it: the count is 0, as Done says", () => {
+    const f = tagsFacts();
+    const gone = "gcp/example-project/global/monitoring.googleapis.com%2FAlertPolicy///monitoring.googleapis.com/projects/000000000000/alertPolicies/1";
+    f.diff = { ...f.diff, diff: { nodes: { ...f.diff.diff.nodes, removed: [{ key: gone }] } } };
+    f.graph.pairing.push({ root: "net", file: "net/pairs.jsonl", report: { paired: [], unclaimed: [{ node: gone, reason: "The provider's read of its import id found no object: the listing still held it, so no block pairs with it." }] } });
+    expect(text(pageOf(coldStartPage(f, WHEN), "account"))).toContain("Not made by this recovery: 0");
+  });
+
   it("says the engine's ownership rungs in one line, and nothing when it gave none", () => {
     const f = tagsFacts();
     delete f.run.secondListing;
@@ -298,6 +306,23 @@ describe("the cold-start report deck", () => {
     const all = text(coldStartPage(f, WHEN));
     expect(all).toContain("1 update kept every value your live cluster objects report; the provider still ran its update, so the cluster may have recorded a new resource version.");
     expect(all).not.toMatch(/cloud may (have )?record|modification time/);
+  });
+
+  it("a folder deployed twice has two resources of one address: page 1, the account page and the changes page count each deployment's, and list both rows", () => {
+    const f = stateFacts();
+    const q = (address) => ({ address, attributes: ["tags"], kind: "quiet", quietKind: "novalue", why: "tags.owner repeats the provider's default tags" });
+    f.run.units[0] = unit("net", 3, { acceptedChanges: [q("aws_thing.net_1")] });
+    f.run.units[2] = unit("notify", 2, { deployment: "stage", acceptedChanges: [q("aws_thing.notify_0"), q("aws_thing.notify_1")] });
+    f.run.units[3] = unit("notify", 2, { deployment: "prod", acceptedChanges: [q("aws_thing.notify_0"), q("aws_thing.notify_1")] });
+    f.diff = { diff: { nodes: { added: [], removed: [], changed: [] } }, tagChanges: [] };
+    const html = coldStartPage(f, WHEN);
+    expect(text(pageOf(html, "before-after"))).toContain("5 settings of 5 resources kept every value");
+    expect(text(pageOf(html, "account"))).toContain("5 updates kept every value");
+    const changes = pageOf(html, "accepted");
+    expect(text(changes)).toContain("5 updates keep every value");
+    expect([...changes.matchAll(/<code>aws_thing\.notify_0<\/code>/g)]).toHaveLength(2);
+    expect(changes).toMatch(/notify_0<\/code><\/td><td[^>]*>notify \(stage\)/);
+    expect(changes).toMatch(/notify_0<\/code><\/td><td[^>]*>notify \(prod\)/);
   });
 
   it("one source for change counts: page 1, Account changes and Changes in this recovery agree", () => {
@@ -630,6 +655,14 @@ describe("the cold-start report deck", () => {
     f.run.generatedReaders = [{ address: "random_id.suffix", readers: [{ address: "aws_thing.net_1", effect: "none" }, { address: "aws_thing.net_2", effect: "replace" }] }];
     return f;
   }
+
+  it("the re-check of a folder whose plan needs a secret says first which variable to set and where its value lives, as Done does", () => {
+    const f = fullFacts();
+    f.checkFirst = { net: ["Set TF_VAR_partner_api_token to the value in aws_ssm_parameter.partner first:", "  export TF_VAR_partner_api_token=<value>"] };
+    const where = pageOf(coldStartPage(f, WHEN), "where");
+    expect(where).toContain("Set TF_VAR_partner_api_token to the value in aws_ssm_parameter.partner first:<br><code>export TF_VAR_partner_api_token=&lt;value&gt;</code><br><code>terraform init -reconfigure -backend-config=key=net/terraform.tfstate</code>");
+    expect(pageOf(coldStartPage(fullFacts(), WHEN), "where")).not.toContain("TF_VAR_");
+  });
 
   it("E1: the status says what Recovered means, No changes names its ignored settings, and the account sentence names its scope", () => {
     const html = coldStartPage(fullFacts(), WHEN);

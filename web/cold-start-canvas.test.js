@@ -115,6 +115,15 @@ describe("one count, resource instances as the match reports hold them (audit 2,
     expect(resourceWords(resourceCount(st(), facts))).toBe("8 resources and 2 generated values");
   });
 
+  it("counts a block set aside by a leave-out as declared, the same before and after its folder is matched again without it, and says it is set aside", () => {
+    const before = f();
+    before.graph.pairing[1].report.unmatched = [{ address: "aws_sqs_queue.gone" }];
+    before.roots.roots[1].outside = [{ address: "aws_sqs_queue.gone", course: "set-aside", file: "app/main.tf" }];
+    const after = f();
+    after.roots.roots[1].outside = [{ address: "aws_sqs_queue.gone", course: "set-aside", file: "app/main.tf" }];
+    for (const facts of [before, after]) expect(resourceWords(resourceCount(st(), facts))).toBe("9 resources, 1 of them set aside, and 2 generated values");
+  });
+
   it("says the code's blocks until every unit is matched", () => {
     const facts = f();
     facts.graph.pairing.pop();
