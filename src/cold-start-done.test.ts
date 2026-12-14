@@ -29,6 +29,7 @@ describe("Done after another family's second listing in the same pass", () => {
       rec: () => undefined,
       get: async () => null,
       units: () => [],
+      secretNames: () => new Set<string>(),
       async refresh() {
         this.F = { ...this.F, runs: { runs: { ...(this.F.runs as { runs: object }).runs, "relist:azure": { state: "succeeded", startedAt: "2026-12-13T07:01:00Z", scopeId: "sub" } } }, diff: { diff: { unchanged: true, nodes: {} }, tagChanges: [] } };
       },

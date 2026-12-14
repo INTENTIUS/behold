@@ -878,7 +878,7 @@ describe("the way back, deployments and the engine's own data", () => {
   });
 
   it("gives the engine a data home of its own, and terraform a deployment's workspace when they share a key", () => {
-    expect(unitEnv("engine", { A: "1", TF_DATA_DIR: "/x" }, "/c/u", V)).toEqual({ A: "1", CHOUDOUFU_DATA_HOME: "/c/u/engine-home" });
+    expect(unitEnv("engine", { A: "1", TF_DATA_DIR: "/x" }, "/c/u", V)).toEqual({ A: "1", CHOUDOUFU_DATA_HOME: "/c/u/engine-home", CHOUDOUFU_STATE_CACHE: "off" });
     expect(engineHome("/c/u")).toBe("/c/u/engine-home");
     expect(engineArgs("/p/net", ["live-check", "-json", "."])).toEqual(["-chdir=/p/net", "live-check", "-json", "."]);
     expect(unitEnv("terraform", {}, "/c/u", V)).toEqual({});

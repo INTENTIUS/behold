@@ -1689,6 +1689,8 @@ export function unitEnv(tool: Tool, base: NodeJS.ProcessEnv, unitDir: string, v:
   if (tool === "engine") {
     delete env.TF_DATA_DIR;
     env[ENGINE_DATA_HOME] = engineHome(unitDir);
+    // The engine's state cache holds every value of an applied object in clear. A recovery reads none of it back, so it is never written.
+    env[ENGINE_STATE_CACHE] = "off";
   }
   if ((tool === "engine" || tool === "terraform") && pluginCache && !base.TF_PLUGIN_CACHE_DIR) env.TF_PLUGIN_CACHE_DIR = pluginCache;
   if (tool === "behold" && indexStore) Object.assign(env, listingStoreEnv(indexStore));
@@ -1757,6 +1759,8 @@ export function fileGivenNames(rootDir: string, v: Pick<RunInputs, "varFile" | "
 
 /** The engine's setting for where it keeps each folder's data directory and lock file. */
 export const ENGINE_DATA_HOME = "CHOUDOUFU_DATA_HOME";
+/** The engine variable that turns its state cache off: with it, an apply keeps no copy of the applied objects on disk. */
+export const ENGINE_STATE_CACHE = "CHOUDOUFU_STATE_CACHE";
 
 /**
  * The provider plugin cache every run shares: a TF_PLUGIN_CACHE_DIR the person
@@ -1904,7 +1908,7 @@ export function planAnswers(env: NodeJS.ProcessEnv, rootDir: string, inputs: Run
  * over the environment.
  */
 export function answerEnv(env: NodeJS.ProcessEnv, rootDir: string, inputs: RunInputs): NodeJS.ProcessEnv {
-  const out: NodeJS.ProcessEnv = { ...env };
+  const out: NodeJS.ProcessEnv = { ...env, [ENGINE_STATE_CACHE]: "off" };
   const answers = planAnswers(env, rootDir, inputs);
   for (const [k, v] of Object.entries(answers)) if (k.startsWith("TF_VAR_")) out[k] = v;
   for (const [k, v] of Object.entries(answers)) if (k.startsWith("typed:")) out[`TF_VAR_${k.slice("typed:".length)}`] = v;
