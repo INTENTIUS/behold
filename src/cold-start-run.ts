@@ -5845,7 +5845,7 @@ export interface ColdStartRunFacts {
      * says whether the code and the account agree; its outputs read names
      * what it has published. Read-only, all of it.
      */
-    engine?: { estate?: string; bucket?: string; tagged: number; stamped?: number; records: number; unread: Array<{ address: string; why: string; stamped?: boolean }>; plan?: { at: string; noChanges: boolean; add: number; change: number; destroy: number; outputsOnly: boolean }; published: string[] };
+    engine?: { estate?: string; bucket?: string; tagged: number; addresses?: string[]; stamped?: number; records: number; unread: Array<{ address: string; why: string; stamped?: boolean }>; plan?: { at: string; noChanges: boolean; add: number; change: number; destroy: number; outputsOnly: boolean }; published: string[] };
   }>;
   /** Every edit of the code the guide made or wrote from a button, with the commit that holds it once committed. */
   codeEdits?: Array<{ kind: Exclude<CodeEdit["kind"], "set_aside">; file: string; address?: string; attributes?: string[]; removed?: boolean; commit?: string }>;
@@ -6491,6 +6491,8 @@ function engineFacts(rootDir: string, relRec: RunRecord | undefined, relOut: str
     ...(estate ? { estate } : {}),
     ...(bucket ? { bucket } : {}),
     tagged: Array.isArray(doc.resources) ? doc.resources.length : 0,
+    // The addresses the release dry run reads tags on: an apply's write to one of them is the same resource, counted once.
+    addresses: (Array.isArray(doc.resources) ? doc.resources : []).map((r) => (r && typeof r === "object" ? (r as { address?: unknown }).address : undefined)).filter((a): a is string => typeof a === "string"),
     // The engine's own count of its tagging write, beside the release dry run's reading.
     ...(wrote ? { stamped: wrote.tagged } : {}),
     records: Array.isArray(doc.records?.objects) ? doc.records!.objects!.length : 0,

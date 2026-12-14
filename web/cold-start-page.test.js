@@ -1179,6 +1179,15 @@ describe("the report when moving to a new backend reads the tool's own reading o
     expect(html).toContain("could not read aws_s3_bucket.u");
   });
 
+  it("counts a resource the tag write stamped and an apply wrote to as one resource changed", () => {
+    const f = engineFacts();
+    const html = text(pageOf(coldStartPage(f, WHEN), "account"));
+    const n = Number(/Changed by this recovery's applies: (\d+)/.exec(html)[1]);
+    f.run.units[0].engine = { ...f.run.units[0].engine, addresses: ["aws_sns_topic_subscription.s"] };
+    expect(deckView(f).made.taggedAt).toContain(`${f.run.units[0].label || f.run.units[0].root}|aws_sns_topic_subscription.s`);
+    expect(text(pageOf(coldStartPage(f, WHEN), "account"))).toContain(`Changed by this recovery's applies: ${n - 1} resources`);
+  });
+
   it("puts a type outside the listing whose resources were paired by configuration in no list of work left; one still open stays", () => {
     const f = engineFacts();
     f.graph.sources[0].coverage = { declaredUnlisted: ["aws_policy_link", "aws_open_kind"] };
