@@ -5,7 +5,7 @@ import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { closingBrace, codeMask, hclValue, ignoreChangesEdit, ignoredNow, moduleCopyTargets, moduleSourceEdit, oldBackendHost, putBackEdit, removeIgnoreEdit, setAsideEdit, valuesEdit, type FileEdit } from "./cold-start-backend.ts";
+import { closingBrace, codeMask, hclValue, ignoreChangesEdit, keepReadersPlan, ignoredNow, moduleCopyTargets, moduleSourceEdit, oldBackendHost, putBackEdit, removeIgnoreEdit, setAsideEdit, valuesEdit, type FileEdit } from "./cold-start-backend.ts";
 
 function project(files: Record<string, string>): string {
   const dir = mkdtempSync(join(tmpdir(), "cs-edits-"));
@@ -210,5 +210,82 @@ describe("oldBackendHost: the backend the code names, for the line that says it 
   });
   it("answers nothing when the code names no backend", () => {
     expect(oldBackendHost(dirWith('resource "aws_s3_bucket" "b" {}\n'))).toBe("");
+  });
+});
+
+describe("keepReadersPlan: a leave-out that keeps its readers", () => {
+  // The walk's edge folder: an unmarkable release, a TLS key and certificate only the run computes, and the Secret that reads both.
+  const EDGE = `locals {
+  ingress_class = "nginx"
+}
+
+resource "tls_private_key" "default" {
+  algorithm = "ECDSA"
+}
+
+resource "tls_self_signed_cert" "default" {
+  private_key_pem = tls_private_key.default.private_key_pem
+}
+
+resource "helm_release" "ingress_nginx" {
+  name      = "ingress-nginx"
+  namespace = "ingress-nginx"
+  values = [yamlencode({
+    controller = { ingressClassResource = { name = local.ingress_class } }
+  })]
+}
+
+resource "kubernetes_secret_v1" "default_tls" {
+  metadata {
+    name      = "qfl-default-tls"
+    namespace = helm_release.ingress_nginx.namespace
+  }
+  data = {
+    "tls.crt" = tls_self_signed_cert.default.cert_pem
+  }
+}
+`;
+  const OUTPUTS = `output "namespace" {
+  value = helm_release.ingress_nginx.namespace
+}
+
+output "tls_secret_name" {
+  value = kubernetes_secret_v1.default_tls.metadata[0].name
+}
+`;
+
+  it("the release alone: the Secret and the output keep their value, written as the release's own expression", () => {
+    const dir = project({ "edge/main.tf": EDGE, "edge/outputs.tf": OUTPUTS });
+    const p = keepReadersPlan(dir, "edge", ["helm_release.ingress_nginx"]);
+    expect(p.leave).toEqual(["helm_release.ingress_nginx"]);
+    expect(p.stuck).toEqual([]);
+    expect(p.subs.map((x) => `${x.file}:${x.line} ${x.place} ${x.ref} -> ${x.expr}`)).toEqual([
+      "edge/main.tf:24 kubernetes_secret_v1.default_tls helm_release.ingress_nginx.namespace -> \"ingress-nginx\"",
+      "edge/outputs.tf:2 outputs.tf:2 helm_release.ingress_nginx.namespace -> \"ingress-nginx\"",
+    ]);
+  });
+
+  it("the key: the certificate and the Secret read values only the run computes and leave with it; the Secret's name output keeps its name from the nested block", () => {
+    const dir = project({ "edge/main.tf": EDGE, "edge/outputs.tf": OUTPUTS });
+    const p = keepReadersPlan(dir, "edge", ["tls_private_key.default"]);
+    expect(p.leave).toEqual(["tls_private_key.default", "tls_self_signed_cert.default", "kubernetes_secret_v1.default_tls"]);
+    expect(p.readers).toEqual({ "tls_private_key.default": ["tls_self_signed_cert.default"], "tls_self_signed_cert.default": ["kubernetes_secret_v1.default_tls"] });
+    expect(p.subs.map((x) => `${x.ref} -> ${x.expr}`)).toEqual(['kubernetes_secret_v1.default_tls.metadata[0].name -> "qfl-default-tls"']);
+    // The Secret's namespace reads the release, which stays: nothing to put back there.
+    expect(p.stuck).toEqual([]);
+  });
+
+  it("both: the Secret's name output resolves through the release it reads, and an output of a computed value is stuck", () => {
+    const dir = project({ "edge/main.tf": EDGE, "edge/outputs.tf": `${OUTPUTS}\noutput "ns_of_secret" {\n  value = kubernetes_secret_v1.default_tls.metadata[0].namespace\n}\n\noutput "key" {\n  value = tls_private_key.default.public_key_pem\n}\n` });
+    const p = keepReadersPlan(dir, "edge", ["helm_release.ingress_nginx", "tls_private_key.default"]);
+    expect(p.subs.map((x) => `${x.ref} -> ${x.expr}`)).toEqual(['helm_release.ingress_nginx.namespace -> "ingress-nginx"', 'kubernetes_secret_v1.default_tls.metadata[0].name -> "qfl-default-tls"', 'kubernetes_secret_v1.default_tls.metadata[0].namespace -> "ingress-nginx"']);
+    expect(p.stuck).toEqual([{ place: "outputs.tf:14", ref: "tls_private_key.default.public_key_pem", target: "tls_private_key.default" }]);
+  });
+
+  it("an instance of a for_each, or an expression that reads each, does not resolve: the reader leaves with it", () => {
+    const dir = project({ "app/main.tf": 'resource "terraform_data" "a" {\n  for_each = toset(["x"])\n  input    = each.key\n}\n\nresource "terraform_data" "b" {\n  input = terraform_data.a["x"].input\n}\n' });
+    const p = keepReadersPlan(dir, "app", ["terraform_data.a"]);
+    expect(p.subs).toEqual([]);
+    expect(p.leave).toEqual(["terraform_data.a", "terraform_data.b"]);
   });
 });

@@ -111,6 +111,9 @@ export const DEPLOYMENT = /^[a-z0-9][a-z0-9_-]{0,62}$/;
 /** A unit's key: the folder, or `<folder>#<deployment>`. */
 export const unitKeyOf = (root, deployment = "") => (deployment ? `${root}#${deployment}` : root);
 
+/** The answer that puts a set-aside block of a unit back: Done, --status and the report print the same flag. */
+export const putBackFlag = (key, address) => `--answer ${shellWord(`put-back.${String(key).replace(/^\.(?=#|$)/, "root")}.${String(address).replace(/\[[^\]]*\]$/, "")}=write`)}`;
+
 /** The pairs file of a unit, as the pairing view finds it beside the folder. */
 export const pairsFileOf = (deployment = "") => (deployment ? `${deployment}.pairs.jsonl` : "pairs.jsonl");
 export const importsFileOf = (deployment = "") => (deployment ? `imports.${deployment}.tf` : "imports.tf");
@@ -334,10 +337,17 @@ export function engineEnv(unit) {
   return home ? `${ENGINE_DATA_HOME}=${shellWord(home)} ` : "";
 }
 
-/** The values a person's engine line needs set, by name only: the ones behold's dry run got as TF_VAR_<name>. "" when none. */
-export function engineVarsLine(names) {
-  const n = [...(names || [])].sort();
-  return n.length ? `Before it, set ${n.map((x) => `TF_VAR_${x}`).join(", ")} in that shell to the values you gave behold. The dry run had them.` : "";
+/**
+ * The values a person's line needs set: the ones behold's dry run got as
+ * TF_VAR_<name>. `plain` are shown with their value ({name, value}); `named`
+ * are shown by name only, never a value. "" when none.
+ */
+export function engineVarsLine(plain, named = []) {
+  const p = [...(plain || [])].sort((a, b) => (a.name < b.name ? -1 : 1)).map((x) => `TF_VAR_${x.name}=${shellWord(x.value)}`);
+  const s = [...(named || [])].sort().map((x) => `TF_VAR_${x}`);
+  if (p.length && s.length) return `Before it, set ${p.join(" ")} in that shell, and ${s.join(", ")} to the values you gave behold. The dry run had them.`;
+  if (p.length) return `Before it, set ${p.join(" ")} in that shell. The dry run had these values.`;
+  return s.length ? `Before it, set ${s.join(", ")} in that shell to the values you gave behold. The dry run had them.` : "";
 }
 
 /** Move to a new backend, per unit: the one line that writes tags, for the person to run, with the data home its dry run used. */
@@ -348,6 +358,26 @@ export function approveLine(root, runs, unit = null, estate = "") {
 /** Move to a new backend, per unit: the plan from now on. */
 export function planLine(root, runs, unit = null, estate = "") {
   return inRoot(root, `${engineCommand(runs)} plan${estateFlag(unit, estate)}${varFlags(unit && unit.dep)}`);
+}
+
+/**
+ * Move to a new backend, per unit: the plan a person runs from the repository
+ * root in a fresh shell. The engine sets the folder up first (its lock file,
+ * providers and modules, in the folder), then plans with the estate name, the
+ * deployment's variables file and `flags` (each non-secret value behold was
+ * given, as -var). It asks for nothing: a value it lacks stops the plan.
+ */
+export function runnablePlanLine(root, runs, unit = null, estate = "", flags = []) {
+  const cmd = engineCommand(runs);
+  const dep = unit && unit.dep;
+  const file = dep && dep.varFile ? ` ${shellWord(`-var-file=${dep.varFile}`)}` : "";
+  return inRoot(root, `${cmd} init -input=false && ${cmd} plan -input=false${estateFlag(unit, estate)}${file}${flags.map((f) => ` ${f}`).join("")}`);
+}
+
+/** The sentence that names the engine a printed line runs: its name on PATH, or the file behold ran. */
+export function engineWhich(runs) {
+  const cmd = engineCommand(runs);
+  return cmd.includes("/") ? `The line runs the engine behold ran, by its path: ${cmd}.` : `The line runs ${cmd} from your PATH, the engine behold ran.`;
 }
 
 /** Move to a new backend, per unit: the apply from now on, with the same name and values as its plan. */
@@ -386,6 +416,22 @@ export function recordsBucketLines(bucket, region, days = RECORDS_RECOVERY_DAYS)
     `aws s3api put-bucket-lifecycle-configuration --bucket ${b}${at} --lifecycle-configuration '${rule}'`,
     `aws s3api put-public-access-block --bucket ${b}${at} --public-access-block-configuration BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true`,
   ];
+}
+
+/** The setting of the engine's bucket check each of recordsBucketLines' lines sets, by index. */
+const BUCKET_SETTING_LINE = { versioning: 1, lifecycle: 2, public_access_block: 3 };
+
+/**
+ * The lines that set what a records bucket the engine read lacks: one per
+ * failing setting, in recordsBucketLines' order. A setting with no line of
+ * its own gives every setting's line. The bucket is there, so no line makes it.
+ */
+export function bucketFixLines(record, bucket, region) {
+  const all = recordsBucketLines(bucket, region);
+  const failing = (record && record.bucketCheck && record.bucketCheck.failing) || [];
+  const at = failing.map((f) => BUCKET_SETTING_LINE[f.setting]);
+  if (!at.length || at.some((i) => i === undefined)) return all.slice(1);
+  return [...new Set(at)].sort().map((i) => all[i]);
 }
 
 /** Said with the bucket lines: what the lifecycle rule's days mean. */
@@ -526,7 +572,7 @@ export function readsFacts(facts) {
   const per = {};
   const waits = {};
   for (const r of roots) {
-    const reads = (r.reads || []).map((x) => ({ address: x.address, kind: x.kind, file: x.file, line: x.line, upstream: x.upstream || "", outputs: x.outputs || [], backend: x.backend || "", key: x.key || "" }));
+    const reads = (r.reads || []).map((x) => ({ address: x.address, kind: x.kind, file: x.file, line: x.line, upstream: x.upstream || "", outputs: x.outputs || [], backend: x.backend || "", key: x.key || "", ...(x.estate ? { estate: x.estate } : {}) }));
     for (const f of r.findings || []) {
       if (!READ_KINDS.includes(f.kind)) continue;
       if (reads.some((x) => (f.address && x.address === f.address) || (x.file === f.file && x.line === f.line))) continue;
@@ -537,8 +583,12 @@ export function readsFacts(facts) {
     per[r.dir] = {
       reads: reads.map((x) => ({
         ...x,
-        values: x.outputs.map((o) => `${x.address}.${x.kind === "tfe_outputs" ? "values" : "outputs"}.${o}`),
-        text: x.upstream ? `${x.address} (${x.file}${x.line ? `:${x.line}` : ""}) reads values from ${x.upstream}.` : `${x.address || "A read"} (${x.file}${x.line ? `:${x.line}` : ""}) reads a workspace's state from outside this repository. Pass the values it reads as variables.`,
+        values: x.outputs.map((o) => `${x.address}.${x.kind === "tfe_outputs" || x.kind === "terraform_estate_outputs" ? "values" : "outputs"}.${o}`),
+        text: x.upstream
+          ? `${x.address} (${x.file}${x.line ? `:${x.line}` : ""}) reads values from ${x.upstream}.`
+          : x.kind === "terraform_estate_outputs"
+            ? `${x.address} (${x.file}${x.line ? `:${x.line}` : ""}) reads the outputs estate ${x.estate || "(unnamed)"} publishes, and no folder here names that estate.`
+            : `${x.address || "A read"} (${x.file}${x.line ? `:${x.line}` : ""}) reads a workspace's state from outside this repository. Pass the values it reads as variables.`,
       })),
       waitsFor: ups,
       line: ups.length ? `This folder reads values from ${ups.join(" and ")}; finish ${ups.length === 1 ? ups[0] : "those"} first.` : "",
@@ -736,7 +786,7 @@ export function runView(run, entry, record, check, block = "", now = Date.now(),
     const left = record.leftOut && record.leftOut.length ? record.leftOut : null;
     if (left) {
       const names = left.map((l) => l.address).join(", ");
-      const why = left.map((l) => `${l.address}: ${l.reason || "the engine gave no reason"}`);
+      const why = left.flatMap((l) => (l.reason ? [`${l.address}:`, `  ${engineQuote(l.reason)}`] : [`${l.address}: the engine gave no reason.`]));
       return { status: "left-out", headline: `Done, and ${left.length} match${left.length === 1 ? " got" : "es got"} no import block: ${names}. The plan shows ${left.length === 1 ? "it" : "them"} as to add.`, detail: ["behold cold-start offers a choice for each, by its cause.", ...why].join("\n"), action: { kind: "go", step: 3, label: "Go to step 4" } };
     }
     return { status: "done", headline: `Done${record.endedAt ? ` at ${new Date(record.endedAt).toLocaleTimeString()}` : ""}.${merged}`, detail: entry ? entry.again : "", action: next || { kind: "retry", label: "Run it again" } };
@@ -840,12 +890,38 @@ export function credentialsAccount(checks) {
   return c && typeof c.account === "string" && ACCOUNT.test(c.account) ? c.account : "";
 }
 
+/** A resource address's type: `module.a["x"].aws_iam_role.r[0]` is aws_iam_role. */
+export function typeOfAddress(a) {
+  const parts = String(a).replace(/^(module\.[^.[]+(\[[^\]]*\])?\.)+/, "").split(".");
+  return parts[0] === "data" ? "" : parts[0] || "";
+}
+
+/**
+ * The types each of whose declared resources the engine paired (by tag, by
+ * configuration or from its parents), in every pairing report the graph
+ * holds: none of them is open in any folder. A type outside the listing that
+ * is in this set is recovered, and is no work left.
+ */
+export function pairedTypes(graph, more = []) {
+  const paired = new Set();
+  const open = new Set();
+  for (const sec of (graph && graph.pairing) || []) {
+    const rep = (sec && sec.report) || {};
+    for (const x of rep.paired || []) if (x && x.address) paired.add(typeOfAddress(x.address));
+    for (const k of ["ambiguous", "unmatched", "undetermined", "unpaired"]) for (const x of rep[k] || []) if (x && x.address) open.add(typeOfAddress(x.address));
+  }
+  for (const x of more) (x.paired ? paired : open).add(typeOfAddress(x.address));
+  return new Set([...paired].filter((t) => t && !open.has(t)));
+}
+
 /** Step 2: the listing, once a version loads, beside the declared count. `matched`: matching has run for some folder. */
 export function listFacts(inputs, files, graph, matched = false) {
   const src = scopeFor(indexSources(graph), given(inputs, "account", ACCOUNT));
   const declared = (files && files.declared) || { blocks: 0, unmapped: [], types: [] };
   const open = [];
-  const notCovered = src && src.coverage && src.coverage.declaredUnlisted ? src.coverage.declaredUnlisted : declared.unmapped || [];
+  // A type outside the listing whose resources the engine paired all the same is recovered: no work left.
+  const recovered = matched ? pairedTypes(graph) : new Set();
+  const notCovered = (src && src.coverage && src.coverage.declaredUnlisted ? src.coverage.declaredUnlisted : declared.unmapped || []).filter((t) => !recovered.has(t));
   // Said once matching has run: before that the Match step may still find them.
   if (matched) for (const t of notCovered) open.push(`${t} is declared and outside the listing. Match its resources by hand in the Match step.`);
   if (src && src.coverage && src.coverage.notObserved) open.push(`${src.coverage.notObserved} kind${src.coverage.notObserved === 1 ? "" : "s"} of resource per region could not be read in the last listing.`);
@@ -901,7 +977,7 @@ export function valuesFacts(row, state, live = [], secrets = {}, recovered = [])
       const name = String(f.address || "").replace(/^var\./, "") || (/Variable "([^"]+)"/.exec(String(f.message)) || [])[1] || "";
       const secret = f.kind === "sensitive_variable";
       const at = (live || []).find((x) => x && x.variable === name);
-      const where = at ? (at.read === "returned" ? `The value is still in your account, in ${at.address}.` : `The value is in ${at.address}. Reading it back gave nothing. Type it.`) : secret ? "Type it. The guide keeps it in this page only." : "";
+      const where = at ? (at.read === "returned" ? `The value is still in your ${NOUNS.scope}, in ${at.address}.` : `The value is in ${at.address}. Reading it back gave nothing. Type it.`) : secret ? "Type it. The guide keeps it in this page only." : "";
       return { name, secret, filled: !!(secrets && secrets[name]), readable: !!(at && at.read === "returned"), where };
     })
     .filter((v) => v.name && !skip.has(v.name));
@@ -1015,9 +1091,9 @@ export function checkFacts(state, facts) {
     const raw = u.deployment ? u.data.findings : u.root.findings;
     const checked = raw !== null && raw !== undefined;
     const findings = raw || [];
-    // A variable a matched resource gives (facts.later, the terminal's) waits for Match: it is asked after it.
+    // A variable a matched resource gives (facts.later, the terminal's), or a secret one holds, waits for Match: it is asked after it.
     const later = (facts && facts.later) || [];
-    const blocking = findings.filter((f) => !waitsOnFolder(f, (reads.per[u.dir] || {}).reads) && !(f.kind === "unset_variable" && later.includes(String(f.address || "").replace(/^var\./, "") || (/Variable "([^"]+)"/.exec(String(f.message)) || [])[1])));
+    const blocking = findings.filter((f) => !waitsOnFolder(f, (reads.per[u.dir] || {}).reads) && !((f.kind === "unset_variable" || f.kind === "sensitive_variable") && later.includes(String(f.address || "").replace(/^var\./, "") || (/Variable "([^"]+)"/.exec(String(f.message)) || [])[1])));
     const open = (folders.find((f) => f.dir === u.dir) || {}).deployments;
     return { key: u.key, dir: u.dir, deployment: u.deployment, label: u.label, unit: u, checked, findings: blocking, waits: findings.length - blocking.length, ready: checked && blocking.length === 0 && !(open && open.open) };
   });
@@ -1056,6 +1132,19 @@ export function candidateFact(c, all) {
   if (new Set(all.map(parent)).size > 1 && parent(c)) return `on ${parent(c)}`;
   const region = (x) => String(x.node || "").split("/")[2] || "";
   if (new Set(all.map(region)).size > 1 && region(c)) return `in ${region(c)}`;
+  // A creation time the row carries, when the candidates' differ.
+  if (new Set(all.map(createdOf)).size > 1 && createdOf(c)) return `created ${createdOf(c)}`;
+  return "";
+}
+
+/** The names of a creation time a listing row may carry, compared without case or separators. */
+const CREATED_NAMES = new Set(["createtime", "creationtime", "creationtimestamp", "createdat", "createdtime", "created", "creationdate", "createddate", "timecreated", "createdon"]);
+/** A candidate's creation time, from the row itself or its attributes, or "". */
+function createdOf(c) {
+  for (const o of [c, c && c.attrs, c && c.properties]) {
+    if (!o || typeof o !== "object") continue;
+    for (const [k, v] of Object.entries(o)) if ((typeof v === "string" || typeof v === "number") && CREATED_NAMES.has(k.toLowerCase().replace(/[^a-z0-9]/g, ""))) return String(v);
+  }
   return "";
 }
 
@@ -1063,6 +1152,27 @@ export function candidateFact(c, all) {
 function candidateName(c) {
   const id = String(c.name || c.nativeId || c.id || c.node || "");
   return id.startsWith("arn:") ? id.split(":").pop() : id;
+}
+
+/** The engine's id for a candidate: its report's `id`, else the id its pairs line names. */
+function candidateId(c) {
+  if (c && typeof c.id === "string" && c.id) return c.id;
+  try {
+    const l = JSON.parse(String((c && c.line) || ""));
+    return l && typeof l.id === "string" ? l.id : "";
+  } catch {
+    return "";
+  }
+}
+
+/** Where each family shows more about an object than a listing does: its own console, by its own name. A family without one has none. */
+export const FAMILY_CONSOLE = { aws: "The AWS console", gcp: "The Google Cloud console", azure: "The Azure portal", cloudflare: "The Cloudflare dashboard" };
+
+/** The console sentence for candidates, in their own family's words, or "". */
+function consoleWords(cands) {
+  const fam = String((cands[0] && cands[0].node) || "").split("/")[0] || NOUNS.family;
+  const c = FAMILY_CONSOLE[fam];
+  return c ? ` ${c} shows more about each one.` : "";
 }
 
 /**
@@ -1076,11 +1186,13 @@ export function strangerItem(raw) {
   const n = cands.length;
   const facts = cands.map((c) => candidateFact(c, cands));
   return {
-    text: `${raw.address} could be ${n === 2 ? "either of two" : `any of ${n}`} ${kind.endsWith("s") ? `${kind}es` : /[^aeiou]y$/.test(kind) ? `${kind.slice(0, -1)}ies` : `${kind}s`} in your account.`,
-    reason: `Nothing in its code tells them apart. Pick the one this code made.${facts.some(Boolean) ? "" : " The listing shows only their ids. The AWS console shows more about each one."}`,
+    text: `${raw.address} could be ${n === 2 ? "either of two" : `any of ${n}`} ${kind.endsWith("s") ? `${kind}es` : /[^aeiou]y$/.test(kind) ? `${kind.slice(0, -1)}ies` : `${kind}s`} in your ${NOUNS.scope}.`,
+    reason: `Nothing in its code tells them apart. Pick the one this code made.${facts.some(Boolean) ? "" : ` The listing shows only their ids.${consoleWords(cands)}`}`,
     candidates: cands.map((c, i) => {
       const fact = facts[i];
-      return { text: `${candidateName(c)}${fact ? `, ${fact}` : ""}`, ...(c.line ? { line: c.line } : { reason: "This one has no import id the guide can write. Match it by hand below." }) };
+      const name = candidateName(c);
+      const id = candidateId(c);
+      return { text: `${name}${id && id !== name ? `, id ${id}` : ""}${fact ? `, ${fact}` : ""}`, ...(c.line ? { line: c.line } : { reason: "This one has no import id the guide can write. Match it by hand below." }) };
     }),
   };
 }
@@ -1166,7 +1278,7 @@ export function unpairedAddresses(report) {
   const out = [];
   // An engine at 0.36.0 or later lists every unpaired address once, with its group: read that.
   if (Array.isArray(report.unpaired)) {
-    for (const u of report.unpaired) if (u && (u.status === "not_listed" || u.status === "needs_confirmation") && u.address && !have.has(u.address) && !out.includes(u.address) && !(u.status === "not_listed" && GENERATED_TYPE.test(u.address.replace(/^(module\.[^.]+\.)*/, "")))) out.push(u.address);
+    for (const u of report.unpaired) if (u && (u.status === "not_listed" || u.status === "needs_confirmation") && u.address && !have.has(u.address) && !out.includes(u.address) && !(u.status === "not_listed" && (GENERATED_TYPE.test(u.address.replace(/^(module\.[^.]+\.)*/, "")) || engineSaysGenerated(u)))) out.push(u.address);
     return out;
   }
   // A generated value has no cloud object to list: the plan asks about it instead.
@@ -1225,12 +1337,13 @@ export function pairFacts(state, facts) {
     const reported = section && section.report ? new Set([...(section.report.paired || []), ...(section.report.kept || [])].map((x) => x && x.address).filter(Boolean)).size : 0;
     const stale = hasPairs && reported > 0 && typeof u.data.pairsFile.lines === "number" && u.data.pairsFile.lines < reported;
     const hasReport = hasPairs && !!section && !!section.report && !stale;
-    const up = open > 0 && !leftOut ? upstream(u) : { waiting: [], rematch: "" };
-    const waiting = hasReport ? up.waiting : [];
+    // A reader not matched yet waits too: it is matched only once what it reads is back and its read points there.
+    const up = (open > 0 || !hasReport) && !leftOut ? upstream(u) : { waiting: [], rematch: "" };
+    const waiting = up.waiting;
     const rematch = hasReport && !waiting.length ? up.rematch : "";
-    const ready = ((hasReport && !rematch && outsideOpen === 0 && (open === 0 || leftOut)) || (hasReport && waiting.length > 0)) && !cannotTell.length;
+    const ready = ((hasReport && !rematch && outsideOpen === 0 && (open === 0 || leftOut)) || waiting.length > 0) && !cannotTell.length;
     const account = u.dep && ACCOUNT.test(u.dep.account || "") ? u.dep.account : "";
-    return { key: u.key, dir: u.dir, deployment: u.deployment, label: u.label, unit: u, pairs: u.data.pairs, hasPairs, stale, section, counts, groups, unproven: section && section.report ? unprovenLogged(section.report) : [], open, unpaired, cannotTell, outside: outsideView(outside), outsideOpen, leftOut, ready, waiting, rematch, account, accountListed: !account || listed.includes(account) };
+    return { key: u.key, dir: u.dir, deployment: u.deployment, label: u.label, unit: u, pairs: u.data.pairs, hasPairs, stale, section, counts, groups, unproven: section && section.report ? unprovenLogged(section.report) : [], open, unpaired, cannotTell, outside: outsideView(outside), outsideOpen, leftOut, ready, waiting, waitsOn: up.on || "state", rematch, account, accountListed: !account || listed.includes(account) };
   });
   const out = [];
   for (const r of rows) {
@@ -1240,7 +1353,7 @@ export function pairFacts(state, facts) {
     else if (r.stale) out.push(`${r.label}: its pairs file has fewer matches than when it was matched. Match it again.`);
     for (const x of r.cannotTell || []) out.push(x.text);
     if (r.waiting.length) {
-      out.push(`${r.label}: waiting on ${joinAnd(r.waiting)}. Its open matches are matched again once ${r.waiting.length === 1 ? "that state is" : "those states are"} back.`);
+      out.push(r.waitsOn === "outputs" ? waitsForLine(r.label, r.waiting, true) : `${r.label}: waiting on ${joinAnd(r.waiting)}. Its open matches are matched again once ${r.waiting.length === 1 ? "that state is" : "those states are"} back.`);
       continue;
     }
     if (r.rematch) out.push(`${r.label}: the state of ${r.rematch} is back. Match it again.`);
@@ -1264,9 +1377,13 @@ function upstreamWaits(state, facts) {
     const ups = (reads.waits[u.dir] || []).filter((d) => d !== u.dir && units.some((x) => x.dir === d));
     if (!ups.length) return { waiting: [], rematch: "" };
     const h = holds[u.key];
-    if (h && (h.kind === "upstream" || h.kind === "repoint")) return { waiting: h.on.length ? h.on : ups, rematch: "" };
+    // Moving to a new backend, a reader's Match waits until each folder it reads is tagged, its plan handled, its outputs
+    // published, and the read moved onto them (the "outputs" hold): only then do its import ids render.
+    if (h && READER_HOLDS.includes(h.kind)) return { waiting: h.on.length ? h.on : ups, rematch: "", on: state.choice === "stateless" ? "outputs" : "state" };
     const matched = Date.parse((runs[`pair@${u.key}`] || {}).endedAt || "") || 0;
-    const back = ups.find((d) => units.some((x) => x.dir === d && x.data && x.data.planAt && Date.parse(x.data.planAt) > matched));
+    // Its upstream came back since: its state planned, or (moving to a new backend) its outputs published and read back.
+    const published = (x) => !!(x.data && x.data.outputs && (x.data.outputs.names || []).length && Date.parse(x.data.outputs.at) > matched);
+    const back = ups.find((d) => units.some((x) => x.dir === d && x.data && ((x.data.planAt && Date.parse(x.data.planAt) > matched) || published(x))));
     return { waiting: [], rematch: back || "" };
   };
 }
@@ -1290,6 +1407,8 @@ export function engineGenerated(doc) {
       provider: typeof g.provider === "string" ? g.provider : "",
       // `importable` is there only when the engine knows; then the import id is the value itself.
       importId: g.importable === true ? "the value itself" : "",
+      // The engine says its provider imports no such value: keeping the old one is no course, so a new value or leaving it out are.
+      noImport: g.importable === false,
       fromEngine: true,
       consumers: (Array.isArray(g.consumers) ? g.consumers : []).map((c) => (typeof c === "string" ? { address: c, action: "", attrs: [] } : { address: String((c && c.address) || ""), action: String((c && c.action) || ""), attrs: c ? attrsOf(c) : [] })),
     }));
@@ -1325,11 +1444,6 @@ const UNREAD_EFFECT = [
   [SECRET_ARG, "the secret is set again from the code"],
 ];
 /**
- * The engine's updates that write nothing to the cloud (plan.quiet_updates),
- * by address: null when the engine's plan says nothing of them, so an older
- * engine keeps behold's own reading.
- */
-/**
  * The engine's classification of the plan this unit's apply line would
  * apply: its classification of that saved plan (`planClass`, made for the
  * same plan time), else the one its own dry run carried. Null when the engine
@@ -1339,6 +1453,37 @@ export function planQuiet(d) {
   const c = appliedClass(d);
   if (c) return engineQuiet(c.doc);
   return engineQuiet(d && d.importsRun);
+}
+
+/**
+ * The engine's proof for each argument forcing a replace (its
+ * unread_replace_paths), by address: each forcing path as the plan gives it
+ * (`key`, as planPathKey makes it: a set element's step null), the reference the engine
+ * names it by (`path`, as `access_config[0].enabled`), and whether the
+ * provider is shown to keep it in state alone (`proven`), and the resources
+ * whose replace its planned value follows from (`follows`, from the engine's
+ * follows_from, when it names any). Null when the engine gave none.
+ */
+export function replaceUnread(d) {
+  const c = appliedClass(d);
+  const doc = c ? c.doc : d && d.importsRun;
+  const l = doc && typeof doc === "object" && doc.plan && Array.isArray(doc.plan.unread_replace_paths) ? doc.plan.unread_replace_paths : null;
+  if (!l) return null;
+  const key = (steps) => JSON.stringify(steps.map((x) => (typeof x === "string" || typeof x === "number" ? x : null)));
+  return new Map(
+    l
+      .filter((x) => x && typeof x.address === "string" && Array.isArray(x.paths))
+      .map((x) => [
+        x.address,
+        x.paths
+          .filter((p) => p && Array.isArray(p.steps) && typeof p.path === "string")
+          .map((p) => {
+            // The resources the engine says this path follows from: its planned value waits on their replace.
+            const follows = Array.isArray(p.follows_from) ? p.follows_from.filter((a) => typeof a === "string" && a) : [];
+            return { key: key(p.steps), path: p.path, proven: p.proven === true, ...(follows.length ? { follows } : {}) };
+          }),
+      ]),
+  );
 }
 
 /** A unit's classification: the one kept beside its plan (every surface reads it), else this session's own. */
@@ -1353,11 +1498,12 @@ export function notRunOf(c) {
   return p && p.ran === false && typeof p.not_run === "string" && p.not_run ? p.not_run : "";
 }
 
-/** Units whose newest plan changes something and has no classification yet: the panel and the terminal ask for these. */
+/** Units whose newest plan changes something, or replaces an import over the arguments it names, and has no classification yet: the panel and the terminal ask for these. */
 export function toClassify(state, facts) {
   return unitsOf(state, facts).filter((u) => {
     const d = u.data;
     if (!d || !d.planAt || !d.planFile || (d.planClass && d.planClass.at === d.planAt)) return false;
+    if (d.planRead && (d.planRead.importReplaces || []).some((x) => x && x.forced)) return true;
     return ((d.plan && Number(d.plan.change)) || (d.planRead && (d.planRead.updates || []).length) || 0) > 0;
   });
 }
@@ -1368,11 +1514,37 @@ export function appliedClass(d) {
   return c && c.at && c.at === d.planAt && c.doc && c.doc.plan ? c : null;
 }
 
+/** The engine's proof classes of an update that keeps every value the live resource reports while the provider's update still runs. */
+export const NO_VALUE_CHANGE_CLASSES = Object.freeze(["unread_only", "default_tags_overlap", "merged_view_unchanged"]);
+
+/**
+ * The engine's updates that are not writing updates, by address, each of
+ * one kind. `state`: the values are equal and only how state marks a value's
+ * sensitivity changes; the apply records it in state and calls no provider
+ * (plan.quiet_updates). `novalue`: every value the live resource reports stays
+ * the same, and the provider's update still runs
+ * (plan.no_value_change_updates). An older engine lists both under
+ * quiet_updates: an entry there with a proof class, or proof detail, is read
+ * as `novalue`, so the words never claim more than the newer engine does.
+ * Null when the engine's plan names neither list: behold's own reading is
+ * used then.
+ */
 export function engineQuiet(doc) {
-  const q = doc && typeof doc === "object" && doc.plan && Array.isArray(doc.plan.quiet_updates) ? doc.plan.quiet_updates : null;
-  if (!q) return null;
+  const plan = doc && typeof doc === "object" && doc.plan ? doc.plan : null;
+  const q = plan && Array.isArray(plan.quiet_updates) ? plan.quiet_updates : null;
+  const nv = plan && Array.isArray(plan.no_value_change_updates) ? plan.no_value_change_updates : null;
+  if (!q && !nv) return null;
   const strs = (x) => (Array.isArray(x) ? x.map(String) : []);
-  return new Map(q.filter((x) => x && typeof x.address === "string").map((x) => [x.address, { classes: strs(x.classes), unreadOnly: strs(x.unread_only), tags: strs(x.default_tags_overlap), merged: strs(x.merged_view_unchanged), attrClasses: x.attribute_classes && typeof x.attribute_classes === "object" ? { ...x.attribute_classes } : {} }]));
+  const entry = (x, listed) => {
+    const e = { classes: strs(x.classes), unreadOnly: strs(x.unread_only), tags: strs(x.default_tags_overlap), merged: strs(x.merged_view_unchanged), attrClasses: x.attribute_classes && typeof x.attribute_classes === "object" ? { ...x.attribute_classes } : {}, reason: typeof x.reason === "string" ? x.reason : "" };
+    const proof = e.classes.some((c) => NO_VALUE_CHANGE_CLASSES.includes(c)) || e.unreadOnly.length > 0 || e.tags.length > 0 || e.merged.length > 0;
+    return { ...e, kind: listed === "novalue" || proof ? "novalue" : "state" };
+  };
+  const out = new Map();
+  for (const x of q || []) if (x && typeof x.address === "string") out.set(x.address, entry(x, "quiet"));
+  // An address in both lists is read as the kind that claims less.
+  for (const x of nv || []) if (x && typeof x.address === "string") out.set(x.address, entry(x, "novalue"));
+  return out;
 }
 
 /** The engine's updates of a classified plan that write, or that only go unknown: address to the changed attribute names. */
@@ -1410,13 +1582,13 @@ export function unaskedText(address, attrs, unasked) {
 /** The top-level attribute a classified path names: "tags.env:tags_all" is tags, "terraform_labels.demo" is terraform_labels. */
 const topOf = (path) => String(path).split(":")[0].split(".")[0];
 
-/** Why an update the plan shows live already writes nothing: "the live value of terraform_labels already equals the code's (effective_labels)". */
+/** Why an update the plan shows live already keeps its value: "the live value of terraform_labels already equals the code's (effective_labels)". */
 export function liveEqualWhy(attrs, liveEq) {
   const by = [...new Set(attrs.map((a) => liveEq[a]))];
   return `the live value of ${attrs.join(", ")} already equals the code's (the plan's ${by.join(", ")})`;
 }
 
-/** Why a quiet update writes nothing, in a few words. */
+/** Why an update keeps every value, or changes only how state marks one, in a few words. */
 export function quietWhy(q) {
   const out = [];
   if (q.unreadOnly.length || q.classes.includes("unread_only")) out.push(`${q.unreadOnly.length ? q.unreadOnly.join(", ") : "its settings"} ${q.unreadOnly.length === 1 ? "is" : "are"} never read back from the cloud`);
@@ -1427,15 +1599,43 @@ export function quietWhy(q) {
     const maps = [...new Set(merged.map(topOf))];
     out.push(`${maps.length ? maps.join(", ") : "its labels"} ${maps.length === 1 ? "is" : "are"} already in ${views.length ? views.join(", ") : "the live view"}, which the plan leaves as it is`);
   }
-  return out.join("; ") || "the provider reports no write";
+  if (!out.length && q.kind === "state") out.push("only how state marks a value's sensitivity changes");
+  if (!out.length && q.reason) out.push(q.reason);
+  return out.join("; ") || "every value the live resource reports stays the same";
 }
 
-/** The line for a plan's quiet updates: "N updates write nothing to your account: <why>." */
+/** The family's word for what an estate holds: cluster objects for a cluster, resources elsewhere. */
+export const liveThings = () => (NOUNS.family === "kubernetes" ? "cluster objects" : "resources");
+
+/** The sentence for the updates that only change how state marks a value's sensitivity. */
+export function stateOnlyLine(n) {
+  return n ? `${n} update${n === 1 ? " changes" : "s change"} how state marks a value's sensitivity; the apply records ${n === 1 ? "it" : "them"} in state and calls no provider.` : "";
+}
+
+/** What a provider's update that keeps every value may still leave behind, in the family's nouns: a cluster's new resource version, a cloud's new modification time. */
+export function stampWords(past, scope = NOUNS.scope) {
+  const may = past ? "may have recorded" : "may record";
+  return scope === "cluster" ? `the cluster ${may} a new resource version` : `the cloud ${may} a new modification time`;
+}
+
+/** The sentence for the updates that keep every value the live resources report while the provider's update still runs. */
+export function noValueChangeLine(n) {
+  return n ? `${n} update${n === 1 ? " keeps" : "s keep"} every value your live ${liveThings()} report; the provider still runs its update, so ${stampWords(false)}.` : "";
+}
+
+/** The two kinds' sentences once the apply ran: `st` updates of state's sensitivity marks only, `nv` updates that kept every value. */
+export function appliedQuietLine(st, nv, things = liveThings(), scope = NOUNS.scope) {
+  return [st ? `${st} update${st === 1 ? " changed" : "s changed"} how state marks a value's sensitivity; the apply recorded ${st === 1 ? "it" : "them"} in state and called no provider.` : "", nv ? `${nv} update${nv === 1 ? " kept" : "s kept"} every value your live ${things} report; the provider still ran its update, so ${stampWords(true, scope)}.` : ""].filter(Boolean).join(" ");
+}
+
+/** The kind of one update said apart from the writing ones: state, or novalue (behold's own reading included: the provider's update runs). */
+export const quietKindOf = (c) => (c && c.quietKind === "state" ? "state" : "novalue");
+
+/** The lines for a plan's updates said apart from the writing ones, one sentence for each kind. */
 export function quietLine(quiet) {
   if (!quiet || !quiet.length) return "";
-  const kinds = new Set(quiet.flatMap((c) => c.quietClasses || []));
-  const why = [kinds.has("unread_only") ? "settings the provider never reads back" : "", kinds.has("default_tags_overlap") ? "tags that repeat the provider's default tags" : "", kinds.has("merged_view_unchanged") ? "tags or labels the live view already holds" : "", kinds.has("live_equal") ? "values the plan shows live already" : ""].filter(Boolean).join(" and ") || "the provider reports no write";
-  return `${quiet.length} update${quiet.length === 1 ? "" : "s"} write${quiet.length === 1 ? "s" : ""} nothing to your ${NOUNS.scope}: ${why}.`;
+  const st = quiet.filter((c) => quietKindOf(c) === "state").length;
+  return [stateOnlyLine(st), noValueChangeLine(quiet.length - st)].filter(Boolean).join(" ");
 }
 
 export function unreadEffect(attrs) {
@@ -1456,6 +1656,9 @@ export function generatedView(g, choice = "", stateless = false) {
     address: g.address,
     type: g.type,
     choice,
+    noImport: !!g.noImport,
+    // The engine says the import id is the value itself: a typed old value can be its id.
+    importId: g.importId || "",
     consumers: g.consumers.map((c) => ({ ...c, text: `${c.address} ${actionWords(c)}` })),
     text: `${g.address} held a value that existed only in the lost state. The plan makes a new value.${g.consumers.length ? ` It is used by at least ${users}.` : ""}${replaced.length ? ` That replaces ${replaced.map(replacedWords).join(", ")}.` : ""}`,
     keptText: stateless
@@ -1598,7 +1801,7 @@ export function planView(plan, opts = {}) {
   const importReplaces = (read && read.importReplaces) || [];
   for (const r of importReplaces)
     if (r.generated) todo.push(`${r.address} would be made again: its import cannot carry ${r.attrs.length ? r.attrs.join(", ") : "an argument"} the code sets. Ignore ${r.attrs.length === 1 ? "it" : "them"} in the code to keep the imported value. Then plan again.`);
-    else todo.push(`${r.address} would be made again because ${r.attrs.length ? r.attrs.join(", ") : "an argument"} in the code differs from what the import read. Set ${r.attrs.length === 1 ? "it" : "them"} in the code to the live value, or ignore ${r.attrs.length === 1 ? "it" : "them"}. Then plan again.`);
+    else todo.push(`${r.address} would be made again because ${r.attrs.length ? r.attrs.join(", ") : "an argument"} in the code differs from what the import read. Ignore ${r.attrs.length === 1 ? "it" : "them"} in the code, or set ${r.attrs.length === 1 ? "it" : "them"} to the value the import read. Then plan again.`);
   const line = `${counts.import} to import, ${counts.add} to add, ${counts.change} to change, ${counts.destroy} to destroy`;
   const secrets = secretUpdates(updates, { readBack: opts.readBack || {}, importedValues: (read && read.importedValues) || [], chosen: opts.overwrite instanceof Set ? opts.overwrite : new Set() });
   const overwritten = new Set(secrets.overwrites.map((o) => o.address));
@@ -1619,17 +1822,24 @@ export function planView(plan, opts = {}) {
     const liveEq = quietOf ? {} : u.liveEqual || {};
     if (attrs.length > 0 && attrs.every((a) => liveEq[a])) {
       const why = liveEqualWhy(attrs, liveEq);
-      return { address: u.address, attrs, onlyUnread: false, quiet: true, quietClasses: ["live_equal"], effect: why, text: `${u.address}: ${why}.` };
+      return { address: u.address, attrs, onlyUnread: false, quiet: true, quietKind: "novalue", quietClasses: ["live_equal"], effect: why, text: `${u.address}: ${why}.` };
+    }
+    // terraform's own plan: no value changes and only a sensitivity mark differs. terraform records it in state and calls no provider.
+    const marks = !attrs.length && !writingOf.has(u.address) ? (u.marksOnly || []).map(String) : [];
+    if (marks.length) {
+      const why = `only how state marks ${marks.join(", ")} as sensitive changes; the values stay the same`;
+      return { address: u.address, attrs: marks, onlyUnread: false, quiet: true, quietKind: "state", quietClasses: ["sensitivity_only"], effect: why, text: `${u.address}: ${why}.` };
     }
     // The engine says this update only marks computed values unknown: the code asks no change. Never quiet, never Enter.
     if (unknownOf.has(u.address)) return { address: u.address, attrs, onlyUnread: false, computed: true, effect: COMPUTED_WORDS, text: `${u.address}: ${COMPUTED_WORDS}.` };
     // What the engine says this update writes, by attribute name: the question says those.
     const writes = writingOf.get(u.address);
     // Quiet only when the engine names every changed attribute of the resource: one it leaves out may write.
+    // A state-only update names no attribute: its values are equal, so it covers every one the plan shows.
     const covered = q && !writes ? new Set([...q.unreadOnly, ...q.tags, ...(q.merged || []), ...Object.keys(q.attrClasses || {})].map(topOf)) : new Set();
-    if (q && attrs.length > 0 && attrs.every((a) => covered.has(a))) {
+    if (q && attrs.length > 0 && (attrs.every((a) => covered.has(a)) || (q.kind === "state" && !writes))) {
       const classes = q.classes.length ? q.classes : [...(q.unreadOnly.length ? ["unread_only"] : []), ...(q.tags.length ? ["default_tags_overlap"] : [])];
-      return { address: u.address, attrs, onlyUnread: false, quiet: true, quietClasses: classes, effect: quietWhy(q), text: `${u.address}: ${quietWhy(q)}.` };
+      return { address: u.address, attrs, onlyUnread: false, quiet: true, quietKind: q.kind, quietClasses: classes, effect: quietWhy(q), text: `${u.address}: ${quietWhy(q)}.` };
     }
     if (quietOf) {
       const shown = writes && writes.length ? writes : attrs;
@@ -1639,7 +1849,7 @@ export function planView(plan, opts = {}) {
       // The engine names the changed attributes the code leaves unset: the provider plans those.
       const unasked = (unaskedOf.get(u.address) || []).filter((a) => shown.includes(a));
       if (unasked.length) return { address: u.address, attrs: shown, onlyUnread: false, effect: "", unasked, unaskedAll: unasked.length === shown.length, text: unaskedText(u.address, shown, unasked), ...(u.values ? { values: u.values } : {}) };
-      return { address: u.address, attrs: shown, onlyUnread: false, effect: "", text: `${u.address}: ${named}`, ...(u.values ? { values: u.values } : {}) };
+      return { address: u.address, attrs: shown, onlyUnread: false, effect: "", ...(shown.length ? {} : { unnamed: true }), text: `${u.address}: ${named}`, ...(u.values ? { values: u.values } : {}) };
     }
     const unread = (u.unread || []).filter((a) => attrs.includes(a));
     const named = attrs.length ? attrs.join(", ") : "attributes left unnamed in the plan text";
@@ -1647,17 +1857,18 @@ export function planView(plan, opts = {}) {
     const onlyUnread = attrs.length > 0 && unread.length === attrs.length;
     const same = sameValue.get(u.address);
     if (same) return { address: u.address, attrs, onlyUnread: false, effect: "", sameValue: true, text: same.text };
-    return { address: u.address, attrs, onlyUnread, effect: onlyUnread ? unreadEffect(attrs) : "", text: onlyUnread ? `${u.address}: ${unreadEffect(attrs)}.` : `${u.address}: ${named}`, ...(u.values ? { values: u.values } : {}) };
+    return { address: u.address, attrs, onlyUnread, effect: onlyUnread ? unreadEffect(attrs) : "", ...(attrs.length ? {} : { unnamed: true }), text: onlyUnread ? `${u.address}: ${unreadEffect(attrs)}.` : `${u.address}: ${named}`, ...(u.values ? { values: u.values } : {}) };
   });
   // terraform sets what it could not read back: one tick for the group. Each real difference: a tick each.
   const unread = changeList.filter((c) => c.onlyUnread);
-  // An update the engine says writes nothing needs no tick: it is said, and the report keeps it.
+  // An update that is not a writing one (state-only, or no value changed) needs no tick: it is said, and the report keeps it.
   const quiet = changeList.filter((c) => c.quiet);
   // Updates the provider plans on every run with no change asked: said, never ticked, never quiet.
   const computed = changeList.filter((c) => c.computed);
   const real = changeList.filter((c) => !c.onlyUnread && !c.quiet && !c.computed);
-  // Import-only for the apply's Enter: only the engine's classification of this very plan, and every update quiet in it.
-  const allQuiet = !!applied && counts.change > 0 && quiet.length === counts.change && quiet.length === updates.length && quiet.every((c) => !c.quietClasses.includes("live_equal"));
+  // Import-only for the apply's Enter: only the engine's classification of this very plan, and every update one the apply records in state with no provider call.
+  // An update whose provider call still runs keeps the apply the person's: it runs on the typed yes.
+  const allQuiet = !!applied && counts.change > 0 && quiet.length === counts.change && quiet.length === updates.length && quiet.every((c) => quietKindOf(c) === "state" && !c.quietClasses.includes("live_equal"));
   // Nothing left but what the provider plans every run: the state matches what is live.
   if (applied && read && !counts.import && !counts.add && !counts.destroy && updates.length && computed.length === updates.length) {
     return { status: "applied", ready: true, applied: true, line: `The state matches what is live. ${computedLine(computed)}`, todo: [], updates: changeList, unread: [], real: [], quiet: [], computed, overwrites: [], importReplaces: [], generated: [], ticked: {} };
@@ -1709,6 +1920,16 @@ export function computedLine(computed) {
 export const GENERATED_TYPE = /^(random_[a-z_]+|tls_private_key|time_[a-z_]+)\./;
 
 /**
+ * A resource the engine's pairing says is a value terraform generated, held
+ * by no cloud object: no listing has it, so Match asks nothing about it and
+ * the dry run's list of generated values does. Read from its reason, the only
+ * place the engine says so, for any type.
+ */
+export function engineSaysGenerated(u) {
+  return !!u && u.status === "not_listed" && /\bis a value terraform generated\b/.test(String(u.reason || ""));
+}
+
+/**
  * A unit's resources as its match report holds them, one address per
  * instance (what its plan imports): {resources, generated}, each a list of
  * addresses, or null without a report.
@@ -1739,23 +1960,30 @@ export function resourceCount(state, facts) {
   const units = {};
   let resources = 0;
   let generated = 0;
+  let aside = 0;
   for (const r of rows) {
     const got = reportResources(r.section && r.section.report);
     if (!got) continue;
-    units[r.key] = got;
-    resources += got.resources.length;
+    // A block set aside by a leave-out is still declared: counted, and said as set aside, before and after its folder is matched again without it.
+    const block = (a) => String(a).replace(/\[[^\]]*\]$/, "");
+    const asideOf = ((r.unit && r.unit.data && r.unit.data.outside) || []).filter((o) => o && o.course === "set-aside" && !GENERATED_TYPE.test(String(o.address).replace(/^(module\.[^.]+\.)*/, ""))).map((o) => o.address);
+    const mine = [...got.resources, ...asideOf.filter((b) => !got.resources.some((a) => a === b || block(a) === b))];
+    units[r.key] = { resources: mine, generated: got.generated, aside: asideOf };
+    resources += mine.length;
     generated += got.generated.length;
+    aside += asideOf.length;
   }
   const declared = facts && facts.files && facts.files.declared;
   const blocks = declared && typeof declared.blocks === "number" ? declared.blocks : 0;
-  return { exact: rows.length > 0 && Object.keys(units).length === rows.length, resources, generated, blocks, units };
+  return { exact: rows.length > 0 && Object.keys(units).length === rows.length, resources, generated, aside, blocks, units };
 }
 
-/** The count in words: "96 resources and 2 generated values", or the code's blocks before every unit is matched. */
+/** The count in words: "96 resources, 3 of them set aside, and 2 generated values", or the code's blocks before every unit is matched. */
 export function resourceWords(count) {
   const n = (k, one, many = `${one}s`) => `${k} ${k === 1 ? one : many}`;
   if (!count.exact) return n(count.blocks, "resource block");
-  return `${n(count.resources, "resource")}${count.generated ? ` and ${n(count.generated, "generated value")}` : ""}`;
+  const aside = count.aside ? `, ${count.aside} of them set aside${count.generated ? "," : ""}` : "";
+  return `${n(count.resources, "resource")}${aside}${count.generated ? ` and ${n(count.generated, "generated value")}` : ""}`;
 }
 
 /**
@@ -1842,9 +2070,20 @@ export const nouns = () => NOUNS;
  * list the terminal, the wizard and the panel name.
  */
 export function applyNames(p) {
-  // An update said to write nothing (quiet, or one the provider plans every run) is not a resource the apply changes.
-  const still = new Set([...((p && p.quiet) || []), ...((p && p.computed) || [])].map((x) => x.address));
+  // An update that changes no value (state-only, no value change, or one the provider plans every run) is said apart, not named as a change.
+  // So is one that names no attribute with no classification of it: unnamedLine says it.
+  const still = new Set([...((p && p.quiet) || []), ...((p && p.computed) || []), ...((p && p.real) || []).filter((x) => x.unnamed)].map((x) => x.address));
   return [...new Set([...((p && p.updates) || []).filter((u) => !still.has(u.address)), ...((p && p.overwrites) || [])].map((u) => u.address).concat(((p && p.generated) || []).filter((g) => g.choice === "accept").map((g) => g.address)).filter(Boolean))];
+}
+
+/** The updates of a plan that name no attribute and that no classification covers: said as that, never counted as a change to the account. */
+export function unnamedUpdates(p) {
+  return [...new Set(((p && p.real) || []).filter((x) => x && x.unnamed).map((x) => x.address))];
+}
+
+/** The sentence for those updates: what the plan shows of them, and no more. */
+export function unnamedLine(names) {
+  return names.length ? `terraform's plan updates ${names.join(", ")} and names no attribute of ${names.length === 1 ? "it" : "them"}; behold has no classification of ${names.length === 1 ? "that update" : "those updates"}.` : "";
 }
 
 export function applyEffect(p) {
@@ -1852,18 +2091,19 @@ export function applyEffect(p) {
   const n = (c.add || 0) + (c.change || 0) + (c.destroy || 0);
   if (!n) return `This line writes the state. The plan changes nothing in your ${NOUNS.scope}.`;
   if (p && p.allQuiet && !c.add && !c.destroy) return `This line writes the state. ${p.quietLine}`;
+  const unnamed = unnamedUpdates(p);
   if (p && p.classified) {
-    // The engine classified this plan: what it writes, by attribute, then what writes nothing.
-    const quietAt = new Set([...(p.quiet || []), ...(p.computed || [])].map((x) => x.address));
+    // The engine classified this plan: what it writes, by attribute, then the updates that change no value.
+    const quietAt = new Set([...(p.quiet || []), ...(p.computed || []), ...unnamed.map((address) => ({ address }))].map((x) => x.address));
     const writes = [...(p.updates || []).filter((x) => !quietAt.has(x.address)).map((x) => (x.attrs && x.attrs.length ? `${x.address} (${x.attrs.join(", ")})` : x.address)), ...(p.overwrites || []).map((x) => `${x.address} (${x.attrs.join(", ")})`), ...((p.generated || []).filter((g) => g.choice === "accept").map((g) => g.address))];
     const uniq = [...new Set(writes)];
-    const rest = [p.quietLine, p.computedLine].filter(Boolean).join(" ");
+    const rest = [unnamedLine(unnamed), p.quietLine, p.computedLine].filter(Boolean).join(" ");
     const head = uniq.length || c.add || c.destroy ? `It also writes to ${uniq.length + (c.add || 0) + (c.destroy || 0)} resource${uniq.length + (c.add || 0) + (c.destroy || 0) === 1 ? "" : "s"} in your ${NOUNS.scope}${uniq.length ? `: ${uniq.join(", ")}` : ""}.` : "";
     return ["This line writes the state.", head, rest].filter(Boolean).join(" ");
   }
   const names = applyNames(p);
-  const m = names.length ? names.length + (c.add || 0) + (c.destroy || 0) : n;
-  return `This line writes the state. It also changes ${m} resource${m === 1 ? "" : "s"} in your ${NOUNS.scope}${names.length ? `: ${names.join(", ")}` : ""}.${p && p.quietLine ? ` ${p.quietLine}` : ""}`;
+  const m = names.length ? names.length + (c.add || 0) + (c.destroy || 0) : unnamed.length ? (c.add || 0) + (c.destroy || 0) : n;
+  return [`This line writes the state.${m ? ` It also changes ${m} resource${m === 1 ? "" : "s"} in your ${NOUNS.scope}${names.length ? `: ${names.join(", ")}` : ""}.` : ""}`, unnamedLine(unnamed), (p && p.quietLine) || ""].filter(Boolean).join(" ");
 }
 
 // ---------------------------------------------------------------------------
@@ -1929,6 +2169,14 @@ export function inOrder(rows, order) {
 }
 
 const joinAnd = (xs) => (xs.length <= 1 ? xs.join("") : `${xs.slice(0, -1).join(", ")} and ${xs[xs.length - 1]}`);
+
+/**
+ * The holds of a folder that reads another folder: a folder it reads is not
+ * back yet ("upstream"), or is back and the read is still to point at it
+ * ("repoint", and "outputs" moving to a new backend). Under any of them the
+ * folder is not matched: a match then is of the old read.
+ */
+export const READER_HOLDS = ["upstream", "repoint", "outputs"];
 
 /** The runs a hold stops, by kind: a read of a folder not back yet stops the plan; a deployment waiting on another of its folder stops everything after the match. */
 const HOLD_RUNS = { upstream: ["tfplan"], repoint: ["tfplan"], sibling: ["imports", "pairimports", "tfinit", "tfplan"] };
@@ -2016,7 +2264,8 @@ export function stateFacts(state, facts) {
     const d = u.data;
     const plan = planView(d.plan, { read: d.planRead, updates: d.planUpdates, readChanges: !!(d.planAt && state.readChanges && state.readChanges[u.key] === d.planAt), ticked: new Set(d.planAt && state.ticks && state.ticks[u.key] && state.ticks[u.key].at === d.planAt ? state.ticks[u.key].keys : []), choices: (state.generated && state.generated[u.key]) || {}, engine: engineGenerated(d.importsRun), quiet: planQuiet({ ...d, planClass: classOf(state, u) }), applied: appliedClass({ ...d, planClass: classOf(state, u) }), notRun: notRunOf(appliedClass({ ...d, planClass: classOf(state, u) })), overwrite: overwritesChosen(state, u.key, d.planAt), readBack: readBackOf(d.importsRun, (state.generated && state.generated[u.key]) || {}) });
     const edit = (facts.edits || {})[u.dir] || null;
-    const done = !!(plan && plan.applied);
+    // A folder with no plan of its present files is done when its state is back: a file Done wrote after the last plan changes nothing recovered.
+    const done = plan ? !!plan.applied : !!d.recovered;
     return {
       key: u.key,
       dir: u.dir,
@@ -2071,10 +2320,12 @@ export function stateFacts(state, facts) {
 }
 
 /** A dry run's document, read: ready when its bar holds and its plan has no create, destroy or replace. A plan waiting on another folder's state is a wait, not a failure. */
-export function dryRunView(doc, reads = [], stateless = true) {
+export function dryRunView(doc, reads = [], stateless = true, choices = {}) {
   if (!doc || typeof doc !== "object") return null;
   const plan = doc.plan || {};
-  const creates = plan.creates || [];
+  // A generated value the person chose to take anew is an add they accepted: the tagged folder's plan makes it, shown as a write.
+  const accepted = new Set(Object.entries(choices || {}).filter(([, c]) => c === "accept").map(([a]) => a));
+  const creates = (plan.creates || []).filter((a) => !accepted.has(a));
   const deletes = plan.deletes || [];
   const replaces = plan.replaces || [];
   const blocked = blockedReads(doc);
@@ -2082,20 +2333,35 @@ export function dryRunView(doc, reads = [], stateless = true) {
   const todo = [];
   for (const e of doc.entries || []) {
     if (e.status === "MISSING") todo.push(`${e.address}: the id ${e.id} matches no live resource. Find the right one and match it again.`);
-    else if (e.status === "REFUSED") todo.push(`${e.address}: refused. ${e.reason || ""}`.trim());
+    else if (e.status === "REFUSED") todo.push(`${e.address}: refused.${e.reason ? `\n  ${engineQuote(e.reason)}` : ""}`);
+    else if (e.status === "UNADMITTED_TYPE") todo.push(`${e.address}: the tool cannot mark its type.${e.reason ? `\n  ${engineQuote(e.reason)}` : ""}`);
   }
-  for (const a of creates) todo.push(`${a}: the plan would create it. behold cold-start offers to set its block aside when it is new.`);
-  for (const a of replaces) todo.push(`${a}: the plan would replace it. Change the code to match the live resource.`);
+  // A resource of a type the tool's markers do not reach: the engine's reason, kept for the folder's own stop.
+  const unadmitted = (doc.entries || []).filter((e) => e && e.status === "UNADMITTED_TYPE" && typeof e.address === "string").map((e) => ({ address: e.address, reason: String(e.reason || "") }));
+  // A generated value's add is said once, as the lost value below.
+  const lostAddr = new Set(engineGenerated(doc).map((g) => g.address));
+  for (const a of creates) if (!lostAddr.has(a)) todo.push(`${a}: the plan would create it.`);
+  for (const a of replaces) todo.push(`${a}: the plan would replace it.`);
   for (const a of deletes) todo.push(`${a}: the plan would destroy it. Find out why before going on.`);
   const waits = blocked.map((b) => blockedText(b, reads, stateless));
   if (plan.error && !blocked.length) todo.push(`The folder could not be planned: ${plan.error}`);
   // A lost value the person matched by hand carries its old value: approving records it.
   const matched = new Set((doc.entries || []).map((e) => e.address));
-  const lost = engineGenerated(doc).filter((g) => !matched.has(g.address)).map((g) => generatedView(g, "", true));
+  const lost = engineGenerated(doc).filter((g) => !matched.has(g.address) && !accepted.has(g.address)).map((g) => generatedView(g, "", true));
   for (const g of lost) todo.push(`${g.text} ${g.keptText}`);
   const would = (doc.counts && doc.counts.would_write) || 0;
   const carriers = carriersOf(doc);
-  return { creates, ready: ready && !lost.length, waiting: blocked.length > 0, reason: doc.bar_reason || "", wouldWrite: would, carriers, counts: dryRunCounts(doc), todo, waits, generated: lost, line: ready && !lost.length ? `ready with 0 to add and 0 to destroy: ${dryRunCounts(doc)}` : blocked.length ? "waiting for another folder" : "not ready yet" };
+  // Where the engine read a generated value back from the resource that holds it: offered for that value's match.
+  const recovered = recoveredValues(doc).filter((v) => v.foundIn && !v.error && (v.importId || v.variable));
+  return { creates, ready: ready && !lost.length && !unadmitted.length, unadmitted, recovered, waiting: blocked.length > 0, reason: doc.bar_reason || "", wouldWrite: would, carriers, counts: dryRunCounts(doc), todo, waits, generated: lost, line: ready && !lost.length ? `ready with 0 to add and 0 to destroy: ${dryRunCounts(doc)}` : blocked.length ? "waiting for another folder" : "not ready yet" };
+}
+
+/** What a dry run's approve would write: the tags plus the records, by the engine's counts, else by its carriers. */
+export function dryWrites(doc) {
+  const c = doc && doc.counts;
+  if (c) return (Number(c.would_write) || 0) + (Number(c.would_record) || 0);
+  const k = carriersOf(doc);
+  return k.tags + k.records;
 }
 
 /** What carries each resource's ownership in a dry run, in the engine's carriers: tags, the configuration, or a record. */
@@ -2134,7 +2400,32 @@ export function markersFound(runs, unit, doc) {
   const dry = rec(runs, "dryrun", unit.key);
   if (!doc || !r || r.state !== "succeeded" || !dry || Date.parse(r.startedAt) < Date.parse(dry.endedAt || dry.startedAt)) return null;
   const v = releaseView(doc);
-  return v ? { resources: v.resources, records: v.records } : null;
+  return v ? { resources: v.resources, records: v.records, outputs: v.outputs, objects: v.objects } : null;
+}
+
+/**
+ * The records bucket's objects a release dry run lists, by what each one is:
+ * the published outputs (under tofu-outputs/), the engine's own hints (under
+ * tofu-hints/, counted nowhere), and the records it wrote for the estate
+ * (every other object). One count for Done, --status and the report.
+ */
+export function bucketObjects(doc) {
+  const objects = (doc && doc.records && Array.isArray(doc.records.objects) && doc.records.objects) || [];
+  const keyOf = (o) => String(typeof o === "string" ? o : (o && o.key) || "");
+  let records = 0;
+  let outputs = 0;
+  for (const o of objects) {
+    const k = keyOf(o);
+    if (/(^|\/)tofu-outputs\//.test(k)) outputs++;
+    else if (!/(^|\/)tofu-hints\//.test(k)) records++;
+  }
+  return { records, outputs, objects: objects.length };
+}
+
+/** The records bucket's count in words, the same everywhere: "27 records", or "27 records and 15 published outputs". */
+export function bucketWords(records, outputs = 0) {
+  const n = (k, w) => `${k} ${w}${k === 1 ? "" : "s"}`;
+  return `${n(records, "record")}${outputs ? ` and ${n(outputs, "published output")}` : ""}`;
 }
 
 /** Said before the approve line: a run that does not know the tags takes them off. */
@@ -2155,10 +2446,11 @@ export function oldBackendLine(host) {
   return `${host || "The old backend"} may still hold a state for these folders. Switch it off there before you change anything with this state.`;
 }
 
-/** The four follow-ups that switch the old backend off, each naming what to do. */
-export function oldBackendSteps(host) {
+/** The four follow-ups that switch the old backend off, each naming what to do. `families`: the estate's provider families; a cluster's own words when every one is kubernetes. */
+export function oldBackendSteps(host, families = [NOUNS.family]) {
   const h = host || "the old backend";
-  return [`Lock or delete these folders' workspaces on ${h}.`, "Remove its webhook from this repository.", "Remove the cloud role or keys it used.", "Stop CI from planning or applying through it."];
+  const cluster = families.length > 0 && families.every((f) => f === "kubernetes");
+  return [`Lock or delete these folders' workspaces on ${h}.`, "Remove its webhook from this repository.", cluster ? "Remove the cluster credentials it used." : "Remove the cloud role or keys it used.", "Stop CI from planning or applying through it."];
 }
 
 /** The old service's cut-off, ticked before the first apply (kept: an older guide record holds these). */
@@ -2247,13 +2539,15 @@ export function recordFacts(run) {
 export function releaseView(doc) {
   if (!doc || typeof doc !== "object") return null;
   const resources = Array.isArray(doc.resources) ? doc.resources : [];
-  const records = (doc.records && Array.isArray(doc.records.objects) && doc.records.objects) || [];
+  const b = bucketObjects(doc);
   const unread = Array.isArray(doc.unread) ? doc.unread : [];
   return {
     resources: resources.length,
-    records: records.length,
+    records: b.records,
+    outputs: b.outputs,
+    objects: b.objects,
     unread: unread.map((x) => `${x.address}: ${x.reason || "not read"}`),
-    line: `It would remove the tags from ${resources.length} resource${resources.length === 1 ? "" : "s"} and ${records.length} record${records.length === 1 ? "" : "s"}. Every other tag stays.`,
+    line: `It would remove the tags from ${resources.length} resource${resources.length === 1 ? "" : "s"} and ${b.objects} record${b.objects === 1 ? "" : "s"}. Every other tag stays.`,
   };
 }
 
@@ -2309,11 +2603,18 @@ export function statelessFacts(state, facts) {
     const name = estateForUnit(state, u);
     const shared = name && (names.get(name) || []).length > 1;
     const myReads = (reads.per[u.dir] || { reads: [] }).reads;
-    const dry = dryRunView(d.dryRun, myReads, true);
+    const dry = dryRunView(d.dryRun, myReads, true, (state.generated && state.generated[u.key]) || {});
     // Tagged: the second listing shows its tofu-estate tag, or the engine's release dry run finds its markers (a listing does not read every type's tags).
     const found = markersFound(runs, u, d.release);
     const listed = name && marked[name] ? marked[name].length : 0;
-    const done = !!(listed || (found && found.resources + found.records > 0));
+    // The engine's last tagging write: tagged only when nothing failed and nothing was left unstamped.
+    const last = facts.approved && facts.approved[u.key];
+    const taggedNow = last ? last.stamped + last.already : 0;
+    // The release dry run finding every object marked since (the person ran the write again themselves) settles it.
+    const partial = last && (last.failed > 0 || taggedNow < last.total) && !(found && found.resources >= last.total) ? { tagged: taggedNow, total: last.total, failed: last.failed, failedAddresses: last.failedAddresses || [], line: `${taggedNow} of ${last.total} tagged${last.failed ? `, ${last.failed} failed` : ""}` } : null;
+    // A ready dry run with nothing to tag and no record to write: the folder has no tag write, and goes on to its outputs and its plan.
+    const empty = !!(dry && dry.ready && !last && dryWrites(d.dryRun) === 0);
+    const done = !partial && !!(listed || (found && found.resources + found.objects > 0) || empty);
     const ownsFile = !firstOfFolder.has(u.dir);
     firstOfFolder.add(u.dir);
     return {
@@ -2334,6 +2635,12 @@ export function statelessFacts(state, facts) {
       dry,
       ready: !!(dry && dry.ready),
       done,
+      partial,
+      // The engine's last tagging write in its own counts: what it stamped (now or before), and the addresses it named so.
+      tagWrite: last ? { tagged: taggedNow, addresses: last.stampedAddresses || [] } : null,
+      empty,
+      // What the person left out of this folder: the matches taken out, and every block a leave-out set aside in its code, readers included.
+      leftOut: [...new Set([...((facts.matchOut && Array.isArray(facts.matchOut[u.key]) && facts.matchOut[u.key]) || []), ...asideBlocksIn(facts, u.dir)])],
       marked: done ? Math.max(listed, found ? found.resources : 0) : 0,
       found,
       approveLine: approveLine(u.dir, runs, u, name),
@@ -2344,7 +2651,8 @@ export function statelessFacts(state, facts) {
   for (const r of rows) {
     r.outputReads = outputReads(r, rows, runs, facts.outputsEdits || {}, state);
     r.afterTag = r.done ? afterTag(r, rows, state, runs) : null;
-    if (r.reads.length && r.outputReads.every((x) => x.status !== "variables")) r.readsLine = "This folder reads values from another folder's state. Once that folder is tagged, behold moves each read onto the outputs it publishes.";
+    if (r.reads.length && r.outputReads.every((x) => x.kind === "terraform_estate_outputs" && x.status !== "variables")) r.readsLine = "This folder reads the outputs another folder publishes. That folder goes first.";
+    else if (r.reads.length && r.outputReads.every((x) => x.status !== "variables")) r.readsLine = "This folder reads values from another folder's state. Once that folder is tagged, behold moves each read onto the outputs it publishes.";
   }
   return {
     engine: engineSentence(runs),
@@ -2362,8 +2670,17 @@ export function statelessFacts(state, facts) {
     order: reads.order,
     orderLine: reads.line,
     terms: STATELESS_TERMS,
-    statement: "The line below is the one cloud write. You run it yourself. It checks the matches again and writes the tags at 0 to add and 0 to destroy.",
+    statement: `The line below is the one write to your ${NOUNS.scope}. You run it yourself. It checks the matches again and writes the tags at 0 to add and 0 to destroy.`,
   };
+}
+
+/** The blocks set aside in a folder's own files and not put back, by address, as the guide's code edits keep them. */
+export function asideBlocksIn(facts, dir) {
+  const edits = (facts && facts.guide && Array.isArray(facts.guide.codeEdits) && facts.guide.codeEdits) || [];
+  const folderOf = (f) => (String(f).includes("/") ? String(f).slice(0, String(f).lastIndexOf("/")) : ".");
+  const out = [];
+  for (const c of edits) if (c && c.kind === "set_aside" && c.address && !c.removed && folderOf(c.file) === (dir || ".") && !out.includes(String(c.address))) out.push(String(c.address));
+  return out;
 }
 
 /**
@@ -2397,9 +2714,64 @@ export function closingCount(nodes, pairing) {
   return { declared, owned, leftOut, line: `${owned} of ${declared} declared resource${declared === 1 ? "" : "s"} tagged${leftOut.length ? `, ${leftOut.length} left out` : ""}` };
 }
 
+/**
+ * A changed path that is one of the engine's markers: a tag or label named
+ * like MARKER_TAGS, or an annotation whose key ends in one (a cluster object
+ * carries its address as `choudoufu.intentius.io/tofu-address`).
+ */
+export function markerPath(path) {
+  const p = String(path || "").replace(/^attrs\./, "");
+  const m = TAG_PATH.exec(p);
+  return !!m && !!m[1] && MARKER_TAGS.test(String(m[1]).split("/").pop() || "");
+}
+
+/**
+ * Where each family keeps its tags, the same paths the tag write stamps: an
+ * account's or subscription's tags (with the provider's merged tags_all), a
+ * project's labels, a cluster object's metadata labels and annotations.
+ */
+export const TAG_ATTRIBUTES = Object.freeze(["tags", "Tags", "tags_all", "labels", "annotations", "metadata.labels", "metadata.annotations"]);
+/** A path under one of TAG_ATTRIBUTES; its first group is the key below it. */
+const TAG_PATH = new RegExp(`^(?:${TAG_ATTRIBUTES.map((a) => a.replace(/\./g, "\\.")).join("|")})(?:\\.(.+))?$`);
+
+/** Whether a writing update names only tags, labels or annotations: an apply of it changes metadata, never what the resource runs. */
+export function tagOnlyUpdate(attributes) {
+  const a = (attributes || []).map(String);
+  return a.length > 0 && a.every((x) => TAG_PATH.test(x.replace(/^attrs\./, "")));
+}
+
+/** A path the server keeps on every object and moves when any controller writes it: never a change someone made. */
+const SERVER_KEYS = /(^|\.)(resourceVersion|generation|managedFields|uid)(\.|\[|$)|last-change-trigger-time$/;
+
+/** The address markers a changed node gained as annotations, as `tofu-address=<value>` (a label cannot hold an address). */
+function annotationMarkers(node) {
+  const out = [];
+  for (const p of (node && Array.isArray(node.properties) && node.properties) || []) {
+    const m = /^(?:attrs\.)?(?:metadata\.)?annotations\.(.+)$/.exec(String((p && p.path) || ""));
+    const tag = m ? String(m[1]).split("/").pop() || "" : "";
+    if (m && MARKER_TAGS.test(tag) && typeof p.after === "string" && p.after !== p.before) out.push(`${tag}=${p.after}`);
+  }
+  return out;
+}
+
+/**
+ * The kinds whose block patches an object something else made (a ConfigMap's
+ * keys, a label, an annotation, an environment variable): they take no
+ * import, and an apply of one writes the code's values onto the object that
+ * is there.
+ */
+export const PATCH_TYPES = /^kubernetes_(config_map_v1_data|labels|annotations|env|node_taint)$/;
+
+/** What applying a block of a kind that takes no import does, when behold knows it; "" otherwise. */
+export function noImportWords(address) {
+  const type = String(address || "").replace(/^(module\.[^.]+\.)*/, "").split(".")[0] || "";
+  return PATCH_TYPES.test(type) ? "Its block has no import: an apply of it writes the values in the code onto the existing object." : "";
+}
+
 /** What the diff between the two listings shows of the marker tags, and whether anything changed at all. */
 export function markerChanges(diff) {
   const changes = (diff && diff.tagChanges) || [];
+  const changedNodes = new Map((((diff && diff.diff && diff.diff.nodes) || {}).changed || []).map((n) => [n && n.key, n]));
   const marked = changes.filter((c) => (c.added || []).some((t) => MARKER_TAGS.test(t.tag)) || (c.changed || []).some((t) => MARKER_TAGS.test(t.tag)));
   const removed = changes.filter((c) => (c.removed || []).some((t) => MARKER_TAGS.test(t.tag)));
   const nodes = (diff && diff.diff && diff.diff.nodes) || {};
@@ -2407,13 +2779,18 @@ export function markerChanges(diff) {
   const unchanged = !!(diff && diff.diff && (diff.diff.unchanged || (n("added") + n("removed") + n("changed") === 0 && changes.length === 0)));
   return {
     gained: marked.length,
-    gainedKeys: marked.map((c) => ({ key: c.key, tags: [...(c.added || []), ...(c.changed || [])].filter((t) => MARKER_TAGS.test(t.tag)).map((t) => `${t.tag}=${t.after}`) })),
+    // On a cluster the address rides in an annotation the tag reading leaves out: it is read from the node's changed paths.
+    gainedKeys: marked.map((c) => {
+      const tags = [...(c.added || []), ...(c.changed || [])].filter((t) => MARKER_TAGS.test(t.tag)).map((t) => `${t.tag}=${t.after}`);
+      const more = annotationMarkers(changedNodes.get(c.key)).filter((t) => !tags.some((x) => x.split("=")[0] === t.split("=")[0]));
+      return { key: c.key, tags: [...tags, ...more] };
+    }),
     lost: removed.length,
     added: n("added"),
     removed: n("removed"),
     changed: n("changed"),
     unchanged,
-    line: diff && diff.diff ? `${marked.length} resource${marked.length === 1 ? "" : "s"} gained tags between the first listing and the last` : "needs two listings of the same account",
+    line: diff && diff.diff ? `${marked.length} resource${marked.length === 1 ? "" : "s"} gained tags between the first listing and the last` : `needs two listings of the same ${NOUNS.scope}`,
   };
 }
 
@@ -2456,7 +2833,7 @@ export function mergeDiffs(diffs) {
   if (!ds.length) return null;
   if (ds.length === 1) return ds[0];
   const nodes = (k) => ds.flatMap((d) => (d.diff.nodes && d.diff.nodes[k]) || []);
-  return { ...ds[0], diff: { ...ds[0].diff, unchanged: ds.every((d) => d.diff.unchanged), nodes: { added: nodes("added"), removed: nodes("removed"), changed: nodes("changed") } }, tagChanges: ds.flatMap((d) => d.tagChanges || []), scopes: ds.length };
+  return { ...ds[0], diff: { ...ds[0].diff, unchanged: ds.every((d) => d.diff.unchanged), nodes: { added: nodes("added"), removed: nodes("removed"), changed: nodes("changed"), notObserved: nodes("notObserved") } }, tagChanges: ds.flatMap((d) => d.tagChanges || []), owners: Object.assign({}, ...ds.map((d) => d.owners || {})), madeBy: Object.assign({}, ...ds.map((d) => d.madeBy || {})), scopes: ds.length };
 }
 
 /** Step 6. */
@@ -2484,13 +2861,18 @@ export function appliedChanges(state, facts, rows) {
   const quiet = [];
   for (const r of rows || []) {
     if (!r.done) continue;
-    // An update the engine says writes nothing is no change to the account: it is said apart.
-    for (const c of (accepted[r.key] && accepted[r.key].changes) || []) (c.kind === "quiet" ? quiet : c.kind === "overwrite" ? over : other).push(`${c.address} (${(c.attributes || []).join(", ")})`);
+    // An update that changes no value is said apart, by its kind: no change asked of the account.
+    for (const c of (accepted[r.key] && accepted[r.key].changes) || []) {
+      if (c.kind === "quiet") quiet.push({ address: c.address, quietKind: c.quietKind });
+      else (c.kind === "overwrite" ? over : other).push((c.attributes || []).length ? `${c.address} (${c.attributes.join(", ")})` : `${c.address} (an update that names no attribute)`);
+    }
     for (const [address, choice] of Object.entries((state.generated && state.generated[r.key]) || {})) if (choice === "accept") other.push(`${address} (a new value)`);
   }
   const lines = [...over.map((x) => `Secret value overwritten: ${x}.`), ...(other.length ? [`Changed in place: ${other.join(", ")}.`] : [])];
   const n = over.length + other.length;
-  const still = quiet.length ? `${quiet.length} update${quiet.length === 1 ? "" : "s"} wrote nothing to your ${NOUNS.scope}.` : "";
+  const st = quiet.filter((c) => c.quietKind === "state").length;
+  const nv = quiet.length - st;
+  const still = appliedQuietLine(st, nv);
   return { over, other, quiet, lines, still, changed: n ? `The applies changed ${n} resource${n === 1 ? "" : "s"}. ${lines.join(" ")}` : "", line: [n ? `The applies changed ${n} resource${n === 1 ? "" : "s"}. ${lines.join(" ")}` : "", still].filter(Boolean).join(" ") };
 }
 
@@ -2525,6 +2907,231 @@ export const OWN_CHANGES = {
   records: [{ name: /^sh\.helm\.release\.v1\.(.+)\.v\d+$/, what: "release revision records" }],
 };
 
+/**
+ * What a cloud settles on its own after an object is created, per family (the
+ * listing key's first segment): a provisioning state reaching its terminal
+ * success value, a count the server keeps, and an object the platform makes
+ * beside one it hosts (matched on the decoded listing key). A difference made
+ * only of these is no one's change. Data: control flow names no type.
+ */
+export const SETTLED = {
+  azure: {
+    terminal: [{ path: /(^|\.)provisioningState$/i, value: /^Succeeded$/i }],
+    counters: [/(^|\.)numberOf[A-Z][A-Za-z]*$/, /(^|\.)(messageCount|sizeInBytes|countDetails\.[A-Za-z]+|currentNumberOfWorkers)$/i, /(^|\.)accessedAt$/i],
+    made: [/\/microsoft\.insights\/actiongroups\/application insights smart detection$/i],
+  },
+};
+
+/** The family's settling table for a listing key, or undefined. */
+function settledFor(key) {
+  return SETTLED[String(key || "").split("/")[0]];
+}
+
+/** Whether every property of a change is one the cloud settles on its own (SETTLED). */
+export function settledOnly(key, properties) {
+  const t = settledFor(key);
+  if (!t || !properties.length) return false;
+  return properties.every((p) => {
+    const path = String((p && p.path) || "");
+    if (t.counters.some((re) => re.test(path))) return true;
+    return t.terminal.some((x) => x.path.test(path) && typeof p.after === "string" && x.value.test(p.after) && p.before !== p.after);
+  });
+}
+
+/** Whether an object created between the listings is one the platform makes on its own (SETTLED). */
+export function platformMade(key) {
+  const t = settledFor(key);
+  if (!t) return false;
+  let k = String(key || "");
+  try {
+    k = decodeURIComponent(k);
+  } catch {
+    // kept as it was
+  }
+  return t.made.some((re) => re.test(k));
+}
+
+/** The sentence for objects the cloud settled on its own after they were created, or "". */
+export function settledLine(n) {
+  return n ? `${n} more settled on ${n === 1 ? "its" : "their"} own after ${n === 1 ? "it was" : "they were"} created.` : "";
+}
+
+/**
+ * A listed path that is a creation or modification time. A time that moved
+ * alone is never a change: an update that keeps every value still moves it,
+ * and a listing may read it again at another value.
+ */
+const TIME_NAMES = new Set(["createtime", "creationtime", "creationtimestamp", "createdat", "createdtime", "createdon", "created", "creationdate", "createddate", "timecreated", "updatetime", "updatedat", "updatedtime", "updatedon", "updated", "timeupdated", "lastupdated", "lastupdatetime", "lastupdatedtime", "lastupdateddate", "lastmodified", "lastmodifiedtime", "lastmodifieddate", "lastmodifiedat", "modifiedtime", "modifiedat", "modificationtime", "modifytime", "timemodified", "lastchangedtime", "changetime"]);
+export function timePath(path) {
+  const last = String(path || "").split(".").pop() || "";
+  return TIME_NAMES.has(last.replace(/\[.*$/, "").toLowerCase().replace(/[^a-z0-9]/g, ""));
+}
+
+/**
+ * The listed objects this recovery touched: each one an apply of an update
+ * changed (every address of an accepted plan, of every kind, by its matched
+ * listing node or id), and each one a tag write marked. `accepted` is
+ * [{ unit, address }]; `pairing` the graph's sections; `gained` the keys that
+ * gained marker tags. Returns a test on a listing key.
+ */
+export function recoveryTouched(accepted, pairing, gained = []) {
+  const keys = new Set(gained);
+  const ids = new Set();
+  const block = (a) => String(a).replace(/\[[^\]]*\]$/, "");
+  for (const { unit, address } of accepted || []) {
+    for (const sec of pairing || []) {
+      if (!sec || !sec.report) continue;
+      // A unit's section: its folder's pairs file, or its deployment's.
+      if (unit && unit.dir !== undefined && sec.root !== unit.dir) continue;
+      if (unit && unit.deployment && String(sec.file || "").split("/").pop() !== pairsFileOf(unit.deployment)) continue;
+      for (const p of sec.report.paired || []) {
+        if (!p || (p.address !== address && block(p.address) !== address)) continue;
+        if (p.node) keys.add(String(p.node));
+        for (const id of [p.nativeId, p.native_id]) if (id) ids.add(String(id));
+      }
+    }
+  }
+  return (key) => {
+    const k = String(key || "");
+    return keys.has(k) || [...ids].some((id) => k === id || k.endsWith(`/${id}`));
+  };
+}
+
+/**
+ * The changes between the first listing and the last that nobody here
+ * explains: an object created or deleted, or one whose listed values differ
+ * (a time that moved alone is none), that no apply or tag write of this
+ * recovery touched. What the platform reports of itself is counted in `own`.
+ * An object the two listings cannot compare (one read did not observe it, or
+ * the diff gives no values for it) is counted in `uncompared`, never listed.
+ */
+/** The families whose listed ids name one object whatever their letter case: Microsoft.Web/serverFarms and Microsoft.Web/serverfarms are one. */
+export const CASE_BLIND_IDS = new Set(["azure"]);
+
+/** A listed key as it compares: lower case for a family whose ids are case-blind, else as it is. */
+export function idKey(key) {
+  const k = String(key || "");
+  return CASE_BLIND_IDS.has(k.split("/")[0]) ? k.toLowerCase() : k;
+}
+
+/**
+ * The diff's nodes with one object listed under two spellings of its id taken
+ * out: added under one spelling and removed under the other, where the
+ * family's ids are case-blind. Neither listing saw it made or deleted.
+ */
+function sameObjectSpelledTwice(all) {
+  const added = Array.isArray(all.added) ? all.added : [];
+  const removed = Array.isArray(all.removed) ? all.removed : [];
+  const gone = new Set(removed.map((n) => n && n.key).filter((k) => k && idKey(k) !== k).map(idKey));
+  const both = new Set(added.map((n) => n && n.key).filter((k) => k && idKey(k) !== k && gone.has(idKey(k))).map(idKey));
+  if (!both.size) return all;
+  return { ...all, added: added.filter((n) => !both.has(idKey(n && n.key))), removed: removed.filter((n) => !both.has(idKey(n && n.key))) };
+}
+
+/**
+ * The listed objects this walk's first live read found absent: a pairing
+ * read each one's import id through its provider and found no object while
+ * the listing still held it (the engine's unclaimed entry says so). One the
+ * later listing no longer holds was gone before the recovery: it is no
+ * deletion by anyone during it. Keys and native ids, as the listings spell them.
+ */
+export function goneAtFirstRead(graph) {
+  const out = new Set();
+  for (const sec of (graph && graph.pairing) || [])
+    for (const u of (sec && sec.report && Array.isArray(sec.report.unclaimed) ? sec.report.unclaimed : []))
+      if (u && /found no object/.test(String(u.reason || ""))) for (const k of [u.node, u.native_id, u.nativeId]) if (k) out.add(String(k));
+  return out;
+}
+
+export function someoneElses(diff, touched = () => false, appliedSet = new Set(), owners = new Map(), wrote = () => false, goneBefore = new Set()) {
+  const all = sameObjectSpelledTwice((diff && diff.diff && diff.diff.nodes) || {});
+  const own = { reading: 0, status: 0, record: 0, copied: 0, settled: 0, followed: 0 };
+  // Made, at any depth, by a resource an apply of this recovery wrote to: a new revision of a rebuilt function, read off the later listing.
+  const madeBy = (diff && diff.madeBy) || {};
+  const madeByWritten = (key, seen = new Set()) => (Array.isArray(madeBy[key]) ? madeBy[key] : []).some((o) => !seen.has(o) && (seen.add(o), wrote(o) || madeByWritten(o, seen)));
+  const tagsOf = new Map(((diff && diff.tagChanges) || []).map((c) => [c.key, c]));
+  const list = (xs) => (Array.isArray(xs) ? xs : []);
+  // Owned, at any depth, by an object this recovery touched: a ReplicaSet of a stamped Deployment.
+  const ownedByTouched = (key, seen = new Set()) => list(owners.get(key)).some((o) => !seen.has(o) && (seen.add(o), touched(o) || ownedByTouched(o, seen)));
+  const kept = (n) => {
+    const k = ownChange(n, appliedSet);
+    if (k) own[k]++;
+    return !k && !touched(n && n.key);
+  };
+  const changed = [];
+  let uncompared = list(all.notObserved).length;
+  for (const n of list(all.changed)) {
+    if (!kept(n)) continue;
+    const t = tagsOf.get(n.key);
+    const tagMoves = !!t && list(t.added).length + list(t.changed).length + list(t.removed).length > 0;
+    if (ownedByTouched(n.key)) {
+      own.copied++;
+      continue;
+    }
+    if (madeByWritten(n.key)) {
+      own.followed++;
+      continue;
+    }
+    if (!Array.isArray(n.properties)) {
+      if (tagMoves) changed.push({ node: n, properties: [], tags: t });
+      else uncompared++;
+      continue;
+    }
+    const properties = n.properties.filter((p) => !timePath(p && p.path) && !OWN_CHANGES.statusPaths.test(String((p && p.path) || "")) && !SERVER_KEYS.test(String((p && p.path) || "")));
+    // Only the engine's markers moved (a controller copied its owner's label or annotation): this recovery's, counted apart.
+    const tagRest = t ? [...list(t.added), ...list(t.changed), ...list(t.removed)].filter((x) => !MARKER_TAGS.test(String(x.tag))) : [];
+    const markersOnly = properties.length > 0 && properties.every((p) => markerPath(p.path)) && !tagRest.length;
+    const tagMarkersOnly = !properties.length && tagMoves && !tagRest.length;
+    if (markersOnly || tagMarkersOnly) {
+      own.copied++;
+      continue;
+    }
+    // A provisioning state that reached success, or a count the server keeps: the cloud settling, said in one sentence.
+    if (!tagMoves && settledOnly(n.key, properties)) {
+      own.settled++;
+      continue;
+    }
+    if (properties.length || tagMoves) changed.push({ node: n, properties, tags: t || null });
+  }
+  const added = list(all.added).filter(kept).filter((n) => {
+    if (madeByWritten(n && n.key)) {
+      own.followed++;
+      return false;
+    }
+    if (!platformMade(n && n.key)) return true;
+    own.settled++;
+    return false;
+  });
+  // Absent at this walk's first live read and from the last listing: no change during the recovery.
+  const wasGone = (n) => {
+    const key = String((n && n.key) || "");
+    if (goneBefore.has(key)) return true;
+    let plain = key;
+    try {
+      plain = decodeURIComponent(key);
+    } catch {
+      // a key with a stray percent stays as it is
+    }
+    return [...goneBefore].some((id) => id.startsWith("//") && (key.endsWith(id) || plain.endsWith(id)));
+  };
+  return { added, removed: list(all.removed).filter((n) => !wasGone(n)).filter(kept), changed, uncompared, own };
+}
+
+/** The sentence for objects that carry the engine's marker because their controller copied it, or "". */
+export function copiedLine(n) {
+  return n ? `${n} more carry the marker by their controller: ${n === 1 ? "its owner was" : "their owners were"} stamped, and ${n === 1 ? "it changed" : "they changed"} in nothing else.` : "";
+}
+
+/** The sentence for objects new or changed because an apply of this recovery wrote to the resource that made them, or "". */
+export function followedLine(n) {
+  return n ? `${n} more followed from this recovery's applies.` : "";
+}
+
+/** The sentence for the objects the two listings cannot compare, or "". */
+export function uncomparedLine(n) {
+  return n ? `The two listings give no comparison for ${n} resource${n === 1 ? "" : "s"}, counted here apart from the list.` : "";
+}
+
 /** The names an applied resource goes by: its address's name and its matched object's id, each with - and _ alike. */
 export function appliedNames(addresses, pairing) {
   const norm = (x) => String(x).toLowerCase().replace(/_/g, "-");
@@ -2549,33 +3156,27 @@ export function ownChange(node, names) {
   return "";
 }
 
-export function listingDifferences(diff, applied, appliedSet = new Set()) {
-  const all = (diff && diff.diff && diff.diff.nodes) || {};
+export function listingDifferences(diff, applied, appliedSet = new Set(), touched = () => false, owners = new Map(), wrote = () => false, goneBefore = new Set()) {
   // What the platform and the applies made of themselves is said apart, never as someone else's.
-  const own = { reading: 0, status: 0, record: 0 };
-  const keep = (xs) => (Array.isArray(xs) ? xs : []).filter((n) => {
-    const k = ownChange(n, appliedSet);
-    if (k) own[k]++;
-    return !k;
-  });
-  const nodes = { added: keep(all.added), removed: keep(all.removed), changed: keep(all.changed) };
-  const of = (k) => nodes[k];
+  const d = someoneElses(diff, touched, appliedSet, owners, wrote, goneBefore);
+  const own = d.own;
   const names = (xs) => {
     const ns = xs.map(listedName);
     return `${ns.slice(0, DIFF_NAMES_SHOWN).join(", ")}${ns.length > DIFF_NAMES_SHOWN ? ` and ${ns.length - DIFF_NAMES_SHOWN} more` : ""}`;
   };
-  const added = of("added");
-  const removed = of("removed");
-  const changed = of("changed");
+  const added = d.added;
+  const removed = d.removed;
+  const changed = d.changed.map((c) => c.node);
   const res = (n) => `${n} resource${n === 1 ? "" : "s"}`;
-  const ownSay = [own.record ? `The applies wrote ${own.record} of their own ${OWN_CHANGES.records[0].what}.` : "", own.reading + own.status ? `${res(own.reading + own.status)} changed only in what the platform reports: readings and status.` : ""].filter(Boolean);
+  const ownSay = [own.record ? `The applies wrote ${own.record} of their own ${OWN_CHANGES.records[0].what}.` : "", own.reading + own.status ? `${res(own.reading + own.status)} changed only in what the platform reports: readings and status.` : "", copiedLine(own.copied), followedLine(own.followed), settledLine(own.settled), uncomparedLine(d.uncompared)].filter(Boolean);
   if (!added.length && !removed.length && !changed.length) return ownSay;
   const out = [];
   const made = [added.length ? `created ${res(added.length)}: ${names(added)}` : "", removed.length ? `deleted ${res(removed.length)}: ${names(removed)}` : ""].filter(Boolean);
   if (made.length) out.push(`Between the two listings someone else ${made.join("; and ")}. The applies did not make ${added.length + removed.length === 1 ? "it" : "them"}.`);
   if (!added.length) out.push("None were created.");
   if (!removed.length) out.push("None were deleted.");
-  if (changed.length) out.push(`${res(changed.length)} changed: ${names(changed)}.${applied && applied.lines.length ? " The applies' own changes follow. Any other change is someone else's." : " The applies changed nothing, so these are someone else's."}`);
+  // Every object an apply or a tag write of this recovery touched is out of this list already: what is left is someone else's.
+  if (changed.length) out.push(`${res(changed.length)} changed by someone else: ${names(changed)}.${applied && applied.lines.length ? " The applies' own changes follow." : ""}`);
   else out.push("None changed.");
   return [...out, ...ownSay];
 }
@@ -2605,14 +3206,29 @@ export function ownershipLine(rows, counts) {
   const n = (r) => res.filter((x) => x.rung === r).length;
   const parts = [];
   for (const r of ["tag", "label", "record", "configuration"]) if (n(r)) parts.push(`${n(r)} by ${r}`);
-  if (n("none")) {
-    const why = [...new Set(res.filter((x) => x.rung === "none").map((x) => x.reason).filter(Boolean))];
-    parts.push(`${n("none")} with no marker${why.length ? `: ${why.join("; ")}` : ""}`);
-  }
+  // The engine's reasons are its own text: quoted on lines of their own (ownershipReasons), never run into this sentence.
+  if (n("none")) parts.push(`${n("none")} with no marker`);
   if (total > res.length) parts.push(`${total - res.length} no import run named`);
   const plural = (k, one) => `${k} ${one}${k === 1 ? "" : "s"}`;
-  const genLine = genN ? ` ${genN === 1 ? "The generated value holds" : `The ${genN} generated values hold`} no cloud marker.` : "";
+  // A generated value has no live object of its own to mark: the engine's record carries it, or nothing does.
+  const genRec = rows.filter((x) => gen(x.address) && x.rung === "record").length;
+  const genLine = !genN ? "" : genRec >= genN ? ` ${genN === 1 ? "The generated value is" : `The ${genN} generated values are`} carried by a record.` : genRec ? ` ${genRec} of the ${genN} generated values ${genRec === 1 ? "is" : "are"} carried by a record. The others carry no marker.` : ` ${genN === 1 ? "The generated value carries" : `The ${genN} generated values carry`} no marker.`;
   return `${parts.length ? `Ownership of the ${plural(total, "resource")}: ${parts.join(", ")}.` : ""}${genLine}`.trim();
+}
+
+/** The engine's own words, quoted, for a line of their own: never run into a sentence of behold's. "" when it gave none. */
+export function engineQuote(text) {
+  const t = String(text || "").replace(/\s+/g, " ").trim();
+  return t ? `"${t}"` : "";
+}
+
+/** The engine's reason for each resource with no marker, under one lead line: the resources it names, then its words quoted on a line of their own. [] when it gave none. */
+export function ownershipReasons(rows) {
+  const by = new Map();
+  for (const x of rows || []) if (x && x.rung === "none" && x.reason && !GENERATED_TYPE.test(String(x.address).replace(/^(module\.[^.]+\.)*/, ""))) by.set(x.reason, [...(by.get(x.reason) || []), x.address]);
+  if (!by.size) return [];
+  const named = (as) => `${as.slice(0, 3).join(", ")}${as.length > 3 ? ` and ${as.length - 3} more` : ""}`;
+  return ["The engine's reason for each one with no marker:", ...[...by].flatMap(([why, as]) => [`  ${named(as)}:`, `    ${engineQuote(why)}`])];
 }
 
 /** The ownership rows of every unit, from its newest imports run, else its dry run. */
@@ -2622,6 +3238,32 @@ export function unitsOwnership(state, facts) {
     const a = ownershipOf(d.importsRun);
     return a.length ? a : ownershipOf(d.dryRun);
   });
+}
+
+/** The test for an object this recovery touched, from the facts Done reads: every accepted plan's addresses, by unit, and the keys that gained marker tags. */
+export function touchedOf(state, facts) {
+  const units = unitsOf(state, facts);
+  const accepted = Object.entries((facts.guide && facts.guide.accepted) || {}).flatMap(([key, a]) => ((a && a.changes) || []).map((c) => ({ unit: units.find((u) => u.key === key) || null, address: c.address })));
+  // A tag write is the new backend's: in the state ending a marker tag is no write of this recovery.
+  return recoveryTouched(accepted, facts.graph && facts.graph.pairing, state.choice === "stateless" ? stampedKeys(markerChanges(facts.diff).gainedKeys) : []);
+}
+
+/** The test for an object an apply of this recovery wrote to: every accepted change that writes (not one that keeps every value), by its matched listing object. */
+export function wroteOf(state, facts) {
+  const units = unitsOf(state, facts);
+  const accepted = Object.entries((facts.guide && facts.guide.accepted) || {}).flatMap(([key, a]) => ((a && a.changes) || []).filter((c) => c && c.kind !== "quiet").map((c) => ({ unit: units.find((u) => u.key === key) || null, address: c.address })));
+  return recoveryTouched(accepted, facts.graph && facts.graph.pairing);
+}
+
+/** The objects the tag write stamped: those that gained an address marker. A controller's copy of the estate label alone is its own count. */
+export function stampedKeys(gainedKeys) {
+  return (gainedKeys || []).filter((g) => (g.tags || []).some((t) => /^tofu-address(-[234])?=/.test(t))).map((g) => g.key);
+}
+
+/** The owners the diff names for each changed object (a cluster's ownerReferences), as a map. */
+export function diffOwners(diff) {
+  const o = (diff && diff.owners) || {};
+  return new Map(Object.entries(o).filter(([, v]) => Array.isArray(v)));
 }
 
 export function doneFacts(state, facts) {
@@ -2642,32 +3284,34 @@ export function doneFacts(state, facts) {
       from: (facts.runs && facts.runs.engine && facts.runs.engine.path) || "",
       draw: facts.diff && facts.diff.draw,
       open: tagged.open,
-      notes: [...(tagged.listing ? [tagged.listing] : []), ...tagged.notes, ...[ownershipLine(unitsOwnership(state, facts), stateCounts(facts.run))].filter(Boolean)],
+      notes: [...(tagged.listing ? [tagged.listing] : []), ...tagged.notes, ...[ownershipLine(unitsOwnership(state, facts), stateCounts(facts.run))].filter(Boolean), ...ownershipReasons(unitsOwnership(state, facts))],
     };
   }
   const s = stateFacts(state, facts);
   const applied = appliedChanges(state, facts, s.rows);
   const names = appliedNames(Object.values((facts.guide && facts.guide.accepted) || {}).flatMap((a) => ((a && a.changes) || []).map((c) => c.address)), facts.graph && facts.graph.pairing);
-  const differs = facts.diff && facts.diff.diff && !markers.unchanged ? listingDifferences(facts.diff, applied, names) : [];
+  const differs = facts.diff && facts.diff.diff && !markers.unchanged ? listingDifferences(facts.diff, applied, names, touchedOf(state, facts), diffOwners(facts.diff), wroteOf(state, facts), goneAtFirstRead(facts.graph)) : [];
   return {
     choice: "state",
     listed,
     markers,
     applied,
     // The terminal has no drawing: it names what differs instead.
-    // What wrote nothing is its own line: a list sentence before it ends where the list ends.
+    // The updates that changed no value are their own line: a list sentence before it ends where the list ends.
     terminalLine: differs.length ? [[...differs, ...(applied.changed ? [applied.changed] : [])].join(" "), applied.still].filter(Boolean).join("\n") : "",
     line: !(facts.diff && facts.diff.diff)
       ? `List the ${NOUNS.scope} again to compare.`
       : applied.lines.length
         ? `${markers.unchanged ? "The second listing shows no change beyond the applies. " : "The two listings differ. Look at the drawing below before going on. "}${applied.line}`
         : markers.unchanged
-          ? `Nothing in your ${NOUNS.scope} changed.`
+          ? applied.still
+            ? `The second listing shows no change. ${applied.still}`
+            : `Nothing in your ${NOUNS.scope} changed.`
           : `The two listings differ. Look at the drawing below before going on.`,
     rows: s.rows,
     draw: facts.diff && facts.diff.draw,
     open: s.rows.filter((r) => !r.done).map((r) => `${r.label}: run terraform plan again after the apply; it should say no changes.`),
-    notes: [ownershipLine(unitsOwnership(state, facts), stateCounts(facts.run))].filter(Boolean),
+    notes: [ownershipLine(unitsOwnership(state, facts), stateCounts(facts.run)), ...ownershipReasons(unitsOwnership(state, facts))].filter(Boolean),
   };
 }
 
@@ -2861,7 +3505,17 @@ export function chainLabel(hold) {
 export const checkWord = (rows, open = false) => (rows.every((r) => r.ready) && !open ? "checked" : rows.some((r) => r.checked) ? "needs an answer" : "not checked");
 /** Step 4: a pairFacts row. */
 /** One folder's place in Match, in a few plain words. */
-export const pairWord = (r) => (r.ready ? (r.open ? `matched, ${r.open} left out` : "matched") : r.hasPairs && r.open ? `${r.open} to answer` : "not matched");
+export const pairWord = (r) => (r.waiting && r.waiting.length ? waitsForWords(r.waiting, r.waitsOn === "outputs") : r.ready ? (r.open ? `matched, ${r.open} left out` : "matched") : r.hasPairs && r.open ? `${r.open} to answer` : "not matched");
+
+/** What a reader waits for, in a few words: "waits for cluster's outputs", or "waits for net's state". */
+export function waitsForWords(on, outputs) {
+  return `waits for ${joinAnd(on.map((x) => `${x}'s`))} ${outputs ? "outputs" : on.length === 1 ? "state" : "states"}`;
+}
+
+/** The same as a sentence about the folder: "tracker waits for cluster's outputs. It is matched again once that folder publishes them." */
+export function waitsForLine(label, on, outputs) {
+  return `${label} ${waitsForWords(on, outputs)}. It is matched again once ${outputs ? (on.length === 1 ? "that folder publishes them" : "those folders publish them") : on.length === 1 ? "that state is back" : "those states are back"}.`;
+}
 /** Get my state back: a stateFacts row. */
 export const stateWord = (r) =>
   r.done ? "in state" : r.plan ? (r.plan.status === "ready" ? "ready to apply" : r.plan.status === "accepted" ? "ready with new values you accepted" : r.plan.status === "read-changes" ? "read the changes" : r.plan.status === "secret" ? "a live secret would be overwritten" : r.plan.status === "hold" ? "values to decide" : "plan needs attention") : "not planned yet";

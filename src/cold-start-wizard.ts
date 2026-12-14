@@ -19,6 +19,8 @@ export interface Term {
   line(prompt: string, opts?: { secret?: boolean; initial?: string }): Promise<string>;
   color: boolean;
   columns: number;
+  /** The terminal's height, when it is known: a screen taller than it cuts its body to fit. */
+  rows?: number;
   /** Screens replace each other in place, and work in progress redraws its lines (a real terminal). */
   live: boolean;
   /** Keys pressed while work runs. Answers the function that stops listening. */
@@ -201,30 +203,23 @@ export async function menu(t: Term, where: Where, m: { question: string; body?: 
   let at = m.noDefault ? -1 : 0;
   let help = false;
   let note = m.note ?? "";
+  // The page of a body cut to the terminal's height: d moves it on.
+  let page = 0;
   // Keys typed before this screen was drawn answer nothing on it.
   t.drop?.();
   for (;;) {
     clear(t);
-    t.write(`${headerLine(t, where)}\n`);
-    for (const l of m.top ?? []) t.write(`${l}\n`);
-    t.write("\n");
-    say(t, bold(t, m.question), ...(m.body ?? []));
-    if (options.length) {
-      t.write("\n");
-      options.forEach((o, i) => say(t, `${i === at ? cyan(t, "›") : " "} ${i + 1}  ${i === at ? bold(t, o.label) : o.label}${o.source ? `  ${dim(t, o.source)}` : ""}`));
-    }
-    if (help && m.help && m.help.length) {
-      t.write("\n");
-      say(t, ...m.help.map((l) => dim(t, l)));
-    }
-    if (note) {
-      t.write("\n");
-      say(t, ...note.split("\n"));
-    }
-    if (m.hint) {
-      t.write("\n");
-      say(t, dim(t, m.hint));
-    }
+    const cols = t.columns || 100;
+    const wrap = (ls: readonly string[]) => ls.flatMap((l) => wrapLine(l, cols));
+    const head = [headerLine(t, where), ...(m.top ?? []), ""];
+    const body = wrap(m.body ?? []);
+    // The question, its choices and the keys: below the body, never cut.
+    const asked = wrap([bold(t, m.question)]);
+    const ask: string[] = [...asked];
+    if (options.length) ask.push("", ...wrap(options.map((o, i) => `${i === at ? cyan(t, "›") : " "} ${i + 1}  ${i === at ? bold(t, o.label) : o.label}${o.source ? `  ${dim(t, o.source)}` : ""}`)));
+    if (help && m.help && m.help.length) ask.push("", ...wrap(m.help.map((l) => dim(t, l))));
+    if (note) ask.push("", ...wrap(note.split("\n")));
+    if (m.hint) ask.push("", ...wrap([dim(t, m.hint)]));
     const keys = [...(m.keys ?? [])];
     // Every key's verb in lower case, as the person reads a row of them.
     const verb = (l: string) => (/^[A-Z][a-z]/.test(l) ? l[0]!.toLowerCase() + l.slice(1) : l);
@@ -232,9 +227,19 @@ export async function menu(t: Term, where: Where, m: { question: string; body?: 
     // The view key sits after the screen's own keys; before a closing Enter (Done's finish).
     const closing = keys.length > 1 && keys[keys.length - 1]!.key === "enter";
     const withView = m.b ? (closing ? [...named.slice(0, -1), VIEW_KEY, named[named.length - 1]!] : [...named, VIEW_KEY]) : named;
-    const row = [...(options.length && !keys.some((k) => k.key === "enter") ? [`[Enter] ${options.length > 1 ? "choose" : "yes"}`] : []), ...withView, ...(m.help && m.help.length ? [`[?] ${m.helpLabel ?? "more"}`] : []), "[q] stop"];
+    const rowOf = (shown: string[]) => [...(options.length && !keys.some((k) => k.key === "enter") ? [`[Enter] ${options.length > 1 ? "choose" : "yes"}`] : []), ...shown, ...(m.help && m.help.length ? [`[?] ${m.helpLabel ?? "more"}`] : []), "[q] stop"];
+    const fit = fitBody(body, [...head, ...ask, "", ...keyRow([...rowOf(withView), "[d] page"], cols)], t.rows ?? 0, cols, page);
+    const row = rowOf(fit.cut ? [...withView, "[d] page the diff"] : withView);
+    const keyLines = keyRow(row, cols);
+    for (const l of head) t.write(`${l}\n`);
+    if (fit.cut) {
+      // Taller than the terminal: the body's page, then the question, its choices and the keys as the last lines.
+      for (const l of fit.lines) t.write(`${l}\n`);
+      t.write(`${dim(t, fit.more)}\n\n`);
+    }
+    for (const l of [...asked, ...(fit.cut ? [] : body), ...ask.slice(asked.length)]) t.write(`${l}\n`);
     t.write("\n");
-    for (const l of keyRow(row, t.columns || 100)) t.write(`${l}\n`);
+    for (const l of keyLines) t.write(`${l}\n`);
     let k: string;
     try {
       k = await t.key();
@@ -255,6 +260,10 @@ export async function menu(t: Term, where: Where, m: { question: string; body?: 
       note = await m.b();
       continue;
     }
+    if (k === "d" && fit.cut) {
+      page = fit.last ? 0 : page + 1;
+      continue;
+    }
     if (k === "up" && options.length) at = at < 0 ? options.length - 1 : (at + options.length - 1) % options.length;
     else if ((k === "down" || k === "tab") && options.length) at = (at + 1) % options.length;
     else if (/^[1-9]$/.test(k) && Number(k) <= options.length) return options[Number(k) - 1]!.value;
@@ -265,6 +274,39 @@ export async function menu(t: Term, where: Where, m: { question: string; body?: 
       if (hit) return hit.value;
     }
   }
+}
+
+/** The rows a printed line takes on a terminal `cols` wide: a line kept whole may run over several. */
+const rowsOf = (l: string, cols: number) => Math.max(1, Math.ceil(visible(l).length / Math.max(20, cols)));
+
+/**
+ * A screen's body cut to the terminal's height: every other line of the
+ * screen (`rest`) stays whole, and the body gets the rows left, one of them
+ * for the line that says how much more there is and that d pages it. Not cut
+ * when the terminal's height is unknown or the whole screen fits. `page`
+ * counts from 0; `last` says the page shown is the body's last.
+ */
+export function fitBody(body: readonly string[], rest: readonly string[], rows: number, cols: number, page = 0): { cut: boolean; lines: string[]; more: string; last: boolean } {
+  const need = (ls: readonly string[]) => ls.reduce((n, l) => n + rowsOf(l, cols), 0);
+  // The screen ends on a new line: one row more than its lines.
+  if (!rows || !body.length || need(body) + need(rest) + 1 <= rows) return { cut: false, lines: [...body], more: "", last: true };
+  // A blank line and the more line between the body and the question.
+  const room = Math.max(1, rows - need(rest) - 3);
+  const starts: number[] = [0];
+  for (let i = 0, used = 0; i < body.length; i++) {
+    const r = rowsOf(body[i]!, cols);
+    if (used + r > room && used > 0) {
+      starts.push(i);
+      used = 0;
+    }
+    used += r;
+  }
+  const p = Math.min(page, starts.length - 1);
+  const from = starts[p]!;
+  const to = p + 1 < starts.length ? starts[p + 1]! : body.length;
+  const last = to >= body.length;
+  const more = p === 0 ? `… ${body.length - to} more lines; d shows the whole diff` : last ? `Lines ${from + 1} to ${to} of ${body.length}, the last; d goes back to the first.` : `Lines ${from + 1} to ${to} of ${body.length}; d shows the next ${Math.min(body.length - to, to - from)}.`;
+  return { cut: true, lines: body.slice(from, to), more, last };
 }
 
 /**
@@ -442,6 +484,17 @@ export class Live {
     this.draw();
   }
 
+  /**
+   * A one-line note the person keeps: in the detail log, under the work
+   * while it runs, and written to the terminal between screens, where it
+   * stays in the scrollback.
+   */
+  say(text: string): void {
+    this.feed(text);
+    if (this.ended || (this.t.live && this.timer)) return;
+    for (const l of text.split("\n").map((x) => x.trimEnd()).filter(Boolean)) this.t.write(`${dim(this.t, l)}\n`);
+  }
+
   /** The detail lines so far, for a screen that wants them. */
   lines(): string[] {
     return [...this.log];
@@ -605,6 +658,9 @@ export function realTerm(input: NodeJS.ReadStream, output: NodeJS.WriteStream, e
     write: (s) => void output.write(s),
     color: !env.NO_COLOR && !!output.isTTY && env.TERM !== "dumb",
     columns: output.columns || 100,
+    get rows() {
+      return output.rows || 0;
+    },
     live: !!output.isTTY,
     key: async () => (await next()).name,
     line: async (prompt, opts = {}) => {
@@ -664,7 +720,7 @@ export function realTerm(input: NodeJS.ReadStream, output: NodeJS.WriteStream, e
 }
 
 /** A terminal that reads a script of keys and typed lines, and keeps what was written (tests). */
-export function scriptedTerm(script: (string | { line: string } | (() => void))[], opts: { columns?: number; color?: boolean; live?: boolean; eof?: string } = {}): Term & { out: string[]; screens(): string[]; left(): number } {
+export function scriptedTerm(script: (string | { line: string } | (() => void))[], opts: { columns?: number; rows?: number; color?: boolean; live?: boolean; eof?: string } = {}): Term & { out: string[]; screens(): string[]; left(): number } {
   const queue = [...script];
   const out: string[] = [];
   // A function in the script runs where it stands: the person's apply in another terminal.
@@ -677,6 +733,7 @@ export function scriptedTerm(script: (string | { line: string } | (() => void))[
     write: (s) => void out.push(s),
     color: !!opts.color,
     columns: opts.columns ?? 100,
+    ...(opts.rows ? { rows: opts.rows } : {}),
     live: !!opts.live,
     key: async () => {
       const k = next();

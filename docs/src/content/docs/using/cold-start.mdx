@@ -32,14 +32,14 @@ A clean `terraform plan`.
 |---|---|---|---|---|---|
 | AWS | your credentials in this shell: a profile, or `AWS_*` variables | an account's regions that your code uses | a file in each folder or an S3 bucket; records in S3 or a folder | resources tagged as another estate's | 108 of 108 resources in state |
 | Azure | your `az` login; behold asks `az` for a token and takes its default subscription or the one you pick; or set `BEHOLD_AZURE_TOKEN` | a subscription | a file in each folder; records in a folder or Azure Blob Storage | — | 10 resources; every resource, tag and role assignment unchanged |
-| Google Cloud | your `gcloud` login; behold asks `gcloud` for a token and takes its default project or the one you pick; or set `BEHOLD_GCP_TOKEN` | a project | a file in each folder; records in a folder or Cloud Storage | — | 10 resources; every resource, label and IAM policy unchanged |
+| Google Cloud | your `gcloud` login; behold asks `gcloud` for a fresh token for each listing, engine and terraform run, hands it to the provider as `GOOGLE_OAUTH_ACCESS_TOKEN`, and takes its default project or the one you pick; or set `BEHOLD_GCP_TOKEN`; your own `GOOGLE_OAUTH_ACCESS_TOKEN`, `GOOGLE_APPLICATION_CREDENTIALS` or `GOOGLE_CREDENTIALS` takes precedence | a project | a file in each folder; records in a folder or Cloud Storage | — | 10 resources; every resource, label and IAM policy unchanged |
 | Kubernetes | the kubeconfig context your code names, else the current one; `KUBE_CONFIG_PATH` names the file when the provider block has no `config_path`; a sign-in command in the kubeconfig runs as kubectl runs it; an EKS cluster your code reads takes your AWS credentials | a cluster's namespaces | a file in each folder; records in a folder | objects a controller made: ReplicaSets, Pods, EndpointSlices | 10 objects; every `resourceVersion` unchanged |
 
 An Azure resource pairs on its resource id, compared without regard to letter case. The import uses the spelling your code renders. A child that no subscription listing returns pairs beside its paired parent and a provider read confirms it. A role assignment pairs on its scope, principal and role.
 
 When your code takes its project from a variable, behold offers the active gcloud project and you confirm it. Import ids use the project id where the inventory gives a project number. A secret version pairs under its paired secret. IAM grants the inventory search misses pair beside their parent from the code. A listing drops rows whose parent is gone and stores no one's email.
 
-A Kubernetes object pairs on its kind, namespace and name. Labels alone never pair. Helm releases pair by namespace and name. Settings an import leaves empty, such as `wait_for_rollout`, are updates that write nothing. A `kubernetes_manifest` or Helm release takes a typed `yes` on its first apply. A type that takes no import is set aside with its reason.
+A Kubernetes object pairs on its kind, namespace and name. Labels alone never pair. Helm releases pair by namespace and name. Settings an import leaves empty, such as `wait_for_rollout`, are updates that keep every value your live cluster objects report: the provider still runs its update, so the cluster may record a new modification time. A `kubernetes_manifest` or Helm release takes a typed `yes` on its first apply. A type that takes no import is set aside with its reason.
 
 ```
 Cold Start  ● Open ◉ List ○ Check ○ Match ○ Choose ○ Done   0 of 1 folder
@@ -116,7 +116,7 @@ Use these values?
 [Enter] yes   [e] change one   [v] view in behold   [q] stop
 ```
 
-You type any value it cannot find. A secret is read with echo off.
+You type any value it cannot find. A secret is read with echo off. A value that a resource of the same folder holds, alone or as a list of one, comes after Match when Check finds it nowhere else, with the matched resource's live value marked. behold reads that value back from the live resource when the listing omits it, and marks it the same way. When the engine refuses the read, the question is a value to type, with the engine's reason under it. A secret that a resource of the same folder holds comes after Match too, read back from that resource. `s` on a question of a folder that no other folder reads sets that folder aside: behold goes on with the others and asks it again after them.
 
 </section>
 
@@ -124,7 +124,7 @@ You type any value it cannot find. A secret is read with echo off.
 
 ## 4. Match
 
-behold pairs each resource in your code with a live one. It lists the candidates of each open pair. A resource you leave out keeps its block, commented out. A refusal is asked by its cause with the fix offered. When the live names contradict a value you typed, it offers the value they carry.
+behold pairs each resource in your code with a live one. It lists the candidates of each open pair. A resource you leave out keeps its block, commented out. A refusal is asked by its cause with the fix offered. When the live names contradict a value you typed, it offers the value they carry. A folder whose names come from another folder's outputs waits for that folder: behold recovers the other folder first, then matches this one again.
 
 Every match and terraform run of behold shares one provider plugin cache: the folder `TF_PLUGIN_CACHE_DIR` names in your shell, else `plugin-cache` in behold's cache folder. The engine holds a lock on a provider version in that folder while a match runs. A `terraform init` you start by hand in another shell with `TF_PLUGIN_CACHE_DIR` set to the same folder waits until the lock is free. Leave `TF_PLUGIN_CACHE_DIR` unset in that shell and terraform downloads the providers into the folder's own `.terraform` directory, or start the init after the match ends.
 
@@ -165,10 +165,24 @@ terraform imports every resource into a new state file. You choose where that fi
 
 Your state moves to a new backend that keeps it on the resources themselves. This needs write access to them and a place for records.
 
+An S3 records bucket has versioning on, a lifecycle rule that expires noncurrent versions, and the public access block. The wizard checks the bucket and shows the line for each setting it lacks, such as:
+
+```
+aws s3api put-bucket-lifecycle-configuration --bucket <bucket> --lifecycle-configuration '{"Rules":[{"ID":"records-recovery-window","Status":"Enabled","Filter":{"Prefix":""},"NoncurrentVersionExpiration":{"NoncurrentDays":30}}]}'
+```
+
+Once a folder is tagged, the tool plans it. Each update that writes asks accept or keep. Two kinds of update are said and asked nothing. One changes how state marks a value's sensitivity: the apply records it in state and calls no provider. The other keeps every value your live resources report: the provider still runs its update, so the cloud may record a new modification time. The wizard then runs that plan on a typed `yes`. Its apply records both kinds, and the next plan has no changes. `s` sets the folder aside while the other folders go on. A folder deployed twice sets each deployment aside on its own. A set-aside holds until that folder's files change or you pick it again. When an apply stops, the screen quotes the engine's error once, and the folder is planned again before its apply is offered.
+
+A folder whose outputs other folders read goes first: it is tagged, planned and applied, and its apply publishes the outputs. Then each reader gets the edit that reads the published outputs, and only then is it matched and asked anything.
+
+A generated value whose provider takes no import, such as a TLS key, has two courses. Take a new value: the folder's plan makes a new one and writes it to each resource that reads it, and that apply runs on a typed `yes`. Or leave it and its readers out for now: behold shows the edit that comments their blocks out, and the rest of the folder goes on.
+
+A resource of a type outside the set the tool marks, such as a Helm release, stops its folder before the tag write with the engine's reason. It can live in a folder of its own with its own state, or be written as resources the tool marks, a chart rendered as manifests for example. Leave it out for now comments its block out, and the rest of the folder goes on.
+
 </Card>
 </CardGrid>
 
-Enter runs a plan that only imports. So does a plan whose updates all write nothing. The screen counts them and says why they write nothing. Tags that repeat the provider's default tags are one cause.
+Enter runs a plan that only imports. So does a plan whose updates all change how state marks a value's sensitivity: the screen says "N updates change how state marks a value's sensitivity; the apply records them in state and calls no provider." A plan with an update that keeps every value your live resources report runs on a typed `yes`, as any apply of yours does: the provider still runs that update, so the cloud may record a new modification time. The screen counts those updates and says why each keeps its values. Tags that repeat the provider's default tags are one cause.
 
 ```
 Cold Start  ● Open ● List ● Check ● Match ◉ Choose ○ Done   1 of 8 deployments
@@ -197,6 +211,10 @@ Type yes to run the apply. s shows the line. v shows this folder and what change
 ```
 
 A plan that adds or destroys gives you its line to run.
+
+An import the code would make again is a question for that resource. It names the argument where the code differs from the value the import read. You pick one of three: ignore it in the code, set the code to the value the import read, or leave it for me. Setting the code is offered for a plain value the plan shows, and a secret stays out of it. An import may fill an argument the cloud does not return with the provider's default. So ignore is marked recommended when the engine shows the provider does not read that value back, and otherwise the screen marks neither. Leave it for me sets the folder aside, and the other folders go on.
+
+A resource you left out at Match that the plan would make, while another resource refers to it, asks match it now or leave it for me. Match it now goes back to its Match question, where you type its import id or leave it out.
 
 A generated secret gets its own choice.
 
@@ -259,7 +277,7 @@ Your repository mounts at `/work`. The `behold-cache` volume keeps your answers 
 - AWS: your `~/.aws` mounted at `/tmp/.aws` with `-e AWS_PROFILE`, as above, or `-e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY -e AWS_SESSION_TOKEN`. A web identity reads `AWS_WEB_IDENTITY_TOKEN_FILE` and `AWS_ROLE_ARN`.
 - Kubernetes: your kubeconfig mounted at `/tmp/.kube/config`, or at the path in `-e KUBE_CONFIG_PATH`. A kubeconfig or provider block that signs in to EKS with `aws eks get-token` or `aws-iam-authenticator token` uses the AWS credentials above: the image answers both commands with a fresh token from the AWS SDK on each sign-in, honouring their cluster, region, profile and role.
 - Azure: `-e BEHOLD_AZURE_TOKEN`, set on your machine from `az account get-access-token --resource https://management.azure.com --query accessToken -o tsv`.
-- Google Cloud: `-e BEHOLD_GCP_TOKEN`, set on your machine from `gcloud auth print-access-token`.
+- Google Cloud: `-e BEHOLD_GCP_TOKEN`, set on your machine from `gcloud auth print-access-token`. behold hands it to the listing, and to the engine and terraform as `GOOGLE_OAUTH_ACCESS_TOKEN`. The token lasts about an hour. For a longer recovery, run the container again with a fresh one: the `behold-cache` volume keeps your answers.
 
 The first run fetches the newest terraform your `required_version` allows. It checks the download against the published SHA256SUMS and keeps it on the volume. `-e TERRAFORM_VERSION=1.9.8` picks a version.
 

@@ -280,6 +280,94 @@ export function tagChangesOf(diff: IndexDiff, fromDoc: DiffDocument, toDoc: Diff
   return out.sort((x, y) => (x.key < y.key ? -1 : 1));
 }
 
+/**
+ * The owners of each changed node, and of their owners in turn, from the
+ * later read's ownerReferences edges: a controller's copy of its owner's
+ * marker is said as the owner's.
+ */
+export function ownersOf(diff: IndexDiff, toDoc: DiffDocument): Record<string, string[]> {
+  const by = new Map<string, string[]>();
+  for (const e of toDoc.graph.edges ?? []) {
+    const rule = String((e as { rule?: string }).rule ?? "");
+    if (!/ownerReferences/.test(rule)) continue;
+    by.set(e.from, [...(by.get(e.from) ?? []), e.to]);
+  }
+  const out: Record<string, string[]> = {};
+  const want = [...diff.nodes.changed.map((n) => n.key)];
+  for (let i = 0; i < want.length && i < 10_000; i++) {
+    const k = want[i]!;
+    const o = by.get(k);
+    if (!o || out[k]) continue;
+    out[k] = o;
+    for (const x of o) if (!(x in out)) want.push(x);
+  }
+  return out;
+}
+
+/** An attribute that names an object's parent by its full name or id: `parentFullResourceName`, `parentId`, `parent`. */
+const PARENT_ATTR = /^parent(FullResourceName|ResourceName|Name|Id|Resource)?$/i;
+
+/** The names a listed object goes by: its id, its physical and native ids, its name attribute, and the last segment of each. */
+function namesOf(n: IndexDiffNode & { physicalId?: string; nativeId?: string }): { full: string[]; short: string[] } {
+  const a = (n.attrs ?? {}) as Record<string, unknown>;
+  const full = [n.id, n.physicalId, n.nativeId, typeof a.name === "string" ? a.name : undefined].filter((x): x is string => typeof x === "string" && x.length > 0);
+  const short = [...new Set(full.map((x) => x.split("/").pop() ?? "").filter((x) => x.length > 0))];
+  return { full: [...new Set(full)], short };
+}
+
+/**
+ * The objects each added or changed object was made by, and theirs in turn,
+ * from the later read alone: an ownerReferences edge, an attribute naming its
+ * parent (by full name or id), or a label the platform set to its maker's
+ * name (a tag whose value is another listed object's name, under a key that
+ * object does not carry itself). Done counts an object made by a resource an
+ * apply of this recovery wrote to as following from that apply.
+ */
+export function madeByOf(diff: IndexDiff, toDoc: DiffDocument): Record<string, string[]> {
+  const nodes = toDoc.graph.nodes as Array<IndexDiffNode & { physicalId?: string; nativeId?: string; tags?: Record<string, string> }>;
+  const byFull = new Map<string, string>();
+  const byShort = new Map<string, string[]>();
+  const node = new Map(nodes.map((n) => [n.id, n] as const));
+  for (const n of nodes) {
+    const ns = namesOf(n);
+    for (const f of ns.full) byFull.set(f, n.id);
+    for (const x of ns.short) byShort.set(x, [...(byShort.get(x) ?? []), n.id]);
+  }
+  const edges = new Map<string, string[]>();
+  for (const e of toDoc.graph.edges ?? []) if (/ownerReferences/.test(String((e as { rule?: string }).rule ?? ""))) edges.set(e.from, [...(edges.get(e.from) ?? []), e.to]);
+  const makers = (id: string): string[] => {
+    const n = node.get(id);
+    if (!n) return [];
+    const out = new Set(edges.get(id) ?? []);
+    for (const [k, v] of Object.entries((n.attrs ?? {}) as Record<string, unknown>)) {
+      if (!PARENT_ATTR.test(k) || typeof v !== "string") continue;
+      const to = byFull.get(v);
+      if (to && to !== id) out.add(to);
+    }
+    for (const [k, v] of Object.entries(n.tags ?? {})) {
+      if (typeof v !== "string" || v.length < 3) continue;
+      for (const to of byShort.get(v) ?? []) {
+        if (to === id) continue;
+        // A label both carry is one the code or the platform copies alike: no pointer.
+        if (k in (node.get(to)?.tags ?? {})) continue;
+        out.add(to);
+      }
+    }
+    return [...out];
+  };
+  const out: Record<string, string[]> = {};
+  const want = [...diff.nodes.added.map((n) => n.key), ...diff.nodes.changed.map((n) => n.key)];
+  for (let i = 0; i < want.length && i < 10_000; i++) {
+    const k = want[i]!;
+    if (k in out) continue;
+    const m = makers(k);
+    if (!m.length) continue;
+    out[k] = m;
+    for (const x of m) if (!(x in out)) want.push(x);
+  }
+  return out;
+}
+
 /** A changed property path that is the tags themselves: `tags.<key>`, or an `attrs` path through a `Tags`/`tags` segment. */
 const TAG_PATH = /(^|\.)(tags|Tags)(\.|\[|$)/;
 
@@ -360,6 +448,10 @@ export interface DiffAnswer {
   draw: OverlayDraw;
   /** behold#1271: each changed node's tag changes, by tag. */
   tagChanges: TagChange[];
+  /** Each changed node's owners in the later read (a cluster object's ownerReferences), by node key. */
+  owners?: Record<string, string[]>;
+  /** Each added or changed node's makers in the later read, and theirs in turn ({@link madeByOf}), by node key. */
+  madeBy?: Record<string, string[]>;
   stores: { from: IndexStoreName; to: IndexStoreName };
   /** behold#1034: set when a version was read through chant's store: its kind (`s3`, `local`, `git-ref`, ...) and where it is. */
   chantStore?: { kind: string; where: string };
@@ -424,6 +516,8 @@ export async function diffFromStores(q: { scope?: string; from?: string; to?: st
       diff,
       draw: overlayFor(diff, fromDoc, toDoc, tagChanges),
       tagChanges,
+      owners: ownersOf(diff, toDoc),
+      madeBy: madeByOf(diff, toDoc),
       stores: { from: "chant-store", to: "chant-store" },
       chantStore: { kind: chant.store.kind, where: storeWhere(chant) },
     };
@@ -446,7 +540,7 @@ export async function diffFromStores(q: { scope?: string; from?: string; to?: st
     throw diffRefusal(e) ?? e;
   }
   const tagChanges = tagChangesOf(diff, fromDoc, toDoc);
-  return { diff, draw: overlayFor(diff, fromDoc, toDoc, tagChanges), tagChanges, stores: { from: fromRef.store, to: toRef.store }, ...mixed };
+  return { diff, draw: overlayFor(diff, fromDoc, toDoc, tagChanges), tagChanges, owners: ownersOf(diff, toDoc), madeBy: madeByOf(diff, toDoc), stores: { from: fromRef.store, to: toRef.store }, ...mixed };
 }
 
 export const INDEX_DIFF_ROUTES = [

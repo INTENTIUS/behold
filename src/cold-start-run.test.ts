@@ -3,7 +3,7 @@
 // child process is a fake; nothing here runs a tool or reads a cloud.
 import { EventEmitter } from "node:events";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
@@ -11,6 +11,7 @@ import { Hono } from "hono";
 import { describe, expect, it, vi } from "vitest";
 import {
   readGuideKeptFrom,
+  mergeAccepted,
   dropTypedSecrets,
   splitTypedVars,
   ACCOUNT,
@@ -47,6 +48,10 @@ import {
   listedScopes,
   outsideOf,
   redactPlanJson,
+  keptPlanJson,
+  keptReadOut,
+  stateAddresses,
+  planTags,
   maskSecrets,
   RECORD_DIR,
   importsDoc,
@@ -101,6 +106,7 @@ import {
   answersHandedTo,
   planAnswers,
   planStale,
+  planInputFiles,
   resourceName,
   objectName,
   generatedImportsEdit,
@@ -154,7 +160,7 @@ describe("the run table", () => {
       dryrun: ["engine", "live-import", "-no-color", "-ids=pairs.jsonl", "-json"],
       releasedry: ["engine", "live-release", "-json"],
       outputs: ["engine", "output", "-json", "-no-color"],
-      outputsplan: ["engine", "plan", "-input=false", "-no-color", "-lock=false"],
+      outputsplan: ["engine", "plan", "-input=false", "-no-color", "-lock=false", "-out=<cache>/plan.tfplan"],
       relist: ["behold", "index", "aws", "--account", "123456789012", "--regions", "us-east-1,eu-west-1"],
       audit: ["chant", "audit", ".", "--fail-on", "none", "--format", "json"],
       auditreport: ["chant", "audit", ".", "--fail-on", "none", "--format", "html", "-o", "audit.html"],
@@ -271,6 +277,12 @@ describe("files behold writes", () => {
     expect(pairedAddresses(existing).has("aws_route_table_association.a")).toBe(true);
     expect(mergePairs(existing, ['{"address":"aws_route_table_association.a","id":"rtbassoc-1","from":"hand"}']).add).toEqual([]);
     expect(isPairsLine('{"address":"a.b"}')).toBe(false);
+    // A line may name its id by reference in place of the id: the holder, or an environment variable. Never both, never another source.
+    expect(isPairsLine('{"address":"a.b","value_from":"holder","from":"hand"}')).toBe(true);
+    expect(isPairsLine('{"address":"a.b","value_from":"env:BEHOLD_PAIR_A_B","from":"hand"}')).toBe(true);
+    expect(isPairsLine('{"address":"a.b","id":"x","value_from":"holder"}')).toBe(false);
+    expect(isPairsLine('{"address":"a.b","value_from":"file:/etc/passwd"}')).toBe(false);
+    expect(isPairsLine('{"address":"a.b","value_from":"env:1BAD"}')).toBe(false);
   });
 });
 
@@ -377,7 +389,7 @@ function fakeChild() {
   return ee;
 }
 
-function harness(over: { identity?: ReadIdentity; s3?: S3Reads } = {}) {
+function harness(over: { identity?: ReadIdentity; s3?: S3Reads; env?: NodeJS.ProcessEnv } = {}) {
   const cache = mkdtempSync(join(tmpdir(), "behold-cs-cache-"));
   const dir = project();
   const calls: { cmd: string; args: string[]; opts: { cwd: string } }[] = [];
@@ -388,7 +400,7 @@ function harness(over: { identity?: ReadIdentity; s3?: S3Reads } = {}) {
     children.push(c);
     return c as unknown as ReturnType<SpawnRun>;
   };
-  const deps = { projectDir: () => dir, env: { PATH: "", XDG_DATA_HOME: join(cache, "data") }, resolve: resolveOk, identity: over.identity ?? idOf("123456789012"), spawn, cacheRoot: () => cache, ...(over.s3 ? { s3: over.s3 } : {}) };
+  const deps = { projectDir: () => dir, env: { PATH: "", XDG_DATA_HOME: join(cache, "data"), ...over.env }, resolve: resolveOk, identity: over.identity ?? idOf("123456789012"), spawn, cacheRoot: () => cache, ...(over.s3 ? { s3: over.s3 } : {}) };
   const runner = coldStartRunner(deps);
   const app = new Hono();
   mountColdStartRuns(app, runner, deps);
@@ -428,8 +440,12 @@ describe("the routes", () => {
       "POST /api/cold-start/values-edit",
       "GET /api/cold-start/set-aside",
       "POST /api/cold-start/set-aside",
+      "GET /api/cold-start/keep-readers",
+      "POST /api/cold-start/keep-readers",
       "GET /api/cold-start/lifecycle-edit",
       "POST /api/cold-start/lifecycle-edit",
+      "GET /api/cold-start/argument-edit",
+      "POST /api/cold-start/argument-edit",
       "GET /api/cold-start/module-edit",
       "POST /api/cold-start/module-edit",
       "GET /api/cold-start/git",
@@ -622,6 +638,22 @@ describe("the routes", () => {
     expect(readFileSync(join(h.dir, "net", "pairs.jsonl"), "utf8").match(/aws_vpc\.main/g)).toHaveLength(1);
     expect((await h.post("/api/cold-start/pair-line", { root: "net", line: '{"address":"aws_vpc.main","id":"vpc-9"}' })).status).toBe(409);
     expect((await h.post("/api/cold-start/pair-line", { root: "net", line: "rm -rf /" })).status).toBe(400);
+  });
+
+  it("adds a line that names its id by reference, and on replace takes the place of a line that held the id itself", async () => {
+    const h = harness();
+    const literal = '{"address":"random_password.w","id":"planted-0000","from":"hand"}';
+    expect((await h.post("/api/cold-start/pair-line", { root: "net", line: literal })).status).toBe(200);
+    const byRef = '{"address":"random_password.w","value_from":"env:BEHOLD_PAIR_RANDOM_PASSWORD_W","from":"hand"}';
+    // Without replace, a line for the address is there already.
+    expect((await h.post("/api/cold-start/pair-line", { root: "net", line: byRef })).status).toBe(409);
+    expect((await h.post("/api/cold-start/pair-line", { root: "net", line: byRef, replace: true })).status).toBe(200);
+    const text = readFileSync(join(h.dir, "net", "pairs.jsonl"), "utf8");
+    expect(text).not.toContain("planted-0000");
+    expect(text.match(/random_password\.w/g)).toHaveLength(1);
+    expect(text).toContain(byRef);
+    // The same line again is taken as given.
+    expect((await h.post("/api/cold-start/pair-line", { root: "net", line: byRef })).status).toBe(200);
   });
 
   it("runs one at a time, and a cancel stops the run and says so", async () => {
@@ -870,11 +902,22 @@ describe("the way back, deployments and the engine's own data", () => {
   });
 
   it("gives the engine a data home of its own, and terraform a deployment's workspace when they share a key", () => {
-    expect(unitEnv("engine", { A: "1", TF_DATA_DIR: "/x" }, "/c/u", V)).toEqual({ A: "1", CHOUDOUFU_DATA_HOME: "/c/u/engine-home" });
+    expect(unitEnv("engine", { A: "1", TF_DATA_DIR: "/x" }, "/c/u", V)).toEqual({ A: "1", CHOUDOUFU_DATA_HOME: "/c/u/engine-home", CHOUDOUFU_STATE_CACHE: "off" });
     expect(engineHome("/c/u")).toBe("/c/u/engine-home");
     expect(engineArgs("/p/net", ["live-check", "-json", "."])).toEqual(["-chdir=/p/net", "live-check", "-json", "."]);
     expect(unitEnv("terraform", {}, "/c/u", V)).toEqual({});
     expect(unitEnv("terraform", {}, "/c/u", { ...dev, stateLayout: "workspaces" })).toEqual({ TF_WORKSPACE: "dev" });
+  });
+
+  it("hands a secret id named by value_from env:<NAME> to the engine alone, with every provider log setting dropped", () => {
+    const v = { ...V, pairValues: { BEHOLD_PAIR_RANDOM_PASSWORD_W: "planted-0000" } };
+    const base = { TF_LOG: "debug", TF_LOG_PATH: "/tmp/x.log", TF_LOG_PROVIDER: "trace", A: "1" };
+    const e = unitEnv("engine", base, "/c/u", v);
+    expect(e.BEHOLD_PAIR_RANDOM_PASSWORD_W).toBe("planted-0000");
+    for (const k of ["TF_LOG", "TF_LOG_PATH", "TF_LOG_PROVIDER", "TF_LOG_CORE"]) expect(e[k]).toBeUndefined();
+    const t = unitEnv("terraform", base, "/c/u", v);
+    expect(t.BEHOLD_PAIR_RANDOM_PASSWORD_W).toBeUndefined();
+    expect(t.TF_LOG).toBe("debug");
   });
 
   it("refuses one deployment's terraform while another's import blocks are in the folder", async () => {
@@ -1428,7 +1471,7 @@ describe("reading a saved plan", () => {
         },
       ],
     };
-    expect(readPlanJson(doc)!.importReplaces).toEqual([{ address: "x_topic.t", type: "x_topic", attrs: ["name"], generated: false }]);
+    expect(readPlanJson(doc)!.importReplaces).toEqual([{ address: "x_topic.t", type: "x_topic", attrs: ["name"], generated: false, forced: true, read: { name: "old" }, forcingPaths: ['["name"]'] }]);
   });
 
   it("keeps each in-place change's old and new value, and only \"(secret)\" for a sensitive one, through to the kept guide", () => {
@@ -1510,6 +1553,91 @@ describe("walk 2's findings", () => {
     for (const f of [...allFiles(h.cache), ...allFiles(h.dir)]) expect(readFileSync(f, "utf8"), f).not.toContain(SECRET);
     expect(JSON.stringify(await h.get("/api/cold-start/runs"))).not.toContain(SECRET);
     expect((await h.post("/api/cold-start/read-value", { root: "net", variable: "x", inputs: {} })).status).toBe(409);
+  });
+
+  /** A Google Cloud folder (net), and a stand-in gcloud on PATH that counts its calls and prints a token. */
+  const TOKEN = "ya29.PLACEHOLDER-TOKEN-0000";
+  const gcpHarness = (env: NodeJS.ProcessEnv = {}) => {
+    const bin = mkdtempSync(join(tmpdir(), "behold-gcloud-"));
+    writeFileSync(join(bin, "gcloud"), `#!/bin/sh\necho "$*" >> "${join(bin, "calls")}"\necho ${TOKEN}\n`);
+    chmodSync(join(bin, "gcloud"), 0o755);
+    const h = harness({ env: { PATH: bin, ...env } });
+    writeFileSync(join(h.dir, "net", "main.tf"), 'provider "google" {\n  project = "example-project"\n}\nresource "google_pubsub_topic" "t" {\n  name = "t"\n}\n');
+    const calls = () => readFileSafeTest(join(bin, "calls")).split("\n").filter(Boolean);
+    return { ...h, calls: h.calls, gcloudCalls: calls };
+  };
+  const readFileSafeTest = (f: string) => (existsSync(f) ? readFileSync(f, "utf8") : "");
+  const envOf = (h: ReturnType<typeof harness>, i: number) => (h.calls[i]!.opts as unknown as { env: NodeJS.ProcessEnv }).env;
+
+  it("signs a Google Cloud folder's engine and terraform runs in with a fresh gcloud token, held for the child only", async () => {
+    const h = gcpHarness();
+    // The engine: the folder's check.
+    expect((await h.post("/api/cold-start/run", { run: "check", root: "net", inputs: {} })).status).toBe(202);
+    expect(envOf(h, 0).GOOGLE_OAUTH_ACCESS_TOKEN).toBe(TOKEN);
+    h.children[0]!.stdout.write(`{"hosted_service":{"findings":[]},"echo":"${TOKEN}"}`);
+    h.children[0]!.stderr.write(`token ${TOKEN}\n`);
+    h.children[0]!.emit("close", 0, null);
+    await tick();
+    // terraform: the plan.
+    writeFileSync(join(h.dir, "net", "imports.tf"), `${IMPORTS_HEADER} from pairs.jsonl.\nimport {\n  to = google_pubsub_topic.t\n  id = "projects/example-project/topics/t"\n}\n`);
+    const plan = await h.post("/api/cold-start/run", { run: "tfplan", root: "net" });
+    expect(plan.status, JSON.stringify(await plan.clone().json())).toBe(202);
+    expect(h.calls[1]!.args).toContain("plan");
+    expect(envOf(h, 1).GOOGLE_OAUTH_ACCESS_TOKEN).toBe(TOKEN);
+    h.children[1]!.stdout.write(`Plan: 1 to import, 0 to add, 0 to change, 0 to destroy.\n${TOKEN}\n`);
+    h.children[1]!.emit("close", 0, null);
+    await tick();
+    // Asked fresh for each run.
+    expect(h.gcloudCalls()).toEqual(["auth print-access-token", "auth print-access-token"]);
+    // The token is in no record, log, cache file or project file, and the plan's print was made without it.
+    expect(JSON.stringify(await h.get("/api/cold-start/runs"))).not.toContain(TOKEN);
+    expect(JSON.stringify(await h.get("/api/cold-start/log?run=check&root=net"))).not.toContain(TOKEN);
+    for (const f of [...allFiles(h.cache), ...allFiles(h.dir)]) expect(readFileSync(f, "utf8"), f).not.toContain(TOKEN);
+    const rec = (await h.get("/api/cold-start/runs")) as { runs: Record<string, { inputSha?: string }> };
+    expect(rec.runs["tfplan@net"]!.inputSha).toBe(planInputPrint(join(h.dir, "net"), "", {}));
+    expect(Object.values(planAnswers({ PATH: "", GOOGLE_OAUTH_ACCESS_TOKEN: TOKEN }, join(h.dir, "net"), { vars: "" } as Parameters<typeof planAnswers>[2]))).not.toContain(TOKEN);
+    // An AWS folder's run gets none.
+    const n = h.calls.length;
+    await h.post("/api/cold-start/run", { run: "check", root: "app", inputs: {} });
+    expect(envOf(h, n).GOOGLE_OAUTH_ACCESS_TOKEN).toBeUndefined();
+  });
+
+  it("adds nothing when the person signed the provider in themselves, and takes BEHOLD_GCP_TOKEN over gcloud", async () => {
+    for (const own of [{ GOOGLE_OAUTH_ACCESS_TOKEN: "mine" }, { GOOGLE_APPLICATION_CREDENTIALS: "/keys/example.json" }, { GOOGLE_CREDENTIALS: "{}" }]) {
+      const h = gcpHarness(own);
+      await h.post("/api/cold-start/run", { run: "check", root: "net", inputs: {} });
+      const env = envOf(h, 0);
+      expect(env.GOOGLE_OAUTH_ACCESS_TOKEN).toBe((own as NodeJS.ProcessEnv).GOOGLE_OAUTH_ACCESS_TOKEN);
+      expect(h.gcloudCalls()).toEqual([]);
+    }
+    const h = gcpHarness({ BEHOLD_GCP_TOKEN: "given-token" });
+    await h.post("/api/cold-start/run", { run: "check", root: "net", inputs: {} });
+    expect(envOf(h, 0).GOOGLE_OAUTH_ACCESS_TOKEN).toBe("given-token");
+    expect(h.gcloudCalls()).toEqual([]);
+  });
+
+  it("says why a read back failed: the engine's reason for the pair from the same -ids run, signed in as every engine run is", async () => {
+    const h = gcpHarness();
+    writeFileSync(join(h.dir, "net", "pairs.jsonl"), '{"pairs":"v1"}\n{"address":"google_secret_manager_secret_version.v","id":"projects/example-project/secrets/s/versions/1"}\n');
+    const answer = h.post("/api/cold-start/read-value", { root: "net", variable: "api_token", inputs: {} });
+    await tick();
+    await tick();
+    expect(h.calls[0]!.args).toContain("-read-variable=api_token");
+    expect(envOf(h, 0).GOOGLE_OAUTH_ACCESS_TOKEN).toBe(TOKEN);
+    h.children[0]!.stdout.write(JSON.stringify({ variable: "api_token", address: "google_secret_manager_secret_version.v", attribute: "secret_data", error: "The object its pair names could not be read; the report of the same -ids run without -read-variable says why.", value_present: false }));
+    h.children[0]!.emit("close", 1, null);
+    await tick();
+    await tick();
+    // The same run as a dry run: no imports file, no -read-variable.
+    expect(h.calls[1]!.args.some((a) => a.startsWith("-ids="))).toBe(true);
+    expect(h.calls[1]!.args.some((a) => a.startsWith("-imports-out=") || a.startsWith("-read-variable="))).toBe(false);
+    const why = "Provider provider[\"registry.opentofu.org/hashicorp/google\"] could not be used, so the object could not be read: cannot configure provider: no credentials loaded.";
+    h.children[1]!.stdout.write(JSON.stringify({ live_import_ids: "v1", entries: [{ address: "google_secret_manager_secret_version.v", status: "REFUSED", reason: why }] }));
+    h.children[1]!.emit("close", 0, null);
+    const res = await answer;
+    expect(res.status).toBe(422);
+    expect(await res.json()).toMatchObject({ address: "google_secret_manager_secret_version.v", reason: why });
+    expect(existsSync(join(h.dir, "net", "imports.tf"))).toBe(false);
   });
 
   it("classifies the saved plan with the engine on stdin, writes no file, and keeps no secret", async () => {
@@ -1637,6 +1765,25 @@ describe("walk 2's findings", () => {
     expect((await h.post("/api/cold-start/guide", { ending: "other" })).status).toBe(400);
     const again = coldStartRunner({ projectDir: () => h.dir, cacheRoot: () => h.cache });
     expect(again.guide(h.dir)).toEqual({ ending: "state", accepted: { net: { at: "t1", changes: [{ address: "aws_x.a", attributes: ["filename"], kind: "unread" }] } }, targets: { net: "net/terraform.tfstate" }, version: 3 });
+  });
+
+  it("moving to a new backend, a later engine plan's accept adds to the recovery's earlier ones and never drops them; a new accept of the same plan keeps them too", async () => {
+    const h = harness();
+    expect((await h.post("/api/cold-start/guide", { ending: "stateless" })).status).toBe(200);
+    const first = { address: "kubernetes_config_map_v1.settings", attributes: ["metadata"], kind: "real" };
+    const quiet = { address: "kubernetes_service_v1.this", attributes: ["wait_for_load_balancer"], kind: "quiet", quietKind: "novalue" };
+    const later = { address: "kubernetes_deployment_v1.this", attributes: ["wait_for_rollout"], kind: "quiet", quietKind: "novalue" };
+    await h.post("/api/cold-start/guide", { unit: "orders", accepted: { at: "engine-plan:2026-12-14T20:26:00.000Z", changes: [first, quiet] } });
+    await h.post("/api/cold-start/guide", { unit: "orders", accepted: { at: "engine-plan:2026-12-14T20:30:00.000Z", changes: [later] } });
+    const kept = coldStartRunner({ projectDir: () => h.dir, cacheRoot: () => h.cache }).guide(h.dir).accepted.orders;
+    expect(kept.at).toBe("engine-plan:2026-12-14T20:30:00.000Z");
+    expect(kept.changes).toEqual([later]);
+    expect(kept.earlier).toEqual([first, quiet]);
+    // The same plan accepted again keeps the earlier ones.
+    await h.post("/api/cold-start/guide", { unit: "orders", accepted: { at: "engine-plan:2026-12-14T20:30:00.000Z", changes: [later] } });
+    expect(coldStartRunner({ projectDir: () => h.dir, cacheRoot: () => h.cache }).guide(h.dir).accepted.orders.earlier).toEqual([first, quiet]);
+    // The state ending's ticks are the newest plan's alone.
+    expect(mergeAccepted({ at: "t1", changes: [first as never] }, { at: "t2", changes: [later as never] })).toEqual({ at: "t2", changes: [later] });
   });
 
   it("never replaces a deployment's backend file it did not write unread: the edit is shown, and written only from that diff", async () => {
@@ -1890,6 +2037,21 @@ describe("what the recovery leaves for an expert to check", () => {
     expect(localStateMeta(join(dir, "none"))).toEqual({});
   });
 
+  it("sets an argument given as a literal to the value an import read, and leaves an expression or an unset argument to the person", async () => {
+    const h = harness();
+    writeFileSync(join(h.dir, "app", "vpc.tf"), 'resource "aws_vpc" "v" {\n  instance_tenancy = "dedicated" # chosen\n  cidr_block       = var.cidr\n  enable_dns       = false\n}\n');
+    const q = (attr: string, value: unknown) => `/api/cold-start/argument-edit?root=app&address=aws_vpc.v&attr=${attr}&value=${encodeURIComponent(JSON.stringify(value))}`;
+    const shown = (await h.get(q("instance_tenancy", "default"))) as { edit: { sha: string; diff: string[] } };
+    expect(shown.edit.diff).toEqual(['-   instance_tenancy = "dedicated" # chosen', '+   instance_tenancy = "default" # chosen']);
+    expect((await h.post("/api/cold-start/argument-edit", { root: "app", address: "aws_vpc.v", attr: "instance_tenancy", value: "default", sha: shown.edit.sha })).status).toBe(200);
+    const bool = (await h.get(q("enable_dns", true))) as { edit: { sha: string } };
+    expect((await h.post("/api/cold-start/argument-edit", { root: "app", address: "aws_vpc.v", attr: "enable_dns", value: true, sha: bool.edit.sha })).status).toBe(200);
+    expect(readFileSync(join(h.dir, "app", "vpc.tf"), "utf8")).toBe('resource "aws_vpc" "v" {\n  instance_tenancy = "default" # chosen\n  cidr_block       = var.cidr\n  enable_dns       = true\n}\n');
+    expect(await h.get(q("cidr_block", "10.0.0.0/16"))).toEqual({ none: "aws_vpc.v sets cidr_block from an expression in the code. Change it there yourself." });
+    expect(await h.get(q("tenancy", "x"))).toEqual({ none: "aws_vpc.v leaves tenancy to the provider in the code. Set it there yourself." });
+    expect((await h.post("/api/cold-start/argument-edit", { root: "app", address: "aws_vpc.v", attr: "instance_tenancy", value: { a: 1 }, sha: shown.edit.sha })).status).toBe(400);
+  });
+
   it("keeps the ignores, the reads and the backend it wrote as code edits, and takes an ignore back out with its own edit", async () => {
     const h = harness();
     writeFileSync(join(h.dir, "app", "fn.tf"), 'resource "aws_lambda_function" "f" {\n  function_name = "x"\n}\n');
@@ -1998,6 +2160,65 @@ describe("advice, each resting on what the guide read", () => {
     expect(out).not.toContain(SECRETV);
     expect(out).toContain('"env":{"value":"prod"}');
     expect(out).toContain('"length":48');
+  });
+
+  describe("the plan read kept on disk", () => {
+    const S = { out: "Endpoint=sb://planted-output-0001;SharedAccessKey=k", attr: "planted-attribute-0002", id: "planted-import-id-0003", lit: "planted-literal-0004", drift: "planted-drift-0005", plain: "planted-plain-arg-0006", varv: "planted-variable-0007" };
+    // The shape of the walk's notifications plan: a sensitive map output in the prior state, planned values and output changes, a sensitive resource argument, and an import whose id is a secret.
+    const doc = {
+      format_version: "1.2",
+      terraform_version: "1.9.0",
+      variables: { env: { value: S.varv } },
+      configuration: { root_module: { variables: { env: {} }, resources: [{ address: "azurerm_key_vault_secret.s", mode: "managed", type: "azurerm_key_vault_secret", name: "s", expressions: { value: { constant_value: S.lit }, key_vault_id: { references: ["azurerm_key_vault.v.id", "azurerm_key_vault.v"] } } }], module_calls: { m: { source: "./m", module: { resources: [{ address: "random_password.p", expressions: { length: { constant_value: 16 } } }] } } } } },
+      resource_drift: [{ address: "azurerm_key_vault_secret.s", change: { actions: ["update"], before: { value: S.drift }, after: { value: S.drift } } }],
+      resource_changes: [
+        { address: "azurerm_key_vault_secret.s", mode: "managed", type: "azurerm_key_vault_secret", name: "s", provider_name: "registry.terraform.io/hashicorp/azurerm", change: { actions: ["no-op"], importing: { id: S.id }, before: { id: "https://v/secrets/s", name: "s", value: S.attr, content_type: S.plain }, after: { id: "https://v/secrets/s", name: "s", value: S.attr, content_type: S.plain }, before_sensitive: { value: true }, after_sensitive: { value: true } } },
+        { address: "azurerm_key_vault_secret.t", mode: "managed", type: "azurerm_key_vault_secret", name: "t", change: { actions: ["update"], before: { name: "t", value: S.attr, tags: { a: "1" } }, after: { name: "t", value: S.attr, tags: { a: "2" } }, after_unknown: {}, before_sensitive: { value: true }, after_sensitive: { value: true } } },
+      ],
+      planned_values: { outputs: { conn: { sensitive: true, value: { email: S.out } }, ids: { sensitive: false, value: ["a"] } }, root_module: { resources: [{ address: "azurerm_key_vault_secret.s", mode: "managed", type: "azurerm_key_vault_secret", values: { id: "https://v/secrets/s", value: S.attr, content_type: S.plain, tags: { team: "a" } }, sensitive_values: { value: true } }] } },
+      prior_state: { format_version: "1.0", values: { outputs: { conn: { sensitive: true, type: ["object", {}], value: { email: S.out, sms: S.out } } }, root_module: { resources: [{ address: "azurerm_key_vault_secret.s", mode: "managed", type: "azurerm_key_vault_secret", values: { id: "https://v/secrets/s", value: S.attr, tags: { team: "a" } }, sensitive_values: { value: true } }] } } },
+      output_changes: { conn: { actions: ["no-op"], before: { email: S.out }, after: { email: S.out }, before_sensitive: true, after_sensitive: true } },
+    };
+
+    it("masks the prior state's sensitive outputs, the hole the walk found", () => {
+      const masked = JSON.stringify(redactPlanJson(doc));
+      expect(masked).not.toContain(S.out);
+      expect(masked).not.toContain(S.attr);
+    });
+
+    it("keeps only the parts later steps read: no planted value, no import id, no literal, no drift, no variable value", () => {
+      const kept = JSON.stringify(keptPlanJson(doc));
+      for (const [k, v] of Object.entries(S)) expect(kept.includes(v), k).toBe(false);
+      const d = JSON.parse(kept);
+      expect(d.resource_changes[0].change).toEqual({ actions: ["no-op"], importing: {}, before: { id: "https://v/secrets/s", name: "s" }, after: { id: "https://v/secrets/s", name: "s" }, before_sensitive: { value: true }, after_sensitive: { value: true }, behold_sensitive_changed: [] });
+      expect(d.prior_state.values.outputs).toEqual({ conn: { sensitive: true } });
+      expect(d.planned_values.outputs).toEqual({ conn: { sensitive: true }, ids: { sensitive: false } });
+      expect(d.output_changes).toEqual({ conn: { actions: ["no-op"], sensitive: true } });
+      expect(d.configuration.root_module.resources[0].expressions).toEqual({ value: {}, key_vault_id: { references: ["azurerm_key_vault.v.id", "azurerm_key_vault.v"] } });
+      expect(d.prior_state.values.root_module.resources[0].values).toEqual({ id: "https://v/secrets/s", tags: { team: "a" } });
+      expect(d.variables).toBeUndefined();
+      expect(d.resource_drift).toBeUndefined();
+    });
+
+    it("reads the same from the kept document as from the plan masked whole, and keeping it again changes nothing", () => {
+      const kept = keptPlanJson(doc);
+      expect(readPlanJson(kept)).toEqual(readPlanJson(redactPlanJson(doc)));
+      expect(stateAddresses(kept)).toEqual(stateAddresses(doc));
+      expect(stateIds(kept)).toEqual(stateIds(doc));
+      expect(planTags(kept)).toEqual(planTags(doc));
+      expect(planSecrets(kept)).toEqual(planSecrets(doc));
+      expect(keptPlanJson(kept)).toEqual(kept);
+    });
+
+    it("keeps an output read's value only where it says sensitive: false, and never an inner object of a cut read", () => {
+      const whole = keptReadOut("outputs", `note: a line first\n${JSON.stringify({ conn: { sensitive: true, type: "map", value: { email: S.out } }, name: { sensitive: false, type: "string", value: "plain" }, odd: { value: S.attr } })}`, []);
+      expect(whole).not.toContain(S.out);
+      expect(whole).not.toContain(S.attr);
+      expect(JSON.parse(whole).name).toEqual({ sensitive: false, type: "string", value: "plain" });
+      const cut = `{"conn":{"sensitive":true,"type":"map","value":{"email":"${S.out}"}},"name":{"sensi`;
+      expect(keptReadOut("outputs", cut, [])).toBe("");
+      expect(keptReadOut("tfshow", JSON.stringify(doc).slice(0, 400), [])).toBe("");
+    });
   });
 
   it("masks a value marked on one side only on both sides, so a sensitivity-only update claims no change", () => {
@@ -2517,9 +2738,9 @@ describe("a secret in a recovery never reaches behold's cache", () => {
     const live = `postgres://orders:${encodeURIComponent(PWD)}@db.internal:5432/orders`;
     const show = { format_version: "1.2", resource_changes: [{ address: "aws_ssm_parameter.dsn", change: { actions: ["no-op"], importing: { id: "/orders/dsn" }, before: { name: "/orders/dsn", value: live }, after: { name: "/orders/dsn", value: live }, before_sensitive: { value: true }, after_sensitive: { value: true } } }, { address: "random_password.orders_db", change: { actions: ["create"], before: null, after: { length: 15 }, after_sensitive: { result: true } } }] };
     await run(h, "tfshow", {}, JSON.stringify(show));
-    // On disk, the plan read holds the mask, never the value.
+    // On disk, the plan read holds the marks and the names, never the value.
     expect(allText(h.cache)).not.toContain(encodeURIComponent(PWD));
-    expect(allText(h.cache)).toContain("(sensitive value)");
+    expect(allText(h.cache)).toContain('"after_sensitive":{"value":true}');
     const site = (await h.get("/api/cold-start/value-site?root=net&address=random_password.orders_db&deployment=")) as { solved?: { address: string; argument: string; value: string } };
     expect(site.solved).toEqual({ address: "aws_ssm_parameter.dsn", argument: "value", value: PWD });
     expect(allText(h.cache)).not.toContain(encodeURIComponent(PWD));
@@ -2781,8 +3002,8 @@ describe("an import an EKS setting would replace, and what follows it", () => {
       ],
     })!;
     expect(r.importReplaces).toEqual([
-      { address: "aws_eks_cluster.main", type: "aws_eks_cluster", attrs: ["access_config"], generated: false },
-      { address: "aws_iam_openid_connect_provider.cluster", type: "aws_iam_openid_connect_provider", attrs: ["url"], generated: false, knockOn: true },
+      { address: "aws_eks_cluster.main", type: "aws_eks_cluster", attrs: ["access_config"], generated: false, forced: true, forcingPaths: ['["access_config",0,"bootstrap_cluster_creator_admin_permissions"]'] },
+      { address: "aws_iam_openid_connect_provider.cluster", type: "aws_iam_openid_connect_provider", attrs: ["url"], generated: false, knockOn: true, forced: true, forcingPaths: ['["url"]'] },
     ]);
   });
 });
@@ -2819,6 +3040,24 @@ describe("whether a plan is of the inputs its folder holds now", () => {
     expect(planStale(d, "", one)).toBe(true);
     // A record without the hash falls back to the person's edits.
     expect(planStale(d, "prod", { codeSha: codePrint(d) })).toBe(false);
+  });
+
+  it("reads every local module the folder calls, transitively, the one outside the repository too; never a registry module", () => {
+    const base = mkdtempSync(join(tmpdir(), "behold-inputs-mod-"));
+    const repo = join(base, "repo");
+    const d = join(repo, "orders");
+    for (const x of [d, join(repo, "modules", "service"), join(base, "shared")]) mkdirSync(x, { recursive: true });
+    writeFileSync(join(d, "main.tf"), 'module "api" {\n  source = "../modules/service"\n}\nmodule "reg" {\n  source  = "example/thing/aws"\n  version = "1.0.0"\n}\n# module "old" { source = "./gone" }\n');
+    writeFileSync(join(repo, "modules", "service", "main.tf"), 'module "common" {\n  source = "../../../shared"\n}\n');
+    writeFileSync(join(base, "shared", "main.tf"), "locals {}\n");
+    expect(planInputFiles(d)).toEqual(["main.tf", join("..", "modules", "service", "main.tf"), join("..", "..", "shared", "main.tf")]);
+    const plan = { inputSha: planInputPrint(d), codeSha: codePrint(d) };
+    writeFileSync(join(repo, "modules", "service", "main.tf"), 'module "common" {\n  source = "../../../shared"\n}\n# wait_for_rollout = false\n');
+    expect(planStale(d, "", plan)).toBe(true);
+    expect(codePrint(d)).not.toBe(plan.codeSha);
+    const again = { inputSha: planInputPrint(d) };
+    writeFileSync(join(base, "shared", "main.tf"), "locals {\n  x = 1\n}\n");
+    expect(planStale(d, "", again)).toBe(true);
   });
 });
 

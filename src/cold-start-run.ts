@@ -89,17 +89,17 @@ import type { Context, Hono } from "hono";
 import { hostedFindings, rootsOf } from "./cold-start.ts";
 import { KEPT_MARK, keptValueEdits, generatedBlocks, maskSecretImportIds, addValueImport, retireValueImports, valueSites, solveTemplate, siteWords, secretId, valueImportsFile } from "./cold-start-values.ts";
 import { valueProvider } from "./cold-start-backend.ts";
-import { applyBackendEdit, applyRemoteStateEdit, backendEdit, editSha, findBackendBlock, hostedJsonFile, lineDiff, ignoreChangesEdit, ignoredNow, removeIgnoreEdit, unfinishedOps, commonStem, oldServiceHits, outputNames, outsideResources, setAsideEdit, putBackEdit, SET_ASIDE_MARK, sensitiveVariables, tfvarsSetting, planSecrets, type OldServiceHit, moduleCopyTargets, moduleSubdir, moduleSourceEdit, registryName, remoteModules, valuesEdit, versionNotes, writeFileEdit, type FileEdit, cloudWorkspaceName, deploymentHint, findCloudBlock, localStatePath, planSummary, readPlanJson, remoteReads, sensitiveChanged, SENSITIVE_CHANGED, SENSITIVE_MASK, remoteStateEdit, stateKey, supportsLockfile, updatesFromText, upstreamCandidates, type StatePlace, type PlanValues } from "./cold-start-backend.ts";
+import { applyBackendEdit, applyRemoteStateEdit, backendEdit, editSha, findBackendBlock, hostedJsonFile, lineDiff, ignoreChangesEdit, argumentValueEdit, ignoredNow, removeIgnoreEdit, unfinishedOps, commonStem, oldServiceHits, outputNames, outsideResources, moduleCalls, localModuleDirs, setAsideEdit, keepReadersPlan, instanceAsideEdit, instanceReaders, readsOnlyForOrder, dropDependsOnEdit, putBackEdit, SET_ASIDE_MARK, sensitiveVariables, tfvarsSetting, planSecrets, type OldServiceHit, moduleCopyTargets, moduleSubdir, moduleSourceEdit, registryName, remoteModules, valuesEdit, versionNotes, writeFileEdit, type FileEdit, cloudWorkspaceName, deploymentHint, findCloudBlock, localStatePath, planSummary, readPlanJson, remoteReads, sensitiveChanged, SENSITIVE_CHANGED, SENSITIVE_MASK, remoteStateEdit, stateKey, supportsLockfile, updatesFromText, upstreamCandidates, type StatePlace, type PlanValues } from "./cold-start-backend.ts";
 // @ts-expect-error plain browser ESM: the old backend's follow-ups, the same words the guide says
-import { oldBackendSteps, ownershipOf } from "../web/cold-start-steps.js";
-import { applyEstateOutputsEdit, enginePlanRead, estateOutputsEdit, publishedOutputs } from "./cold-start-outputs.ts";
+import { bucketObjects, CASE_BLIND_IDS, oldBackendSteps, ownershipOf } from "../web/cold-start-steps.js";
+import { applyEstateOutputsEdit, enginePlanRead, estateOutputsEdit, publishedOutputs, publishedValues } from "./cold-start-outputs.ts";
 import { userIndexDir } from "./graph-db/sources.ts";
 import { awsCredentialSource, tfFiles } from "./index-defaults.ts";
 import { beholdCacheDir, layoutKey } from "./layout.ts";
 import { proxyFetch } from "./proxy-fetch.ts";
 import { localReadsText, parseRecordsUrl, recordStoreLines, recordsUrl, storeOfEstateFile, storeSplits, type RecordStore } from "./cold-start-records.ts";
 import { KUBE_EXEC_ENV } from "./behold-index.ts";
-import { estateFamilies, reportNouns, listingTokenEnv, TOKEN_COMMANDS, toolOnPath, ENGINE_AWS_ONLY, FAMILIES, FAMILY_TOKENS, FAMILY_WORDS, engineTakesIndexScope, familyListArgv, folderFamilies, isFamily, lacksIndexScope, mergePairingReports, pairStages, providersOfFamily, type Family } from "./cold-start-providers.ts";
+import { estateFamilies, reportNouns, listingTokenEnv, providerSignInEnv, TOKEN_COMMANDS, toolOnPath, ENGINE_AWS_ONLY, FAMILIES, FAMILY_TOKENS, FAMILY_WORDS, engineTakesIndexScope, familyListArgv, folderFamilies, isFamily, lacksIndexScope, mergePairingReports, pairStages, providersOfFamily, type Family } from "./cold-start-providers.ts";
 
 // ---------------------------------------------------------------------------
 // The values a person types. The same patterns as web/cold-start-steps.js;
@@ -144,6 +144,10 @@ export interface RunInputs {
   secrets: Record<string, string>;
   /** Of `secrets`, the names whose values are masked in output: absent, every one is. */
   masked?: string[];
+  /** Secret ids by the environment variable a pairs line's value_from names: an engine run's environment only, never a file. */
+  pairValues?: Record<string, string>;
+  /** Variables given an empty value on purpose: every reader of them is left out of the recovery. Each goes to the run as TF_VAR_<name>="". */
+  blank?: string[];
   /**
    * A listing of another family than AWS (src/cold-start-providers.ts): the
    * family, and its scope as behold settled it from the code. Absent for AWS,
@@ -163,7 +167,7 @@ export interface RunInputs {
   records?: string;
 }
 
-export type InputField = "account" | "regions" | "bucket" | "bucketRegion" | "estate" | "log" | "stateWhere" | "stateBucket" | "statePrefix" | "stateRegion" | "deployment" | "varFile" | "vars" | "stateLayout" | "secrets" | "family" | "kubeconfig" | "context" | "scopeId" | "records";
+export type InputField = "account" | "regions" | "bucket" | "bucketRegion" | "estate" | "log" | "stateWhere" | "stateBucket" | "statePrefix" | "stateRegion" | "deployment" | "varFile" | "vars" | "stateLayout" | "secrets" | "family" | "kubeconfig" | "context" | "scopeId" | "records" | "pairValues";
 
 /** A kubeconfig context's name, and an Azure subscription or Google project id. */
 export const CONTEXT = /^[A-Za-z0-9@._:\/-]{1,253}$/;
@@ -313,6 +317,21 @@ export function parseInputs(raw: unknown, projectDir = "."): { inputs: RunInputs
       }
   }
   const masked = Array.isArray(r.masked) ? (r.masked as unknown[]).filter((x): x is string => typeof x === "string" && VAR_NAME.test(x)) : undefined;
+  // Secret ids a pairs line names by value_from env:<NAME>: handed to the engine's run in its environment, never written.
+  const pairValues: Record<string, string> = {};
+  if (r.pairValues !== undefined) {
+    const raw = r.pairValues;
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) problems.push({ field: "pairValues", text: "Secret ids go as name and value." });
+    else
+      for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+        if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(k) || typeof v !== "string" || !v || v.length > 4096) {
+          problems.push({ field: "pairValues", text: "A secret id is a text of up to 4096 characters under a name of letters, digits and underscores." });
+          break;
+        }
+        pairValues[k] = v;
+      }
+  }
+  const blank = Array.isArray(r.blank) ? (r.blank as unknown[]).filter((x): x is string => typeof x === "string" && VAR_NAME.test(x)) : undefined;
   // Another family's listing: its family and scope, each of its shape.
   const familyRaw = str("family");
   const family = isFamily(familyRaw) && familyRaw !== "aws" ? familyRaw : undefined;
@@ -351,6 +370,8 @@ export function parseInputs(raw: unknown, projectDir = "."): { inputs: RunInputs
       stateLayout: bad.has("stateLayout") ? "" : stateLayout,
       secrets: bad.has("secrets") ? {} : secrets,
       ...(masked ? { masked } : {}),
+      ...(blank && blank.length ? { blank } : {}),
+      ...(Object.keys(pairValues).length && !bad.has("pairValues") ? { pairValues } : {}),
     },
     problems,
   };
@@ -565,11 +586,13 @@ export function outsideOf(dir: string, scopes: readonly string[], pairsText: str
     .map((l) => JSON.parse(l) as { address: string; from?: string });
   const hand = new Set(lines.filter((l) => l.from === "hand").map((l) => l.address));
   const fromEngine = new Map<string, { provider?: string; import_id?: string }>();
-  const r = report as { outside_listing?: Array<{ address?: string; provider?: string; import_id?: string }>; not_listed?: Array<{ addresses?: string[] }> } | undefined;
+  const r = report as { outside_listing?: Array<{ address?: string; provider?: string; import_id?: string }>; not_listed?: Array<{ addresses?: string[] }>; unpaired?: Array<{ address?: string; status?: string }> } | undefined;
   for (const x of r?.outside_listing ?? []) if (x.address) fromEngine.set(x.address, x);
   // What the engine settled is not outside: a resource it matched (a generated value found in a matched one), or one it files under a type with no cloud object.
   const settled = new Set<string>(lines.filter((l) => l.from !== "hand").map((l) => l.address));
   for (const g of r?.not_listed ?? []) for (const a of g.addresses ?? []) settled.add(a);
+  // The same in the report's newer form: an unpaired resource the engine files as listed nowhere (a value terraform generated).
+  for (const x of r?.unpaired ?? []) if (x && x.address && x.status === "not_listed") settled.add(x.address);
   const out: OutsideResource[] = outsideResources(dir, scopes).filter((o) => !settled.has(o.address)).map((o) => ({ address: o.address, provider: o.provider, course: hand.has(o.address) ? "hand" : "open", referencedBy: o.referencedBy }));
   for (const [a, x] of fromEngine) if (!out.some((o) => o.address === a)) out.push({ address: a, provider: x.provider ?? a.split("_")[0]!, course: hand.has(a) ? "hand" : "open", referencedBy: [] });
   // Set aside: the guide's marker line names it.
@@ -896,8 +919,8 @@ export const COLD_START_RUN_TABLE: Readonly<Record<RunId, Readonly<RunEntry>>> =
     tool: "engine",
     perRoot: true,
     needs: [],
-    argv: (_v, ctx) => ["plan", "-input=false", "-no-color", "-lock=false", ...u(ctx).estate, ...u(ctx).vars],
-    effect: `Plans this folder with the tool that marks your resources. It shows what an apply would change. ${NOTHING}`,
+    argv: (_v, ctx) => ["plan", "-input=false", "-no-color", "-lock=false", ...u(ctx).estate, ...u(ctx).vars, `-out=${u(ctx).planFile}`],
+    effect: `Plans this folder with the tool that marks your resources. It shows what an apply would change, and keeps the plan in behold's cache for the apply. ${NOTHING}`,
     cloud: "read",
     projectFiles: "",
     again: "Running it again plans again.",
@@ -976,6 +999,7 @@ const MISSING_TEXT: Record<InputField, string> = {
   vars: "Type the deployment's values.",
   stateLayout: "Choose how each deployment keeps its own state.",
   secrets: "Give the secret values.",
+  pairValues: "Type the secret id again.",
   family: "Name the listing's family.",
   kubeconfig: "Name the kubeconfig the cluster is in.",
   context: "Name the kubeconfig context of the cluster.",
@@ -1340,6 +1364,14 @@ export function estateOfFile(text: string): string | undefined {
 }
 
 /** Whether `text` is one pairs v1 line: an object with a string address and id, and a known `from` when it has one. */
+/** A pairs line's reference to its id in place of the id: the paired object that holds it, or an environment variable of the engine's run. */
+export const VALUE_FROM = /^(holder|env:[A-Za-z_][A-Za-z0-9_]*)$/;
+
+/** The environment variable a typed secret id is handed to the engine in, derived from its address: letters, digits and underscores. */
+export function pairValueName(address: string): string {
+  return `BEHOLD_PAIR_${address.replace(/[^A-Za-z0-9]+/g, "_").replace(/^_+|_+$/g, "").toUpperCase()}`.slice(0, 200);
+}
+
 export function isPairsLine(text: string): boolean {
   let v: unknown;
   try {
@@ -1349,7 +1381,11 @@ export function isPairsLine(text: string): boolean {
   }
   if (!v || typeof v !== "object" || Array.isArray(v)) return false;
   const o = v as Record<string, unknown>;
-  if (typeof o.address !== "string" || !o.address || typeof o.id !== "string" || !o.id) return false;
+  if (typeof o.address !== "string" || !o.address) return false;
+  // A line gives its id, or names it by reference (value_from): one of the two.
+  const hasId = typeof o.id === "string" && !!o.id;
+  const ref = o.value_from === undefined ? undefined : typeof o.value_from === "string" && VALUE_FROM.test(o.value_from) ? o.value_from : null;
+  if (ref === null || hasId === (ref !== undefined)) return false;
   if (o.from !== undefined && !(typeof o.from === "string" && /^(hand|config|index:.+|log:.+|show-json:.+)$/.test(o.from))) return false;
   return true;
 }
@@ -1369,8 +1405,8 @@ export function pairedIds(text: string): Map<string, string> {
   const out = new Map<string, string>();
   for (const l of text.split(/\r?\n/)) {
     if (!isPairsLine(l)) continue;
-    const v = JSON.parse(l) as { address: string; id: string };
-    if (!out.has(v.address)) out.set(v.address, v.id);
+    const v = JSON.parse(l) as { address: string; id?: string };
+    if (!out.has(v.address)) out.set(v.address, v.id ?? "");
   }
   return out;
 }
@@ -1678,22 +1714,91 @@ export function unitFiles(root: string, v: RunInputs, unitDir: string, hasEstate
  * `indexStore`, when given, holds a listing (`behold index`) to behold's own
  * store ({@link listingStoreEnv}).
  */
-export function unitEnv(tool: Tool, base: NodeJS.ProcessEnv, unitDir: string, v: RunInputs, pluginCache?: string, indexStore?: string): NodeJS.ProcessEnv {
+export function unitEnv(tool: Tool, base: NodeJS.ProcessEnv, unitDir: string, v: RunInputs, pluginCache?: string, indexStore?: string, rootDir?: string): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...base };
   if (tool === "engine") {
     delete env.TF_DATA_DIR;
     env[ENGINE_DATA_HOME] = engineHome(unitDir);
+    // The engine's state cache holds every value of an applied object in clear. A recovery reads none of it back, so it is never written.
+    env[ENGINE_STATE_CACHE] = "off";
   }
   if ((tool === "engine" || tool === "terraform") && pluginCache && !base.TF_PLUGIN_CACHE_DIR) env.TF_PLUGIN_CACHE_DIR = pluginCache;
   if (tool === "behold" && indexStore) Object.assign(env, listingStoreEnv(indexStore));
   if (tool === "terraform" && v.deployment && v.stateLayout === "workspaces") env.TF_WORKSPACE = v.deployment;
   // Secret values reach terraform and the engine as the variables they are, and nothing else sees them.
   if (tool === "terraform" || tool === "engine") for (const [k, val] of Object.entries(v.secrets ?? {})) env[`TF_VAR_${k}`] = val;
+  // An empty value given on purpose, for a variable whose every reader is left out: set, and empty.
+  if (tool === "terraform" || tool === "engine") for (const k of v.blank ?? []) if (env[`TF_VAR_${k}`] === undefined) env[`TF_VAR_${k}`] = "";
+  // A value a variables file of the folder gives is the file's: never also in the environment, where another deployment's answer would collide with it.
+  if ((tool === "terraform" || tool === "engine") && rootDir !== undefined) for (const n of fileGivenNames(rootDir, v)) delete env[`TF_VAR_${n}`];
+  // A secret id named by value_from env:<NAME>: in the engine's environment, with no log setting, since a provider's log can carry an import id.
+  if (tool === "engine" && v.pairValues && Object.keys(v.pairValues).length) {
+    Object.assign(env, v.pairValues);
+    for (const k of PROVIDER_LOG_VARS) delete env[k];
+  }
   return env;
+}
+
+/** The settings that turn a provider's log on: never set for a run handed a secret id. */
+export const PROVIDER_LOG_VARS = ["TF_LOG", "TF_LOG_CORE", "TF_LOG_PROVIDER", "TF_LOG_PATH"];
+
+/** The files terraform and the engine read variables from by themselves, beside any named one. */
+const AUTO_VAR_FILE = /^(terraform\.tfvars|terraform\.tfvars\.json|.+\.auto\.tfvars|.+\.auto\.tfvars\.json)$/;
+
+/** The top-level names a variables file sets: `name =` at depth 0 of a .tfvars file, or the keys of a .tfvars.json. */
+export function varFileNames(file: string): string[] {
+  const text = readFileSafe(file);
+  if (!text) return [];
+  if (file.endsWith(".json")) {
+    try {
+      const v = JSON.parse(text) as unknown;
+      return v && typeof v === "object" && !Array.isArray(v) ? Object.keys(v as object) : [];
+    } catch {
+      return [];
+    }
+  }
+  const out: string[] = [];
+  let depth = 0;
+  let quote = false;
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.replace(/^\s*(#|\/\/).*$/, "");
+    if (depth === 0 && !quote) {
+      const m = /^\s*([A-Za-z_][A-Za-z0-9_-]*)\s*=/.exec(line);
+      if (m) out.push(m[1]!);
+    }
+    for (let i = 0; i < line.length; i++) {
+      const c = line[i];
+      if (c === "\\" && quote) i++;
+      else if (c === '"') quote = !quote;
+      else if (!quote && (c === "{" || c === "[" || c === "(")) depth++;
+      else if (!quote && (c === "}" || c === "]" || c === ")")) depth = Math.max(0, depth - 1);
+    }
+  }
+  return out;
+}
+
+/**
+ * The variables a folder's variables files give a run: the files terraform
+ * reads by itself, the deployment's own file and any `more` named (another
+ * deployment's), and for a deployment of a folder deployed more than once
+ * every variables file in the folder. Their values are the files'; none of
+ * them goes in a run's environment.
+ */
+export function fileGivenNames(rootDir: string, v: Pick<RunInputs, "varFile" | "deployment">, more: readonly string[] = []): Set<string> {
+  let files: string[] = [];
+  try {
+    files = readdirSync(rootDir).filter((f) => AUTO_VAR_FILE.test(f) || (!!v.deployment && /\.tfvars(\.json)?$/.test(f)));
+  } catch {
+    files = [];
+  }
+  for (const f of [v.varFile, ...more]) if (f && !files.includes(f)) files.push(f);
+  return new Set(files.flatMap((f) => varFileNames(join(rootDir, f))));
 }
 
 /** The engine's setting for where it keeps each folder's data directory and lock file. */
 export const ENGINE_DATA_HOME = "CHOUDOUFU_DATA_HOME";
+/** The engine variable that turns its state cache off: with it, an apply keeps no copy of the applied objects on disk. */
+export const ENGINE_STATE_CACHE = "CHOUDOUFU_STATE_CACHE";
 
 /**
  * The provider plugin cache every run shares: a TF_PLUGIN_CACHE_DIR the person
@@ -1749,10 +1854,27 @@ export function personFiles(dir: string, created: ReadonlySet<string> = new Set(
   }
 }
 
-/** The content of a folder's person files, hashed: what the plan was of. A touch or a checkout of the same bytes changes nothing. */
+/**
+ * The .tf files of every local module a folder calls, transitively, as paths
+ * relative to the folder (`../modules/service/main.tf`): a plan of the folder
+ * reads them as much as its own. Read only, wherever the module lives.
+ */
+export function moduleInputFiles(dir: string): string[] {
+  const out: string[] = [];
+  for (const m of localModuleDirs(dir)) {
+    try {
+      for (const f of readdirSync(m).filter((x) => /\.tf(\.json)?$/.test(x)).sort()) out.push(relative(dir, join(m, f)));
+    } catch {
+      // a module folder that is not there: the plan fails on it, and says so
+    }
+  }
+  return out;
+}
+
+/** The content of a folder's person files and the local modules it calls, hashed: what the plan was of. A touch or a checkout of the same bytes changes nothing. */
 export function codePrint(dir: string, created: ReadonlySet<string> = new Set()): string {
   const h = createHash("sha256");
-  for (const f of personFiles(dir, created)) h.update(f).update("\0").update(readFileSafe(join(dir, f))).update("\0");
+  for (const f of [...personFiles(dir, created), ...moduleInputFiles(dir)]) h.update(f).update("\0").update(readFileSafe(join(dir, f))).update("\0");
   return h.digest("hex");
 }
 
@@ -1771,7 +1893,7 @@ export function codeEditedAfter(dir: string, at: string | undefined, print?: str
   if (print) return codePrint(dir, created) !== print;
   const t = at ? Date.parse(at) : NaN;
   if (!Number.isFinite(t)) return false;
-  return personFiles(dir, created).some((f) => {
+  return [...personFiles(dir, created), ...moduleInputFiles(dir)].some((f) => {
     try {
       return statSync(join(dir, f)).mtimeMs > t + 1000;
     } catch {
@@ -1790,11 +1912,13 @@ function importFileDeployment(f: string): string | undefined {
 /**
  * The files one deployment's plan reads: every .tf and variables file of the
  * folder, behold's own writes included, less the import files behold wrote
- * for another deployment.
+ * for another deployment, then the .tf files of every local module it calls
+ * (moduleInputFiles), relative to the folder.
  */
 export function planInputFiles(dir: string, deployment = ""): string[] {
+  let own: string[] = [];
   try {
-    return readdirSync(dir)
+    own = readdirSync(dir)
       .filter((f) => /\.(tf|tfvars|tfvars\.json)$/.test(f))
       .filter((f) => {
         const d = importFileDeployment(f);
@@ -1804,6 +1928,7 @@ export function planInputFiles(dir: string, deployment = ""): string[] {
   } catch {
     return [];
   }
+  return [...own, ...moduleInputFiles(dir)];
 }
 
 /** Held for this process only: never written, logged or reported. A print made with answers in it matches no other process's. */
@@ -1830,7 +1955,24 @@ export function planAnswers(env: NodeJS.ProcessEnv, rootDir: string, inputs: Run
     const t = splitTypedVars(inputs.vars, new Set(sensitiveVariables(rootDir).map((x) => x.name)));
     v = { ...inputs, vars: t.vars, secrets: { ...(inputs.secrets ?? {}), ...t.secrets } };
   }
-  return answersHandedTo(unitEnv("terraform", env, "", v), v.vars);
+  return answersHandedTo(unitEnv("terraform", env, "", v, undefined, undefined, rootDir), v.vars);
+}
+
+/**
+ * The environment of a line run for a folder outside the runner (an apply the
+ * person lets the wizard run): `env` with every answer {@link planAnswers}
+ * says the folder's plan and dry run are handed, each as TF_VAR_<name>. A
+ * typed value goes last: the runner hands it in a variables file, which wins
+ * over the environment.
+ */
+export function answerEnv(env: NodeJS.ProcessEnv, rootDir: string, inputs: RunInputs): NodeJS.ProcessEnv {
+  const out: NodeJS.ProcessEnv = { ...env, [ENGINE_STATE_CACHE]: "off" };
+  const answers = planAnswers(env, rootDir, inputs);
+  for (const [k, v] of Object.entries(answers)) if (k.startsWith("TF_VAR_")) out[k] = v;
+  for (const [k, v] of Object.entries(answers)) if (k.startsWith("typed:")) out[`TF_VAR_${k.slice("typed:".length)}`] = v;
+  // The folder's variables files give their own values: the line names the file, and the environment holds none of them.
+  for (const n of fileGivenNames(rootDir, inputs)) delete out[`TF_VAR_${n}`];
+  return out;
 }
 
 /**
@@ -1841,6 +1983,11 @@ export function planAnswers(env: NodeJS.ProcessEnv, rootDir: string, inputs: Run
  * as stale.
  */
 const PLAN_ANSWERS = new Map<string, Record<string, string>>();
+
+/** Forget every plan's answers: the process as a later one finds it, holding none. For tests. */
+export function forgetPlanAnswers(): void {
+  PLAN_ANSWERS.clear();
+}
 
 /**
  * The content of what one deployment's plan reads, hashed: its files, and each
@@ -1853,6 +2000,21 @@ export function planInputPrint(dir: string, deployment = "", answers: Readonly<R
   for (const f of planInputFiles(dir, deployment)) h.update(f).update("\0").update(readFileSafe(join(dir, f))).update("\0");
   for (const k of Object.keys(answers).sort()) h.update("answer\0").update(createHmac("sha256", ANSWER_KEY).update(k).update("\0").update(answers[k]!).digest("hex")).update("\0");
   return h.digest("hex");
+}
+
+/**
+ * Whether a folder's local state is back: its state file (a deployment's own,
+ * or its workspace's) holds every address its imports file names, else every
+ * address its pairs file names. False with nothing to hold or no state file.
+ */
+export function stateHolds(dir: string, deployment: string, importsText: string | undefined, pairsText: string | undefined): boolean {
+  const want = importsText !== undefined ? [...importsText.matchAll(/^\s*to\s*=\s*(\S+)\s*$/gm)].map((m) => m[1]!) : pairsText !== undefined ? [...pairedAddresses(pairsText)] : [];
+  if (!want.length) return false;
+  for (const f of deployment ? [localStatePath(deployment), join("terraform.tfstate.d", deployment, "terraform.tfstate")] : ["terraform.tfstate"]) {
+    const have = localStateMeta(join(dir, f)).addresses;
+    if (have) return want.every((a) => have.includes(a));
+  }
+  return false;
 }
 
 /**
@@ -2415,6 +2577,7 @@ export function notInCodeByScope(all: readonly UnclaimedObject[]): { where: stri
 export function unclaimedObjects(project: string, held: (root: string, deployment: string) => readonly string[] = () => [], projectCache = ""): { all: UnclaimedObject[]; batch: Map<string, string> } {
   const abs = resolve(project);
   const claimed = new Set<string>();
+  const claimedForms = new Map<string, Set<string>>();
   const batch = new Map<string, string>();
   const seen = new Map<string, UnclaimedObject>();
   const str = (v: unknown) => (typeof v === "string" ? v : "");
@@ -2430,6 +2593,8 @@ export function unclaimedObjects(project: string, held: (root: string, deploymen
         if (typeof id === "string") claimed.add(id);
       }
       const doc = jsonOf(readPairsReport(projectCache, dir, r.dir, d)) as Record<string, unknown> | undefined;
+      const pairLines = readFileSafe(join(dir, pairsFileOf(d))).split(/\r?\n/).filter(isPairsLine).map((l) => JSON.parse(l) as { address: string; id?: string });
+      for (const [t, f] of heldIdForms(join(dir, localStatePath(d) || "terraform.tfstate"), pairLines, doc && Array.isArray(doc.paired) ? (doc.paired as { type?: string; id?: string; native_id?: string }[]) : [])) claimedForms.set(t, new Set([...(claimedForms.get(t) ?? []), ...f]));
       if (!doc) continue;
       for (const k of ["paired", "owned"]) for (const p of Array.isArray(doc[k]) ? (doc[k] as Record<string, unknown>[]) : []) for (const f of ["id", "native_id"]) if (str(p[f])) claimed.add(str(p[f]));
       for (const u of Array.isArray(doc.unclaimed) ? (doc.unclaimed as Record<string, unknown>[]) : []) {
@@ -2444,7 +2609,11 @@ export function unclaimedObjects(project: string, held: (root: string, deploymen
       }
     }
   }
-  const all = [...seen.values()].filter((o) => !claimed.has(o.id) && !claimed.has(o.node.split("/").slice(4).join("/"))).sort((a, b) => a.type.localeCompare(b.type) || a.id.localeCompare(b.id));
+  // Held under any of its ids, of its own type: a name where the listing gives a number, a self link.
+  const heldAs = (o: UnclaimedObject) => {
+    return formsMeet(claimedForms.get(o.type), idForms(o.id, o.name, o.node.split("/").slice(4).join("/")), o.node);
+  };
+  const all = [...seen.values()].filter((o) => !claimed.has(o.id) && !claimed.has(o.node.split("/").slice(4).join("/")) && !heldAs(o)).sort((a, b) => a.type.localeCompare(b.type) || a.id.localeCompare(b.id));
   return { all, batch };
 }
 
@@ -2846,6 +3015,8 @@ export interface RunRecord {
   codeSha?: string;
   /** For a plan: the hash of every file it read (planInputPrint), as the folder stood when it started, or after behold's own clean-up at its end. */
   inputSha?: string;
+  /** For a plan: the hash of the files it read alone, with no answers. A later process, which holds none of the answers, reads the plan as of its files. */
+  fileSha?: string;
   /** terraform init: what `terraform version -json` said after it. */
   versions?: { terraform: string; providers: { source: string; version: string }[] };
   /** The deployment, for a folder deployed more than once. */
@@ -3417,6 +3588,18 @@ export function coldStartRunner(deps: RunnerDeps) {
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     return dir;
   };
+  /**
+   * The sign-in a run's child gets beside the person's environment, from one
+   * place (src/cold-start-providers.ts): a listing's token for its family, and
+   * for an engine or terraform run of a folder, each of its families' provider
+   * token. Asked fresh for each run, held for that child only, and masked in
+   * its output; never part of a record, a log line or a plan's answers.
+   */
+  const signInFor = (tool: Tool, rootDir: string | undefined, inputs: RunInputs): { env: NodeJS.ProcessEnv; why?: string } => {
+    if (tool === "behold" && inputs.family) return (deps.listingToken ?? listingTokenEnv)(inputs.family, inputs.scopeId ?? "", env());
+    if ((tool === "engine" || tool === "terraform") && rootDir !== undefined) return providerSignInEnv(rootDir, env());
+    return { env: {} };
+  };
   const file = (project: string, id: RunId, root: string | undefined, ext: string, deployment = "", family = "") => join(dirOf(project), `${fileKey(id, root, deployment, family)}.${ext}`);
   const save = (project: string, r: RunRecord) => {
     mkdirSync(dirOf(project), { recursive: true, mode: 0o700 });
@@ -3565,7 +3748,7 @@ export function coldStartRunner(deps: RunnerDeps) {
     if (id === "tfplan" && root !== undefined) PLAN_ANSWERS.set(`${pkey(project)}\0${unitKey(root, deployment)}`, answers);
     // terraform's generator refuses a file that is there: each run gets a fresh one in behold's cache.
     if (id === "generate") files.generatedOut = join(unitDir, `generated-${now().getTime().toString(36)}-${randomBytes(3).toString("hex")}.tf`);
-    const r: RunRecord = { run: id, ...(root !== undefined ? { root } : {}), ...(deployment ? { deployment } : {}), ...(family ? { family, ...(inputs.scopeId ? { scopeId: inputs.scopeId } : {}) } : {}), runId: `${now().getTime().toString(36)}-${randomBytes(3).toString("hex")}`, line: c.line, cwd: rootDir, startedAt: now().toISOString(), state: "running", bytes: 0, owner: me, beat: now().toISOString(), ...(root !== undefined ? { codeSha: codePrint(rootDir, createdIn(written(project), root)) } : {}), ...(id === "tfplan" && root !== undefined ? { inputSha: planInputPrint(rootDir, deployment, answers) } : {}) };
+    const r: RunRecord = { run: id, ...(root !== undefined ? { root } : {}), ...(deployment ? { deployment } : {}), ...(family ? { family, ...(inputs.scopeId ? { scopeId: inputs.scopeId } : {}) } : {}), runId: `${now().getTime().toString(36)}-${randomBytes(3).toString("hex")}`, line: c.line, cwd: rootDir, startedAt: now().toISOString(), state: "running", bytes: 0, owner: me, beat: now().toISOString(), ...(root !== undefined ? { codeSha: codePrint(rootDir, createdIn(written(project), root)) } : {}), ...(id === "tfplan" && root !== undefined ? { inputSha: planInputPrint(rootDir, deployment, answers), fileSha: planInputPrint(rootDir, deployment) } : {}) };
     mkdirSync(dirOf(project), { recursive: true, mode: 0o700 });
     const logFile = file(project, id, root, "log", deployment, family);
     const outFile = file(project, id, root, "out", deployment, family);
@@ -3576,9 +3759,9 @@ export function coldStartRunner(deps: RunnerDeps) {
     let outBytes = 0;
     // A sensitive value (declared sensitive, typed with echo off, or named by the caller) is masked before any of the run's output reaches disk.
     const maskNames = inputs.masked ? new Set([...inputs.masked, ...sensitiveVariables(rootDir).map((x) => x.name), ...typedSecret]) : null;
-    // A listing of Azure or Google Cloud signs in with a token its own tool gives: asked now, held for this child only, masked in its output.
-    const signIn = e.tool === "behold" && inputs.family ? (deps.listingToken ?? listingTokenEnv)(inputs.family, inputs.scopeId ?? "", env()) : { env: {} as NodeJS.ProcessEnv };
-    const maskValues = [...Object.entries(inputs.secrets ?? {}).filter(([k]) => !maskNames || maskNames.has(k)).map(([, v]) => v), ...Object.values(signIn.env).filter((x): x is string => !!x)];
+    // A listing, or a folder's engine or terraform run, signs in with a token the family's own tool gives: asked now, held for this child only, masked in its output.
+    const signIn = signInFor(e.tool, root !== undefined ? rootDir : undefined, inputs);
+    const maskValues = [...Object.entries(inputs.secrets ?? {}).filter(([k]) => !maskNames || maskNames.has(k)).map(([, v]) => v), ...Object.values(inputs.pairValues ?? {}), ...Object.values(signIn.env).filter((x): x is string => !!x)];
     if (signIn.why) appendFileSync(logFile, `behold: ${signIn.why}\n`);
     const logMask = secretMasker(maskValues);
     const outMask = secretMasker(maskValues);
@@ -3705,10 +3888,10 @@ export function coldStartRunner(deps: RunnerDeps) {
       if (id === "tfshow" && state === "succeeded") {
         const text = readFileSafe(outFile);
         done.planSha256 = heldSha || createHash("sha256").update(text).digest("hex");
-        // The plan read keeps no secret on disk: every value its marks call sensitive, and every variable the page filled, is masked in the cache.
+        // The plan read keeps no secret on disk: only the parts later steps read, every value its marks call sensitive and every variable the page filled masked first.
         const doc = jsonOf(text);
         if (doc && typeof doc === "object") {
-          const masked = JSON.stringify(redactPlanJson(doc, Object.keys(inputs.secrets ?? {})));
+          const masked = JSON.stringify(keptPlanJson(doc, Object.keys(inputs.secrets ?? {})));
           writeFileSync(outFile, masked, { mode: 0o600 });
           writeFileSync(logFile, `$ ${root !== undefined && root !== "." ? `cd ${root} && ` : ""}${r.line}\nbehold: the plan read is kept with its sensitive values masked.\n`, { mode: 0o600 });
         }
@@ -3725,7 +3908,7 @@ export function coldStartRunner(deps: RunnerDeps) {
         done.generation = { file: existsSync(files.generatedOut) ? files.generatedOut : "", batch, ...g };
       }
       if (id === "tfinit" && state === "succeeded") {
-        const v = terraformVersions(rootDir, unitEnv("terraform", env(), unitDir, inputs, pluginCache(project)));
+        const v = terraformVersions(rootDir, unitEnv("terraform", env(), unitDir, inputs, pluginCache(project), undefined, rootDir));
         if (v) done.versions = v;
       }
       if (id === "logpairs" && state === "succeeded") {
@@ -3775,6 +3958,7 @@ export function coldStartRunner(deps: RunnerDeps) {
             append(`behold: took the import blocks that read a variable out of ${gone.join(", ")}. A copy is in ${RECORD_DIR}.\n`);
             // behold's own clean-up after the plan: the plan stays of what the folder now holds.
             done.inputSha = planInputPrint(rootDir, deployment, answers);
+            done.fileSha = planInputPrint(rootDir, deployment);
           }
         } catch (err) {
           append(`behold: the import blocks that read a variable could not be taken out: ${(err as Error).message}\n`);
@@ -3799,6 +3983,7 @@ export function coldStartRunner(deps: RunnerDeps) {
             writeFileSync(ledgerFile(project), JSON.stringify(noteRemoved(written(project), [rel(root, files.imports)], "the plan that said no changes"), null, 2), { mode: 0o600 });
             append(`behold: removed ${files.imports}; the ${deployment} deployment has its state back\n`);
             done.inputSha = planInputPrint(rootDir, deployment, answers);
+            done.fileSha = planInputPrint(rootDir, deployment);
             done.tail = tailLines(text);
           }
         } catch (err) {
@@ -3807,7 +3992,7 @@ export function coldStartRunner(deps: RunnerDeps) {
       }
       // A plan is read resource by resource as soon as it is made: the read is due before the plan shows as ended.
       // The saved plan holds variable values in clear: readable by this user only.
-      if (id === "tfplan" && existsSync(files.planFile)) {
+      if ((id === "tfplan" || id === "outputsplan") && existsSync(files.planFile)) {
         try {
           chmodSync(files.planFile, 0o600);
         } catch {
@@ -3854,7 +4039,7 @@ export function coldStartRunner(deps: RunnerDeps) {
       }
     }
     if (id === "tfplan" || id === "generate" || e.tool === "engine") mkdirSync(unitDir, { recursive: true, mode: 0o700 });
-    if (id === "tfplan") mkdirSync(dirname(files.planFile), { recursive: true, mode: 0o700 });
+    if (id === "tfplan" || id === "outputsplan") mkdirSync(dirname(files.planFile), { recursive: true, mode: 0o700 });
     const tool = resolveTool(e.tool, env()) as Resolved;
     // The engine writes the log's path into each pairs line it reads: given from the folder, the file in the repository carries no local path.
     const argInputs = id === "logpairs" && inputs.log && isAbsolute(inputs.log) ? { ...inputs, log: relative(rootDir, inputs.log) } : inputs;
@@ -3884,7 +4069,10 @@ export function coldStartRunner(deps: RunnerDeps) {
     r.from = tool.from;
     let child: Spawned;
     const launch = (argsNow: string[], main: boolean, step = -1) => {
-      child = spawnRun(tool.cmd, argsNow, { cwd: rootDir, env: { ...unitEnv(e.tool, env(), unitDir, inputs, e.tool === "engine" || e.tool === "terraform" ? pluginCache(project) : undefined, e.tool === "behold" ? dataDir(env()) : undefined), ...signIn.env, ...(e.tool === "behold" && inputs.family === "kubernetes" ? { [KUBE_EXEC_ENV]: "1" } : {}) }, detached: process.platform !== "win32" });
+      // The line at the top of the log is the match as the table shows it; a match against a listing other than AWS's names that listing.
+      const scope = chain ? argsNow.find((a) => a.startsWith("-index-scope=")) : undefined;
+      if (scope) append(`behold: this match reads the listing ${scope.slice("-index-scope=".length)} (${scope}).\n`);
+      child = spawnRun(tool.cmd, argsNow, { cwd: rootDir, env: { ...unitEnv(e.tool, env(), unitDir, inputs, e.tool === "engine" || e.tool === "terraform" ? pluginCache(project) : undefined, e.tool === "behold" ? dataDir(env()) : undefined, rootDir), ...signIn.env, ...(e.tool === "behold" && inputs.family === "kubernetes" ? { [KUBE_EXEC_ENV]: "1" } : {}) }, detached: process.platform !== "win32" });
       r.pid = child.pid;
       child.stdout?.on("data", (d) => {
         if (step >= 0) {
@@ -4023,7 +4211,7 @@ export function coldStartRunner(deps: RunnerDeps) {
   }
 
   /** One unit as it stands on disk and in its last runs. */
-  function unitState(project: string, root: string, deployment: string) {
+  function unitState(project: string, root: string, deployment: string, asOfFiles = false) {
     const dir = join(resolve(project), root);
     const pairs = pairsFileOf(deployment);
     const imports = importsFileOf(deployment);
@@ -4032,7 +4220,10 @@ export function coldStartRunner(deps: RunnerDeps) {
     const doc = (id: RunId) => (last(id) ? jsonOf(stdout(project, id, root, deployment)) : undefined);
     // A plan older than an edit of the folder's code is of other code: no plan, and no Done, until it plans again.
     const planRec0 = last("tfplan");
-    const planRec = planRec0 && planStale(dir, deployment, planRec0, createdIn(written(project), root), PLAN_ANSWERS.get(`${pkey(project)}\0${unitKey(root, deployment)}`)) ? undefined : planRec0;
+    const handed = PLAN_ANSWERS.get(`${pkey(project)}\0${unitKey(root, deployment)}`);
+    // A process that holds none of the answers a plan was handed (a --status read) takes the plan as of its files: they are what it can check.
+    const asOf = asOfFiles && !handed && !!planRec0?.fileSha && planRec0.fileSha === planInputPrint(dir, deployment);
+    const planRec = planRec0 && !asOf && planStale(dir, deployment, planRec0, createdIn(written(project), root), handed) ? undefined : planRec0;
     const planText = planRec && (planRec.state === "succeeded" || planRec.state === "failed") ? stdout(project, "tfplan", root, deployment) : "";
     const show = last("tfshow");
     // A saved plan read is used only when it is of the newest plan.
@@ -4049,6 +4240,8 @@ export function coldStartRunner(deps: RunnerDeps) {
       imports,
       pairsFile: pairsText === undefined ? null : { lines: [...pairedAddresses(pairsText)].length },
       importsFile: existsSync(join(dir, imports)),
+      /** Its state is back: a local state file holds every address it imports (or matched). Read from the files, so a later process says so whatever its kept plan's age. */
+      recovered: stateHolds(dir, deployment, existsSync(join(dir, imports)) ? readFileSafe(join(dir, imports)) : undefined, pairsText),
       // A plan that stopped on an error is no plan to apply: it carries the error, not ready counts.
       plan: planText ? (planRec!.state === "failed" ? { ...(planSummary(planText) ?? {}), failed: true, error: planError(readFileSafe(file(project, "tfplan", root, "log", deployment))) } : (planSummary(planText) ?? null)) : null,
       /** The in-place changes read off the plan's text, when no saved plan could be read. */
@@ -4056,7 +4249,7 @@ export function coldStartRunner(deps: RunnerDeps) {
       /** The newest plan, read resource by resource, or null. */
       planRead: showFresh ? (readPlanJson(jsonOf(stdout(project, "tfshow", root, deployment))) ?? null) : null,
       planAt: planRec?.endedAt ?? null,
-      /** The engine's classification of this very plan, when it gave one: what the apply writes, and what writes nothing. */
+      /** The engine's classification of this very plan, when it gave one: what the apply writes, and the updates that change no value. */
       planClass: (() => {
         const c = readPlanClass(unitCacheDir(dirOf(project), root, deployment));
         return c && planRec?.endedAt && c.at === planRec.endedAt ? { at: c.at, doc: c.plan ? { plan: c.plan } : null, ...(c.error ? { error: c.error } : {}) } : null;
@@ -4065,9 +4258,14 @@ export function coldStartRunner(deps: RunnerDeps) {
       importsRun: imp && typeof imp === "object" ? imp : null,
       release: rel && typeof rel === "object" ? rel : null,
       /** The outputs the estate has published, read by the engine, and when; null before that read. */
-      outputs: outRec && outRec.state === "succeeded" ? { names: publishedOutputs(doc("outputs")), at: outRec.startedAt } : null,
+      outputs: outRec && outRec.state === "succeeded" ? { names: publishedOutputs(doc("outputs")), values: publishedValues(doc("outputs")), at: outRec.startedAt } : null,
       /** The engine plan that would publish them, read; null before it ran. */
       outputsPlan: opRec && opRec.state === "succeeded" ? { ...enginePlanRead(stdout(project, "outputsplan", root, deployment)), at: opRec.startedAt, endedAt: opRec.endedAt ?? opRec.startedAt } : null,
+      /** The engine's classification of that very plan, when it gave one. */
+      outputsPlanClass: (() => {
+        const c = readPlanClass(unitCacheDir(dirOf(project), root, deployment));
+        return c && opRec?.endedAt && c.at === opRec.endedAt ? { at: c.at, doc: c.plan ? { plan: c.plan } : null, ...(c.error ? { error: c.error } : {}) } : null;
+      })(),
       /** The engine data home behold's runs give this unit: the person's own engine lines need the same. */
       engineHome: engineHome(unitCacheDir(dirOf(project), root, deployment)),
       prepared: enginePrepared(unitCacheDir(dirOf(project), root, deployment)),
@@ -4080,12 +4278,18 @@ export function coldStartRunner(deps: RunnerDeps) {
   }
 
   /** Each root as it stands on disk and in the last runs. `units` names deployments to read beside the ones behold finds. */
-  function rootsState(project: string, units: readonly string[] = []) {
+  function rootsState(project: string, units: readonly string[] = [], asOfFiles = false) {
     const abs = resolve(project);
     const found = rootsOf(abs);
     // Each folder's former identity: the workspace its cloud block names, or the key its own backend block names.
     const ws = found.map((r) => ({ dir: r.dir, workspace: cloudWorkspaceName(join(abs, r.dir)), key: findBackendBlock(join(abs, r.dir))?.settings.key }));
     const recs = Object.values(runs(project));
+    // Each folder's own estate, as its estate file names it: a folder deployed more than once names none there.
+    const estateFolders = new Map<string, string>();
+    for (const r of found) {
+      const e = estateOfFile(readFileSafe(join(abs, r.dir, ESTATE_FILE)));
+      if (e && !estateFolders.has(e)) estateFolders.set(e, r.dir);
+    }
     return found.map((r) => {
       const dir = join(abs, r.dir);
       const estateText = existsSync(join(dir, ESTATE_FILE)) ? readFileSafe(join(dir, ESTATE_FILE)) : undefined;
@@ -4104,7 +4308,7 @@ export function coldStartRunner(deps: RunnerDeps) {
       } catch {
         // no folder
       }
-      const one = unitState(project, r.dir, "");
+      const one = unitState(project, r.dir, "", asOfFiles);
       const hint = deploymentHint(dir);
       return {
         dir: r.dir,
@@ -4130,6 +4334,7 @@ export function coldStartRunner(deps: RunnerDeps) {
         deploymentHint: hint ? hint.hint : null,
         tfvars: tfvars.sort(),
         importsFile: one.importsFile,
+        recovered: one.recovered,
         plan: one.plan,
         planUpdates: one.planUpdates,
         planRead: one.planRead,
@@ -4142,17 +4347,20 @@ export function coldStartRunner(deps: RunnerDeps) {
         release: one.release,
         outputs: one.outputs,
         outputsPlan: one.outputsPlan,
+        outputsPlanClass: one.outputsPlanClass,
         engineHome: one.engineHome,
         planFile: one.planFile,
         planAt: one.planAt,
         /** Module calls whose source is not in the repository, each with the folders here that may hold its copy. */
         modules: remoteModules(dir).map((m) => ({ ...m, copies: moduleCopyTargets(abs, m.source, found.map((x) => x.dir)) })),
         /** What this folder reads from other folders, and which folder each read names. */
-        reads: remoteReads(dir).map((x) => {
+        reads: remoteReads(dir, true).map((x) => {
+          // A read of an estate's published outputs names the folder whose estate file names that estate.
+          if (x.kind === "terraform_estate_outputs") return { ...x, upstream: estateFolders.get(x.estate ?? "") ?? "" };
           const candidates = upstreamCandidates(x, ws, r.dir);
           return { ...x, upstream: candidates.length === 1 ? candidates[0]! : "", ...(candidates.length > 1 ? { candidates } : {}) };
         }),
-        units: Object.fromEntries([...names].sort().map((n) => [n, unitState(project, r.dir, n)])),
+        units: Object.fromEntries([...names].sort().map((n) => [n, unitState(project, r.dir, n, asOfFiles)])),
       };
     });
   }
@@ -4199,19 +4407,32 @@ export function coldStartRunner(deps: RunnerDeps) {
   }
 
   /** Add one hand line to a unit's pairs file. */
-  function addPairLine(project: string, rawRoot: unknown, line: unknown, rawDeployment?: unknown): { ok: true; file: string } | { ok: false; status: 400 | 409; error: string } {
+  function addPairLine(project: string, rawRoot: unknown, line: unknown, rawDeployment?: unknown, rewriteByReference = false): { ok: true; file: string } | { ok: false; status: 400 | 409; error: string } {
     const root = rootOf(rawRoot, rootsFor(project));
     if (root === undefined) return { ok: false, status: 400, error: `${JSON.stringify(rawRoot ?? null)} is not a folder behold found in this repository` };
     const deployment = typeof rawDeployment === "string" ? rawDeployment : "";
     if (deployment && !DEPLOYMENT.test(deployment)) return { ok: false, status: 400, error: "a deployment's name is lowercase letters, digits, dashes and underscores" };
-    if (typeof line !== "string" || /[\r\n]/.test(line) || !isPairsLine(line)) return { ok: false, status: 400, error: "the line is not one pairs v1 line: an object with an address and an id" };
-    const v = JSON.parse(line) as { address: string; id: string; from?: string };
-    const clean = JSON.stringify({ address: v.address, id: v.id, from: "hand" });
+    if (typeof line !== "string" || /[\r\n]/.test(line) || !isPairsLine(line)) return { ok: false, status: 400, error: "the line is not one pairs v1 line: an object with an address and an id, or a value_from in place of the id" };
+    const v = JSON.parse(line) as { address: string; id?: string; value_from?: string; from?: string };
+    const clean = JSON.stringify(v.value_from ? { address: v.address, value_from: v.value_from, from: "hand" } : { address: v.address, id: v.id, from: "hand" });
     const name = pairsFileOf(deployment);
     const target = join(resolve(project), root, name);
+    const text = readFileSafe(target);
     // The same match again (an answer given before a stop, before its folder was matched again) is taken as given.
-    if (pairedIds(readFileSafe(target)).get(v.address) === v.id) return { ok: true, file: join(root, name) };
-    if (pairedAddresses(readFileSafe(target)).has(v.address)) return { ok: false, status: 409, error: `${join(root, name)} already has a line for ${v.address}. Edit that line in the file to change it.` };
+    if (text.split(/\r?\n/).some((l) => l.trim() === clean)) return { ok: true, file: join(root, name) };
+    if (!v.value_from && pairedIds(text).get(v.address) === v.id) return { ok: true, file: join(root, name) };
+    // A line naming its id by reference takes the place of one that held the id itself: the value leaves the file.
+    if (v.value_from && rewriteByReference) {
+      const lines = text.split(/\r?\n/);
+      const at = lines.findIndex((l) => isPairsLine(l) && (JSON.parse(l) as { address: string }).address === v.address);
+      if (at >= 0) {
+        lines[at] = clean;
+        writeFileSync(target, lines.join("\n"), { mode: 0o600 });
+        noteWrites(project, [{ file: rel(root, name), how: "edited", by: "a pair by hand" }]);
+        return { ok: true, file: join(root, name) };
+      }
+    }
+    if (pairedAddresses(text).has(v.address)) return { ok: false, status: 409, error: `${join(root, name)} already has a line for ${v.address}. Edit that line in the file to change it.` };
     const had = existsSync(target);
     appendPairs(target, [clean]);
     noteWrites(project, [{ file: rel(root, name), how: had ? "edited" : "created", by: "a pair by hand" }]);
@@ -4415,7 +4636,10 @@ export function coldStartRunner(deps: RunnerDeps) {
       if (!unit) return { ok: false, error: "name the unit the changes are for" };
       const a = patch.accepted as { at?: unknown; changes?: unknown } | null;
       if (a === null) delete now.accepted[unit];
-      else now.accepted = { ...now.accepted, ...readGuideKeptFrom({ accepted: { [unit]: a } }).accepted };
+      else {
+        const got = readGuideKeptFrom({ accepted: { [unit]: a } }).accepted[unit];
+        if (got) now.accepted = { ...now.accepted, [unit]: mergeAccepted(now.accepted[unit], { at: got.at, changes: got.changes }) };
+      }
     }
     if ("target" in patch) {
       if (!unit) return { ok: false, error: "name the unit the target is for" };
@@ -4447,6 +4671,15 @@ export function coldStartRunner(deps: RunnerDeps) {
       if (o.out === true) have.add(o.address);
       else have.delete(o.address);
       now.outOfState = { ...(now.outOfState ?? {}), [unit]: [...have] };
+    }
+    if ("leftWhy" in patch) {
+      // {address, why}: why a resource was left out, as its question said it; why null forgets it (it was put back).
+      const o = patch.leftWhy as { address?: unknown; why?: unknown } | null;
+      if (!unit || !o || typeof o.address !== "string" || !/^[A-Za-z0-9_.[\]"-]+$/.test(o.address)) return { ok: false, error: "name the unit and the address left out" };
+      const m = { ...(now.leftWhy?.[unit] ?? {}) };
+      if (Array.isArray(o.why)) m[o.address] = o.why.filter((x): x is string => typeof x === "string" && x.length < 4000).slice(0, 8);
+      else delete m[o.address];
+      now.leftWhy = { ...(now.leftWhy ?? {}), [unit]: m };
     }
     if ("shared" in patch) {
       // The choices the page and the command both keep (web/cold-start-handoff.js), stamped when kept.
@@ -4500,11 +4733,48 @@ export function coldStartRunner(deps: RunnerDeps) {
   }
 
   /** The edit that sets a resource of a provider outside the listing aside (comments it out), or puts it back. Refused for a resource a kept one reads. */
-  function setAsideEditFor(project: string, rawRoot: unknown, rawAddress: unknown, putBack: boolean) {
+  function setAsideEditFor(project: string, rawRoot: unknown, rawAddress: unknown, putBack: boolean, rawAlong?: unknown, rawDrop?: unknown) {
     const root = rootOf(rawRoot, rootsFor(project));
     if (root === undefined) return { ok: false as const, status: 400 as const, error: `${JSON.stringify(rawRoot ?? null)} is not a folder behold found in this repository` };
     if (typeof rawAddress !== "string" || !rawAddress) return { ok: false as const, status: 400 as const, error: "name the resource" };
     const dir = join(resolve(project), root);
+    if (rawDrop !== undefined) {
+      // A reader that only orders after a resource: its depends_on entry for it goes, and the reader stays.
+      if (typeof rawDrop !== "string" || !rawDrop || putBack) return { ok: false as const, status: 400 as const, error: "drop names the resource the reader's depends_on lists" };
+      if (!readsOnlyForOrder(dir, rawAddress, rawDrop)) return { ok: false as const, status: 409 as const, error: `${rawAddress} reads ${rawDrop} beyond its depends_on, so the entry stays.` };
+      const e = dropDependsOnEdit(resolve(project), root, rawAddress, rawDrop);
+      return "none" in e ? { ok: true as const, none: e.none } : { ok: true as const, edit: e };
+    }
+    if (!putBack && rawAlong !== undefined) {
+      // A leave-out: this resource leaves the plan with the blocks that read it, named in `along`. The caller takes the matched ones out of the match too.
+      if (!Array.isArray(rawAlong) || rawAlong.some((x) => typeof x !== "string")) return { ok: false as const, status: 400 as const, error: "along names the resources that leave with it" };
+      const along = new Set(rawAlong as string[]);
+      const block = rawAddress.replace(/\[[^\]]*\]$/, "");
+      // A module call leaves the plan as a resource block does: its block, or one key of its for_each.
+      const o = (block.startsWith("module.") ? moduleCalls(dir) : outsideResources(dir, [" every "])).find((x) => x.address === block);
+      if (!o) return { ok: false as const, status: 409 as const, error: `${block} is not a resource block in ${root}.` };
+      if (block !== rawAddress) {
+        const readers = instanceReaders(dir, rawAddress);
+        const e = instanceAsideEdit(resolve(project), root, rawAddress);
+        if ("none" in e) return { ok: true as const, none: e.none, readers, ...(e.wide ? { wide: true, expr: e.expr } : {}) };
+        return { ok: true as const, edit: e, readers };
+      }
+      // A reader that reads an argument the block sets in its own code stays: that expression takes the reference's place. The rest leave with it.
+      const kp = keepReadersPlan(resolve(project), root, [...new Set([...along, rawAddress])].filter((x) => !x.startsWith("module.")));
+      // The readers already leaving (named in along) count too: the caller checks each leaves with it.
+      const readers = block.startsWith("module.") ? o.referencedBy.filter((x) => !x.includes(":")) : o.referencedBy.filter((x) => !x.includes(":") && (along.has(x) || (kp.readers[rawAddress] ?? []).includes(x))).concat((kp.readers[rawAddress] ?? []).filter((x) => !o.referencedBy.includes(x)));
+      const others = block.startsWith("module.") ? o.referencedBy.filter((x) => x.includes(":")) : [];
+      const stuck = kp.stuck.filter((x) => x.target === rawAddress);
+      if (others.length) return { ok: false as const, status: 409 as const, error: `${others.join(", ")} read${others.length === 1 ? "s" : ""} ${rawAddress}, so its block stays. Match it by hand instead.`, readers };
+      if (stuck.length) return { ok: false as const, status: 409 as const, error: `${stuck.map((x) => `${x.place} reads ${x.ref}`).join("; ")}: a value the live object gives, which no argument in ${rawAddress}'s block sets. ${stuck.length === 1 ? "That reader stays" : "Those readers stay"}, so ${rawAddress} stays in the code.`, readers };
+      const keeps = kp.subs.filter((x) => x.target === rawAddress);
+      const missing = readers.filter((x) => !along.has(x));
+      // The readers that only order after it (depends_on): each may keep its block with that one entry dropped.
+      const orderOnly = readers.filter((x) => readsOnlyForOrder(dir, x, rawAddress));
+      const e = setAsideEdit(resolve(project), root, rawAddress);
+      if ("none" in e) return { ok: true as const, none: e.none, readers, orderOnly, keeps };
+      return { ok: true as const, edit: e, readers, orderOnly, keeps, ...(missing.length ? { waits: missing } : {}) };
+    }
     if (!putBack) {
       // A resource of a provider outside the listing, or one no pairs file matches (left out of the match): either may be set aside.
       const outside = outsideResources(dir, listedScopes(listingLines(project))).find((x) => x.address === rawAddress);
@@ -4522,6 +4792,15 @@ export function coldStartRunner(deps: RunnerDeps) {
     }
     const e = putBack ? putBackEdit(resolve(project), root, rawAddress) : setAsideEdit(resolve(project), root, rawAddress);
     return "none" in e ? { ok: true as const, none: e.none } : { ok: true as const, edit: e };
+  }
+
+  /** The edits that keep a leave-out's readers: each reference to a leaving block's argument put back as the block's own expression. `along` names every block that leaves. */
+  function keepReadersFor(project: string, rawRoot: unknown, rawAlong: unknown) {
+    const root = rootOf(rawRoot, rootsFor(project));
+    if (root === undefined) return { ok: false as const, status: 400 as const, error: `${JSON.stringify(rawRoot ?? null)} is not a folder behold found in this repository` };
+    if (!Array.isArray(rawAlong) || !rawAlong.length || rawAlong.some((x) => typeof x !== "string")) return { ok: false as const, status: 400 as const, error: "along names the resources that leave" };
+    const kp = keepReadersPlan(resolve(project), root, rawAlong as string[]);
+    return { ok: true as const, plan: kp };
   }
 
   /** The edit that takes arguments back out of a resource's ignore_changes. */
@@ -4564,6 +4843,17 @@ export function coldStartRunner(deps: RunnerDeps) {
     return "none" in e ? { ok: true as const, none: e.none } : { ok: true as const, edit: e };
   }
 
+  /** The edit that sets one argument of a resource to the plain value an import read: `value` a string, number or bool. */
+  function argumentEditFor(project: string, rawRoot: unknown, rawAddress: unknown, rawAttr: unknown, value: unknown) {
+    const root = rootOf(rawRoot, rootsFor(project));
+    if (root === undefined) return { ok: false as const, status: 400 as const, error: `${JSON.stringify(rawRoot ?? null)} is not a folder behold found in this repository` };
+    if (typeof rawAddress !== "string" || !rawAddress) return { ok: false as const, status: 400 as const, error: "name the resource" };
+    if (typeof rawAttr !== "string" || !rawAttr) return { ok: false as const, status: 400 as const, error: "name the argument" };
+    if (!(typeof value === "string" || typeof value === "number" || typeof value === "boolean") || String(value).length > 4096) return { ok: false as const, status: 400 as const, error: "send the value as a text, number or bool of up to 4096 characters" };
+    const e = argumentValueEdit(resolve(project), root, rawAddress, rawAttr, value);
+    return "none" in e ? { ok: true as const, none: e.none } : { ok: true as const, edit: e };
+  }
+
   function moduleEditFor(project: string, rawRoot: unknown, rawName: unknown) {
     const roots = rootsFor(project);
     const root = rootOf(rawRoot, roots);
@@ -4583,7 +4873,7 @@ export function coldStartRunner(deps: RunnerDeps) {
    * file holds it. The answer goes to the person's browser, which keeps it in
    * memory and passes it to runs as TF_VAR_<name>.
    */
-  async function readValue(project: string, rawRoot: unknown, raw: unknown, variable: unknown): Promise<{ ok: true; variable: string; address: string; value: string } | { ok: false; status: 400 | 409 | 422; error: string }> {
+  async function readValue(project: string, rawRoot: unknown, raw: unknown, variable: unknown): Promise<{ ok: true; variable: string; address: string; value: string } | { ok: false; status: 400 | 409 | 422; error: string; address?: string; reason?: string }> {
     if (typeof variable !== "string" || !VAR_NAME.test(variable)) return { ok: false, status: 400, error: "name the variable to read" };
     const root = typeof rawRoot === "string" ? rawRoot : "";
     if (!rootsFor(project).includes(root)) return { ok: false, status: 400, error: `${root || "that folder"} is not a folder behold found` };
@@ -4599,11 +4889,38 @@ export function coldStartRunner(deps: RunnerDeps) {
     if (busy) return { ok: false, status: 409, error: `${busyText(project, busy)} Wait for it to finish.` };
     const r = resolveTool("engine", env());
     if (!("cmd" in r)) return { ok: false, status: 422, error: "The guide's tool is not on this computer. Install it in step 1." };
-    const argv = COLD_START_RUN_TABLE.imports.argv(inputs, { store: dataDir(env()), unit: files }).map((a) => (a.startsWith("-imports-out=") ? `-read-variable=${variable}` : a));
+    const idsArgv = COLD_START_RUN_TABLE.imports.argv(inputs, { store: dataDir(env()), unit: files });
+    const argv = idsArgv.map((a) => (a.startsWith("-imports-out=") ? `-read-variable=${variable}` : a));
     mkdirSync(unitDir, { recursive: true, mode: 0o700 });
     const lock = snapshotLock(rootDir, unitDir);
-    const childEnv = unitEnv("engine", env(), unitDir, inputs, pluginCache(project));
+    const childEnv = { ...unitEnv("engine", env(), unitDir, inputs, pluginCache(project), undefined, rootDir), ...signInFor("engine", rootDir, inputs).env };
     for (const k of ["TF_LOG", "TF_LOG_CORE", "TF_LOG_PROVIDER", "TF_LOG_PATH"]) delete childEnv[k];
+    /**
+     * Why the object a pair names could not be read: the engine's reason for
+     * that address in the report of the same -ids run, as a dry run (no
+     * imports file, no -read-variable). Its stdout is the report and stays in
+     * this process; the reason is the engine's sentence, which names no value.
+     */
+    const refusal = (address: string): Promise<string> =>
+      new Promise((said) => {
+        let rep = "";
+        let dry: Spawned;
+        try {
+          dry = spawnRun(r.cmd, [...r.pre, ...engineArgs(rootDir, idsArgv.filter((a) => !a.startsWith("-imports-out=")))], { cwd: rootDir, env: childEnv, detached: false });
+        } catch {
+          said("");
+          return;
+        }
+        dry.stdout?.on("data", (d) => {
+          if (rep.length < 16 * 1024 * 1024) rep += String(d);
+        });
+        dry.on("error", () => said(""));
+        dry.on("close", () => {
+          const hit = importsLeftOut(jsonOf(rep)).find((x) => x.address === address);
+          rep = "";
+          said(hit?.reason ?? "");
+        });
+      });
     return new Promise((done) => {
       let out = "";
       let child: Spawned;
@@ -4622,10 +4939,21 @@ export function coldStartRunner(deps: RunnerDeps) {
       });
       child.on("error", (err) => finish({ ok: false, status: 422, error: err.message }));
       child.on("close", () => {
-        const doc = jsonOf(out) as { address?: unknown; value?: unknown; error?: unknown } | undefined;
+        const doc = jsonOf(out) as { address?: unknown; value?: unknown; error?: unknown; value_present?: unknown } | undefined;
         out = "";
-        if (doc && typeof doc.value === "string" && doc.value !== "") finish({ ok: true, variable, address: typeof doc.address === "string" ? doc.address : "", value: doc.value });
-        else finish({ ok: false, status: 422, error: doc && typeof doc.error === "string" ? doc.error : "The value could not be read back." });
+        if (doc && typeof doc.value === "string" && doc.value !== "") {
+          finish({ ok: true, variable, address: typeof doc.address === "string" ? doc.address : "", value: doc.value });
+          return;
+        }
+        const error = doc && typeof doc.error === "string" ? doc.error : "The value could not be read back.";
+        const address = doc && typeof doc.address === "string" ? doc.address : "";
+        // The engine read no object at all: its reason for the pair is in the dry run's report.
+        const unread = doc && address && doc.value_present === false && /could not be read/.test(error);
+        if (!unread) {
+          finish({ ok: false, status: 422, error, ...(address ? { address } : {}) });
+          return;
+        }
+        void refusal(address).then((reason) => finish({ ok: false, status: 422, error, address, ...(reason ? { reason } : {}) }));
       });
     });
   }
@@ -4648,7 +4976,8 @@ export function coldStartRunner(deps: RunnerDeps) {
     const deployment = inputs.deployment;
     const unitDir = unitCacheDir(dirOf(project), root, deployment);
     // One answer per plan, kept beside it, so the terminal, the wizard, the panel and the report read the same one.
-    const at = record(project, "tfplan", root, deployment)?.endedAt ?? "";
+    // The saved plan is terraform's (the first ending) or the tool's own plan of a tagged folder (a new backend): the newer.
+    const at = planRunOf(project, root, deployment).at;
     const kept = readPlanClass(unitDir);
     if (at && kept && kept.at === at) return kept.plan ? { ok: true, plan: kept.plan, at } : { ok: false, status: 422, error: kept.error ?? "The engine gave no classification.", at };
     const key = `${unitDir}|${at}`;
@@ -4697,17 +5026,24 @@ export function coldStartRunner(deps: RunnerDeps) {
         child.on("error", () => done({ code: null, out: "", err }));
         child.on("close", (code: number | null) => done({ code, out, err }));
       });
-    let planJson = livePlans.get(livePlanKey(project, root, deployment)) ?? "";
+    const byEngine = planRunOf(project, root, deployment).id === "outputsplan";
+    let planJson = byEngine ? "" : (livePlans.get(livePlanKey(project, root, deployment)) ?? "");
+    if (byEngine) {
+      // The tool's own plan file: the tool reads it, with the data home and sign-in its plan had.
+      const shown = await collect(engine.cmd, [...engine.pre, ...engineArgs(rootDir, ["show", "-json", "-no-color", files.planFile])], { ...unitEnv("engine", env(), unitDir, inputs, pluginCache(project), undefined, rootDir), ...signInFor("engine", rootDir, inputs).env });
+      planJson = shown.code === 0 ? shown.out : "";
+      if (!jsonOf(planJson)) return { ok: false, status: 422, error: "The tool could not read its saved plan." };
+    }
     if (!jsonOf(planJson)) {
       const tf = resolveTool("terraform", env());
       if (!("cmd" in tf)) return { ok: false, status: 422, error: "terraform is not on this computer." };
-      const shown = await collect(tf.cmd, [...tf.pre, "show", "-json", "-no-color", files.planFile], unitEnv("terraform", env(), unitDir, inputs, pluginCache(project)));
+      const shown = await collect(tf.cmd, [...tf.pre, "show", "-json", "-no-color", files.planFile], { ...unitEnv("terraform", env(), unitDir, inputs, pluginCache(project), undefined, rootDir), ...signInFor("terraform", rootDir, inputs).env });
       planJson = shown.code === 0 ? shown.out : "";
       if (!jsonOf(planJson)) return { ok: false, status: 422, error: "terraform could not read the saved plan." };
     }
     mkdirSync(unitDir, { recursive: true, mode: 0o700 });
     const lock = snapshotLock(rootDir, unitDir);
-    const childEnv = unitEnv("engine", env(), unitDir, inputs, pluginCache(project));
+    const childEnv = { ...unitEnv("engine", env(), unitDir, inputs, pluginCache(project), undefined, rootDir), ...signInFor("engine", rootDir, inputs).env };
     for (const k of ["TF_LOG", "TF_LOG_CORE", "TF_LOG_PROVIDER", "TF_LOG_PATH"]) delete childEnv[k];
     const classified = (r: { out: string }) => {
       const d = jsonOf(r.out) as { format?: unknown; plan?: unknown } | undefined;
@@ -4741,10 +5077,17 @@ export function coldStartRunner(deps: RunnerDeps) {
     return keptClass(res);
   }
 
+  /** The run whose saved plan a folder's apply applies: terraform's plan or the tool's own, whichever ended last, and when. */
+  function planRunOf(project: string, root: string, deployment: string): { id: "tfplan" | "outputsplan"; at: string } {
+    const tf = record(project, "tfplan", root, deployment)?.endedAt ?? "";
+    const op = record(project, "outputsplan", root, deployment)?.endedAt ?? "";
+    return op && (!tf || Date.parse(op) > Date.parse(tf)) ? { id: "outputsplan", at: op } : { id: "tfplan", at: tf };
+  }
+
   /** Kept of the engine's document: what the plan writes and why, by address and attribute name. Values never. */
   function keptClass(res: { out: string }): { ok: true; plan: Record<string, unknown> } {
     const plan = (jsonOf(res.out) as { plan: Record<string, unknown> }).plan;
-    const keep = ["ran", "not_run", "error", "quiet_updates", "writing_updates", "computed_unknown_updates"];
+    const keep = ["ran", "not_run", "error", "quiet_updates", "no_value_change_updates", "writing_updates", "computed_unknown_updates", "unread_replace_paths"];
     return { ok: true, plan: Object.fromEntries(keep.filter((k) => k in plan).map((k) => [k, plan[k]])) };
   }
 
@@ -4927,7 +5270,7 @@ export function coldStartRunner(deps: RunnerDeps) {
   }
 
   const facts = (project: string) => readColdStartFacts(project, { ...env(), ...(deps.cacheRoot ? { BEHOLD_CACHE_DIR: deps.cacheRoot() } : {}) });
-  return { keepValue, facts, unclaimedFor, generatedImportsEditFor, generatedCodeFor, writeGeneratedCode, readValue, classifyPlan, valueSite, valueImport, noteWrite: (project: string, w: Written) => noteWrites(project, [w]), guide, setGuide, writeEdit, valuesEditFor, lifecycleEditFor, unignoreEditFor, setAsideEditFor, applyOutOfState, moduleEditFor, record, runs, stdout, activeKey, activeKeys, check, start, cancel, log, rootsState, writeEstateFile, addPairLine, backendEditFor, writeBackendEdit, backendFileFor, writeBackendFile, learnRegion, stateTargetFor, remoteEditFor, writeRemoteEdit, outputsEditFor, writeOutputsEdit, git, written, roots: rootsFor };
+  return { keepValue, facts, unclaimedFor, generatedImportsEditFor, generatedCodeFor, writeGeneratedCode, readValue, classifyPlan, valueSite, valueImport, noteWrite: (project: string, w: Written) => noteWrites(project, [w]), guide, setGuide, writeEdit, valuesEditFor, lifecycleEditFor, argumentEditFor, unignoreEditFor, setAsideEditFor, keepReadersFor, applyOutOfState, moduleEditFor, record, runs, stdout, activeKey, activeKeys, check, start, cancel, log, rootsState, writeEstateFile, addPairLine, backendEditFor, writeBackendEdit, backendFileFor, writeBackendFile, learnRegion, stateTargetFor, remoteEditFor, writeRemoteEdit, outputsEditFor, writeOutputsEdit, git, written, roots: rootsFor };
 }
 
 export type ColdStartRunner = ReturnType<typeof coldStartRunner>;
@@ -4960,10 +5303,14 @@ export const COLD_START_RUN_ROUTES = [
   { method: "POST", path: "/api/cold-start/classify-plan", desc: "the engine's classification of a folder's saved plan (live-import -classify-plan), run after its reads are repointed: {root, inputs}; answers {plan}" },
   { method: "POST", path: "/api/cold-start/read-value", desc: "behold#1273: read one variable's value back from the matched resource that holds it: {root, variable, inputs}; answers {variable, address, value} to the browser and keeps nothing" },
   { method: "POST", path: "/api/cold-start/values-edit", desc: "behold#1273: the values a folder needs, as an edit of a .tfvars file in it: {root, file, values: {name: value}, secret?}; without sha answers {edit: {file, sha, created, diff}}, with the sha shown writes it; a secret goes only to a file git ignores, and its diff is masked" },
-  { method: "GET", path: "/api/cold-start/set-aside", desc: "the edit that comments out a resource of a provider outside the listing, undoably: ?root=&address=; &back=1 for the edit that puts it back" },
-  { method: "POST", path: "/api/cold-start/set-aside", desc: "write that edit once confirmed: {root, address, sha, back?}" },
+  { method: "GET", path: "/api/cold-start/set-aside", desc: "the edit that comments out a resource of a provider outside the listing, undoably: ?root=&address=; &back=1 for the edit that puts it back; &along= (repeated) for a leave-out with the blocks that read it, answered with their names and the ones that only order after it (orderOnly); &drop=<resource> with address=<reader> for the edit that takes that resource out of the reader's depends_on" },
+  { method: "POST", path: "/api/cold-start/set-aside", desc: "write that edit once confirmed: {root, address, sha, back?, along?, drop?}" },
+  { method: "GET", path: "/api/cold-start/keep-readers", desc: "a leave-out's readers that stay: ?root=&along= (repeated, every block that leaves); answers {subs: [{place, file, line, ref, expr, target}], stuck, leave, edits: [{file, sha, diff}]}, each reference to an argument a leaving block sets put back as that block's own expression" },
+  { method: "POST", path: "/api/cold-start/keep-readers", desc: "write one file's edit of those once confirmed: {root, along, file, sha}; refused 409 when the file changed since it was shown" },
   { method: "GET", path: "/api/cold-start/lifecycle-edit", desc: "behold#1273: the edit that adds arguments to a resource's lifecycle ignore_changes: ?root=&address=&attrs=a,b; answers {edit} or {none}" },
   { method: "POST", path: "/api/cold-start/lifecycle-edit", desc: "behold#1273: write that edit once confirmed: {root, address, attrs, sha}" },
+  { method: "GET", path: "/api/cold-start/argument-edit", desc: "the edit that sets one argument of a resource, given as a literal in its block, to the value an import read: ?root=&address=&attr=&value=<JSON text, number or bool>; answers {edit} or {none}" },
+  { method: "POST", path: "/api/cold-start/argument-edit", desc: "write that edit once confirmed: {root, address, attr, value, sha}; refused 409 when the file or the edit changed since it was shown" },
   { method: "GET", path: "/api/cold-start/module-edit", desc: "behold#1273: the edit that points a module call whose source is outside the repository at its copy in it: ?root=&name=; answers {edit, copy, others} or {none}" },
   { method: "POST", path: "/api/cold-start/module-edit", desc: "behold#1273: write that edit once confirmed: {root, name, sha}" },
   { method: "GET", path: "/api/cold-start/git", desc: "behold#1273: the repository's git state before the guide writes in it: {repo, branch, changes: [{status, file}], why?}; reads only" },
@@ -4997,13 +5344,15 @@ async function jsonBody(c: Context, keys: ReadonlySet<string>): Promise<{ ok: tr
 }
 
 const RUN_KEYS = new Set(["run", "root", "inputs"]);
+const KEEP_KEYS = new Set(["root", "along", "file", "sha"]);
 const FILE_KEYS = new Set(["root", "inputs"]);
-const LINE_KEYS = new Set(["root", "line", "deployment"]);
+const LINE_KEYS = new Set(["root", "line", "deployment", "replace"]);
 const REMOTE_KEYS = new Set(["root", "name", "upstream", "inputs", "sha"]);
 const EDIT_KEYS = new Set(["root", "inputs", "sha", "replace"]);
 const VALUES_KEYS = new Set(["root", "file", "values", "secret", "sha"]);
 const LIFECYCLE_KEYS = new Set(["root", "address", "attrs", "sha", "remove"]);
-const SET_ASIDE_KEYS = new Set(["root", "address", "sha", "back"]);
+const ARGUMENT_KEYS = new Set(["root", "address", "attr", "value", "sha"]);
+const SET_ASIDE_KEYS = new Set(["root", "address", "sha", "back", "along", "drop"]);
 const MODULE_KEYS = new Set(["root", "name", "sha"]);
 
 /** Mount the routes. */
@@ -5058,7 +5407,8 @@ export function mountColdStartRuns(app: Hono, runner: ColdStartRunner, deps: Pic
     const no = refused(c);
     if (no) return no;
     const units = (c.req.query("units") ?? "").split(",").filter(Boolean);
-    return c.json({ roots: runner.rootsState(deps.projectDir(), units), written: runner.written(deps.projectDir()).map((w) => (w.how === "created" && !existsSync(join(resolve(deps.projectDir()), w.file)) ? { ...w, missing: true } : w)) }, 200, { "cache-control": "no-store" });
+    // asOf=files: a read that runs nothing (--status) takes each plan as of its files when this process holds none of its answers.
+    return c.json({ roots: runner.rootsState(deps.projectDir(), units, c.req.query("asOf") === "files"), written: runner.written(deps.projectDir()).map((w) => (w.how === "created" && !existsSync(join(resolve(deps.projectDir()), w.file)) ? { ...w, missing: true } : w)) }, 200, { "cache-control": "no-store" });
   });
 
   app.get("/api/cold-start/check", async (c) => {
@@ -5158,7 +5508,7 @@ export function mountColdStartRuns(app: Hono, runner: ColdStartRunner, deps: Pic
     if (no) return no;
     const b = await jsonBody(c, LINE_KEYS);
     if (!b.ok) return b.res;
-    const r = runner.addPairLine(deps.projectDir(), b.body.root, b.body.line, b.body.deployment);
+    const r = runner.addPairLine(deps.projectDir(), b.body.root, b.body.line, b.body.deployment, b.body.replace === true);
     return r.ok ? c.json(r) : c.json({ error: r.error, code: "cold-start-pair-line" }, r.status);
   });
 
@@ -5180,7 +5530,7 @@ export function mountColdStartRuns(app: Hono, runner: ColdStartRunner, deps: Pic
   app.post("/api/cold-start/guide", async (c) => {
     const no = refused(c);
     if (no) return no;
-    const b = await jsonBody(c, new Set(["ending", "unit", "accepted", "target", "oldService", "outOfState", "shared", "stop"]));
+    const b = await jsonBody(c, new Set(["ending", "unit", "accepted", "target", "oldService", "outOfState", "leftWhy", "shared", "stop"]));
     if (!b.ok) return b.res;
     const r = runner.setGuide(deps.projectDir(), b.body);
     // Keeping a value out of the state takes its import block out of the imports file now; the next imports run writes it back otherwise.
@@ -5253,7 +5603,7 @@ export function mountColdStartRuns(app: Hono, runner: ColdStartRunner, deps: Pic
     const b = await jsonBody(c, new Set(["root", "variable", "inputs"]));
     if (!b.ok) return b.res;
     const r = await runner.readValue(deps.projectDir(), b.body.root, b.body.inputs ?? {}, b.body.variable);
-    return r.ok ? c.json({ variable: r.variable, address: r.address, value: r.value }, 200, { "cache-control": "no-store" }) : c.json({ error: r.error, code: "cold-start-read-value" }, r.status);
+    return r.ok ? c.json({ variable: r.variable, address: r.address, value: r.value }, 200, { "cache-control": "no-store" }) : c.json({ error: r.error, code: "cold-start-read-value", ...(r.address ? { address: r.address } : {}), ...(r.reason ? { reason: r.reason } : {}) }, r.status);
   });
 
   // The values a folder needs: shown (no sha) and written (with the sha of what was shown).
@@ -5274,9 +5624,35 @@ export function mountColdStartRuns(app: Hono, runner: ColdStartRunner, deps: Pic
   app.get("/api/cold-start/set-aside", (c) => {
     const no = refused(c);
     if (no) return no;
-    const r = runner.setAsideEditFor(deps.projectDir(), rootQ(c), c.req.query("address"), c.req.query("back") === "1");
-    if (!r.ok) return c.json({ error: r.error, code: "cold-start-set-aside" }, r.status);
-    return "none" in r ? c.json({ none: r.none }, 200, { "cache-control": "no-store" }) : c.json({ edit: { root: r.edit.root, file: r.edit.file, sha: r.edit.sha, diff: r.edit.diff } }, 200, { "cache-control": "no-store" });
+    // `along` (repeated): a leave-out, with the resources that leave with this one. Its answer names the blocks that read it.
+    const along = c.req.queries("along");
+    const r = runner.setAsideEditFor(deps.projectDir(), rootQ(c), c.req.query("address"), c.req.query("back") === "1", along ? along.filter(Boolean) : undefined, c.req.query("drop"));
+    const more = (x: object) => ({ ...("readers" in x ? { readers: x.readers } : {}), ...("orderOnly" in x ? { orderOnly: x.orderOnly } : {}), ...("wide" in x ? { wide: x.wide, expr: (x as { expr?: string }).expr } : {}), ...("waits" in x ? { waits: x.waits } : {}), ...("keeps" in x ? { keeps: x.keeps } : {}) });
+    if (!r.ok) return c.json({ error: r.error, code: "cold-start-set-aside", ...more(r) }, r.status);
+    return "none" in r ? c.json({ none: r.none, ...more(r) }, 200, { "cache-control": "no-store" }) : c.json({ edit: { root: r.edit.root, file: r.edit.file, sha: r.edit.sha, diff: r.edit.diff }, ...more(r) }, 200, { "cache-control": "no-store" });
+  });
+
+  app.get("/api/cold-start/keep-readers", (c) => {
+    const no = refused(c);
+    if (no) return no;
+    const r = runner.keepReadersFor(deps.projectDir(), rootQ(c), (c.req.queries("along") ?? []).filter(Boolean));
+    if (!r.ok) return c.json({ error: r.error, code: "cold-start-keep-readers" }, r.status);
+    const p = r.plan;
+    return c.json({ subs: p.subs, stuck: p.stuck, leave: p.leave, edits: p.edits.map((e) => ({ root: e.root, file: e.file, sha: e.sha, diff: e.diff })) }, 200, { "cache-control": "no-store" });
+  });
+
+  app.post("/api/cold-start/keep-readers", async (c) => {
+    const no = refused(c);
+    if (no) return no;
+    const b = await jsonBody(c, KEEP_KEYS);
+    if (!b.ok) return b.res;
+    const project = deps.projectDir();
+    const r = runner.keepReadersFor(project, b.body.root, b.body.along);
+    if (!r.ok) return c.json({ error: r.error, code: "cold-start-keep-readers" }, r.status);
+    const e = r.plan.edits.find((x) => x.file === b.body.file);
+    if (!e) return c.json({ error: `${String(b.body.file)} holds no reference to put back now. Look at the leave-out again.`, code: "cold-start-keep-readers" }, 409);
+    const w = runner.writeEdit(project, e, b.body.sha, `keeping the readers of ${(b.body.along as string[]).join(", ")}`);
+    return w.ok ? c.json(w) : c.json({ error: w.error, code: "cold-start-keep-readers" }, w.status);
   });
 
   app.post("/api/cold-start/set-aside", async (c) => {
@@ -5286,10 +5662,13 @@ export function mountColdStartRuns(app: Hono, runner: ColdStartRunner, deps: Pic
     if (!b.ok) return b.res;
     const project = deps.projectDir();
     const back = b.body.back === true;
-    const r = runner.setAsideEditFor(project, b.body.root, b.body.address, back);
+    const r = runner.setAsideEditFor(project, b.body.root, b.body.address, back, back || b.body.drop !== undefined ? undefined : b.body.along, b.body.drop);
     if (!r.ok) return c.json({ error: r.error, code: "cold-start-set-aside" }, r.status);
     if ("none" in r) return c.json({ error: r.none, code: "cold-start-set-aside" }, 409);
-    const w = runner.writeEdit(project, r.edit, b.body.sha, back ? `putting ${String(b.body.address)} back` : `setting ${String(b.body.address)} aside`, { kind: "set_aside", address: String(b.body.address), ...(back ? { removed: true } : {}) });
+    // A leave-out writes a block only once every block that reads it leaves with it, and every reader that stays reads its own copy of the value.
+    if (!back && b.body.drop === undefined && "keeps" in r && r.keeps && r.keeps.length) return c.json({ error: `${r.keeps.map((x) => `${x.file}:${x.line}`).join(", ")} still read${r.keeps.length === 1 ? "s" : ""} ${String(b.body.address)}. Write the edit that keeps ${r.keeps.length === 1 ? "that reader" : "those readers"} first.`, code: "cold-start-set-aside" }, 409);
+    if ("waits" in r && r.waits && r.waits.length) return c.json({ error: `${r.waits.join(", ")} read${r.waits.length === 1 ? "s" : ""} ${String(b.body.address)}. Leave ${r.waits.length === 1 ? "it" : "them"} out with it.`, code: "cold-start-set-aside" }, 409);
+    const w = runner.writeEdit(project, r.edit, b.body.sha, b.body.drop !== undefined ? `taking ${String(b.body.drop)} out of ${String(b.body.address)}'s depends_on` : back ? `putting ${String(b.body.address)} back` : `setting ${String(b.body.address)} aside`, { kind: "set_aside", address: String(b.body.address), ...(back ? { removed: true } : {}) });
     return w.ok ? c.json(w) : c.json({ error: w.error, code: "cold-start-set-aside" }, w.status);
   });
 
@@ -5317,6 +5696,33 @@ export function mountColdStartRuns(app: Hono, runner: ColdStartRunner, deps: Pic
     }
     const w = runner.writeEdit(project, r.edit, b.body.sha, `leaving changes to ${String(b.body.address)} out`, { kind: "ignore_changes", address: String(b.body.address), attributes: (Array.isArray(b.body.attrs) ? b.body.attrs : String(b.body.attrs ?? "").split(",")).map(String).filter(Boolean) });
     return w.ok ? c.json(w) : c.json({ error: w.error, code: "cold-start-lifecycle-edit" }, w.status);
+  });
+
+  app.get("/api/cold-start/argument-edit", (c) => {
+    const no = refused(c);
+    if (no) return no;
+    let value: unknown;
+    try {
+      value = JSON.parse(c.req.query("value") ?? "");
+    } catch {
+      return c.json({ error: "send the value as JSON", code: "cold-start-argument-edit" }, 400);
+    }
+    const r = runner.argumentEditFor(deps.projectDir(), rootQ(c), c.req.query("address"), c.req.query("attr"), value);
+    if (!r.ok) return c.json({ error: r.error, code: "cold-start-argument-edit" }, r.status);
+    return "none" in r ? c.json({ none: r.none }, 200, { "cache-control": "no-store" }) : c.json({ edit: { root: r.edit.root, file: r.edit.file, sha: r.edit.sha, diff: r.edit.diff } }, 200, { "cache-control": "no-store" });
+  });
+
+  app.post("/api/cold-start/argument-edit", async (c) => {
+    const no = refused(c);
+    if (no) return no;
+    const b = await jsonBody(c, ARGUMENT_KEYS);
+    if (!b.ok) return b.res;
+    const project = deps.projectDir();
+    const r = runner.argumentEditFor(project, b.body.root, b.body.address, b.body.attr, b.body.value);
+    if (!r.ok) return c.json({ error: r.error, code: "cold-start-argument-edit" }, r.status);
+    if ("none" in r) return c.json({ error: r.none, code: "cold-start-argument-edit" }, 409);
+    const w = runner.writeEdit(project, r.edit, b.body.sha, `setting ${String(b.body.address)}'s ${String(b.body.attr)} to the value the import read`, { kind: "other", address: String(b.body.address), attributes: [String(b.body.attr)] });
+    return w.ok ? c.json(w) : c.json({ error: w.error, code: "cold-start-argument-edit" }, w.status);
   });
 
   app.get("/api/cold-start/module-edit", (c) => {
@@ -5450,7 +5856,7 @@ export interface ColdStartRunFacts {
     matched: number;
     handMatched: number;
     /** A generated value: imported, made new, left out of the plan, or kept out of state by the person ("out", with the resource that holds it). */
-    generated: Array<{ address: string; course: "import" | "new" | "left-out" | "out"; foundIn?: string }>;
+    generated: Array<{ address: string; course: "import" | "new" | "left-out" | "out" | "record"; foundIn?: string }>;
     /** A deployment the guide names that has no pairs file yet: nothing of it is matched. */
     unmatched?: boolean;
     plan?: { at: string; imports: number; add: number; change: number; destroy: number; noChanges: boolean; afterImport: boolean };
@@ -5481,6 +5887,10 @@ export interface ColdStartRunFacts {
     appliedBy?: "behold" | "you";
     /** Resources of providers the listing does not cover, and what became of each. */
     outside?: Array<{ address: string; provider: string; course: "hand" | "set-aside" | "open"; file?: string }>;
+    /** Why each resource was left out, as the question that left it out said it, by address. */
+    leftWhy?: Record<string, string[]>;
+    /** The id the folder's local state holds for each resource in it, by address. */
+    stateIds?: Record<string, string>;
     /** The code edits in this unit's folder. */
     codeEdits?: Array<{ kind: Exclude<CodeEdit["kind"], "set_aside">; file: string; address?: string; attributes?: string[]; removed?: boolean; commit?: string }>;
     /**
@@ -5489,7 +5899,7 @@ export interface ColdStartRunFacts {
      * says whether the code and the account agree; its outputs read names
      * what it has published. Read-only, all of it.
      */
-    engine?: { estate?: string; bucket?: string; tagged: number; records: number; unread: Array<{ address: string; why: string }>; plan?: { at: string; noChanges: boolean; add: number; change: number; destroy: number; outputsOnly: boolean }; published: string[] };
+    engine?: { estate?: string; bucket?: string; tagged: number; addresses?: string[]; stamped?: number; records: number; outputs?: number; unread: Array<{ address: string; why: string; stamped?: boolean }>; plan?: { at: string; noChanges: boolean; add: number; change: number; destroy: number; outputsOnly: boolean }; published: string[] };
   }>;
   /** Every edit of the code the guide made or wrote from a button, with the commit that holds it once committed. */
   codeEdits?: Array<{ kind: Exclude<CodeEdit["kind"], "set_aside">; file: string; address?: string; attributes?: string[]; removed?: boolean; commit?: string }>;
@@ -5570,7 +5980,7 @@ export interface GuideKept {
   oldService?: OldService;
   ending: "" | "state" | "stateless";
   /** Per unit key: the plan changes the person ticked, for the plan read at `at`. */
-  accepted: Record<string, { at: string; changes: { address: string; attributes: string[]; kind: "unread" | "real" | "overwrite" | "quiet"; why?: string; values?: PlanValues }[] }>;
+  accepted: Record<string, { at: string; changes: AcceptedChange[]; earlier?: AcceptedChange[] }>;
   /** Per unit key: where its state lives, as a location string. */
   targets: Record<string, string>;
   /** Per unit key: the last plan with something to do, as terraform counted it. */
@@ -5579,12 +5989,34 @@ export interface GuideKept {
   applied?: Record<string, PlanCounts>;
   /** Per unit key: generated secrets the person keeps out of the state. Their import blocks are taken out of each imports file written. */
   outOfState?: Record<string, string[]>;
+  /** Per unit key, then address: why a resource was left out, as the question that left it out said it, kept at the answer. */
+  leftWhy?: Record<string, Record<string, string[]>>;
   /** The choices the page and the command both keep, in the panel's stored form, and when they were kept. */
   shared?: { at: string; form: string };
   /** Where the terminal command last stopped: its --json document (src/cold-start-cli.ts statusDocument). */
   stop?: { at: string; doc: string };
   /** One higher on each write: a reader tells a new record from the one it has. */
   version?: number;
+}
+
+/** One plan change the person accepted, as kept. */
+export type AcceptedChange = { address: string; attributes: string[]; kind: "unread" | "real" | "overwrite" | "quiet"; quietKind?: "state" | "novalue"; why?: string; values?: PlanValues };
+
+/**
+ * A unit's accepted changes after a new accept: moving to a new backend, a
+ * later plan's accept adds to the recovery's, and the changes of the earlier
+ * engine plans stay as `earlier` (each said once), until a new recovery
+ * starts. In the state ending the newest plan's ticks replace the old ones.
+ */
+export function mergeAccepted(had: GuideKept["accepted"][string] | undefined, now: GuideKept["accepted"][string]): GuideKept["accepted"][string] {
+  const engine = (x: { at: string }) => x.at.startsWith("engine-plan:");
+  if (!had || !engine(had) || !engine(now)) return now;
+  if (had.at === now.at) return had.earlier && had.earlier.length ? { ...now, earlier: had.earlier } : now;
+  const id = (c: AcceptedChange) => `${c.address}\u0000${c.kind}\u0000${c.attributes.join(",")}`;
+  const mine = new Set(now.changes.map(id));
+  const earlier: AcceptedChange[] = [];
+  for (const c of [...(had.earlier ?? []), ...had.changes]) if (!mine.has(id(c)) && !earlier.some((e) => id(e) === id(c))) earlier.push(c);
+  return earlier.length ? { ...now, earlier } : now;
 }
 
 /** Whether a string is a JSON object. */
@@ -5633,13 +6065,19 @@ export function readGuideKeptFrom(v: Record<string, unknown>): GuideKept {
     out.outOfState = {};
     for (const [k, l] of Object.entries(v.outOfState)) if (Array.isArray(l)) out.outOfState[k] = l.filter((x): x is string => typeof x === "string" && /^[A-Za-z0-9_.[\]"-]+$/.test(x));
   }
+  if (obj(v.leftWhy)) {
+    out.leftWhy = {};
+    for (const [k, m] of Object.entries(v.leftWhy)) {
+      if (!obj(m)) continue;
+      out.leftWhy[k] = Object.fromEntries(Object.entries(m).filter(([a, l]) => /^[A-Za-z0-9_.[\]"-]+$/.test(a) && Array.isArray(l)).map(([a, l]) => [a, (l as unknown[]).filter((x): x is string => typeof x === "string" && x.length < 4000).slice(0, 8)]));
+    }
+  }
   if (obj(v.accepted))
     for (const [k, a] of Object.entries(v.accepted)) {
       if (!obj(a) || typeof a.at !== "string" || !Array.isArray(a.changes)) continue;
-      out.accepted[k] = {
-        at: a.at,
-        changes: a.changes.filter((c): c is { address: string; attributes: string[]; kind: "unread" | "real" | "overwrite" | "quiet"; why?: string; values?: unknown } => obj(c) && typeof c.address === "string" && Array.isArray(c.attributes) && (c.kind === "unread" || c.kind === "real" || c.kind === "overwrite" || c.kind === "quiet")).map((c) => ({ address: c.address, attributes: c.attributes.map(String), kind: c.kind, ...(typeof (c as { why?: unknown }).why === "string" ? { why: (c as { why: string }).why } : {}), ...(obj(c.values) ? { values: keptValues(c.values, c.attributes.map(String)) } : {}) })),
-      };
+      const read = (list: unknown[]): AcceptedChange[] => list.filter((c): c is { address: string; attributes: string[]; kind: "unread" | "real" | "overwrite" | "quiet"; quietKind?: unknown; why?: string; values?: unknown } => obj(c) && typeof c.address === "string" && Array.isArray(c.attributes) && (c.kind === "unread" || c.kind === "real" || c.kind === "overwrite" || c.kind === "quiet")).map((c) => ({ address: c.address, attributes: c.attributes.map(String), kind: c.kind, ...(c.kind === "quiet" && (c.quietKind === "state" || c.quietKind === "novalue") ? { quietKind: c.quietKind } : {}), ...(typeof (c as { why?: unknown }).why === "string" ? { why: (c as { why: string }).why } : {}), ...(obj(c.values) ? { values: keptValues(c.values, c.attributes.map(String)) } : {}) }));
+      const earlier = Array.isArray(a.earlier) ? read(a.earlier) : [];
+      out.accepted[k] = { at: a.at, changes: read(a.changes), ...(earlier.length ? { earlier } : {}) };
     }
   for (const field of ["planned", "applied"] as const) {
     const m = v[field];
@@ -5701,6 +6139,80 @@ export function localStateMeta(path: string): { lineage?: string; serial?: numbe
     }
   } catch {
     // not a state file
+  }
+  return out;
+}
+
+/** Whether a listed object's ids meet a set of held forms: as they are, or in lower case where its family's ids are case-blind. */
+function formsMeet(held: Set<string> | undefined, forms: readonly string[], node: string): boolean {
+  if (!held) return false;
+  if (forms.some((f) => held.has(f))) return true;
+  if (!CASE_BLIND_IDS.has(node.split("/")[0] ?? "")) return false;
+  const low = new Set([...held].map((x) => x.toLowerCase()));
+  return forms.some((f) => low.has(f.toLowerCase()));
+}
+
+/** Every form an id goes by: itself and its last path segment. */
+function idForms(...ids: unknown[]): string[] {
+  const out = new Set<string>();
+  for (const x of ids) {
+    if (typeof x !== "string" && typeof x !== "number") continue;
+    const v = String(x);
+    if (!v) continue;
+    out.add(v);
+    const last = v.split("/").filter(Boolean).pop();
+    if (last) out.add(last);
+  }
+  return [...out];
+}
+
+/** An attribute of a state instance that names the object: its id, name, self link, or another id. */
+const ID_ATTR = /^(id|name|self_link|arn|.+_id|.+_link)$/;
+
+/**
+ * The ids a unit holds, by resource type, in every form: its pairs lines'
+ * ids, its pairs report's matched ids, and its local state's id, name and
+ * link attributes, each with its last path segment. A listed object of that
+ * type with any of these forms is managed.
+ */
+export function heldIdForms(stateFile: string, lines: readonly { address: string; id?: string }[], paired: readonly { type?: string; id?: string; native_id?: string }[]): Map<string, Set<string>> {
+  const out = new Map<string, Set<string>>();
+  const add = (type: string | undefined, forms: string[]) => {
+    if (!type || !forms.length) return;
+    const set = out.get(type) ?? new Set<string>();
+    for (const f of forms) set.add(f);
+    out.set(type, set);
+  };
+  for (const l of lines) add(l.address.replace(/^(module\.[^.]+\.)*/, "").split(".")[0], idForms(l.id));
+  for (const p of paired) add(p.type, idForms(p.id, p.native_id));
+  try {
+    const doc = JSON.parse(readFileSync(stateFile, "utf8")) as { resources?: { mode?: string; type?: string; instances?: { attributes?: Record<string, unknown> }[] }[] };
+    for (const r of doc.resources ?? []) {
+      if (r.mode !== "managed" || !r.type) continue;
+      for (const i of r.instances ?? []) add(r.type, idForms(...Object.entries(i.attributes ?? {}).filter(([k]) => ID_ATTR.test(k)).map(([, v]) => v)));
+    }
+  } catch {
+    // no state file
+  }
+  return out;
+}
+
+/** Each managed resource's id in a local state file, by its full address (module path and index included). {} without one. */
+export function stateIdsByAddress(stateFile: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  try {
+    const doc = JSON.parse(readFileSync(stateFile, "utf8")) as { resources?: { mode?: string; module?: string; type?: string; name?: string; instances?: { index_key?: string | number; attributes?: Record<string, unknown> }[] }[] };
+    for (const r of doc.resources ?? []) {
+      if (r.mode !== "managed" || !r.type || !r.name) continue;
+      for (const i of r.instances ?? []) {
+        const id = i.attributes?.id;
+        if (typeof id !== "string" || !id) continue;
+        const key = i.index_key === undefined ? "" : typeof i.index_key === "number" ? `[${i.index_key}]` : `[${JSON.stringify(i.index_key)}]`;
+        out[`${r.module ? `${r.module}.` : ""}${r.type}.${r.name}${key}`] = id;
+      }
+    }
+  } catch {
+    // no state file
   }
   return out;
 }
@@ -5789,34 +6301,150 @@ export function redactPlanJson(doc: unknown, secretNames: readonly string[] = []
   };
   walk(d.planned_values?.root_module);
   walk(d.prior_state?.values?.root_module);
-  for (const [k, o] of Object.entries((d.planned_values?.outputs ?? {}) as Record<string, { sensitive?: boolean; value?: unknown }>)) if (o?.sensitive) d.planned_values.outputs[k].value = MASKED;
-  for (const [k, o] of Object.entries((d.output_changes ?? {}) as Record<string, any>)) if (o) d.output_changes[k] = { ...o, before: maskBy(o.before, o.before_sensitive), after: maskBy(o.after, o.after_sensitive) };
+  // An output is kept in clear only when the plan says it is not sensitive; the prior state's outputs are values too.
+  for (const outs of [d.planned_values?.outputs, d.prior_state?.values?.outputs]) {
+    if (!outs || typeof outs !== "object") continue;
+    for (const [k, o] of Object.entries(outs as Record<string, { sensitive?: boolean; value?: unknown }>)) if (o && typeof o === "object" && o.sensitive !== false && "value" in o) outs[k] = { ...o, value: MASKED };
+  }
+  for (const [k, o] of Object.entries((d.output_changes ?? {}) as Record<string, any>)) if (o) d.output_changes[k] = { ...o, before: maskBy(o.before, unionMarks(o.before_sensitive, o.after_sensitive)), after: maskBy(o.after, unionMarks(o.before_sensitive, o.after_sensitive)) };
   return d;
 }
+
+/** The arguments of a planned or prior resource the later steps read: its id, its arn and its tags. */
+const KEPT_RESOURCE_VALUES = ["id", "arn", "tags", "tags_all"] as const;
+/** The arguments of a change that is no update and no replace the later steps read: what names the object. */
+const KEPT_CHANGE_VALUES = ["id", "name", "bucket"] as const;
+
+const isObj = (v: unknown): v is Record<string, any> => !!v && typeof v === "object" && !Array.isArray(v);
+const pickKeys = (v: unknown, keys: readonly string[]): unknown => (isObj(v) ? Object.fromEntries(keys.filter((k) => k in v).map((k) => [k, v[k]])) : v === null || v === undefined ? v : undefined);
+const scalarOf = (v: unknown): unknown => (typeof v === "string" || typeof v === "number" || typeof v === "boolean" || v === null ? v : undefined);
+
+/** An expression of the configuration with its references kept and every literal value left behind. */
+function referencesOnly(expr: unknown): unknown {
+  if (Array.isArray(expr)) return expr.map(referencesOnly);
+  if (!isObj(expr)) return undefined;
+  return Object.fromEntries(Object.entries(expr).filter(([k]) => k !== "constant_value").map(([k, v]) => [k, k === "references" && Array.isArray(v) ? v.filter((x) => typeof x === "string") : referencesOnly(v)]));
+}
+
+/** A plan's module of planned or prior values: each managed or data resource's address and naming arguments, masked by its own marks. */
+function keptModule(m: unknown): unknown {
+  if (!isObj(m)) return undefined;
+  return {
+    ...(typeof m.address === "string" ? { address: m.address } : {}),
+    resources: (Array.isArray(m.resources) ? m.resources : []).filter(isObj).map((r) => ({
+      ...Object.fromEntries(["address", "mode", "type", "name", "provider_name"].filter((k) => typeof r[k] === "string").map((k) => [k, r[k]])),
+      ...(r.index !== undefined ? { index: scalarOf(r.index) } : {}),
+      values: pickKeys(maskBy(r.values, r.sensitive_values), KEPT_RESOURCE_VALUES),
+      ...(r.sensitive_values !== undefined ? { sensitive_values: r.sensitive_values } : {}),
+    })),
+    child_modules: (Array.isArray(m.child_modules) ? m.child_modules : []).map(keptModule).filter(Boolean),
+  };
+}
+
+/** A configuration module: resources with their references, module calls, and which variables are sensitive. Literal values stay behind. */
+function keptConfig(m: unknown): unknown {
+  if (!isObj(m)) return undefined;
+  return {
+    resources: (Array.isArray(m.resources) ? m.resources : []).filter(isObj).map((r) => ({
+      ...Object.fromEntries(["address", "mode", "type", "name", "provider_config_key"].filter((k) => typeof r[k] === "string").map((k) => [k, r[k]])),
+      expressions: referencesOnly(r.expressions) ?? {},
+    })),
+    ...(isObj(m.module_calls) ? { module_calls: Object.fromEntries(Object.entries(m.module_calls).filter(([, c]) => isObj(c)).map(([n, c]) => [n, { ...(typeof c.source === "string" ? { source: c.source } : {}), module: keptConfig(c.module) }])) } : {}),
+    ...(isObj(m.variables) ? { variables: Object.fromEntries(Object.entries(m.variables).map(([n, v]) => [n, { sensitive: isObj(v) && v.sensitive === true }])) } : {}),
+  };
+}
+
+/** The outputs of planned values or a prior state: each name and whether it is sensitive. No value is kept. */
+const keptOutputs = (o: unknown): Record<string, { sensitive: boolean }> | undefined => (isObj(o) ? Object.fromEntries(Object.entries(o).map(([k, v]) => [k, { sensitive: !(isObj(v) && v.sensitive === false) }])) : undefined);
+
+/**
+ * What a plan read keeps on disk: the parts of `terraform show -json` the later
+ * steps read, derived in memory, with every value the plan marks sensitive
+ * replaced first ({@link redactPlanJson}). Kept: each change's address,
+ * actions, replace paths, sensitivity masks, after_unknown, and its before and
+ * after for an update or a replace (masked); for any other change only the
+ * arguments that name the object. Of planned and prior values, each
+ * resource's id, arn and tags; of outputs and output changes, names,
+ * actions and sensitivity; of the configuration, references, module calls and
+ * which variables are sensitive. Dropped: the variables' values, drift, import
+ * ids, literal expressions, output values and every other argument. A later
+ * step that needs the whole plan runs `show -json` again from the held plan.
+ */
+export function keptPlanJson(doc: unknown, secretNames: readonly string[] = []): Record<string, unknown> {
+  const d = redactPlanJson(doc, secretNames) as Record<string, any>;
+  if (!isObj(d)) return {};
+  const changeKept = (rc: Record<string, any>) => {
+    const ch = isObj(rc.change) ? rc.change : {};
+    const actions = Array.isArray(ch.actions) ? ch.actions.filter((x: unknown) => typeof x === "string") : [];
+    const whole = actions.includes("update") || (actions.includes("delete") && actions.includes("create"));
+    return {
+      ...Object.fromEntries(["address", "module_address", "mode", "type", "name", "provider_name", "action_reason"].filter((k) => typeof rc[k] === "string").map((k) => [k, rc[k]])),
+      ...(rc.index !== undefined ? { index: scalarOf(rc.index) } : {}),
+      change: {
+        actions,
+        // Whether it imports is kept; the import id is not (a generated secret's id is the secret).
+        ...(ch.importing ? { importing: {} } : {}),
+        before: whole ? ch.before : pickKeys(ch.before, KEPT_CHANGE_VALUES),
+        after: whole ? ch.after : pickKeys(ch.after, KEPT_CHANGE_VALUES),
+        ...Object.fromEntries(["after_unknown", "before_sensitive", "after_sensitive", "replace_paths", SENSITIVE_CHANGED].filter((k) => ch[k] !== undefined).map((k) => [k, ch[k]])),
+      },
+    };
+  };
+  return {
+    ...Object.fromEntries(["format_version", "terraform_version", "applyable", "complete", "errored"].filter((k) => scalarOf(d[k]) !== undefined && d[k] !== null).map((k) => [k, d[k]])),
+    ...(Array.isArray(d.resource_changes) ? { resource_changes: d.resource_changes.filter(isObj).map(changeKept) } : {}),
+    ...(isObj(d.planned_values) ? { planned_values: { root_module: keptModule(d.planned_values.root_module), outputs: keptOutputs(d.planned_values.outputs) ?? {} } } : {}),
+    ...(isObj(d.prior_state) ? { prior_state: { values: { root_module: keptModule(d.prior_state.values?.root_module), outputs: keptOutputs(d.prior_state.values?.outputs) ?? {} } } } : {}),
+    ...(isObj(d.output_changes) ? { output_changes: Object.fromEntries(Object.entries(d.output_changes).map(([k, o]) => [k, { actions: isObj(o) && Array.isArray(o.actions) ? o.actions : [], sensitive: isObj(o) && (o.sensitive === true || planMarked(o.before_sensitive) || planMarked(o.after_sensitive)) }])) } : {}),
+    ...(isObj(d.configuration) ? { configuration: { root_module: keptConfig(d.configuration.root_module) } } : {}),
+  };
+}
+
+const planMarked = (mark: unknown): boolean => mark === true || (Array.isArray(mark) && mark.some(planMarked)) || (isObj(mark) && Object.values(mark).some(planMarked));
 
 /** The most a plan read or an output read holds in memory before it is masked; a larger one is not kept. */
 export const HELD_CAP = 64 * 1024 * 1024;
 
-/** `terraform output -json` with each output marked sensitive masked. */
+/**
+ * `output -json` as kept: each output's name, whether it is sensitive, its
+ * type, and its value only when the document says `sensitive: false`. An
+ * entry of any other shape keeps its name and the mask.
+ */
 export function redactOutputsJson(doc: unknown): unknown {
-  if (!doc || typeof doc !== "object" || Array.isArray(doc)) return doc;
-  return Object.fromEntries(Object.entries(doc as Record<string, { sensitive?: boolean; value?: unknown }>).map(([k, o]) => [k, o && typeof o === "object" && o.sensitive ? { ...o, value: MASKED } : o]));
+  if (!isObj(doc)) return doc;
+  return Object.fromEntries(Object.entries(doc).map(([k, o]) => [k, isObj(o) && o.sensitive === false ? { sensitive: false, ...(o.type !== undefined ? { type: o.type } : {}), value: o.value } : { sensitive: true, value: MASKED }]));
+}
+
+/** A read's document: the whole of its stdout, or from its first line that opens a JSON object to its end. Never an inner object of a cut document. */
+function wholeDocument(out: string): unknown {
+  const t = out.trim();
+  for (const at of [0, ...[...t.matchAll(/\n\{/g)].map((m) => m.index! + 1)]) {
+    if (t[at] !== "{") continue;
+    try {
+      return JSON.parse(t.slice(at));
+    } catch {
+      // a line of text before the document, or a document cut short
+    }
+  }
+  return undefined;
 }
 
 /**
- * What a held read keeps on disk: the whole document, masked, or "". A plan
- * read must parse whole: an inner object of a cut document would be taken
- * for the plan and kept unmasked.
+ * What a held read keeps on disk, or "": a plan read as {@link keptPlanJson}
+ * derives it, an output read as {@link redactOutputsJson} keeps it. The read
+ * must parse whole: an inner object of a cut document would be taken for the
+ * document and kept unmasked.
  */
 export function keptReadOut(id: RunId, out: string, secretNames: readonly string[]): string {
-  let doc: unknown;
-  try {
-    doc = JSON.parse(out.trim());
-  } catch {
-    doc = id === "outputs" ? jsonOf(out) : undefined;
-  }
-  if (!doc || typeof doc !== "object" || Array.isArray(doc)) return "";
-  if (id === "tfshow") return JSON.stringify(redactPlanJson(doc, secretNames));
+  const doc = id === "outputs" ? wholeDocument(out) : (() => {
+    try {
+      return JSON.parse(out.trim()) as unknown;
+    } catch {
+      return undefined;
+    }
+  })();
+  if (!isObj(doc)) return "";
+  if (id === "tfshow") return JSON.stringify(keptPlanJson(doc, secretNames));
   return JSON.stringify(redactOutputsJson(doc));
 }
 
@@ -5900,7 +6528,45 @@ function readWrittenLedger(path: string): Array<{ file: string; by: string }> {
 }
 
 /** A unit's engine reads, for the report: null before its release dry run. */
-function engineFacts(rootDir: string, relRec: RunRecord | undefined, relOut: string, planRec: RunRecord | undefined, planOut: string, outRec: RunRecord | undefined, outOut: string, deployment: string): NonNullable<ColdStartRunFacts["units"][number]["engine"]> | undefined {
+/**
+ * The engine's own counts of each unit's last tagging write, as the terminal
+ * guide kept them (`_cli.json` in the cache, kept.approved): what it stamped,
+ * now or before, and the addresses it named so. Empty when none is kept.
+ */
+function keptTagWrites(cache: string): Record<string, { tagged: number; addresses: string[] }> {
+  try {
+    const v = JSON.parse(readFileSync(join(cache, "_cli.json"), "utf8")) as { kept?: { approved?: Record<string, { stamped?: unknown; already?: unknown; stampedAddresses?: unknown }> } };
+    const out: Record<string, { tagged: number; addresses: string[] }> = {};
+    for (const [k, x] of Object.entries((v && v.kept && v.kept.approved) || {})) {
+      if (!x || !Number.isInteger(x.stamped) || !Number.isInteger(x.already)) continue;
+      out[k] = { tagged: Number(x.stamped) + Number(x.already), addresses: Array.isArray(x.stampedAddresses) ? x.stampedAddresses.filter((a): a is string => typeof a === "string") : [] };
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * A dry run's values the engine read back and carries by a record: each
+ * address with the place it read the value from (its `from`, "read:<holder
+ * address and path>"), when its live read returned the value. Never the value.
+ */
+export function recordReadBack(doc: unknown): Map<string, string> {
+  const out = new Map<string, string>();
+  const d = doc && typeof doc === "object" ? (doc as { entries?: unknown; live_values?: unknown }) : {};
+  const lives = Array.isArray(d.live_values) ? (d.live_values as Array<{ variable?: unknown; read?: unknown }>) : [];
+  for (const e of Array.isArray(d.entries) ? (d.entries as Array<{ address?: unknown; carrier?: unknown; from?: unknown; id?: unknown }>) : []) {
+    if (typeof e.address !== "string" || e.carrier !== "record" || typeof e.from !== "string" || !e.from.startsWith("read:")) continue;
+    const variable = typeof e.id === "string" ? e.id.replace(/^var\./, "") : "";
+    const live = lives.find((x) => x && x.variable === variable);
+    if (live && live.read !== "returned") continue;
+    out.set(e.address, e.from.slice("read:".length));
+  }
+  return out;
+}
+
+function engineFacts(rootDir: string, relRec: RunRecord | undefined, relOut: string, planRec: RunRecord | undefined, planOut: string, outRec: RunRecord | undefined, outOut: string, deployment: string, wrote?: { tagged: number; addresses: string[] }): NonNullable<ColdStartRunFacts["units"][number]["engine"]> | undefined {
   if (!relRec || relRec.state !== "succeeded") return undefined;
   const doc = jsonOf(relOut) as { resources?: unknown[]; unread?: Array<{ address?: string; reason?: string }>; records?: { objects?: unknown[] }; estate?: string } | undefined;
   if (!doc || typeof doc !== "object") return undefined;
@@ -5917,10 +6583,17 @@ function engineFacts(rootDir: string, relRec: RunRecord | undefined, relOut: str
     ...(estate ? { estate } : {}),
     ...(bucket ? { bucket } : {}),
     tagged: Array.isArray(doc.resources) ? doc.resources.length : 0,
-    records: Array.isArray(doc.records?.objects) ? doc.records!.objects!.length : 0,
-    unread: (doc.unread ?? []).filter((u) => typeof u.address === "string").map((u) => ({ address: u.address!, why: u.reason ?? "" })),
+    // The addresses the release dry run reads tags on: an apply's write to one of them is the same resource, counted once.
+    addresses: (Array.isArray(doc.resources) ? doc.resources : []).map((r) => (r && typeof r === "object" ? (r as { address?: unknown }).address : undefined)).filter((a): a is string => typeof a === "string"),
+    // The engine's own count of its tagging write, beside the release dry run's reading.
+    ...(wrote ? { stamped: wrote.tagged } : {}),
+    // The records the engine wrote for this estate, and the outputs it published, each counted apart: one count for Done, --status and the report.
+    records: bucketObjects(doc).records,
+    outputs: bucketObjects(doc).outputs,
+    unread: (doc.unread ?? []).filter((u) => typeof u.address === "string").map((u) => ({ address: u.address!, why: u.reason ?? "", ...(wrote && wrote.addresses.includes(u.address!) ? { stamped: true } : {}) })),
     ...(plan ? { plan } : {}),
-    published: outRec && outRec.state === "succeeded" ? publishedOutputs(jsonOf(outOut)) : [],
+    // What the engine read back as published, and every output the code declares once the folder's plan has none left to publish.
+    published: [...new Set([...(outRec && outRec.state === "succeeded" ? publishedOutputs(jsonOf(outOut)) : []), ...(plan && plan.noChanges ? outputNames(rootDir) : [])])],
   };
 }
 
@@ -5928,6 +6601,7 @@ export async function readColdStartFacts(dir: string, env: NodeJS.ProcessEnv = p
   const project = resolve(dir);
   const cacheRoot = beholdCacheDir(project, env);
   const cache = join(cacheRoot, "cold-start", layoutKey(project));
+  const tagWrites = keptTagWrites(cache);
   const rec = (id: RunId, root?: string, deployment = "", family = ""): RunRecord | undefined => {
     try {
       return JSON.parse(readFileSync(join(cache, `${fileKey(id, root, deployment, family)}.json`), "utf8")) as RunRecord;
@@ -5962,7 +6636,9 @@ export async function readColdStartFacts(dir: string, env: NodeJS.ProcessEnv = p
   }
   const pairedIds = new Set<string>();
   const notListed = new Set<string>();
-  const unclaimed: { type: string; id: string; name: string }[] = [];
+  const unclaimed: { type: string; id: string; name: string; forms: string[]; node: string }[] = [];
+  // Every id form each type is held under, across the units: a listed object named by any of them is managed.
+  const heldForms = new Map<string, Set<string>>();
   const readers: NonNullable<ColdStartRunFacts["generatedReaders"]> = [];
   const advice: Advice[] = [];
   const writeTimes: number[] = [];
@@ -6028,7 +6704,9 @@ export async function readColdStartFacts(dir: string, env: NodeJS.ProcessEnv = p
       // A value the person kept out of state: its import block was taken out, and the resource that holds it keeps the live value.
       const keptOut = new Set(kept.outOfState?.[unitKey(root.dir, d)] ?? []);
       const holder = (a: string) => recovered.find((x) => x.address === a)?.found_in?.address;
-      const generated = [...generatedAddrs].sort().map((address) => (keptOut.has(address) ? { address, course: "out" as const, ...(holder(address) ? { foundIn: holder(address)! } : {}) } : { address, course: (paired.has(address) || recoveredOk.has(address) || byHand.has(address) ? "import" : read?.creates.includes(address) ? "new" : "left-out") as "import" | "new" | "left-out" }));
+      // Moving to a new backend: a generated value the engine read back from the resource that holds it, and carries by a record.
+      const readBack = recordReadBack(jsonOf(out("dryrun", root.dir, d)));
+      const generated = [...generatedAddrs].sort().map((address) => (keptOut.has(address) ? { address, course: "out" as const, ...(holder(address) ? { foundIn: holder(address)! } : {}) } : readBack.has(address) ? { address, course: "record" as const, foundIn: readBack.get(address)! } : { address, course: (paired.has(address) || recoveredOk.has(address) || byHand.has(address) ? "import" : read?.creates.includes(address) ? "new" : "left-out") as "import" | "new" | "left-out" }));
       const key = unitKey(root.dir, d);
       const acc = kept.accepted[key];
       // How each match was made.
@@ -6045,7 +6723,10 @@ export async function readColdStartFacts(dir: string, env: NodeJS.ProcessEnv = p
       }
       const resources = (lines as { address: string; from?: string }[]).map((l) => ({ address: l.address, how: matchHow(l.from, onOf.get(l.address), generatedAddrs.has(l.address) || genTypes.has(l.address.replace(/^(module\.[^.]+\.)*/, "").split(".")[0]!)) }));
       const how = Object.fromEntries(MATCH_HOWS.map((h) => [h, resources.filter((r) => r.how === h).length])) as Record<MatchHow, number>;
-      for (const u of Array.isArray(report.unclaimed) ? (report.unclaimed as { type?: string; native_id?: string; id?: string; name?: string }[]) : []) unclaimed.push({ type: u.type ?? "", id: u.native_id ?? u.id ?? "", name: u.name ?? "" });
+      for (const u of Array.isArray(report.unclaimed) ? (report.unclaimed as { type?: string; native_id?: string; id?: string; name?: string; node?: string }[]) : []) unclaimed.push({ type: u.type ?? "", id: u.native_id ?? u.id ?? "", name: u.name ?? "", forms: idForms(u.native_id, u.id, u.name), node: u.node ?? "" });
+      for (const [t, f] of heldIdForms(join(rootDir, localStatePath(d) || "terraform.tfstate"), lines as { address: string; id?: string }[], Array.isArray(report.paired) ? (report.paired as { type?: string; id?: string; native_id?: string }[]) : [])) heldForms.set(t, new Set([...(heldForms.get(t) ?? []), ...f]));
+      // The id the state holds for each resource in it: the report shows that spelling, not the listing's.
+      const stateIdOf = stateIdsByAddress(join(rootDir, localStatePath(d) || "terraform.tfstate"));
       // The lines that init and plan this unit, as the guide ran them, less what only behold needs.
       const person = (r: RunRecord | undefined) => (r?.line ?? "").replace(/\s+-(?:out=\S+|no-color|input=false|lock=false)/g, "").trim();
       const cd = root.dir === "." ? "" : `cd ${root.dir} && `;
@@ -6104,7 +6785,7 @@ export async function readColdStartFacts(dir: string, env: NodeJS.ProcessEnv = p
       const unf = rec("logpairs", root.dir, d)?.unfinished;
       for (const r of [rec("pair", root.dir, d), rec("pairimports", root.dir, d), rec("imports", root.dir, d), rec("logpairs", root.dir, d), initRec, planRec]) if (r) writeTimes.push(Date.parse(r.startedAt));
       if (planRec?.endedAt) lastPlan = Math.max(lastPlan, Date.parse(planRec.endedAt));
-      const engine = engineFacts(rootDir, rec("releasedry", root.dir, d), out("releasedry", root.dir, d), rec("outputsplan", root.dir, d), out("outputsplan", root.dir, d), rec("outputs", root.dir, d), out("outputs", root.dir, d), d);
+      const engine = engineFacts(rootDir, rec("releasedry", root.dir, d), out("releasedry", root.dir, d), rec("outputsplan", root.dir, d), out("outputsplan", root.dir, d), rec("outputs", root.dir, d), out("outputs", root.dir, d), d, tagWrites[d ? `${root.dir}#${d}` : root.dir]);
       // The person's yes to an engine plan's in-place changes: applied once a later plan of the unit changes no resource.
       const engineAccepted = !!(engine?.plan && acc && acc.at.startsWith("engine-plan:") && (engine.plan.noChanges || engine.plan.outputsOnly));
       facts.units.push({
@@ -6131,7 +6812,8 @@ export async function readColdStartFacts(dir: string, env: NodeJS.ProcessEnv = p
             }
           : {}),
         // Changes the person accepted: for the current plan, or for the plan they applied before a plan said no changes.
-        acceptedChanges: engineAccepted ? acc!.changes : acc && planRec && (acc.at === (planRec.endedAt ?? "") || (sum?.noChanges && Date.parse(acc.at) <= Date.parse(planRec.startedAt))) ? acc.changes : [],
+        // Moving to a new backend, every engine plan's accepted changes of this recovery: a later run adds to the earlier ones.
+        acceptedChanges: engineAccepted ? [...(acc!.earlier ?? []), ...acc!.changes] : acc && planRec && (acc.at === (planRec.endedAt ?? "") || (sum?.noChanges && Date.parse(acc.at) <= Date.parse(planRec.startedAt))) ? acc.changes : [],
         ...(kept.applied?.[key] && sum?.noChanges ? { applied: { import: kept.applied[key]!.import, add: kept.applied[key]!.add, change: kept.applied[key]!.change, destroy: kept.applied[key]!.destroy } } : {}),
         ...(target ? { stateTarget: target } : {}),
         left,
@@ -6145,6 +6827,8 @@ export async function readColdStartFacts(dir: string, env: NodeJS.ProcessEnv = p
         ...(appliedAt ? { appliedAt } : {}),
         ...(wizardApplied.has(key) ? { appliedBy: "behold" as const } : appliedAt || (sum?.noChanges && paired.size > 0 && (state?.resources ?? 0) > 0) ? { appliedBy: "you" as const } : {}),
         ...(outside.length ? { outside: outside.map((o) => ({ address: o.address, provider: o.provider, course: o.course, ...(o.file ? { file: root.dir === "." ? o.file : `${root.dir}/${o.file}` } : {}) })) } : {}),
+        ...(kept.leftWhy?.[key] && Object.keys(kept.leftWhy[key]!).length ? { leftWhy: kept.leftWhy[key] } : {}),
+        ...(Object.keys(stateIdOf).length ? { stateIds: stateIdOf } : {}),
         ...(engine ? { engine } : {}),
         ...(owned.length ? { ownership: owned } : {}),
       });
@@ -6172,6 +6856,8 @@ export async function readColdStartFacts(dir: string, env: NodeJS.ProcessEnv = p
   const look: { type: string; id: string; why: string }[] = [];
   for (const u of unclaimed) {
     if (!u.id || pairedIds.has(u.id) || seen.has(u.id)) continue;
+    // Held under another of its ids (a name where the listing gives a number, a self link): managed.
+    if (formsMeet(heldForms.get(u.type), u.forms, u.node)) continue;
     seen.add(u.id);
     const last = u.id.split(/[/:]/).filter(Boolean).pop() ?? "";
     const parent = parents.find((p) => u.id.startsWith(`${p}:`) || u.id.startsWith(`${p}/`));
@@ -6207,7 +6893,7 @@ export async function readColdStartFacts(dir: string, env: NodeJS.ProcessEnv = p
     const host = kept.oldService?.host ?? "";
     facts.oldService = {
       cutOff: false,
-      checks: (oldBackendSteps(host) as string[]).map((text) => ({ text, done: false })),
+      checks: (oldBackendSteps(host, estateFamilies([...new Set(facts.units.map((u) => u.root))].map((r) => join(dir, r)))) as string[]).map((text) => ({ text, done: false })),
       ...(host ? { host } : {}),
       remaining: o.hits.map((h) => `${h.file}:${h.line}: ${h.text}`),
       outputs: o.folders.filter((f) => f.outputs.length).map((f) => `${f.dir}${f.workspace ? ` (workspace ${f.workspace})` : ""}: ${f.outputs.join(", ")}`),

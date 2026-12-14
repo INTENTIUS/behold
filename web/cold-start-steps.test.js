@@ -2,6 +2,8 @@
 import { describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
 import {
+  asideBlocksIn,
+  oldBackendSteps,
   ownChange,
   appliedNames,
   unpairedAddresses,
@@ -16,8 +18,11 @@ import {
   overwriteText,
   RECORDS_RECOVERY_LINE,
   bucketProblems,
+  bucketFixLines,
   dryRunCounts,
   markersFound,
+  bucketObjects,
+  bucketWords,
   recordsBucketLines,
   COLD_START_STEPS,
   CUT_OFF,
@@ -41,6 +46,8 @@ import {
   UPDATE_COURSES,
   valuesFacts,
   strangerItem,
+  someoneElses,
+  goneAtFirstRead,
   liveValues,
   regionsHint,
   gitBlock,
@@ -113,6 +120,7 @@ import {
   stateCountLine,
   ownershipOf,
   ownershipLine,
+  ownershipReasons,
   appliedClass,
   COMPUTED_WORDS,
   UNASKED_WORDS,
@@ -239,6 +247,12 @@ describe("step 2, list", () => {
     expect(f.line).toBe("31 resources listed beside 10 declared");
     expect(f.open[0]).toMatch(/^aws_odd_thing is declared/);
     expect(f.open[0]).toMatch(/in the Match step\.$/);
+    // Every resource of the type paired all the same (by configuration): recovered, nothing to match by hand.
+    const paired = listFacts({}, files, { sources: [source()], pairing: [{ root: "net", report: { paired: [{ address: "aws_odd_thing.a" }, { address: 'module.m["x"].aws_odd_thing.b' }] } }] }, true);
+    expect(paired.open.some((t) => /aws_odd_thing/.test(t))).toBe(false);
+    // One of them still open: the type stays.
+    const open = listFacts({}, files, { sources: [source()], pairing: [{ root: "net", report: { paired: [{ address: "aws_odd_thing.a" }], unmatched: [{ address: "aws_odd_thing.c" }] } }] }, true);
+    expect(open.open[0]).toMatch(/^aws_odd_thing is declared/);
   });
 
   it("sends the account and regions as the line shows them", () => {
@@ -424,7 +438,16 @@ describe("step 5, run without a state", () => {
     // A release dry run from before the dry run cannot have seen the write.
     expect(with_({ "dryrun@net": rec("dryrun", 5, 6), "releasedry@net": rec("releasedry", 0, 1) }, release).rows[0].done).toBe(false);
     expect(markersFound(runs({ "dryrun@net": rec("dryrun", 0, 1), "releasedry@net": rec("releasedry", 5, 6, "failed") }), { key: "net" }, release)).toBeNull();
-    expect(markersFound(runs(after), { key: "net" }, release)).toEqual({ resources: 1, records: 1 });
+    expect(markersFound(runs(after), { key: "net" }, release)).toEqual({ resources: 1, records: 1, outputs: 0, objects: 1 });
+  });
+
+  it("counts the records the engine wrote for the estate, the outputs it published apart, and its hints nowhere", () => {
+    const keys = ["tofu-hints/e/guided", "tofu-outputs/e/YQ", "tofu-outputs/e/Yg", "tofu-records/e/t/YQ", "tofu-records/e/t/Yg", "tofu-records/e/u/Yw"];
+    const doc = { live_release: "v1", resources: [], records: { prefixes: ["tofu-records/e/", "tofu-outputs/e/", "tofu-hints/e/"], objects: keys.map((key) => ({ key })) }, unread: [] };
+    expect(bucketObjects(doc)).toEqual({ records: 3, outputs: 2, objects: 6 });
+    expect(releaseView(doc)).toMatchObject({ records: 3, outputs: 2, objects: 6 });
+    expect(bucketWords(27, 15)).toBe("27 records and 15 published outputs");
+    expect(bucketWords(1)).toBe("1 record");
   });
 
   it("prints every line that makes a records bucket the tool takes, and reads the tool's bucket check", () => {
@@ -442,6 +465,14 @@ describe("step 5, run without a state", () => {
     const s = statelessFacts({ ...ticked(), inputs: { ...ticked().inputs, bucket: "acme-records", bucketRegion: "us-east-2" } }, facts({ runs: runs({ bucket: failing }, { engine: { path: "/e", command: "/e", from: "installed" } }) }));
     expect(s.bucketDone).toBe(false);
     expect(s.bucketLines).toHaveLength(4);
+  });
+
+  it("names the line for each setting the bucket lacks, and never the one that makes it", () => {
+    const check = (...settings) => ({ run: "bucket", state: "succeeded", bucketCheck: { correct: false, failing: settings.map((setting) => ({ setting, found: "x" })) } });
+    const lines = recordsBucketLines("acme-records", "us-east-2");
+    expect(bucketFixLines(check("lifecycle"), "acme-records", "us-east-2")).toEqual([lines[2]]);
+    expect(bucketFixLines(check("public_access_block", "versioning"), "acme-records", "us-east-2")).toEqual([lines[1], lines[3]]);
+    expect(bucketFixLines(check("something_new"), "acme-records", "us-east-2")).toEqual(lines.slice(1));
   });
 });
 
@@ -711,7 +742,8 @@ describe("an imports run that left a match out", () => {
     const v = runView("imports", null, record, null);
     expect(v).toMatchObject({ status: "left-out", action: { kind: "go", step: 3, label: "Go to step 4" } });
     expect(v.headline).toBe("Done, and 1 match got no import block: aws_s3_bucket.uploads. The plan shows it as to add.");
-    expect(v.detail).toContain("aws_s3_bucket.uploads: Its identity cannot be evaluated.");
+    // The engine's words on a line of their own, after the address.
+    expect(v.detail).toContain("aws_s3_bucket.uploads:\n  \"Its identity cannot be evaluated.\"");
     expect(runView("imports", null, { state: "succeeded", endedAt: "2026-12-12T12:00:00Z" }, null).status).toBe("done");
   });
 });
@@ -811,7 +843,8 @@ describe("one classification for every surface: the one kept beside the plan", (
   const st = { ...initialColdStartState(), choice: "state" };
   const plan = { import: 2, add: 0, change: 1, destroy: 0, noChanges: false };
   const planRead = { imports: 2, creates: [], replaces: [], deletes: [], importReplaces: [], generated: [], importedValues: [], updates: [{ address: "aws_sns_topic.digest", attrs: ["tags"] }] };
-  const quiet = { at: "t1", doc: { plan: { ran: true, quiet_updates: [{ address: "aws_sns_topic.digest", classes: ["merged_view_unchanged"], merged_view_unchanged: ["tags.owner:tags_all"] }] } } };
+  // A state-only update (the newer engine's quiet_updates): the apply records it in state and calls no provider, so it takes Enter.
+  const quiet = { at: "t1", doc: { plan: { ran: true, quiet_updates: [{ address: "aws_sns_topic.digest", classes: ["sensitivity_only"] }], no_value_change_updates: [] } } };
   const row = (over = {}, state = st) => stateFacts(state, { roots: roots(root("net", { plan, planRead, planAt: "t1", planFile: "/c/plan.tfplan", ...over })) }).rows[0];
 
   it("the panel, with no session of its own, reads the classification the terminal asked for", () => {
@@ -849,8 +882,11 @@ describe("the engine's ownership rungs", () => {
     ];
     expect(ownershipOf({ entries }).length).toBe(5);
     expect(ownershipOf({ imports_out: { entries } }).length).toBe(5);
-    expect(ownershipLine(ownershipOf({ entries }))).toBe("Ownership of the 5 resources: 1 by tag, 1 by label, 1 by configuration, 2 with no marker: the type carries no tags.");
+    expect(ownershipLine(ownershipOf({ entries }))).toBe("Ownership of the 5 resources: 1 by tag, 1 by label, 1 by configuration, 2 with no marker.");
     expect(ownershipLine(ownershipOf({ entries: [{ address: "a.b" }] }))).toBe("");
+    // The engine's words are quoted on lines of their own, never run into the sentence.
+    expect(ownershipReasons(ownershipOf({ entries }))).toEqual(["The engine's reason for each one with no marker:", "  aws_x.y, aws_x.z:", '    "the type carries no tags"']);
+    expect(ownershipReasons(ownershipOf({ entries: entries.slice(0, 3) }))).toEqual([]);
   });
 
   it("adds up to Done's count: generated values said apart, and each resource with no rung named as such", () => {
@@ -862,9 +898,10 @@ describe("the engine's ownership rungs", () => {
       { address: "random_id.callback_token", rung: "record", reason: "" },
       { address: "random_password.webhook", rung: "record", reason: "" },
     ];
-    expect(ownershipLine(rows, { res: 5, genIn: 3 })).toBe("Ownership of the 5 resources: 3 by tag, 1 by record, 1 by configuration. The 3 generated values hold no cloud marker.");
+    expect(ownershipLine(rows, { res: 5, genIn: 3 })).toBe("Ownership of the 5 resources: 3 by tag, 1 by record, 1 by configuration. 2 of the 3 generated values are carried by a record. The others carry no marker.");
     // A resource in state that no import run named counts too.
-    expect(ownershipLine(rows, { res: 6, genIn: 1 })).toBe("Ownership of the 6 resources: 3 by tag, 1 by record, 1 by configuration, 1 no import run named. The generated value holds no cloud marker.");
+    expect(ownershipLine(rows, { res: 6, genIn: 1 })).toBe("Ownership of the 6 resources: 3 by tag, 1 by record, 1 by configuration, 1 no import run named. The generated value is carried by a record.");
+    expect(ownershipLine([{ address: "kubernetes_secret_v1.s", rung: "label", reason: "" }, { address: "tls_private_key.k", rung: "none", reason: "" }], { res: 1, genIn: 1 })).toBe("Ownership of the 1 resource: 1 by label. The generated value carries no marker.");
   });
 });
 
@@ -1175,7 +1212,7 @@ describe("reading the plan", () => {
     const pet = generatedView({ address: "random_pet.s", type: "random_pet", importId: "", consumers: [{ address: "aws_s3_bucket.logs", action: "replace", attrs: ["bucket"] }] });
     expect(pet.text).toMatch(/That replaces aws_s3_bucket\.logs\./);
     expect(pet.importText).toMatch(/takes no import/);
-    expect(engineGenerated({ generated_values: [{ address: "random_id.x", type: "random_id", consumers: ["aws_s3_bucket.a"] }] })).toEqual([{ address: "random_id.x", type: "random_id", provider: "", importId: "", fromEngine: true, consumers: [{ address: "aws_s3_bucket.a", action: "", attrs: [] }] }]);
+    expect(engineGenerated({ generated_values: [{ address: "random_id.x", type: "random_id", consumers: ["aws_s3_bucket.a"] }] })).toEqual([{ address: "random_id.x", type: "random_id", provider: "", importId: "", noImport: false, fromEngine: true, consumers: [{ address: "aws_s3_bucket.a", action: "", attrs: [] }] }]);
     // The engine's own field: plan.generated, with attributes and importable when known.
     const doc = { plan: { generated: [{ address: "random_password.db", type: "random_password", provider: "registry.terraform.io/hashicorp/random", importable: true, consumers: [{ address: "aws_db_instance.main", action: "update", attributes: ["password"] }, { address: "aws_s3_bucket.b", action: "none", attributes: [] }] }] } };
     const [pw] = engineGenerated(doc);
@@ -1475,6 +1512,19 @@ describe("listingDifferences: what differs between the listings, by name, for a 
     expect(listingDifferences(diff({}), { lines: [] })).toEqual([]);
   });
 
+  it("an object the first live read already found gone, and the last listing no longer holds, was deleted by nobody during the recovery", () => {
+    const stale = { key: "gcp/example-project/global/monitoring.googleapis.com%2FAlertPolicy///monitoring.googleapis.com/projects/000000000000/alertPolicies/1" };
+    const other = node("AWS::SQS::Queue", "really-deleted");
+    const graph = { pairing: [{ root: "obs", report: { unclaimed: [{ node: stale.key, native_id: "//monitoring.googleapis.com/projects/000000000000/alertPolicies/1", reason: "The provider's read of its import id found no object: the listing still held it, so no block pairs with it." }, { node: "x", reason: "No declared instance matches it." }] } }] };
+    const gone = goneAtFirstRead(graph);
+    expect(gone.has(stale.key)).toBe(true);
+    expect(gone.has("x")).toBe(false);
+    expect(someoneElses(diff({ removed: [stale, other] }), () => false, new Set(), new Map(), () => false, gone).removed).toEqual([other]);
+    // By its native id alone, as another listing spells the key.
+    expect(someoneElses(diff({ removed: [{ key: "other/scope///monitoring.googleapis.com/projects/000000000000/alertPolicies/1" }] }), () => false, new Set(), new Map(), () => false, new Set(["//monitoring.googleapis.com/projects/000000000000/alertPolicies/1"])).removed).toEqual([]);
+    expect(listingDifferences(diff({ removed: [stale] }), { lines: [] }, new Set(), () => false, new Map(), () => false, gone)).toEqual([]);
+  });
+
   it("gives the terminal the names and keeps the browser's line on the drawing", () => {
     const state = { ...initialColdStartState(), choice: "state" };
     const d = doneFacts(state, { diff: diff({ added }), runs: {}, files: {}, graph: {} });
@@ -1500,7 +1550,7 @@ describe("the account and the deployed-twice question", () => {
   });
 });
 
-describe("updates the engine says write nothing", () => {
+describe("updates the engine says apart from the writing ones", () => {
   const read = (updates) => ({ imports: 3, creates: [], replaces: [], deletes: [], importReplaces: [], generated: [], importedValues: [], updates });
   const doc = (q) => ({ plan: { quiet_updates: q } });
   const quiet = [
@@ -1508,18 +1558,43 @@ describe("updates the engine says write nothing", () => {
     { address: "aws_sqs_queue.q", classes: ["default_tags_overlap"], default_tags_overlap: ["tags.team"] },
   ];
 
-  it("every update quiet: ready with no tick, said in one line, and import-only for the apply", () => {
+  it("an older engine's proof classes under quiet_updates: ready with no tick, said as updates that keep every value, and never import-only", () => {
     const p = planView(null, { read: read([{ address: "aws_lambda_function.f", attrs: ["filename"], unread: ["filename"] }, { address: "aws_sqs_queue.q", attrs: ["tags"] }]), quiet: engineQuiet(doc(quiet)), applied: { doc: doc(quiet) } });
     expect(p.status).toBe("ready");
-    expect(p.allQuiet).toBe(true);
+    expect(p.allQuiet).toBe(false);
     expect(p.unread).toEqual([]);
-    expect(p.quietLine).toBe("2 updates write nothing to your account: settings the provider never reads back and tags that repeat the provider's default tags.");
+    expect(p.quietLine).toBe("2 updates keep every value your live resources report; the provider still runs its update, so the cloud may record a new modification time.");
     expect(p.headline).toBe(`Ready: 3 to import, 0 to add, 2 to change, 0 to destroy. ${p.quietLine}`);
     expect(p.quiet.map((c) => c.text)).toEqual(["aws_lambda_function.f: filename is never read back from the cloud.", "aws_sqs_queue.q: tags.team repeats the provider's default tags."]);
     expect(applyEffect(p)).toBe(`This line writes the state. ${p.quietLine}`);
   });
 
-  it("the AWS walk's two plans: default tags repeated and a key's unread arguments write nothing, and Done counts neither", () => {
+  it("the newer engine's two lists: a state-only update takes Enter and says no provider is called; a no-value-change update says the provider still runs it; neither is asked", () => {
+    const st = { plan: { quiet_updates: [{ address: "aws_ssm_parameter.p", classes: ["sensitivity_only"] }], no_value_change_updates: [] } };
+    const a = planView(null, { read: read([{ address: "aws_ssm_parameter.p", attrs: ["value"] }]), quiet: engineQuiet(st), applied: { doc: st } });
+    expect(a.status).toBe("ready");
+    expect(a.allQuiet).toBe(true);
+    expect(a.quietLine).toBe("1 update changes how state marks a value's sensitivity; the apply records it in state and calls no provider.");
+    expect(applyEffect(a)).toBe(`This line writes the state. ${a.quietLine}`);
+    const nv = { plan: { quiet_updates: [], no_value_change_updates: [{ address: "google_bigquery_dataset.d", classes: ["unread_only"], unread_only: ["delete_contents_on_destroy"], reason: "the provider never reads it back" }] } };
+    const b = planView(null, { read: read([{ address: "google_bigquery_dataset.d", attrs: ["delete_contents_on_destroy"] }]), quiet: engineQuiet(nv), applied: { doc: nv } });
+    expect(b.status).toBe("ready");
+    expect(b.allQuiet).toBe(false);
+    expect(b.real).toEqual([]);
+    expect(b.quietLine).toBe("1 update keeps every value your live resources report; the provider still runs its update, so the cloud may record a new modification time.");
+    // Both kinds in one plan: one sentence each.
+    const both = { plan: { quiet_updates: st.plan.quiet_updates, no_value_change_updates: nv.plan.no_value_change_updates } };
+    const c = planView(null, { read: read([{ address: "aws_ssm_parameter.p", attrs: ["value"] }, { address: "google_bigquery_dataset.d", attrs: ["delete_contents_on_destroy"] }]), quiet: engineQuiet(both), applied: { doc: both } });
+    expect(c.quietLine).toBe(`${a.quietLine} ${b.quietLine}`);
+    expect(c.allQuiet).toBe(false);
+  });
+
+  it("an older engine's quiet_updates entry with a proof class reads as the no-value-change kind; one without stays state-only", () => {
+    const q = engineQuiet({ plan: { quiet_updates: [{ address: "a.x", classes: ["default_tags_overlap"] }, { address: "a.y", classes: ["merged_view_unchanged"] }, { address: "a.z", classes: [] }] } });
+    expect([...q.values()].map((x) => x.kind)).toEqual(["novalue", "novalue", "state"]);
+  });
+
+  it("the AWS walk's two plans: default tags repeated and a key's unread arguments keep every value, and Done counts neither as changed", () => {
     const q = [
       { address: "aws_sns_topic.digest", classes: ["default_tags_overlap"], default_tags_overlap: ["tags.owner", "tags.project"] },
       { address: "aws_kms_key.settings", classes: ["unread_only"], unread_only: ["bypass_policy_lockout_safety_check", "deletion_window_in_days"] },
@@ -1528,14 +1603,17 @@ describe("updates the engine says write nothing", () => {
     const kms = planView(null, { read: read([{ address: "aws_kms_key.settings", attrs: ["bypass_policy_lockout_safety_check", "deletion_window_in_days"], unread: ["bypass_policy_lockout_safety_check", "deletion_window_in_days"] }]), quiet: engineQuiet(doc(q)), applied: { doc: doc(q) } });
     for (const p of [digest, kms]) {
       expect(p.status).toBe("ready");
-      expect(p.allQuiet).toBe(true);
+      expect(p.allQuiet).toBe(false);
       expect(p.real).toEqual([]);
-      expect(applyEffect(p)).toMatch(/^This line writes the state\. 1 update writes nothing to your account/);
+      expect(applyEffect(p)).toBe("This line writes the state. 1 update keeps every value your live resources report; the provider still runs its update, so the cloud may record a new modification time.");
     }
     const accepted = { app: { changes: [{ address: "aws_sns_topic.digest", attributes: ["tags"], kind: "quiet" }, { address: "aws_kms_key.settings", attributes: ["bypass_policy_lockout_safety_check", "deletion_window_in_days"], kind: "quiet" }, { address: "aws_lambda_function.h", attributes: ["filename"], kind: "real" }] } };
     const a = appliedChanges({}, { guide: { accepted } }, [{ key: "app", done: true }]);
-    expect(a.line).toBe("The applies changed 1 resource. Changed in place: aws_lambda_function.h (filename). 2 updates wrote nothing to your account.");
-    expect(appliedChanges({}, { guide: { accepted: { app: { changes: accepted.app.changes.slice(0, 2) } } } }, [{ key: "app", done: true }]).line).toBe("2 updates wrote nothing to your account.");
+    const KEPT2 = "2 updates kept every value your live resources report; the provider still ran its update, so the cloud may have recorded a new modification time.";
+    expect(a.line).toBe(`The applies changed 1 resource. Changed in place: aws_lambda_function.h (filename). ${KEPT2}`);
+    expect(appliedChanges({}, { guide: { accepted: { app: { changes: accepted.app.changes.slice(0, 2) } } } }, [{ key: "app", done: true }]).line).toBe(KEPT2);
+    // A state-only update, kept with its kind: said as one recorded in state with no provider called.
+    expect(appliedChanges({}, { guide: { accepted: { app: { changes: [{ address: "aws_ssm_parameter.p", attributes: ["value"], kind: "quiet", quietKind: "state" }] } } } }, [{ key: "app", done: true }]).line).toBe("1 update changed how state marks a value's sensitivity; the apply recorded it in state and called no provider.");
   });
 
   it("is quiet only when the engine names every changed attribute, and names a token switch as no secret", () => {
@@ -1615,7 +1693,7 @@ describe("changes at Done that are not someone else's", () => {
     expect(ownChange(diff.diff.nodes.changed[1], names)).toBe("status");
     expect(ownChange(diff.diff.nodes.changed[3], names)).toBe("");
     const lines = listingDifferences(diff, { lines: [] }, names);
-    expect(lines.join(" ")).toBe("Between the two listings someone else created 1 resource: stray. The applies did not make it. None were deleted. 1 resource changed: hand-edited. The applies changed nothing, so these are someone else's. The applies wrote 2 of their own release revision records. 2 resources changed only in what the platform reports: readings and status.");
+    expect(lines.join(" ")).toBe("Between the two listings someone else created 1 resource: stray. The applies did not make it. None were deleted. 1 resource changed by someone else: hand-edited. The applies wrote 2 of their own release revision records. 2 resources changed only in what the platform reports: readings and status.");
   });
 });
 
@@ -1675,7 +1753,7 @@ describe("the engine's classification of the plan being applied (live-import -cl
     return planView(null, { read: read(updates), quiet: planQuiet(d), applied: appliedClass(d), ...opts });
   };
 
-  it("the AWS walk: the digest topic's tags, the SNS subscription's two settings and the KMS key take Enter", () => {
+  it("the AWS walk: the digest topic's tags, the SNS subscription's two settings and the KMS key keep every value, and the apply is the person's typed yes", () => {
     const p = view(
       [
         { address: "aws_sns_topic.digest", attrs: ["tags"] },
@@ -1693,17 +1771,18 @@ describe("the engine's classification of the plan being applied (live-import -cl
       },
     );
     expect(p.status).toBe("ready");
-    expect(p.allQuiet).toBe(true);
+    expect(p.allQuiet).toBe(false);
     expect(p.real).toEqual([]);
     expect(p.quiet.find((c) => c.address === "aws_sns_topic.digest").text).toBe("aws_sns_topic.digest: tags is already in tags_all, which the plan leaves as it is.");
-    expect(applyEffect(p)).toBe("This line writes the state. 3 updates write nothing to your account: settings the provider never reads back and tags or labels the live view already holds.");
+    expect(applyEffect(p)).toBe("This line writes the state. 3 updates keep every value your live resources report; the provider still runs its update, so the cloud may record a new modification time.");
   });
 
   it("the Google labels plan: terraform_labels already in effective_labels is quiet, and the fallback is not used", () => {
     const updates = ["google_pubsub_topic.events", "google_storage_bucket.data"].map((address) => ({ address, attrs: ["terraform_labels"], liveEqual: { terraform_labels: "effective_labels" } }));
     const q = (address) => ({ address, classes: ["merged_view_unchanged"], merged_view_unchanged: ["terraform_labels.demo:effective_labels", "terraform_labels.goog-terraform-provisioned:effective_labels"] });
     const p = view(updates, { update: 2, quiet_updates: [q("google_pubsub_topic.events"), q("google_storage_bucket.data")] });
-    expect(p.allQuiet).toBe(true);
+    expect(p.allQuiet).toBe(false);
+    expect(p.quiet.every((c) => c.quietKind === "novalue")).toBe(true);
     expect(p.quiet.every((c) => !c.quietClasses.includes("live_equal"))).toBe(true);
     expect(p.quiet[0].text).toBe("google_pubsub_topic.events: terraform_labels is already in effective_labels, which the plan leaves as it is.");
   });
@@ -1759,7 +1838,7 @@ describe("the engine's classification of the plan being applied (live-import -cl
     expect(mixed.real).toEqual([]);
     expect(mixed.status).toBe("ready");
     expect(mixed.computed[0].effect).toBe(COMPUTED_WORDS);
-    expect(applyEffect(mixed)).toBe("This line writes the state. 1 update writes nothing to your account: settings the provider never reads back. 1 update (aws_lambda_function.f): the provider plans this on every run; your code asks for no change.");
+    expect(applyEffect(mixed)).toBe("This line writes the state. 1 update keeps every value your live resources report; the provider still runs its update, so the cloud may record a new modification time. 1 update (aws_lambda_function.f): the provider plans this on every run; your code asks for no change.");
   });
 
   it("only the classification of this very plan counts: one for an older plan, or the dry run's, never takes Enter", () => {
@@ -1804,5 +1883,77 @@ describe("keep for a live secret: only where ignoring it removes the whole updat
     expect(secretUpdates([u({ attrs: ["version"], unknown: ["version"] })]).overwrites[0].keepRemoves).toBe(true);
     expect(secretUpdates([u({ attrs: ["description"], unknown: [] })]).overwrites[0].keepRemoves).toBe(false);
     expect(secretUpdates([u({ attrs: [], unknown: [] })]).overwrites[0].keepRemoves).toBe(true);
+  });
+});
+
+describe("a resource with several candidates of the same name, on each family", () => {
+  const FAMS = {
+    aws: { node: (i) => `aws/123456789012/us-east-1/AWS::CloudWatch::Alarm/a-${i}`, listedType: "AWS::CloudWatch::Alarm", nouns: { scope: "account", place: "region" } },
+    gcp: { node: (i) => `gcp/example-project/global/monitoring.googleapis.com%2FAlertPolicy///monitoring.googleapis.com/projects/0/alertPolicies/${i}`, listedType: "monitoring.googleapis.com/AlertPolicy", nouns: { scope: "project", place: "location" } },
+    azure: { node: (i) => `azure/00000000-0000-0000-0000-000000000000/eastus/microsoft.insights%2Fmetricalerts//subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg/providers/microsoft.insights/metricalerts/a-${i}`, listedType: "microsoft.insights/metricalerts", nouns: { scope: "subscription", place: "location" } },
+    kubernetes: { node: (i) => `kubernetes/kind-example/default/ConfigMap/a-${i}`, listedType: "ConfigMap", nouns: { scope: "cluster", place: "namespace" } },
+    cloudflare: { node: (i) => `cloudflare/00000000000000000000000000000000/global/dns_record/a-${i}`, listedType: "dns_record", nouns: { scope: "account", place: "zone" } },
+  };
+  const NAMES = { aws: /\bAWS\b/, gcp: /\bGoogle\b|\bGCP\b/, azure: /\bAzure\b/, kubernetes: /\bKubernetes\b/, cloudflare: /\bCloudflare\b/ };
+  const CONSOLES = { aws: "The AWS console", gcp: "The Google Cloud console", azure: "The Azure portal", cloudflare: "The Cloudflare dashboard" };
+  for (const [fam, f] of Object.entries(FAMS)) {
+    it(`${fam}: each candidate shows the engine's id and its creation time; the screen names no other family`, () => {
+      setNouns({ ...f.nouns, family: fam });
+      try {
+        // Four objects of one name: only the engine's ids, and the time each was made, tell them apart.
+        const cands = [1, 2, 3, 4].map((i) => ({ node: f.node(i), listedType: f.listedType, name: "example rejected ssh", tags: {}, id: `example/alerts/${1000 + i}`, line: JSON.stringify({ address: "x.y", id: `example/alerts/${1000 + i}`, from: "hand" }) }));
+        const v = strangerItem({ address: "x.y", candidates: cands });
+        expect(v.candidates.map((c) => c.text)).toEqual([1, 2, 3, 4].map((i) => `example rejected ssh, id example/alerts/${1000 + i}`));
+        // The console sentence names the family's own console, or none.
+        if (CONSOLES[fam]) expect(v.reason).toContain(`${CONSOLES[fam]} shows more about each one.`);
+        else expect(v.reason).not.toMatch(/console|portal|dashboard/);
+        const said = [v.text, v.reason, ...v.candidates.map((c) => c.text)].join("\n");
+        for (const [other, re] of Object.entries(NAMES)) if (other !== fam) expect(said, other).not.toMatch(re);
+        // A creation time the rows carry, when it differs, tells them apart.
+        const timed = strangerItem({ address: "x.y", candidates: cands.map((c, i) => ({ ...c, createTime: `2026-01-0${i + 1}T00:00:00Z` })) });
+        expect(timed.candidates[0].text).toBe("example rejected ssh, id example/alerts/1001, created 2026-01-01T00:00:00Z");
+      } finally {
+        setNouns({ scope: "account", place: "region", family: "aws" });
+      }
+    });
+  }
+});
+
+describe("one object listed under two spellings of its id", () => {
+  const SUB = "00000000-0000-0000-0000-000000000000";
+  const farm = (spelling) => ({ key: `azure/${SUB}/eastus/Microsoft.Web%2FserverFarms//subscriptions/${SUB}/resourceGroups/rg/providers/Microsoft.Web/${spelling}/example-plan`, kind: "azure", listedType: "Microsoft.Web/serverFarms", location: "eastus" });
+  it("is neither created nor deleted where the family's ids are case-blind, and stays both where they are not", () => {
+    const diff = { diff: { nodes: { added: [farm("serverFarms")], removed: [farm("serverfarms")], changed: [] } } };
+    const r = someoneElses(diff);
+    expect(r.added).toEqual([]);
+    expect(r.removed).toEqual([]);
+    // An AWS key differing only in case is two objects.
+    const aws = (id) => ({ key: `aws/123456789012/us-east-1/AWS::S3::Bucket/${id}`, kind: "aws", listedType: "AWS::S3::Bucket", location: "us-east-1" });
+    const r2 = someoneElses({ diff: { nodes: { added: [aws("Example")], removed: [aws("example")], changed: [] } } });
+    expect(r2.added.length).toBe(1);
+    expect(r2.removed.length).toBe(1);
+  });
+});
+
+describe("the blocks a folder's leave-outs set aside, and the old backend's follow-ups on a cluster", () => {
+  it("lists each block set aside in the folder's own files and not put back, readers included", () => {
+    const facts = { guide: { codeEdits: [
+      { kind: "set_aside", file: "edge/main.tf", address: "helm_release.web" },
+      { kind: "set_aside", file: "edge/main.tf", address: "tls_private_key.k" },
+      { kind: "set_aside", file: "edge/main.tf", address: "kubernetes_secret_v1.tls" },
+      { kind: "set_aside", file: "edge/main.tf", address: "kubernetes_secret_v1.old", removed: true },
+      { kind: "set_aside", file: "edge/sub/x.tf", address: "aws_vpc.v" },
+      { kind: "ignore_changes", file: "edge/main.tf", address: "aws_vpc.w" },
+      { kind: "set_aside", file: "main.tf", address: "aws_vpc.root" },
+    ] } };
+    expect(asideBlocksIn(facts, "edge")).toEqual(["helm_release.web", "tls_private_key.k", "kubernetes_secret_v1.tls"]);
+    expect(asideBlocksIn(facts, ".")).toEqual(["aws_vpc.root"]);
+    expect(asideBlocksIn({}, "edge")).toEqual([]);
+  });
+  it("names the cluster's credentials on an estate of clusters only, the cloud's role or keys elsewhere", () => {
+    expect(oldBackendSteps("h", ["kubernetes"])).toContain("Remove the cluster credentials it used.");
+    expect(oldBackendSteps("h", ["kubernetes"]).join(" ")).not.toContain("cloud");
+    expect(oldBackendSteps("h", ["aws", "kubernetes"])).toContain("Remove the cloud role or keys it used.");
+    expect(oldBackendSteps("h", ["aws"])).toContain("Remove the cloud role or keys it used.");
   });
 });

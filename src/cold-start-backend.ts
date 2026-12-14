@@ -18,7 +18,7 @@
  */
 import { createHash } from "node:crypto";
 import { readdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join, relative } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
 import { tfFiles } from "./index-defaults.ts";
 
 export interface CloudBlock {
@@ -551,7 +551,8 @@ export function cloudWorkspaceName(dir: string): string | undefined {
 // ---------------------------------------------------------------------------
 
 export interface RemoteRead {
-  kind: "terraform_remote_state" | "tfe_outputs";
+  /** terraform_estate_outputs: a read the engine serves from an estate's published outputs, listed only when asked for. */
+  kind: "terraform_remote_state" | "tfe_outputs" | "terraform_estate_outputs";
   /** The data source's name: `data.terraform_remote_state.<name>`. */
   name: string;
   address: string;
@@ -565,13 +566,21 @@ export interface RemoteRead {
   key: string;
   /** The outputs the folder's code reads from it, by name. */
   outputs: string[];
+  /** For a terraform_estate_outputs read: the estate it names. */
+  estate?: string;
 }
 
 const DATA_BLOCK = /^[ \t]*data\s+"(terraform_remote_state|tfe_outputs)"\s+"([^"]+)"\s*\{/gm;
+const DATA_BLOCK_ESTATE = /^[ \t]*data\s+"(terraform_remote_state|tfe_outputs|terraform_estate_outputs)"\s+"([^"]+)"\s*\{/gm;
 const lineAt = (src: string, at: number) => src.slice(0, at).split("\n").length;
 
-/** Every remote read in a folder, with the outputs the folder's code reads from each. */
-export function remoteReads(dir: string): RemoteRead[] {
+/**
+ * Every remote read in a folder, with the outputs the folder's code reads from
+ * each. With `estateOutputs`, the folder's reads of an estate's published
+ * outputs (`data "terraform_estate_outputs"`) too, each with the estate it names.
+ */
+export function remoteReads(dir: string, estateOutputs = false): RemoteRead[] {
+  const BLOCK = estateOutputs ? DATA_BLOCK_ESTATE : DATA_BLOCK;
   const out: RemoteRead[] = [];
   const texts: string[] = [];
   for (const path of tfFiles(dir)) {
@@ -582,7 +591,7 @@ export function remoteReads(dir: string): RemoteRead[] {
       continue;
     }
     texts.push(src);
-    for (let m = DATA_BLOCK.exec(src); m; m = DATA_BLOCK.exec(src)) {
+    for (let m = BLOCK.exec(src); m; m = BLOCK.exec(src)) {
       const open = m.index + m[0].length - 1;
       const close = closingBrace(src, open);
       if (close < 0) continue;
@@ -597,15 +606,16 @@ export function remoteReads(dir: string): RemoteRead[] {
         line: lineAt(src, m.index + (m[0].length - m[0].trimStart().length)),
         backend: kind === "tfe_outputs" ? "" : (/^\s*backend\s*=\s*"([^"]+)"/m.exec(body)?.[1] ?? ""),
         workspace: ws ?? "",
-        key: /\b(?:key|path)\s*=\s*"([^"]*)"/.exec(body)?.[1] ?? "",
+        key: kind === "terraform_estate_outputs" ? "" : (/\b(?:key|path)\s*=\s*"([^"]*)"/.exec(body)?.[1] ?? ""),
         outputs: [],
+        ...(kind === "terraform_estate_outputs" ? { estate: /^\s*estate\s*=\s*"([^"]*)"/m.exec(body)?.[1] ?? "" } : {}),
       });
     }
-    DATA_BLOCK.lastIndex = 0;
+    BLOCK.lastIndex = 0;
   }
   const all = texts.join("\n");
   for (const r of out) {
-    const field = r.kind === "tfe_outputs" ? "(?:nonsensitive_)?values" : "outputs";
+    const field = r.kind === "tfe_outputs" ? "(?:nonsensitive_)?values" : r.kind === "terraform_estate_outputs" ? "values" : "outputs";
     const base = `data\\.${r.kind}\\.${r.name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\.${field}`;
     const names = new Set<string>();
     for (const m of all.matchAll(new RegExp(`${base}\\.([A-Za-z_][A-Za-z0-9_-]*)`, "g"))) names.add(m[1]!);
@@ -858,6 +868,8 @@ export interface PlanChange {
   sensitiveRefs?: Record<string, string[]>;
   /** For an update: each changed attribute's old and new value, as {@link planValues} reads them. */
   values?: PlanValues;
+  /** For an update with no changed value: the top-level attributes whose sensitivity mark alone differs. terraform records it in state and calls no provider. */
+  marksOnly?: string[];
 }
 
 export interface GeneratedValue {
@@ -872,14 +884,38 @@ export interface GeneratedValue {
   consumers: { address: string; action: string; attrs: string[]; id?: string }[];
 }
 
+/** A replace of an object the plan also imports: the arguments that force it, and what the import read of each plain one. */
+export interface ImportReplace {
+  address: string;
+  type: string;
+  attrs: string[];
+  generated: boolean;
+  knockOn?: boolean;
+  /** The plan names the arguments that force the replace (its replace_paths): attrs are those. */
+  forced?: boolean;
+  /** A forcing argument that is a top-level string, number or bool, marked sensitive nowhere: the value the import read. */
+  read?: Record<string, string | number | boolean>;
+  /** A forcing argument is marked sensitive: no value of it is shown or written. */
+  sensitive?: boolean;
+  /** Each forcing path in full, as the plan's replace_paths gives it, as planPathKey keys it: what the engine's proof is matched by. */
+  forcingPaths?: string[];
+}
+
+/** A plan path (an entry of replace_paths) as the engine names it: attribute names, map keys and indexes kept, and a set element's step (its whole value) null, so the key holds no value. */
+export function planPathKey(steps: unknown): string {
+  return JSON.stringify((Array.isArray(steps) ? steps : []).map((x) => (typeof x === "string" || typeof x === "number" ? x : null)));
+}
+
 export interface PlanRead {
   changes: PlanChange[];
   creates: string[];
-  updates: { address: string; attrs: string[]; unknownOnly?: string[]; unread?: string[]; liveEqual?: Record<string, string>; sensitive?: string[]; sensitiveRefs?: Record<string, string[]>; values?: PlanValues }[];
+  updates: { address: string; attrs: string[]; unknownOnly?: string[]; unread?: string[]; liveEqual?: Record<string, string>; sensitive?: string[]; sensitiveRefs?: Record<string, string[]>; values?: PlanValues; marksOnly?: string[] }[];
   deletes: string[];
   replaces: string[];
   /** Replaces of an object the plan also imports: the import set these arguments otherwise than the code. */
-  importReplaces: { address: string; type: string; attrs: string[]; generated: boolean; knockOn?: boolean }[];
+  importReplaces: ImportReplace[];
+  /** Each resource the plan adds, with the resources being updated or replaced whose code refers to it. Absent when none refers to any. */
+  addReaders?: Record<string, string[]>;
   imports: number;
   generated: GeneratedValue[];
   /** Generated values (a random_password and its kind) this plan imports: an import carries whatever id it was given. */
@@ -941,6 +977,14 @@ export function sensitiveChanged(change: unknown): string[] {
     .sort();
 }
 
+/** The top-level attributes whose sensitivity mark differs between before and after: a change of how state marks them, whatever their values. */
+export function marksChanged(change: unknown): string[] {
+  if (!isRec(change)) return [];
+  const bs = isRec(change.before_sensitive) ? change.before_sensitive : {};
+  const as = isRec(change.after_sensitive) ? change.after_sensitive : {};
+  return [...new Set([...Object.keys(bs), ...Object.keys(as)])].filter((k) => JSON.stringify(bs[k] ?? false) !== JSON.stringify(as[k] ?? false) && (marked(bs[k]) || marked(as[k]))).sort();
+}
+
 /** Every reference an expression makes, walked to any depth. */
 function referencesOf(expr: unknown, out: Set<string> = new Set()): Set<string> {
   if (Array.isArray(expr)) for (const e of expr) referencesOf(e, out);
@@ -994,8 +1038,12 @@ export function readPlanJson(doc: unknown): PlanRead | undefined {
   const changes: PlanChange[] = [];
   const providerOf = new Map<string, string>();
   const forcing = new Map<string, string[]>();
+  const forcingPaths = new Map<string, string[]>();
   // A replace forced only by values known after the apply follows another resource's replace: a knock-on.
   const knockOn = new Set<string>();
+  // Per replace, what the import read of each forcing argument that is a plain top-level value, and whether a forcing argument is sensitive.
+  const readOf = new Map<string, Record<string, string | number | boolean>>();
+  const secretForcing = new Set<string>();
   for (const rc of doc.resource_changes) {
     if (!isRec(rc) || typeof rc.address !== "string" || rc.mode === "data") continue;
     const ch = isRec(rc.change) ? rc.change : {};
@@ -1005,8 +1053,21 @@ export function readPlanJson(doc: unknown): PlanRead | undefined {
     if (Array.isArray(ch.replace_paths)) {
       const tops = [...new Set(ch.replace_paths.map((p) => (Array.isArray(p) && typeof p[0] === "string" ? p[0] : "")).filter(Boolean))].sort();
       if (tops.length) forcing.set(rc.address, tops);
+      const full = ch.replace_paths.filter((p) => Array.isArray(p) && p.length > 0).map(planPathKey);
+      if (full.length) forcingPaths.set(rc.address, [...new Set(full)]);
       const unknown = isRec(ch.after_unknown) ? ch.after_unknown : {};
       if (tops.length && tops.every((t) => marked(unknown[t]))) knockOn.add(rc.address);
+      const before = isRec(ch.before) ? ch.before : {};
+      const bs = isRec(ch.before_sensitive) ? ch.before_sensitive : {};
+      const as = isRec(ch.after_sensitive) ? ch.after_sensitive : {};
+      if (tops.some((t) => marked(bs[t]) || marked(as[t]) || before[t] === SENSITIVE_MASK)) secretForcing.add(rc.address);
+      const read: Record<string, string | number | boolean> = {};
+      for (const p of ch.replace_paths) {
+        const t = Array.isArray(p) && p.length === 1 && typeof p[0] === "string" ? p[0] : "";
+        const v = t ? before[t] : undefined;
+        if (t && !secretForcing.has(rc.address) && !marked(unknown[t]) && (typeof v === "string" || typeof v === "number" || typeof v === "boolean")) read[t] = v;
+      }
+      if (Object.keys(read).length) readOf.set(rc.address, read);
     }
     const attrs = action === "update" || action === "replace" ? changedAttrs(ch.before, ch.after, ch.after_unknown) : [];
     const before = isRec(ch.before) ? ch.before : {};
@@ -1018,7 +1079,8 @@ export function readPlanJson(doc: unknown): PlanRead | undefined {
     const liveEqual = action === "update" ? liveEqualAttrs(ch, attrs) : {};
     // Attributes that change only by going unknown: computed, set by the provider after the apply, never by the code.
     const unknownOnly = action === "update" ? attrs.filter((k) => isRec(ch.after_unknown) && marked((ch.after_unknown as Record<string, unknown>)[k]) && !sensitive.includes(k)) : [];
-    changes.push({ address: rc.address, type: typeof rc.type === "string" ? rc.type : "", action, importing, attrs: shown, ...(unknownOnly.length ? { unknownOnly } : {}), ...(unread.length ? { unread } : {}), ...(Object.keys(liveEqual).length ? { liveEqual } : {}), ...(typeof idv === "string" ? { id: idv } : {}), ...(sensitive.length ? { sensitive } : {}), ...(Object.keys(values).length ? { values } : {}) });
+    const marksOnly = action === "update" && !shown.length ? marksChanged(ch) : [];
+    changes.push({ address: rc.address, type: typeof rc.type === "string" ? rc.type : "", action, importing, attrs: shown, ...(marksOnly.length ? { marksOnly } : {}), ...(unknownOnly.length ? { unknownOnly } : {}), ...(unread.length ? { unread } : {}), ...(Object.keys(liveEqual).length ? { liveEqual } : {}), ...(typeof idv === "string" ? { id: idv } : {}), ...(sensitive.length ? { sensitive } : {}), ...(Object.keys(values).length ? { values } : {}) });
   }
   // Configuration resources with their module path, to find who refers to whom.
   const configs: { address: string; expressions: unknown }[] = [];
@@ -1057,14 +1119,26 @@ export function readPlanJson(doc: unknown): PlanRead | undefined {
     const hint = vp.hints?.[c.type];
     generated.push({ address: c.address, type: c.type, provider: vp.source, importId: vp.imports[c.type] ?? "", ...(hint ? { importHint: hint } : {}), consumers });
   }
+  // Who refers to each add: an update or a replace in the same module whose code names it.
+  const addReaders: Record<string, string[]> = {};
+  for (const c of changes) {
+    if (c.action !== "create") continue;
+    const target = configAddress(c.address);
+    const local = target.replace(/^(module\.[^.]+\.)*/, "");
+    const modPrefix = target.slice(0, target.length - local.length);
+    const users = new Set(configs.filter((x) => x.address !== target && x.address.startsWith(modPrefix) && !x.address.slice(modPrefix.length).includes("module.") && refersTo(x.expressions, local)).map((x) => x.address));
+    const readers = changes.filter((x) => (x.action === "update" || x.action === "replace") && users.has(configAddress(x.address))).map((x) => x.address);
+    if (readers.length) addReaders[c.address] = readers;
+  }
   return {
     changes,
     creates: changes.filter((c) => c.action === "create").map((c) => c.address),
-    updates: changes.filter((c) => c.action === "update").map((c) => ({ address: c.address, attrs: c.attrs, ...(c.unknownOnly ? { unknownOnly: c.unknownOnly } : {}), ...(c.unread ? { unread: c.unread } : {}), ...(c.liveEqual ? { liveEqual: c.liveEqual } : {}), ...(c.sensitive ? { sensitive: c.sensitive, sensitiveRefs: c.sensitiveRefs ?? {} } : {}), ...(c.values ? { values: c.values } : {}) })),
+    updates: changes.filter((c) => c.action === "update").map((c) => ({ address: c.address, attrs: c.attrs, ...(c.marksOnly ? { marksOnly: c.marksOnly } : {}), ...(c.unknownOnly ? { unknownOnly: c.unknownOnly } : {}), ...(c.unread ? { unread: c.unread } : {}), ...(c.liveEqual ? { liveEqual: c.liveEqual } : {}), ...(c.sensitive ? { sensitive: c.sensitive, sensitiveRefs: c.sensitiveRefs ?? {} } : {}), ...(c.values ? { values: c.values } : {}) })),
     deletes: changes.filter((c) => c.action === "delete").map((c) => c.address),
     replaces: changes.filter((c) => c.action === "replace" && !c.importing).map((c) => c.address),
     // The attributes that force the replace (the plan's replace_paths), not every attribute the plan shows changing.
-    importReplaces: changes.filter((c) => c.action === "replace" && c.importing).map((c) => ({ address: c.address, type: c.type, attrs: forcing.get(c.address) ?? c.attrs, generated: !!valueProvider(c.type, providerOf.get(c.address)), ...(knockOn.has(c.address) ? { knockOn: true } : {}) })),
+    importReplaces: changes.filter((c) => c.action === "replace" && c.importing).map((c) => ({ address: c.address, type: c.type, attrs: forcing.get(c.address) ?? c.attrs, generated: !!valueProvider(c.type, providerOf.get(c.address)), ...(knockOn.has(c.address) ? { knockOn: true } : {}), ...(forcing.has(c.address) ? { forced: true } : {}), ...(readOf.has(c.address) ? { read: readOf.get(c.address) } : {}), ...(secretForcing.has(c.address) ? { sensitive: true } : {}), ...(forcingPaths.has(c.address) ? { forcingPaths: forcingPaths.get(c.address) } : {}) })),
+    ...(Object.keys(addReaders).length ? { addReaders } : {}),
     imports: changes.filter((c) => c.importing).length,
     generated,
     importedValues: changes.filter((c) => c.importing && !!valueProvider(c.type, providerOf.get(c.address))).map((c) => c.address),
@@ -1197,11 +1271,67 @@ function maskAll(text: string, masked: ReadonlySet<string>): string {
   return out;
 }
 
-/** A resource's block in the folder's own files: `type.name`, an index or key dropped. */
+/** A resource's block in the folder's own files: `type.name`, an index or key dropped. A module call's block for `module.name`. */
 export function resourceBlock(dir: string, address: string): { file: string; src: string; start: number; open: number; close: number } | undefined {
+  const mod = /^module\.([A-Za-z0-9_-]+)(\[.*\])?$/.exec(address);
+  if (mod) return blockIn(dir, new RegExp(`^[ \\t]*module\\s+"${mod[1]}"\\s*\\{`, "gm"));
   const m = /^([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]+)(\[.*\])?$/.exec(address);
   if (!m) return undefined;
   return blockIn(dir, new RegExp(`^[ \\t]*resource\\s+"${m[1]}"\\s+"${m[2]}"\\s*\\{`, "gm"));
+}
+
+/**
+ * The module calls of a folder, as `module.name`, each with the blocks that
+ * read it: resource blocks by address, and outputs, other module calls and
+ * data blocks by file and line, as outsideResources gives them.
+ */
+export function moduleCalls(dir: string): Array<{ address: string; file: string; line: number; referencedBy: string[] }> {
+  const calls = blocksOf(dir, "module").filter((b) => b.labels.length >= 1);
+  const resources = blocksOf(dir, "resource").filter((b) => b.labels.length >= 2);
+  return calls.map((c) => {
+    const address = `module.${c.labels[0]}`;
+    const re = new RegExp(`(^|[^A-Za-z0-9_.])${address.replace(/\./g, "\\.")}(?![A-Za-z0-9_-])`);
+    const referencedBy = [
+      ...resources.filter((b) => re.test(b.body)).map((b) => `${b.labels[0]}.${b.labels[1]}`),
+      ...[...blocksOf(dir, "output"), ...calls.filter((x) => x !== c), ...blocksOf(dir, "data")].filter((b) => re.test(b.body)).map((b) => `${b.file}:${b.line}`),
+    ];
+    return { address, file: c.file, line: c.line, referencedBy };
+  });
+}
+
+/**
+ * Every local module a folder calls, transitively, as absolute folders: a
+ * module block whose `source` starts with `./` or `../`, resolved from the
+ * calling file's folder. A module outside the repository is listed too; the
+ * caller only reads it. The folder itself is never in the list.
+ */
+export function localModuleDirs(dir: string): string[] {
+  const top = resolve(dir);
+  const seen = new Set<string>([top]);
+  const out: string[] = [];
+  const walk = (d: string): void => {
+    for (const b of blocksOf(d, "module")) {
+      const m = /^[ \t]*source\s*=\s*"(\.\.?\/[^"]*)"/m.exec(b.body);
+      if (!m) continue;
+      const to = resolve(d, dirname(b.file), m[1]!);
+      if (seen.has(to)) continue;
+      seen.add(to);
+      out.push(to);
+      walk(to);
+    }
+  };
+  walk(top);
+  return out;
+}
+
+/**
+ * The module call instance a resource of a module belongs to, as the code
+ * names it: `module.name` or `module.name["key"]`. Undefined for a resource
+ * of the folder's own code.
+ */
+export function moduleInstanceOf(address: string): string | undefined {
+  const m = /^module\.[A-Za-z0-9_-]+(\[(?:"(?:[^"\\]|\\.)*"|\d+)\])?(?=\.)/.exec(address);
+  return m ? m[0] : undefined;
 }
 
 /** The first block whose head `re` (global, multiline, from the line's start) matches in code, not in a string, heredoc or comment. `start` is its line's start. */
@@ -1234,6 +1364,13 @@ function ignoreParts(src: string, open: number) {
 }
 
 /**
+ * A reference ignore_changes takes: an argument name, then attribute names,
+ * list indexes and quoted map keys (`access_config[0].enabled`,
+ * `tags["Name"]`).
+ */
+const IGNORE_REF = /^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*|\[\d+\]|\["(?:[^"\\,]|\\.)*"\])*$/;
+
+/**
  * The edit that adds `attrs` to a resource's lifecycle ignore_changes: into
  * the list where the block has one, a new line where its lifecycle block has
  * none, else a new lifecycle block at the end of the resource. A resource in a
@@ -1241,7 +1378,7 @@ function ignoreParts(src: string, open: number) {
  */
 export function ignoreChangesEdit(projectDir: string, root: string, address: string, attrs: readonly string[]): FileEdit | { none: string } {
   if (address.startsWith("module.")) return { none: `${address} is declared in a module. An edit there changes every use of the module, so the guide leaves it to you.` };
-  const names = [...new Set(attrs.filter((a) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(a)))];
+  const names = [...new Set(attrs.filter((a) => IGNORE_REF.test(a)))];
   if (!names.length) return { none: "No argument to leave out." };
   const dir = join(projectDir, root);
   const b = resourceBlock(dir, address);
@@ -1258,7 +1395,8 @@ export function ignoreChangesEdit(projectDir: string, root: string, address: str
     if (src.slice(p.ic.at, p.ic.end).trim() === "all") return { none: `${address} ignores every change already.` };
     if (!p.list) return { none: `behold could not read the ignore_changes list of ${address}.` };
     const have = new Set(p.list.items.map(p.text));
-    const add = names.filter((n) => !have.has(n));
+    // An argument the list ignores already covers every reference inside it.
+    const add = names.filter((n) => ![...have].some((h) => n === h || n.startsWith(`${h}.`) || n.startsWith(`${h}[`)));
     if (!add.length) return { none: `${address} leaves ${names.join(", ")} out already.` };
     const last = p.list.items[p.list.items.length - 1];
     if (!last) after = src.slice(0, p.list.open + 1) + add.join(", ") + src.slice(p.list.open + 1);
@@ -1286,6 +1424,32 @@ export function ignoreChangesEdit(projectDir: string, root: string, address: str
     }
   }
   return fileEditOf(root, b.file, src, after);
+}
+
+/**
+ * The edit that sets one argument of a resource to `value`, the value an
+ * import read: the argument's literal in the resource's block (a quoted text
+ * with no template, a number, true or false) becomes that value. An argument
+ * the block gives by an expression, or does not set, gets no edit and says
+ * why; so does a resource in a module.
+ */
+export function argumentValueEdit(projectDir: string, root: string, address: string, attr: string, value: string | number | boolean): FileEdit | { none: string } {
+  if (address.startsWith("module.")) return { none: `${address} is declared in a module. An edit there changes every use of the module, so the guide leaves it to you.` };
+  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(attr)) return { none: "No argument to set." };
+  if (typeof value === "number" && !Number.isFinite(value)) return { none: `The value of ${attr} is not a plain number.` };
+  const dir = join(projectDir, root);
+  const b = resourceBlock(dir, address);
+  if (!b) return { none: `behold did not find the block of ${address} in ${root}.` };
+  const src = b.src;
+  const arg = childrenOf(codeMask(src), b.open, b.close).find((c) => !c.block && c.name === attr);
+  if (!arg) return { none: `${address} leaves ${attr} to the provider in the code. Set it there yourself.` };
+  const from = arg.at + /^\s*/.exec(src.slice(arg.at))![0].length;
+  const now = src.slice(from, arg.end).trim();
+  const literal = /^"(?:[^"\\$%]|\\.|[$%](?!\{))*"$/.test(now) || /^-?\d+(\.\d+)?([eE][+-]?\d+)?$/.test(now) || now === "true" || now === "false";
+  if (!literal) return { none: `${address} sets ${attr} from an expression in the code. Change it there yourself.` };
+  const put = typeof value === "string" ? hclString(value) : String(value);
+  if (put === now) return { none: `${address} sets ${attr} to ${put} already.` };
+  return fileEditOf(root, b.file, src, src.slice(0, from) + put + src.slice(from + now.length));
 }
 
 /** A module call in the folder's own files: its block, its source and version. */
@@ -1649,6 +1813,31 @@ function blocksOf(dir: string, kind: string): Array<{ labels: string[]; body: st
   return out;
 }
 
+/**
+ * Every block of a folder's code that reads `var.<name>`, by address: a
+ * resource as `type.name`, a data source as `data.type.name`, a module call
+ * as `module.name`, an output as `output.name`, and `locals`, `provider.<name>`,
+ * `import` or `check.<name>` for the rest. A commented-out block or line reads
+ * nothing.
+ */
+export function variableReaders(dir: string, name: string): string[] {
+  const ref = new RegExp(`\\bvar\\.${name.replace(/[^A-Za-z0-9_-]/g, "")}(?![A-Za-z0-9_-])`);
+  const reads = (body: string) => ref.test(body.split("\n").filter((l) => !/^\s*(#|\/\/)/.test(l)).join("\n").replace(/\/\*[\s\S]*?\*\//g, ""));
+  const out = new Set<string>();
+  const kinds: Array<[string, (l: string[]) => string]> = [
+    ["resource", (l) => `${l[0]}.${l[1]}`],
+    ["data", (l) => `data.${l[0]}.${l[1]}`],
+    ["module", (l) => `module.${l[0]}`],
+    ["output", (l) => `output.${l[0]}`],
+    ["locals", () => "locals"],
+    ["provider", (l) => `provider.${l[0]}`],
+    ["import", () => "import"],
+    ["check", (l) => `check.${l[0]}`],
+  ];
+  for (const [kind, address] of kinds) for (const b of blocksOf(dir, kind)) if (reads(b.body)) out.add(address(b.labels));
+  return [...out].sort();
+}
+
 /** The line in a block body where `name = ` is set at its top level, as a line of the file; 0 when not set. */
 function argLine(b: { body: string; bodyLine: number }, name: string): number {
   const m = new RegExp(`^[ \\t]*${name.replace(/[^A-Za-z0-9_-]/g, "")}\\s*=`, "m").exec(b.body);
@@ -1656,6 +1845,11 @@ function argLine(b: { body: string; bodyLine: number }, name: string): number {
 }
 
 /** Variables declared `sensitive = true`, with where a literal default sets a value in the code. */
+/** The variables a folder's own code declares, by name. */
+export function declaredVariables(dir: string): Set<string> {
+  return new Set(blocksOf(dir, "variable").map((b) => b.labels[0]).filter((x): x is string => !!x));
+}
+
 export function sensitiveVariables(dir: string): Array<{ name: string } & CodeSpot & { defaultLine: number }> {
   const out: Array<{ name: string } & CodeSpot & { defaultLine: number }> = [];
   for (const b of blocksOf(dir, "variable")) {
@@ -1746,6 +1940,309 @@ export function outsideResources(dir: string, listed: readonly string[]): Array<
   return out;
 }
 
+/**
+ * The addresses of a pairs file a folder's code no longer declares: a
+ * resource block commented out or gone, a module call commented out or gone,
+ * or one for_each key the guide took out (its marker line names the key). A
+ * pair at such an address is one the engine refuses.
+ */
+export function undeclaredAddresses(dir: string, addresses: readonly string[]): string[] {
+  const resources = blocksOf(dir, "resource").filter((b) => b.labels.length >= 2);
+  const blocks = new Set(resources.map((b) => `${b.labels[0]}.${b.labels[1]}`));
+  const modules = new Set(blocksOf(dir, "module").map((b) => `module.${b.labels[0]}`));
+  const keysOut = new Set<string>();
+  const mark = new RegExp(`^[ \t]*${INSTANCE_ASIDE_MARK.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(.+?)\s*$`, "gm");
+  for (const b of resources) for (const m of b.body.matchAll(mark)) keysOut.add(`${b.labels[0]}.${b.labels[1]}[${m[1]}]`);
+  return addresses.filter((a) => {
+    if (a.startsWith("module.")) {
+      const call = /^module\.[^.[]+/.exec(a)![0];
+      return !modules.has(call) || keysOut.has(call);
+    }
+    return !blocks.has(a.replace(/\[[^\]]*\]$/, "")) || keysOut.has(a);
+  });
+}
+
+/** Where `depends_on = [ ... ]` sits at the top level of a block: the offsets of its line, its list's brackets, and its items. */
+function dependsOnOf(src: string, open: number, close: number): { lineStart: number; lineEnd: number; items: { start: number; end: number; text: string }[] } | undefined {
+  const k = codeMask(src);
+  const re = /^[ \t]*depends_on\s*=\s*\[/gm;
+  re.lastIndex = open + 1;
+  for (let m = re.exec(k); m && m.index < close; m = re.exec(k)) {
+    // Top level of the block only: no brace opened between the block's and this line.
+    let depth = 0;
+    for (let i = open + 1; i < m.index; i++) depth += k[i] === "{" ? 1 : k[i] === "}" ? -1 : 0;
+    if (depth !== 0) continue;
+    const lb = m.index + m[0].length - 1;
+    let d = 0;
+    let rb = -1;
+    for (let i = lb; i < close; i++) {
+      if (k[i] === "[") d++;
+      else if (k[i] === "]" && --d === 0) {
+        rb = i;
+        break;
+      }
+    }
+    if (rb < 0) return undefined;
+    const items: { start: number; end: number; text: string }[] = [];
+    let from = lb + 1;
+    for (let i = lb + 1; i <= rb; i++) {
+      if (k[i] !== "," && i !== rb) continue;
+      let a = from;
+      let b = i;
+      while (a < b && /[\s@]/.test(k[a]!)) a++;
+      while (b > a && /[\s@]/.test(k[b - 1]!)) b--;
+      if (b > a) items.push({ start: a, end: b, text: src.slice(a, b) });
+      from = i + 1;
+    }
+    const nl = src.indexOf("\n", rb);
+    return { lineStart: m.index, lineEnd: nl < 0 ? src.length : nl + 1, items };
+  }
+  return undefined;
+}
+
+/**
+ * Whether `reader` names `address` only in its `depends_on`: it orders after
+ * the resource and reads no value of it. Then dropping that one entry keeps
+ * the reader in the folder.
+ */
+export function readsOnlyForOrder(dir: string, reader: string, address: string): boolean {
+  const b = resourceBlock(dir, reader);
+  if (!b) return false;
+  const dep = dependsOnOf(b.src, b.open, b.close);
+  if (!dep || !dep.items.some((x) => x.text === address)) return false;
+  const re = new RegExp(`(^|[^A-Za-z0-9_.])${address.replace(/\./g, "\\.")}(?![A-Za-z0-9_-])`);
+  const k = codeMask(b.src);
+  // The block's own code, its depends_on line taken out, comments and strings masked except where a template reads.
+  const body = b.src.slice(b.open + 1, dep.lineStart) + b.src.slice(dep.lineEnd, b.close);
+  const masked = k.slice(b.open + 1, dep.lineStart) + k.slice(dep.lineEnd, b.close);
+  // A reference inside a string is a template's: the raw text is read wherever the mask shows code or a string.
+  return !re.test(body.split("").map((c, i) => (masked[i] === "@" ? " " : c)).join(""));
+}
+
+/** The edit that takes `address` out of `reader`'s depends_on, and the whole line when it was the one entry. */
+export function dropDependsOnEdit(projectDir: string, root: string, reader: string, address: string): FileEdit | { none: string } {
+  const dir = join(projectDir, root);
+  const b = resourceBlock(dir, reader);
+  if (!b) return { none: `behold did not find the block of ${reader} in ${root}.` };
+  const dep = dependsOnOf(b.src, b.open, b.close);
+  const at = dep ? dep.items.findIndex((x) => x.text === address) : -1;
+  if (!dep || at < 0) return { none: `${reader} has no depends_on entry for ${address}.` };
+  let after: string;
+  if (dep.items.length === 1) after = b.src.slice(0, dep.lineStart) + b.src.slice(dep.lineEnd);
+  else {
+    const it = dep.items[at]!;
+    // The entry with the comma after it, or before it when it is the last.
+    const next = dep.items[at + 1];
+    const prev = dep.items[at - 1];
+    const [a, z] = next ? [it.start, next.start] : [prev!.end, it.end];
+    after = b.src.slice(0, a) + b.src.slice(z);
+  }
+  return fileEditOf(root, b.file, b.src, after);
+}
+
+/** A reference to a resource that leaves, put back as the expression its own block gives the argument: terraform computes the same value. */
+export interface KeptRef {
+  /** The reader: a resource's address, or `file:line` for an output, a local, a data source, a module call or a provider. */
+  place: string;
+  /** Project-relative file and 1-based line of the reference. */
+  file: string;
+  line: number;
+  /** The reference as the code writes it, and the expression put in its place. */
+  ref: string;
+  expr: string;
+  /** The leaving resource it reads. */
+  target: string;
+}
+
+/** What a leave-out keeps by substitution, what leaves with it, and what reads a value only the live object gives. */
+export interface KeepPlan {
+  /** Every reference a reader that stays makes to a leaving resource, each with its substitute. */
+  subs: KeptRef[];
+  /** The resource blocks that leave, the asked ones first: each reads a leaving resource's computed value. */
+  leave: string[];
+  /** Per leaving resource, the resource blocks that read it and leave with it. */
+  readers: Record<string, string[]>;
+  /** Places other than resource blocks that read a value no argument gives: the leave-out cannot keep them. */
+  stuck: Array<{ place: string; ref: string; target: string }>;
+  /** One edit per file that holds a substitution. */
+  edits: FileEdit[];
+}
+
+const RES_ADDR = /^([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]+)$/;
+
+/** The reference text after an address: `.name`, `[0]`, `.0`, as segments; undefined for a splat or a key a value names. */
+function refSegments(tail: string): Array<{ name: string } | { idx: number }> | undefined {
+  const out: Array<{ name: string } | { idx: number }> = [];
+  const re = /\.([A-Za-z_][A-Za-z0-9_-]*)|\[(\d+)\]|\.(\d+)/gy;
+  let m: RegExpExecArray | null;
+  let at = 0;
+  while ((m = re.exec(tail))) {
+    out.push(m[1] !== undefined ? { name: m[1] } : { idx: Number(m[2] ?? m[3]) });
+    at = re.lastIndex;
+  }
+  return at === tail.length ? out : undefined;
+}
+
+/** Every reference in `src` between `a` and `b` (code and templates, never comments) to one of `targets`, with its attribute path. */
+function refsIn(src: string, k: string, a: number, b: number, targets: ReadonlySet<string>): Array<{ at: number; end: number; target: string; tail: string }> {
+  const out: Array<{ at: number; end: number; target: string; tail: string }> = [];
+  const re = /(?<![A-Za-z0-9_.-])([A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)((?:\.[A-Za-z_][A-Za-z0-9_-]*|\[[^\]\n]*\]|\.\d+|\.\*)*)/g;
+  re.lastIndex = a;
+  for (let m = re.exec(src); m && m.index < b; m = re.exec(src)) {
+    if (!targets.has(m[1]!) || k[m.index] === "@") continue;
+    out.push({ at: m.index, end: Math.min(b, m.index + m[0].length), target: m[1]!, tail: m[2] ?? "" });
+  }
+  return out;
+}
+
+/** Whether a substitute reads as one value where it stands: a literal or a plain reference; anything else goes in parentheses. */
+const BARE_EXPR = /^(?:"[^"$%\\\n]*"|-?\d+(?:\.\d+)?|true|false|null|[A-Za-z_][A-Za-z0-9_-]*(?:\.[A-Za-z_][A-Za-z0-9_-]*|\[\d+\])+)$/;
+
+/**
+ * The expression a resource's own block gives `target`'s argument at
+ * `tail` (`.namespace`, `.metadata[0].name`), with any reference in it to
+ * another leaving resource put back the same way; undefined where it does not
+ * resolve: a computed attribute, an instance of a count or for_each, an
+ * argument read through a map, a heredoc, or self, count and each.
+ */
+function argumentExpr(dir: string, target: string, tail: string, leaving: ReadonlySet<string>, depth = 0): string | undefined {
+  if (depth > 8) return undefined;
+  const segs = refSegments(tail);
+  if (!segs || !segs.length || !RES_ADDR.test(target)) return undefined;
+  const b = resourceBlock(dir, target);
+  if (!b) return undefined;
+  const k = codeMask(b.src);
+  const top = childrenOf(k, b.open, b.close);
+  if (top.some((c) => !c.block && (c.name === "count" || c.name === "for_each"))) return undefined;
+  let kids = top;
+  let inBlock = false;
+  for (let i = 0; i < segs.length; i++) {
+    const g = segs[i]!;
+    if ("idx" in g) {
+      // A nested block is a list of one: its first element is the block.
+      if (inBlock && g.idx === 0) continue;
+      return undefined;
+    }
+    const arg = kids.find((c) => !c.block && c.name === g.name);
+    if (arg) {
+      if (i !== segs.length - 1) return undefined;
+      const raw = b.src.slice(arg.at, arg.end).trim();
+      if (!raw || /<<-?[A-Za-z_]/.test(raw)) return undefined;
+      return resolvedExpr(dir, raw, leaving, depth);
+    }
+    const blk = kids.filter((c) => c.block && c.name === g.name);
+    if (blk.length !== 1) return undefined;
+    kids = childrenOf(k, blk[0]!.at, blk[0]!.end - 1);
+    inBlock = true;
+  }
+  return undefined;
+}
+
+/** An argument's expression with each reference to a leaving resource put back as its own argument; undefined when one does not resolve. */
+function resolvedExpr(dir: string, raw: string, leaving: ReadonlySet<string>, depth: number): string | undefined {
+  const k = codeMask(raw);
+  if (/(?<![A-Za-z0-9_.-])(self|count|each)\./.test(raw.split("").map((c, i) => (k[i] === "@" ? " " : c)).join(""))) return undefined;
+  let out = raw;
+  for (const r of refsIn(raw, k, 0, raw.length, leaving).reverse()) {
+    const e = argumentExpr(dir, r.target, r.tail, leaving, depth + 1);
+    if (e === undefined) return undefined;
+    out = out.slice(0, r.at) + e + out.slice(r.end);
+  }
+  const t = out.trim();
+  return BARE_EXPR.test(t) ? t : `(${t})`;
+}
+
+/** The top-level blocks of a file: kind, labels, the line of the head, and the offsets of its braces. */
+function topBlocks(src: string): Array<{ kind: string; labels: string[]; line: number; open: number; close: number }> {
+  const k = codeMask(src);
+  const out: Array<{ kind: string; labels: string[]; line: number; open: number; close: number }> = [];
+  const head = /^[ \t]*([A-Za-z_][A-Za-z0-9_-]*)((?:[ \t]+"[^"\n]*")*)[ \t]*\{/gm;
+  let from = 0;
+  for (let m = head.exec(k); m; m = head.exec(k)) {
+    if (m.index < from) continue;
+    const open = m.index + m[0].length - 1;
+    const close = braceIn(k, open);
+    if (close < 0) break;
+    const labels = [...src.slice(m.index, open).matchAll(/"([^"\n]*)"/g)].map((x) => x[1]!);
+    out.push({ kind: m[1]!, labels, line: src.slice(0, m.index).split("\n").length, open, close });
+    from = close + 1;
+    head.lastIndex = close + 1;
+  }
+  return out;
+}
+
+/**
+ * A leave-out that keeps its readers where it can. `leaving` names the
+ * resource blocks asked to leave. Each place that stays (an output, a local,
+ * a data source, a module call, a provider, another resource) and reads an
+ * argument a leaving block sets in its own code gets that expression in place
+ * of the reference: terraform computes the same value, so no reader changes.
+ * A resource that reads a computed value of one leaves with it, and is a
+ * leaving block in turn; any other place that does is stuck.
+ */
+export function keepReadersPlan(projectDir: string, root: string, leaving: readonly string[]): KeepPlan {
+  const dir = join(projectDir, root);
+  const L = new Set(leaving.filter((a) => RES_ADDR.test(a)));
+  const order = [...L];
+  const files = tfFiles(dir).map((path) => ({ path, src: readOr(path) ?? "" }));
+  type Hit = { place: string; resource: boolean; file: string; src: string; at: number; end: number; target: string; tail: string };
+  let hits: Hit[] = [];
+  for (let round = 0; round < 60; round++) {
+    hits = [];
+    for (const f of files) {
+      const k = codeMask(f.src);
+      for (const b of topBlocks(f.src)) {
+        const addr = b.kind === "resource" && b.labels.length >= 2 ? `${b.labels[0]}.${b.labels[1]}` : "";
+        if (addr && L.has(addr)) continue;
+        if (["variable", "terraform", "moved", "removed", "import"].includes(b.kind)) continue;
+        for (const r of refsIn(f.src, k, b.open + 1, b.close, L)) {
+          const line = f.src.slice(0, r.at).split("\n").length;
+          hits.push({ place: addr || `${relative(dir, f.path)}:${line}`, resource: !!addr, file: f.path, src: f.src, ...r });
+        }
+      }
+    }
+    const more = new Set<string>();
+    for (const h of hits) if (h.resource && argumentExpr(dir, h.target, h.tail, L) === undefined) more.add(h.place);
+    if (!more.size) break;
+    for (const m of more) {
+      L.add(m);
+      order.push(m);
+    }
+  }
+  const subs: KeptRef[] = [];
+  const stuck: KeepPlan["stuck"] = [];
+  const readers: Record<string, string[]> = {};
+  const byFile = new Map<string, { src: string; reps: Array<{ at: number; end: number; expr: string }> }>();
+  for (const h of hits) {
+    const expr = argumentExpr(dir, h.target, h.tail, L);
+    const ref = `${h.target}${h.tail}`;
+    if (expr === undefined) {
+      stuck.push({ place: h.place, ref, target: h.target });
+      continue;
+    }
+    subs.push({ place: h.place, file: relOf(root, relative(dir, h.file)), line: h.src.slice(0, h.at).split("\n").length, ref, expr, target: h.target });
+    const e = byFile.get(h.file) ?? { src: h.src, reps: [] };
+    e.reps.push({ at: h.at, end: h.end, expr });
+    byFile.set(h.file, e);
+  }
+  // The resource blocks that leave because they read a computed value of a leaving one, by the one they read.
+  for (const f of files) {
+    const k = codeMask(f.src);
+    for (const b of topBlocks(f.src)) {
+      const addr = b.kind === "resource" && b.labels.length >= 2 ? `${b.labels[0]}.${b.labels[1]}` : "";
+      if (!addr || !L.has(addr) || leaving.includes(addr)) continue;
+      for (const r of refsIn(f.src, k, b.open + 1, b.close, L)) if (r.target !== addr && argumentExpr(dir, r.target, r.tail, L) === undefined) (readers[r.target] ??= []).includes(addr) || readers[r.target]!.push(addr);
+    }
+  }
+  const edits: FileEdit[] = [];
+  for (const [path, e] of byFile) {
+    let after = e.src;
+    for (const r of e.reps.sort((x, y) => y.at - x.at)) after = after.slice(0, r.at) + r.expr + after.slice(r.end);
+    edits.push(fileEditOf(root, relative(dir, path), e.src, after));
+  }
+  return { subs, leave: order, readers, stuck, edits };
+}
+
 /** The marker the guide writes above a resource it set aside, so the edit can be undone. */
 export const SET_ASIDE_MARK = "# Set aside by the cold-start guide until after the import: ";
 
@@ -1788,4 +2285,125 @@ export function putBackEdit(projectDir: string, root: string, address: string): 
     return fileEditOf(root, path.slice(dir.length + 1), src, after);
   }
   return { none: `${address} is not set aside in ${root}.` };
+}
+
+/** The marker the guide writes above a for_each it took one key out of, naming that key. */
+export const INSTANCE_ASIDE_MARK = "# Set aside by the cold-start guide until after the import, from this for_each: ";
+
+/** The items of a `{ }` or `[ ]` at `open` in masked code, split at commas and line breaks at its own depth. */
+function itemsIn(k: string, open: number): { close: number; items: { start: number; end: number }[] } | undefined {
+  const items: { start: number; end: number }[] = [];
+  let depth = 0;
+  let from = open + 1;
+  const push = (a: number, b: number) => {
+    while (a < b && /[\s@]/.test(k[a]!)) a++;
+    while (b > a && /[\s@]/.test(k[b - 1]!)) b--;
+    if (b > a) items.push({ start: a, end: b });
+  };
+  for (let i = open; i < k.length; i++) {
+    const c = k[i]!;
+    if ("([{".includes(c)) depth++;
+    else if (")]}".includes(c)) {
+      if (--depth === 0) {
+        push(from, i);
+        return { close: i, items };
+      }
+    } else if ((c === "," || c === "\n") && depth === 1) {
+      push(from, i);
+      from = i + 1;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * The edit that takes one instance of a `for_each` block out of the code: its
+ * key leaves the literal set, list or map the block's for_each names, with a
+ * marker line above naming the key. `wide` when the code names the keys in a
+ * way this edit cannot narrow (a variable, a local, a function of them, or
+ * `count`): then only the whole block can leave, and `expr` says what it reads.
+ */
+export function instanceAsideEdit(projectDir: string, root: string, address: string): FileEdit | { none: string; wide?: true; expr?: string } {
+  const m = /^(.+?)\[(.+)\]$/.exec(address);
+  if (!m) return { none: `${address} is not one instance of a block.` };
+  const block = m[1]!;
+  let key: unknown;
+  try {
+    key = JSON.parse(m[2]!);
+  } catch {
+    return { none: `behold did not read the key of ${address}.` };
+  }
+  const b = resourceBlock(join(projectDir, root), block);
+  if (!b) return { none: `behold did not find the block of ${block} in ${root}.` };
+  const k = codeMask(b.src);
+  const kids = childrenOf(k, b.open, b.close);
+  const fe = kids.find((c) => !c.block && c.name === "for_each");
+  if (!fe) {
+    const count = kids.find((c) => !c.block && c.name === "count");
+    return { none: `${block} makes its instances with count.`, wide: true, expr: count ? b.src.slice(count.at, count.end).trim() : "count" };
+  }
+  const exprText = b.src.slice(fe.at, fe.end).trim();
+  const wide = { none: `${block} takes its keys from ${exprText}.`, wide: true as const, expr: exprText };
+  if (typeof key !== "string") return wide;
+  let at = fe.at;
+  while (at < fe.end && /\s/.test(k[at]!)) at++;
+  let open = -1;
+  let isMap = false;
+  const toset = /^toset\s*\(\s*/.exec(k.slice(at, fe.end));
+  if (toset && k[at + toset[0].length] === "[") open = at + toset[0].length;
+  else if (k[at] === "[") open = at;
+  else if (k[at] === "{") {
+    open = at;
+    isMap = true;
+  }
+  if (open < 0) return wide;
+  const list = itemsIn(k, open);
+  if (!list) return wide;
+  // The whole value is the literal (and its toset call): anything after it reads something else.
+  const tail = k.slice(list.close + 1, fe.end).replace(/[\s@]/g, "");
+  if (tail !== (toset ? ")" : "")) return wide;
+  const keyOf = (x: { start: number; end: number }): string | undefined => {
+    const text = b.src.slice(x.start, x.end);
+    if (!isMap) {
+      const s = /^"((?:[^"\\$]|\\.)*)"$/.exec(text);
+      return s ? (JSON.parse(`"${s[1]}"`) as string) : undefined;
+    }
+    const kv = /^(?:"((?:[^"\\$]|\\.)*)"|([A-Za-z_][A-Za-z0-9_-]*))\s*[=:]/.exec(text);
+    return kv ? (kv[1] !== undefined ? (JSON.parse(`"${kv[1]}"`) as string) : kv[2]) : undefined;
+  };
+  const keys = list.items.map(keyOf);
+  if (keys.some((x) => x === undefined)) return wide;
+  const at2 = keys.indexOf(key);
+  if (at2 < 0) return { none: `${block}'s for_each names no key "${key}".` };
+  const item = list.items[at2]!;
+  const oneLine = !b.src.slice(open, list.close).includes("\n");
+  let after: string;
+  if (oneLine) {
+    const rest = list.items.filter((_, i) => i !== at2).map((x) => b.src.slice(x.start, x.end));
+    after = `${b.src.slice(0, open + 1)}${rest.join(", ")}${b.src.slice(list.close)}`;
+  } else {
+    // Its own lines go: from its line's start to the end of the line it ends on, its comma included.
+    const from = b.src.lastIndexOf("\n", item.start - 1) + 1;
+    let to = b.src.indexOf("\n", item.end);
+    if (to < 0) to = b.src.length;
+    if (b.src.slice(from, item.start).trim() || b.src.slice(item.end, to).replace(/^\s*,?/, "").replace(/[\s@]*(#.*|\/\/.*)?$/, "").trim()) {
+      const rest = list.items.filter((_, i) => i !== at2).map((x) => b.src.slice(x.start, x.end));
+      after = `${b.src.slice(0, open + 1)}${rest.join(", ")}${b.src.slice(list.close)}`;
+    } else after = b.src.slice(0, from) + b.src.slice(to + 1);
+  }
+  // The marker line goes above the for_each line, at its indent.
+  const line = b.src.lastIndexOf("\n", fe.start - 1) + 1;
+  const indent = /^[ \t]*/.exec(b.src.slice(line))![0];
+  after = `${after.slice(0, line)}${indent}${INSTANCE_ASIDE_MARK}${JSON.stringify(key)}${eolOf(b.src)}${after.slice(line)}`;
+  return fileEditOf(root, b.file, b.src, after);
+}
+
+/** The resource blocks of a folder whose code names one instance, `type.name["key"]`, as written. */
+export function instanceReaders(dir: string, address: string): string[] {
+  const out: string[] = [];
+  for (const b of blocksOf(dir, "resource").filter((x) => x.labels.length >= 2)) {
+    const a = `${b.labels[0]}.${b.labels[1]}`;
+    if (!address.startsWith(`${a}[`) && b.body.includes(address)) out.push(a);
+  }
+  return out;
 }

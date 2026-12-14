@@ -38,8 +38,11 @@
 // a Deployment, DaemonSet, StatefulSet and ReplicaSet need `spec`, and the gcp lexicon 0.126.0 is the v1.162.0 schemas.
 // 0.124.124 is core with the listings cold adoption reads: Azure role assignments and import ids, Google IAM policies, Kubernetes field
 // managers, identities masked in a stored listing; the aws lexicon 0.124.109 and the terraform lexicon 0.124.105 came out on the same train.
+// 0.124.128 is core with the listings a recovery reads: service-linked roles marked as the platform's, Google coverage per searchable type,
+// credential-named values masked in a stored listing, IAM OIDC providers, Azure custom role definitions, and a Terraform type for every
+// default listed AWS type.
 export const CHANT_RELEASE = {
-  version: "0.124.124",
+  version: "0.124.128",
   released: true,
   lexicons: {
     "@intentius/chant-lexicon-k8s": "0.126.0",

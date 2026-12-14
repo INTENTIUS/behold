@@ -5,7 +5,7 @@
 // way src/cold-start-cli.test.ts stubs them; nothing here reads a cloud or a
 // cluster.
 import { EventEmitter } from "node:events";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
@@ -13,7 +13,7 @@ import { describe, expect, it } from "vitest";
 import { EXIT, runColdStartCli, type ColdStartCliIO } from "./cold-start-cli.ts";
 import { scriptedTerm } from "./cold-start-wizard.ts";
 import { listingUnread, coldStartReportFor, checkRun, finishedListing, listedScopes, listingStoreEnv, parseInputs, unitEnv, type ResolveTool, type SpawnRun } from "./cold-start-run.ts";
-import { estateNouns, reportNouns, listingTokenEnv, ENGINE_AWS_ONLY, estateFamilies, familyListArgv, folderFamilies, folderScopes, lacksIndexScope, mergePairingReports, pairStages } from "./cold-start-providers.ts";
+import { estateNouns, reportNouns, listingTokenEnv, providerSignInEnv, providerSignInLines, ENGINE_AWS_ONLY, estateFamilies, familyListArgv, folderFamilies, folderScopes, lacksIndexScope, mergePairingReports, pairStages } from "./cold-start-providers.ts";
 import { providersOf } from "./cold-start.ts";
 import { candidateFilter, envNeedOf, unreadStop, untakenFilter } from "./cold-start-families.ts";
 
@@ -157,6 +157,30 @@ describe("each family's scope", () => {
     expect(r.scopes).toEqual([{ family: "kubernetes", scopeId: "kind-qfl", kubeconfig: kc, context: "kind-kind-qfl", words: "Cluster kind-qfl (context kind-kind-qfl, platform's output kube_context)." }]);
   });
 
+  it("kubernetes: a context read from another folder's published estate outputs: its published value, else its variable, else it waits for the publish and asks no code edit", () => {
+    const base = tmp("cs-k8s-est-");
+    const kc = join(base, "kubeconfig");
+    writeFileSync(kc, KUBECONFIG());
+    mkdirSync(join(base, "platform"));
+    mkdirSync(join(base, "access"));
+    writeFileSync(join(base, "platform", "main.tf"), K8S_MAIN("kind-kind-qfl"));
+    writeFileSync(join(base, "platform", "outputs.tf"), 'output "kube_context" {\n  value = var.kube_context\n}\noutput "made" {\n  value = kubernetes_namespace.apps.metadata[0].name\n}\n');
+    writeFileSync(join(base, "access", "main.tf"), 'data "terraform_estate_outputs" "platform" {\n  estate = "repo-platform"\n  names  = ["kube_context"]\n}\nprovider "kubernetes" {\n  config_context = data.terraform_estate_outputs.platform.values.kube_context\n}\nresource "kubernetes_namespace_v1" "x" {}\n');
+    const up = (published?: Record<string, string>) => (dir: string, name: string, kind?: string) => (dir === join(base, "access") && name === "platform" && kind === "terraform_estate_outputs" ? { dir: join(base, "platform"), label: "platform", ...(published ? { published } : {}) } : undefined);
+    const env = { KUBE_CONFIG_PATH: kc };
+    // Published: the value the engine read back.
+    const pub = folderScopes(join(base, "access"), "access", { env, vars: {}, upstream: up({ kube_context: "kind-kind-qfl" }) });
+    expect(pub.stops).toEqual([]);
+    expect(pub.scopes[0]).toMatchObject({ context: "kind-kind-qfl", words: "Cluster kind-qfl (context kind-kind-qfl, platform's published output kube_context)." });
+    // Not published yet: the output is the upstream's own variable, given or asked as that variable.
+    expect(folderScopes(join(base, "access"), "access", { env, vars: { kube_context: "kind-kind-qfl" }, upstream: up() }).scopes[0]).toMatchObject({ context: "kind-kind-qfl" });
+    expect(folderScopes(join(base, "access"), "access", { env, vars: {}, upstream: up() }).stops[0]).toMatchObject({ kind: "usage", lines: ["--var kube_context=<context>"] });
+    // An output only a plan knows, not published yet: the folder waits for it, and nothing asks for a code edit.
+    writeFileSync(join(base, "access", "main.tf"), readFileSync(join(base, "access", "main.tf"), "utf8").replace("values.kube_context", "values.made"));
+    const wait = folderScopes(join(base, "access"), "access", { env, vars: {}, upstream: up() });
+    expect(wait.stops[0]!.text).toEqual(["access: its kubernetes provider names its context with platform's output made. behold reads it once platform has published it, and lists the cluster then."]);
+  });
+
   it("kubernetes: a context the kubeconfig lacks is a plain stop; an exec sign-in is run for each listing", () => {
     const a = kfolder("nope");
     expect(folderScopes(a.dir, "k", { env: {}, vars: { kubeconfig_path: a.kc } }).stops[0]!.text[0]).toMatch(/has no context nope/);
@@ -260,7 +284,7 @@ function fakeChild() {
 }
 
 /** A project of Kubernetes folders (and an AWS one with `aws`), and the stand-ins around the command. */
-function harness(o: { aws?: boolean; engineScopes?: boolean; both?: boolean; azure?: boolean; io?: Partial<ColdStartCliIO> } = {}) {
+function harness(o: { aws?: boolean; engineScopes?: boolean; both?: boolean; azure?: boolean; contextVar?: boolean; io?: Partial<ColdStartCliIO> } = {}) {
   const base = tmp("cs-fam-cli-");
   const dir = join(base, "repo");
   const cache = join(base, "cache");
@@ -269,6 +293,8 @@ function harness(o: { aws?: boolean; engineScopes?: boolean; both?: boolean; azu
   writeFileSync(kc, KUBECONFIG());
   mkdirSync(join(dir, "apps"), { recursive: true });
   writeFileSync(join(dir, "apps", "main.tf"), K8S_MAIN("kind-kind-qfl").replace("  type    = string\n", `  type    = string\n  default = "${kc}"\n`));
+  // The context named by a variable with no value, as the walk's estate names it.
+  if (o.contextVar) writeFileSync(join(dir, "apps", "main.tf"), readFileSync(join(dir, "apps", "main.tf"), "utf8").replace('config_context = "kind-kind-qfl"', "config_context = var.kube_context") + 'variable "kube_context" {\n  type = string\n}\n');
   if (o.aws) {
     mkdirSync(join(dir, "net"), { recursive: true });
     writeFileSync(join(dir, "net", "main.tf"), AWS_MAIN);
@@ -349,7 +375,7 @@ function harness(o: { aws?: boolean; engineScopes?: boolean; both?: boolean; azu
     const code = await runColdStartCli([dir, ...argv], io);
     return { code, out: out.join(""), err: err.join("") };
   };
-  return { dir, data, kc, calls, posts, run, cache };
+  return { dir, data, kc, calls, posts, run, cache, io };
 }
 
 describe("behold cold-start on Kubernetes code", () => {
@@ -406,6 +432,10 @@ describe("matching a folder against each listing its code reaches", () => {
     const pair = h.calls.find((c) => c.args.some((x) => x.startsWith("-pair-out=")));
     expect(pair?.args).toContain("-index-scope=kubernetes/kind-qfl");
     expect(readFileSync(join(h.dir, "apps", "pairs.jsonl"), "utf8")).toContain("kubernetes_namespace.apps");
+    // The match's log names the listing it read, under the line the table shows.
+    const logs = readdirSync(h.cache, { recursive: true, encoding: "utf8" }).filter((f) => /(^|\/)pair--[^/]*\.log$/.test(f));
+    expect(logs.length).toBeGreaterThan(0);
+    expect(logs.map((f) => readFileSync(join(h.cache, f), "utf8")).join("\n")).toContain("behold: this match reads the listing kubernetes/kind-qfl (-index-scope=kubernetes/kind-qfl).");
   });
 
   it("a mixed folder: AWS as before, then the cluster into behold's cache, merged into one pairs file and one report", async () => {
@@ -517,6 +547,24 @@ describe("a listing's sign-in from the family's own tool", () => {
     expect(r.env).toEqual({});
     expect(r.why).toBe("az gave no token: ERROR: Please run 'az login' to setup account. Sign in with az login, then run behold cold-start again.");
   });
+  it("signs a folder's Google provider in for the engine and terraform from the listing's token source; Azure, AWS and Kubernetes folders get nothing", () => {
+    const d = bin();
+    const read = () => ({ ok: true, out: "tok-9\n", err: "" });
+    const folder = (code: string) => {
+      const f = tmp("cs-sign-");
+      writeFileSync(join(f, "main.tf"), code);
+      return f;
+    };
+    const g = folder('provider "google" {\n  project = "example-project"\n}\nresource "google_pubsub_topic" "t" {}\n');
+    expect(providerSignInEnv(g, { PATH: d }, read)).toEqual({ env: { GOOGLE_OAUTH_ACCESS_TOKEN: "tok-9" } });
+    expect(providerSignInEnv(g, { PATH: d, CHANT_GCP_TOKEN: "given" }, read)).toEqual({ env: { GOOGLE_OAUTH_ACCESS_TOKEN: "given" } });
+    expect(providerSignInEnv(g, { PATH: d, GOOGLE_APPLICATION_CREDENTIALS: "/k.json" }, read)).toEqual({ env: {} });
+    expect(providerSignInLines(g, { PATH: d })).toEqual([{ family: "gcp", variable: "GOOGLE_OAUTH_ACCESS_TOKEN", line: "export GOOGLE_OAUTH_ACCESS_TOKEN=$(gcloud auth print-access-token)" }]);
+    // A provider block that signs in from the code keeps its own sign-in.
+    expect(providerSignInEnv(folder('provider "google" {\n  credentials = file("k.json")\n}\nresource "google_pubsub_topic" "t" {}\n'), { PATH: d }, read)).toEqual({ env: {} });
+    expect(providerSignInEnv(g, { PATH: d }, () => ({ ok: false, out: "", err: "ERROR: no active account" })).why).toBe("gcloud gave no token: ERROR: no active account. Sign in with gcloud auth login, then run behold cold-start again.");
+    for (const code of ['resource "azurerm_resource_group" "r" {}\n', 'resource "aws_vpc" "v" {}\n', 'resource "kubernetes_namespace" "n" {}\n']) expect(providerSignInEnv(folder(code), { PATH: d, BEHOLD_AZURE_TOKEN: "t" }, read)).toEqual({ env: {} });
+  });
 });
 
 describe("the words an estate's clouds are said with", () => {
@@ -564,6 +612,42 @@ describe("a provider's scope from a shell setting the shell lacks", () => {
     expect(after).not.toContain("Which subscription");
   });
 
+  it("--status takes ARM_SUBSCRIPTION_ID from the sign-in as the walk does, and keeps and says nothing", async () => {
+    const io = { scopeValue: (kind: string) => (kind === "subscription" ? { value: "sub-guess", source: "the az default subscription" } : undefined), scopeList: () => [{ value: "sub-guess", name: "only" }] };
+    const h = harness({ azure: true, io });
+    const r = await h.run(["--state", "local", "--status"]);
+    expect(r.code, r.out + r.err).not.toBe(EXIT.usage);
+    expect(r.out).not.toContain("ARM_SUBSCRIPTION_ID is not set");
+    expect(r.err).not.toContain("for this session");
+    // Several subscriptions: the one picked in the walk is the one --status reads.
+    const two = harness({ azure: true, io: { scopeValue: () => ({ value: "sub-b", source: "the az default subscription" }), scopeList: () => [{ value: "sub-a", name: "dev" }, { value: "sub-b", name: "prod" }] } });
+    await two.run(["--state", "local", "--answer", "scope.ARM_SUBSCRIPTION_ID=sub-a"]);
+    const st = await two.run(["--state", "local", "--status"]);
+    expect(st.code, st.out).not.toBe(EXIT.usage);
+    expect(st.out).not.toContain("ARM_SUBSCRIPTION_ID is not set");
+    expect(st.out).not.toContain("Which subscription");
+  });
+
+  it("says the subscription came from the az sign-in, never from ARM_SUBSCRIPTION_ID, on the wizard's header and in --status; a shell setting is named as the shell's", async () => {
+    const io = { scopeValue: (kind: string) => (kind === "subscription" ? { value: "00000000-0000-0000-0000-000000000001", source: "the az default subscription" } : undefined), scopeList: () => [{ value: "00000000-0000-0000-0000-000000000001", name: "only" }] };
+    const t = scriptedTerm(["q"]);
+    const h = harness({ azure: true, io: { ...io, term: t } });
+    h.io.env.BEHOLD_AZURE_TOKEN = "token-for-test";
+    await h.run(["--state", "local"]);
+    // A later process starts with the shell's environment: the value behold set is gone from it.
+    delete h.io.env.ARM_SUBSCRIPTION_ID;
+    const head = t.out.join("");
+    expect(head).not.toContain("(ARM_SUBSCRIPTION_ID)");
+    const st = await h.run(["--state", "local", "--status"]);
+    expect(st.err).toContain("Subscription 00000000-0000-0000-0000-000000000001 (from your az sign-in).");
+    expect(st.out + st.err).not.toContain("(ARM_SUBSCRIPTION_ID)");
+    // Set in the shell: the shell's.
+    h.io.env.ARM_SUBSCRIPTION_ID = "00000000-0000-0000-0000-000000000001";
+    const sh = await h.run(["--state", "local", "--status"]);
+    expect(sh.out + sh.err).not.toContain("from your az sign-in");
+    expect(sh.err).toContain("(ARM_SUBSCRIPTION_ID).");
+  });
+
   it("asks for ARM_SUBSCRIPTION_ID only when no signed-in tool names one", async () => {
     const h = harness({ azure: true, io: { scopeValue: () => undefined, scopeList: () => [] } });
     const r = await h.run(["--state", "local", "--json"]);
@@ -573,6 +657,30 @@ describe("a provider's scope from a shell setting the shell lacks", () => {
   it("reads the need from the stop's own line", () => {
     expect(envNeedOf(["ARM_SUBSCRIPTION_ID=<subscription id> behold cold-start ."])).toEqual({ what: "env", name: "ARM_SUBSCRIPTION_ID", holds: "subscription id" });
     expect(envNeedOf(["--var project=<project id>"])).toBeUndefined();
+  });
+});
+
+describe("a kubernetes provider whose context is a variable with no value", () => {
+  it("on the wizard: the kubeconfig's contexts are the choices, its current one first and marked, Enter takes it, and the kubeconfig is left as it was", async () => {
+    const t = scriptedTerm(["enter", "q"]);
+    const h = harness({ contextVar: true, io: { term: t } });
+    const kc = h.kc;
+    const before = readFileSync(kc, "utf8");
+    await h.run(["--state", "local"]);
+    const screens = t.screens();
+    const pick = screens.find((x) => x.includes("Which context for var.kube_context?"))!;
+    expect(pick).toBeDefined();
+    expect(pick).toMatch(/› 1 {2}kind-kind-qfl/);
+    expect(pick).toContain("kind-kind-qfl  the kubeconfig's current context");
+    expect(pick).toMatch(/2 {2}other/);
+    expect(pick).toContain("type another value");
+    expect(pick).not.toContain("kube_context = ");
+    // Enter took the current context: the listing names it, and the question is not asked again.
+    const after = screens.slice(screens.indexOf(pick) + 1).join("\n");
+    expect(after).not.toContain("Which context for var.kube_context?");
+    const listing = h.calls.find((c) => c.args.includes("index") && c.args.includes("kubernetes"));
+    expect(listing?.args).toEqual(expect.arrayContaining(["--context", "kind-kind-qfl"]));
+    expect(readFileSync(kc, "utf8")).toBe(before);
   });
 });
 
@@ -610,7 +718,9 @@ describe("a folder behold cannot connect yet holds only itself and its readers",
     mkdirSync(join(h.dir, "reader"), { recursive: true });
     writeFileSync(join(h.dir, "reader", "main.tf"), 'provider "aws" {\n  region = "us-east-1"\n}\ndata "terraform_remote_state" "apps" {\n  backend = "local"\n  config = {\n    path = "../apps/terraform.tfstate"\n  }\n}\nresource "aws_sqs_queue" "q" {}\n');
     const r = await h.run(["--state", "local", "--plain"]);
-    expect(r.out + r.err).not.toMatch(/connects with host and credentials/);
+    // The folder and its reader stay in the table, waiting, each with why; the run goes on with net.
+    expect(r.out).toMatch(/apps\s+waiting\s+its kubernetes provider connects with host and credentials/);
+    expect(r.out).toMatch(/reader\s+waiting\s+reader reads the state of apps, which is held back\./);
     expect(h.calls.some((c) => c.args.includes("index") && c.args.includes("aws"))).toBe(true);
     expect(h.calls.some((c) => c.args.includes("index") && c.args.includes("kubernetes"))).toBe(false);
     const pairs = h.calls.filter((c) => c.args.some((a) => a.startsWith("-pair-out=")));

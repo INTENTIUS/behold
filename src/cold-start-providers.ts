@@ -97,7 +97,7 @@ export const PUBLIC_FAMILIES: Readonly<Record<Family, { named: boolean; signIn: 
   aws: { named: true, signIn: "AWS: your credentials in this shell (a profile, or AWS_* variables).", records: ["s3://bucket[/prefix]"] },
   kubernetes: { named: true, signIn: "Kubernetes: the kubeconfig context the code names, else the current one. An EKS cluster the code reads: your AWS credentials.", records: [] },
   azure: { named: true, signIn: "Azure: your az login. behold asks az for a token and takes the subscription from az.", records: ["azblob://account/container[/prefix]?resource_group=<group>"] },
-  gcp: { named: true, signIn: "Google Cloud: your gcloud login. behold asks gcloud for a token and takes the project from gcloud.", records: ["gs://bucket[/prefix]"] },
+  gcp: { named: true, signIn: "Google Cloud: your gcloud login. behold asks gcloud for a fresh token for each run and takes the project from gcloud.", records: ["gs://bucket[/prefix]"] },
   cloudflare: { named: false, signIn: "Cloudflare: an API token in CLOUDFLARE_API_TOKEN.", records: [] },
 });
 
@@ -260,13 +260,16 @@ export function argValue(dir: string, expr: string | undefined, vars: Readonly<R
   if (expr === undefined) return undefined;
   const lit = literal(expr);
   if (lit !== undefined) return { value: lit, from: "your code" };
-  const r = /^data\.terraform_remote_state\.([A-Za-z_][A-Za-z0-9_-]*)\.outputs\.([A-Za-z_][A-Za-z0-9_-]*)$/.exec(expr.trim());
+  const r = outputRead(expr);
   if (r && upstream && depth < 4) {
-    // Another folder's output: read in that folder, when its value is a literal or one of its variables.
-    const up = upstream(dir, r[1]!);
-    const out = up ? outputExpression(up.dir, r[2]!) : undefined;
+    // Another folder's output: the value that folder has published, else read in that folder, when its value is a literal or one of its variables.
+    const name = r.output;
+    const up = upstream(dir, r.read, r.kind);
+    const published = up?.published?.[name];
+    if (up && published !== undefined) return { value: published, from: `${up.label}'s published output ${name}` };
+    const out = up ? outputExpression(up.dir, name) : undefined;
     const got = up && out !== undefined ? argValue(up.dir, out, vars, env, upstream, depth + 1) : undefined;
-    if (got && !("expression" in got)) return "value" in got ? { value: got.value, from: `${up!.label}'s output ${r[2]}` } : { variable: got.variable, via: `${up!.label}'s output ${r[2]}`, at: got.at ?? up!.label };
+    if (got && !("expression" in got)) return "value" in got ? { value: got.value, from: `${up!.label}'s output ${name}` } : { variable: got.variable, via: `${up!.label}'s output ${name}`, at: got.at ?? up!.label };
   }
   // A local, or another resource's argument in the same folder: followed to its own expression.
   const loc = /^local\.([A-Za-z_][A-Za-z0-9_-]*)$/.exec(expr.trim())?.[1];
@@ -284,8 +287,24 @@ export function argValue(dir: string, expr: string | undefined, vars: Readonly<R
   return found ? { value: found, from: "your code", defaultOf: v } : { variable: v };
 }
 
-/** The folder a `data.terraform_remote_state.<name>` read in `dir` names, in this repository, if it names one. */
-export type Upstream = (dir: string, read: string) => { dir: string; label: string } | undefined;
+/** An expression that reads one output of another folder: the data source, its name, and the output. */
+export function outputRead(expr: string): { kind: UpstreamKind; read: string; output: string } | undefined {
+  const r =
+    /^data\.(terraform_remote_state)\.([A-Za-z_][A-Za-z0-9_-]*)\.outputs(?:\.([A-Za-z_][A-Za-z0-9_-]*)|\[\s*"([^"]+)"\s*\])$/.exec(expr.trim()) ??
+    /^data\.(terraform_estate_outputs)\.([A-Za-z_][A-Za-z0-9_-]*)\.values(?:\.([A-Za-z_][A-Za-z0-9_-]*)|\[\s*"([^"]+)"\s*\])$/.exec(expr.trim());
+  return r ? { kind: r[1] as UpstreamKind, read: r[2]!, output: (r[3] ?? r[4])! } : undefined;
+}
+
+/** The data source a read of another folder's outputs goes through. */
+export type UpstreamKind = "terraform_remote_state" | "terraform_estate_outputs";
+
+/**
+ * The folder a `data.terraform_remote_state.<name>` or
+ * `data.terraform_estate_outputs.<name>` read in `dir` names, in this
+ * repository, if it names one: with the plain values that folder has
+ * published, once the engine read them back.
+ */
+export type Upstream = (dir: string, read: string, kind?: UpstreamKind) => { dir: string; label: string; published?: Readonly<Record<string, string>> } | undefined;
 
 /** A `locals` entry's expression in a folder's own files. */
 export function localExpression(dir: string, name: string): string | undefined {
@@ -403,6 +422,48 @@ export function defaultKubeconfig(env: NodeJS.ProcessEnv, home: string): { path:
   return { path: join(home, ".kube", "config"), from: "your kubeconfig" };
 }
 
+/** The contexts of a kubeconfig, and its current one. */
+export interface KubeContexts {
+  path: string;
+  current: string;
+  contexts: string[];
+}
+
+/**
+ * For each kubernetes provider of a folder that names its context with
+ * var.<name>, the contexts of the kubeconfig that provider reads (its
+ * config_path, else KUBE_CONFIG_PATH): read, never written. A provider whose
+ * kubeconfig is unknown before a plan, or unreadable, gives none.
+ */
+export function kubeContextsFor(dir: string, name: string, ctx: ScopeContext): KubeContexts[] {
+  const home = ctx.home ?? homedir();
+  const vars = ctx.vars ?? {};
+  const out: KubeContexts[] = [];
+  for (const f of folderFamilies(dir)) {
+    if (f.family !== "kubernetes") continue;
+    for (const cfg of f.configs) {
+      const c = argValue(dir, cfg.attrs.config_context, vars, ctx.env, ctx.upstream);
+      if (!c || !("variable" in c) || c.variable !== name) continue;
+      // With no config_path the provider reads KUBE_CONFIG_PATH(S) only, as kubernetesScope says.
+      if (cfg.attrs.config_path === undefined && !ctx.env.KUBE_CONFIG_PATH && !ctx.env.KUBE_CONFIG_PATHS) continue;
+      const p = argValue(dir, cfg.attrs.config_path, vars, ctx.env, ctx.upstream);
+      if (p && !("value" in p)) continue;
+      const path = p && "value" in p ? resolve(dir, tilde(p.value, home)) : defaultKubeconfig(ctx.env, home).path;
+      if (out.some((x) => x.path === path)) continue;
+      let doc: Rec;
+      try {
+        doc = (parseYAML(readFileSync(path, "utf8")) ?? {}) as Rec;
+      } catch {
+        continue;
+      }
+      const contexts = (Array.isArray(doc.contexts) ? doc.contexts : []).map((e) => (e as Rec)?.name).filter((n): n is string => typeof n === "string" && n !== "");
+      const cur = typeof doc["current-context"] === "string" ? (doc["current-context"] as string) : "";
+      if (contexts.length) out.push({ path, current: contexts.includes(cur) ? cur : "", contexts });
+    }
+  }
+  return out;
+}
+
 function kubernetesScope(dir: string, label: string, cfg: ProviderConfig | undefined, ctx: ScopeContext): FamilyScope | ScopeStop {
   const home = ctx.home ?? homedir();
   const vars = ctx.vars ?? {};
@@ -437,7 +498,13 @@ function kubernetesScope(dir: string, label: string, cfg: ProviderConfig | undef
   const file = p && "value" in p ? { path: resolve(dir, tilde(p.value, home)), from: p.from === "your code" ? "your code" : p.from } : defaultKubeconfig(ctx.env, home);
   const c = argValue(dir, attrs.config_context, vars, ctx.env, ctx.upstream);
   if (c && "variable" in c) return stop("usage", [`${label}: its kubernetes provider names its context with ${varWords(c)}, which has no value. behold lists no context the code does not name.`], [`--var ${c.variable}=<context>`]);
-  if (c && "expression" in c) return stop("fix", [`${label}: its kubernetes provider names its context with ${c.expression}. behold cannot read that before the folder is planned, and lists no context the code does not name.`, "Set config_context to a name or a variable. Then run behold cold-start again."]);
+  if (c && "expression" in c) {
+    // Another folder's output this repository holds: the folder waits until that folder has published it, and asks nothing of the code.
+    const o = outputRead(c.expression);
+    const up = o && ctx.upstream ? ctx.upstream(dir, o.read, o.kind) : undefined;
+    if (o && up && !up.published) return stop("fix", [`${label}: its kubernetes provider names its context with ${up.label}'s output ${o.output}. behold reads it once ${up.label} has published it, and lists the cluster then.`]);
+    return stop("fix", [`${label}: its kubernetes provider names its context with ${c.expression}. behold cannot read that before the folder is planned, and lists no context the code does not name.`, "Set config_context to a name or a variable. Then run behold cold-start again."]);
+  }
   let doc: Rec;
   try {
     doc = (parseYAML(readFileSync(file.path, "utf8")) ?? {}) as Rec;
@@ -496,9 +563,9 @@ function idScope(family: "azure" | "gcp", dir: string, label: string, cfg: Provi
 }
 
 /** How behold asks a family's own sign-in tool for a listing token. Data. */
-export const TOKEN_COMMANDS: Readonly<Record<"azure" | "gcp", { tool: string; args: (scopeId: string) => string[]; variable: string }>> = Object.freeze({
-  azure: { tool: "az", args: (id: string) => ["account", "get-access-token", "--subscription", id, "--resource", "https://management.azure.com", "--query", "accessToken", "-o", "tsv"], variable: "BEHOLD_AZURE_TOKEN" },
-  gcp: { tool: "gcloud", args: () => ["auth", "print-access-token"], variable: "BEHOLD_GCP_TOKEN" },
+export const TOKEN_COMMANDS: Readonly<Record<"azure" | "gcp", { tool: string; args: (scopeId: string) => string[]; variable: string; login: string }>> = Object.freeze({
+  azure: { tool: "az", args: (id: string) => ["account", "get-access-token", "--subscription", id, "--resource", "https://management.azure.com", "--query", "accessToken", "-o", "tsv"], variable: "BEHOLD_AZURE_TOKEN", login: "az login" },
+  gcp: { tool: "gcloud", args: () => ["auth", "print-access-token"], variable: "BEHOLD_GCP_TOKEN", login: "gcloud auth login" },
 });
 
 /** A tool's path on PATH, or undefined. The image's stand-in directory (BEHOLD_AWS_STANDIN) is passed over. */
@@ -530,13 +597,84 @@ const readToken: TokenRead = (cmd, args, env) => {
 export function listingTokenEnv(family: string, scopeId: string, env: NodeJS.ProcessEnv, read: TokenRead = readToken): { env: NodeJS.ProcessEnv; why?: string } {
   if (family !== "azure" && family !== "gcp") return { env: {} };
   if ((FAMILY_TOKENS[family] ?? []).some((n) => env[n])) return { env: {} };
+  const t = toolToken(family, scopeId, env, read);
+  return "token" in t ? { env: { [TOKEN_COMMANDS[family].variable]: t.token } } : { env: {}, ...(t.why ? { why: t.why } : {}) };
+}
+
+/** A fresh token from a family's own sign-in tool on PATH, or why there is none ("" when the tool is not there). */
+function toolToken(family: "azure" | "gcp", scopeId: string, env: NodeJS.ProcessEnv, read: TokenRead): { token: string } | { why: string } {
   const c = TOKEN_COMMANDS[family];
   const cmd = toolOnPath(c.tool, env);
-  if (!cmd) return { env: {} };
+  if (!cmd) return { why: "" };
   const r = read(cmd, c.args(scopeId), env);
   const token = r.out.trim();
-  if (!r.ok || !token || /\s/.test(token)) return { env: {}, why: `${c.tool} gave no token: ${(r.err.trim().split("\n").pop() ?? "").slice(0, 200).replace(/\.$/, "") || "it printed nothing"}. Sign in with ${family === "azure" ? "az login" : "gcloud auth login"}, then run behold cold-start again.` };
-  return { env: { [c.variable]: token } };
+  if (!r.ok || !token || /\s/.test(token)) return { why: `${c.tool} gave no token: ${(r.err.trim().split("\n").pop() ?? "").slice(0, 200).replace(/\.$/, "") || "it printed nothing"}. Sign in with ${c.login}, then run behold cold-start again.` };
+  return { token };
+}
+
+/**
+ * How a family's provider signs in under the engine and terraform when the
+ * person's shell holds only the family's own login. `variable` is the
+ * setting the provider reads a token from; behold sets it from the listing's
+ * token source (the family's token variable, else its sign-in tool). `own`
+ * are the settings a person signs the provider in with: any one set, and
+ * behold adds nothing. `code` are the provider block arguments that sign it
+ * in from the code: a folder whose block sets one gets nothing either.
+ *
+ * Families not here sign in with nothing behold adds: AWS from the shell's
+ * credentials, Kubernetes from the kubeconfig (an exec user runs its own
+ * command), Cloudflare from CLOUDFLARE_API_TOKEN, which its listing reads
+ * too, and Azure from the az login, which the azurerm provider reads itself.
+ * The azurerm provider takes no access token from a variable, so
+ * BEHOLD_AZURE_TOKEN signs in the listing alone.
+ */
+export const PROVIDER_SIGN_IN: Readonly<Partial<Record<Family, { variable: string; own: readonly string[]; code: readonly string[]; tool: "gcp" }>>> = Object.freeze({
+  gcp: { variable: "GOOGLE_OAUTH_ACCESS_TOKEN", own: ["GOOGLE_OAUTH_ACCESS_TOKEN", "GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_CREDENTIALS", "GOOGLE_CLOUD_KEYFILE_JSON", "GCLOUD_KEYFILE_JSON"], code: ["credentials", "access_token"], tool: "gcp" },
+});
+
+/** The families of a folder whose provider behold signs in for its engine and terraform runs: each with the setting it would set. */
+export function providerSignIns(dir: string, env: NodeJS.ProcessEnv): { family: Family; variable: string }[] {
+  const out: { family: Family; variable: string }[] = [];
+  for (const f of folderFamilies(dir)) {
+    const p = PROVIDER_SIGN_IN[f.family];
+    if (!p || p.own.some((n) => env[n])) continue;
+    if (f.configs.some((c) => p.code.some((a) => a in c.attrs))) continue;
+    out.push({ family: f.family, variable: p.variable });
+  }
+  return out;
+}
+
+/** The shell lines that sign a folder's providers in for a terraform or engine line the person runs: one per family behold signs in for. */
+export function providerSignInLines(dir: string, env: NodeJS.ProcessEnv): { family: Family; variable: string; line: string }[] {
+  return providerSignIns(dir, env).map(({ family, variable }) => {
+    const c = TOKEN_COMMANDS[PROVIDER_SIGN_IN[family]!.tool];
+    return { family, variable, line: `export ${variable}=$(${[c.tool, ...c.args("")].join(" ")})` };
+  });
+}
+
+/**
+ * The environment an engine or terraform run of a folder needs to sign in,
+ * beside the person's own: for each family in {@link PROVIDER_SIGN_IN} the
+ * folder uses, its provider's token variable, from the family's token
+ * variable when set, else a fresh token from its sign-in tool. Asked for each
+ * run (a token lasts about an hour), held in memory and handed to the child
+ * only: never printed, written or part of a plan's answers.
+ */
+export function providerSignInEnv(dir: string, env: NodeJS.ProcessEnv, read: TokenRead = readToken): { env: NodeJS.ProcessEnv; why?: string } {
+  const out: NodeJS.ProcessEnv = {};
+  const why: string[] = [];
+  for (const { family, variable } of providerSignIns(dir, env)) {
+    const tool = PROVIDER_SIGN_IN[family]!.tool;
+    const given = (FAMILY_TOKENS[family] ?? []).map((n) => env[n]).find((v): v is string => !!v);
+    if (given) {
+      out[variable] = given;
+      continue;
+    }
+    const t = toolToken(tool, "", env, read);
+    if ("token" in t) out[variable] = t.token;
+    else if (t.why) why.push(t.why);
+  }
+  return { env: out, ...(why.length ? { why: why.join(" ") } : {}) };
 }
 
 /** The expressions a folder's own resources and data sources of these providers give `arg`, each once. */
