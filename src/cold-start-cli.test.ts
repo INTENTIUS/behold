@@ -2622,7 +2622,7 @@ describe("behold cold-start: the wizard", () => {
     // Done: the head, the count, what the account saw and the report; the undo line only behind ?.
     const first = out.indexOf("Recovered.\n");
     const firstDone = out.slice(first, out.indexOf("[q] stop", first));
-    expect(firstDone).toMatch(/^Recovered\.\n2 of 2 resources in state\.\nNothing in your account changed\.\n\nThe report: file:\/\/\S+\n\n\[o\] open the report   \[v\] view in behold   \[Enter\] finish   \[\?\] more   $/);
+    expect(firstDone).toMatch(/^Recovered\.\n2 of 2 resources in state\.\nNothing in your account changed\.\nTo plan each one yourself, run its two lines\. terraform plan says No changes:\ncd app && terraform init -reconfigure\ncd app && terraform plan\ncd net && terraform init -reconfigure\ncd net && terraform plan\n\nThe report: file:\/\/\S+\n\n\[o\] open the report   \[v\] view in behold   \[Enter\] finish   \[\?\] more   $/);
     expect(out.slice(first + firstDone.length)).toContain("To see what undoes the guide's edits: behold cold-start");
     // No screen asks what behold read: the account and region are a fact line above the first question.
     expect(out).not.toContain("Recover these?");
@@ -5703,7 +5703,7 @@ describe("behold cold-start: a resource the plan would make", () => {
     expect(code).not.toMatch(/^resource /m);
     // The reader was matched: it leaves the match, its imports are written again, and the folder plans again.
     expect(imports()).toBeGreaterThan(i0);
-    expect(plans()).toBeGreaterThan(p0);
+    expect(plans(), r.out + r.err).toBeGreaterThan(p0);
     expect(r.out).not.toContain("add.app.aws_sqs_queue.x");
     expect(r.code).toBe(EXIT.apply);
   });

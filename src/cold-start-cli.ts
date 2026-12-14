@@ -1739,8 +1739,9 @@ class Session {
 
   /** Read everything the panel reads (web/app.js coldRefresh), in the same order. */
   async refresh(reread = false): Promise<void> {
-    // The pairs each engine run is handed name only blocks the code declares: a block out of the code takes its line out, and back with it.
-    if (!this.o.status) this.syncPairs();
+    // The pairs an engine run is handed (-ids, approve) name only blocks the code declares: a block out of the code takes its line out, and back with it.
+    // The state ending's pairs are the match's own, and its imports leave a left-out address by matchOut.
+    if (!this.o.status && this.state.choice === "stateless") this.syncPairs();
     // Read the repository and the graph again only when a file they read changed since the last read, or a listing ran.
     if (reread) {
       const now = projectPrint(this.project);
@@ -1757,6 +1758,12 @@ class Session {
       this.get(`/api/cold-start/roots?${[...(units.length ? [`units=${encodeURIComponent(units.join(","))}`] : []), ...(this.o.status ? ["asOf=files"] : [])].join("&")}`),
       this.get("/api/cold-start/git"),
     ]);
+    // A line held out of a pairs file is still a match: the file is counted with it, so the match is not run again to put it back.
+    for (const r of (roots && roots.roots) || []) {
+      const held = (name: string) => ((this.kept.pairsOut ?? {})[r.dir === "." ? name : `${r.dir}/${name}`] ?? []).length;
+      if (r.pairsFile && typeof r.pairsFile.lines === "number") r.pairsFile = { ...r.pairsFile, lines: r.pairsFile.lines + held("pairs.jsonl") };
+      for (const [d, u] of Object.entries((r.units ?? {}) as Record<string, Any>)) if (u && u.pairsFile && typeof u.pairsFile.lines === "number") u.pairsFile = { ...u.pairsFile, lines: u.pairsFile.lines + held(`${d}.pairs.jsonl`) };
+    }
     Object.assign(this.F, { files, graph, runs, roots, git, written: (roots && roots.written) || [], edits: {}, remoteEdits: {}, targets: {}, outputsEdits: {}, approved: this.kept.approved ?? {} });
     // The nouns sentences use come from the estate's provider family: account and region, subscription and location, and so on.
     G.setNouns(estateNouns(estateFamilies(((files && files.roots) || []).map((r: Any) => join(this.project, String(r.dir))))));
