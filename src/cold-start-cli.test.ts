@@ -6131,6 +6131,33 @@ describe("behold cold-start: Done's put-back lines", () => {
     expect(backs[0]).toContain("put-back.app.aws_sqs_queue.x=write");
     for (const l of backs) expect(l).toMatch(/aws_sqs_queue\.(\w+): .*put-back\.app\.aws_sqs_queue\.\1=write|^To put it back and match it: .*put-back\.app\.aws_sqs_queue\.x=write/);
   });
+
+  const leftOutDone = async (reason: string, unclaimed: Record<string, unknown>[]) => {
+    const h = harness({ report: { app: () => ({ unmatched: [{ address: "aws_iam_role.r", type: "aws_iam_role", reason, candidates: [] }], unclaimed }) } });
+    writeFileSync(join(h.dir, "app", "role.tf"), 'resource "aws_iam_role" "r" {\n  name = "r"\n}\n');
+    await h.run(FIRST);
+    const outs = await walkToEnd(h, ["--answer", "match.app.aws_iam_role.r=out"]);
+    return outs.at(-1)!.replace(/\s+/g, " ");
+  };
+  const ROLE = { node: `aws/${ACCT}/us-east-1/listed/r-1`, type: "aws_iam_role", id: "r-1", name: "r", tags: {} };
+
+  it("a left-out resource whose kind the listing holds live with no code is said live and out of the state, with its put-back line, never listed nowhere", async () => {
+    const done = await leftOutDone("No listed role has name r.", [ROLE]);
+    expect(done).toContain("Left out of the state: app aws_iam_role.r (set aside in app/role.tf).");
+    expect(done).not.toContain("listed nowhere");
+    expect(done).toMatch(/It is in the \w+ and out of the state only\. Put it back and match it to import it\./);
+    expect(done).toContain("put-back.app.aws_iam_role.r=write");
+  });
+
+  it("a match the engine could not try (an argument not known) is never said listed nowhere", async () => {
+    const done = await leftOutDone("A role row is matched on its name, and its name argument is not known from configuration. Pair it from a log or by hand.", []);
+    expect(done).not.toContain("listed nowhere");
+  });
+
+  it("listed nowhere only when the listing holds no object of its kind", async () => {
+    const done = await leftOutDone("No listed role has name r.", []);
+    expect(done).toContain("It is listed nowhere.");
+  });
 });
 
 describe("behold cold-start: Done's list of changes someone else made", () => {

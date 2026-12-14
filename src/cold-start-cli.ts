@@ -3985,8 +3985,11 @@ function nothingListed(s: Session, key: string, address: string): boolean {
   const row = (G.pairFacts(s.state, s.F).rows as Any[]).find((x) => x.key === key);
   const report = (row && row.section && row.section.report) || {};
   const raw = [...(report.ambiguous || []), ...(report.unmatched || [])].find((x: Any) => x && x.address === address);
-  // An id the engine could not read (its provider could not be set up) says nothing about what the listing holds.
-  return !!raw && !(raw.candidates || []).length && !/could not be (read|configured)/.test(String(raw.reason || ""));
+  // An id the engine could not read (its provider could not be set up), or a match it could not try (an argument not known, a kind the listing does not hold), says nothing about what the listing holds.
+  if (!raw || (raw.candidates || []).length || /could not be (read|configured)|not known|does not hold this kind|no ARM resource type|no listed row/i.test(String(raw.reason || ""))) return false;
+  // A live object of its kind that no code claims, in any folder's listing: it may be this one.
+  const type = String(raw.type || address.replace(/^(module\.[^.]+\.)*/, "").split(".")[0]);
+  return !(G.pairFacts(s.state, s.F).rows as Any[]).some((x) => (((x.section && x.section.report && x.section.report.unclaimed) || []) as Any[]).some((o) => o && o.type === type));
 }
 
 /** The addresses an open match's import id is built from, as the engine names them. */
