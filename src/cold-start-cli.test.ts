@@ -1227,7 +1227,7 @@ describe("behold cold-start: move to a new backend", () => {
     expect(done.code).toBe(EXIT.recovered);
     expect(doc.report).toMatch(/cold-start\.html$/);
     // The count is the tool's own reading of each folder, made again after the last line it handed over.
-    expect(doc.next.text[0]).toMatch(/^The tool reads its tags on \d+ resources? in 2 folders, with \d+ records? in the records bucket\. Each folder's plan adds and destroys nothing\.$/);
+    expect(doc.next.text[0]).toMatch(/^The engine tagged \d+ resources? in 2 folders, with \d+ records? in the records bucket\. The release dry run reads the tags on \d+ of them\. Each folder's plan adds and destroys nothing\.$/);
     // In a terminal it opens the page at Done, as the first ending does.
     const opened: string[] = [];
     const tty = await h.run(["--var", "token=s3cret"], { env, stdoutTTY: true, openPage: async (_d: string, hash: string) => (opened.push(hash), { url: `http://127.0.0.1:4600/${hash}`, pid: 42, started: true }) });
@@ -5267,6 +5267,77 @@ describe("behold cold-start: moving to a new backend, readers whose kubernetes p
     expect(order.indexOf("tag edge")).toBeGreaterThan(order.indexOf("apply net"));
     expect(order).toContain("tag kube");
   });
+
+  it("Done, --status and the report agree on a cluster: every resource the leave-outs took, each with its question's reason and its put-back line, the tag sentence and the plan lines", async () => {
+    let dir = "";
+    const out = (root: string, re: RegExp) => re.test(readFileSync(join(dir, root, "main.tf"), "utf8"));
+    const h = harness({
+      k8s: true,
+      more: ["kube", "edge"],
+      report: {
+        edge: () => ({ pairs: [{ address: "kubernetes_namespace_v1.edge", id: "edge" }, { address: "helm_release.web", id: "default/web" }], unpaired: [{ address: "tls_private_key.k", type: "tls_private_key", status: "not_listed", reason: "tls_private_key.k is a value terraform generated; no listing holds it." }] }),
+        kube: () => ({ pairs: [{ address: "kubernetes_namespace_v1.apps", id: "apps" }] }),
+      },
+      dry: (root) => {
+        if (root !== "edge") return undefined;
+        const helm = out("edge", /^resource "helm_release"/m);
+        const tls = out("edge", /^resource "tls_private_key"/m);
+        const entries = [{ address: "kubernetes_namespace_v1.edge", status: "VERIFIED", carrier: "tags" }, ...(helm ? [{ address: "helm_release.web", status: "UNADMITTED_TYPE", reason: HELM_REASON }] : [])];
+        return { ...STOCK, estate: "acme-edge", entries, plan: { ...STOCK.plan, creates: tls ? ["tls_private_key.k"] : [], generated: tls ? [{ address: "tls_private_key.k", type: "tls_private_key", importable: false, consumers: [{ address: "kubernetes_secret_v1.tls", action: "update", attributes: ["data"] }] }] : [] } };
+      },
+    });
+    dir = h.dir;
+    const kc = join(h.base, "kubeconfig");
+    writeFileSync(kc, KUBECONFIG);
+    writeFileSync(join(h.dir, "net", "outputs.tf"), 'variable "kube_context" {\n  type = string\n}\n\noutput "kube_context" {\n  value = var.kube_context\n}\n');
+    writeFileSync(join(h.dir, "kube", "main.tf"), `${cloud("kube")}${readNet}\nresource "kubernetes_namespace_v1" "apps" {\n  metadata {\n    name = "apps"\n  }\n}\n`);
+    writeFileSync(join(h.dir, "edge", "main.tf"), `${cloud("edge")}${readNet}\nprovider "helm" {\n  kubernetes = {\n    config_context = data.terraform_remote_state.net.outputs.kube_context\n  }\n}\n\nresource "kubernetes_namespace_v1" "edge" {\n  metadata {\n    name = "edge"\n  }\n}\n\nresource "helm_release" "web" {\n  name  = "web"\n  chart = "web"\n}\n\nresource "tls_private_key" "k" {\n  algorithm = "RSA"\n}\n\nresource "kubernetes_secret_v1" "tls" {\n  data = {\n    key = tls_private_key.k.private_key_pem\n  }\n}\n`);
+    h.engine.bucketOk = true;
+    h.engine.outputs = { net: ["vpc_id", "kube_context"] };
+    h.engine.values = { kube_context: "kind-kind-qfl" };
+    const bin = join(h.base, "choudoufu");
+    writeFileSync(bin, "");
+    const env = { PATH: "", XDG_DATA_HOME: join(h.base, "data"), CHOUDOUFU_BIN: bin, KUBE_CONFIG_PATH: kc };
+    const runLine = async (line: string, _cwd: string, _e: NodeJS.ProcessEnv, on: (l: string) => void) => {
+      const root = /^cd (\w+) /.exec(line)?.[1] ?? "";
+      if (line.includes("live-import") && line.includes("-approve")) {
+        h.engine.stamped.add(root);
+        on("1 resource(s) stamped, 0 refused");
+      } else if (/ apply /.test(line)) {
+        for (const n of h.engine.outputs[root] ?? []) h.engine.published.add(n);
+        on("Apply complete! Resources: 0 added, 0 changed, 0 destroyed.");
+      }
+      return 0;
+    };
+    const t = autoTerm(140, (x) => (/still run terraform/.test(x) ? "1" : /imports no such value/.test(x) ? "2" : undefined));
+    await h.run(["--account", ACCT, "--regions", "us-east-1", "--ending", "stateless", "--bucket", "recs", "--bucket-region", "us-east-1", "--var", "kube_context=kind-kind-qfl"], { env, term: t as never, runLine, openUrl: () => undefined, copy: () => true }).catch(() => undefined);
+    const screens = t.screens();
+    const all = screens.join("\n=====\n");
+    const done = screens.filter((x) => /● Done/.test(x) && /Recovered/.test(x)).at(-1) ?? "";
+    expect(done, all).toBeTruthy();
+    const flat = done.replace(/\s+/g, " ");
+    // The edge folder's three leave-outs: the helm release, the key and the Secret that reads it.
+    for (const a of ["helm_release.web", "tls_private_key.k", "kubernetes_secret_v1.tls"]) {
+      expect(flat, done).toContain(`edge ${a} (set aside in edge/main.tf)`);
+      expect(flat).toMatch(new RegExp(`edge ${a.replace(/\./g, "\\.")}: \\S`));
+      expect(flat).toContain(`--answer put-back.edge.${a}=write`);
+    }
+    expect(flat).toContain("edge helm_release.web: helm_release.web is of a type the tool cannot mark.");
+    // The tag sentence and each folder's plan line, the engine's own.
+    expect(flat).toMatch(/The engine tagged \d+ resources? in 4 folders, with \d+ records? in the records bucket\. The release dry run reads the tags on \d+ of them\./);
+    expect(flat).toMatch(/To plan each one yourself, run its line\. The plan says No changes: (cd \w+ && \S+ plan ?)+/);
+    // --status says the same.
+    const st = await h.run(["--status"], { env });
+    for (const a of ["helm_release.web", "tls_private_key.k", "kubernetes_secret_v1.tls"]) expect(st.out.replace(/\s+/g, " ")).toContain(`edge ${a} (set aside in edge/main.tf)`);
+    // The report: each set-aside's reason as its question said it, never that its provider is outside the guide; the cluster's own words.
+    const io = h.io({ env });
+    const app = createApp({ projectDir: h.dir, port: 0, coldStartRun: { env, ...io.coldStartRun } });
+    const get = async (p: string) => (await app.request(`http://127.0.0.1${p}`)).json();
+    const html: string = coldStartPage({ files: await get("/api/cold-start"), graph: await get("/api/graphdb"), diff: await get("/api/graphdb/index-diff"), run: await get("/api/cold-start/facts"), ending: "stateless" }, "2026-01-02T00:00:00Z");
+    const page = html.replace(/<[^>]+>/g, " ").replace(/&#39;/g, "'").replace(/&quot;/g, '"').replace(/\s+/g, " ");
+    expect(page).not.toContain("outside this guide");
+    expect(page).toContain("helm_release.web is of a type the tool cannot mark.");
+  });
 });
 
 describe("behold cold-start: moving to a new backend, every folder counted to the end, in the wizard", () => {
@@ -6855,9 +6926,11 @@ describe("behold cold-start: moving to a new backend on a cluster, in the wizard
     expect(flat(edit), all).toContain("so the plan does not apply it");
     expect(flat(edit)).toContain(WORDS);
     expect(readFileSync(join(h.dir, "kube", "main.tf"), "utf8")).toMatch(/^# *resource "kubernetes_config_map_v1_data" "info"/m);
-    const done = screens.findIndex((x) => /● Done/.test(x) && /Left out, a kind that takes no import:/.test(x));
+    const done = screens.findIndex((x) => /● Done/.test(x) && /Left out: kube kubernetes_config_map_v1_data\.info \(set aside in kube\/main\.tf\)\./.test(x));
     expect(done, all).toBeGreaterThan(-1);
-    expect(flat(screens[done]!)).toContain("kube kubernetes_config_map_v1_data.info (set aside in kube/main.tf): its block has no import: an apply of it writes the values in the code onto the existing object.");
+    // Why, as its question said it, then what an apply of its block does.
+    expect(flat(screens[done]!)).toContain("kube kubernetes_config_map_v1_data.info: kubernetes_config_map_v1_data.info matches nothing listed.");
+    expect(flat(screens[done]!)).toContain(WORDS);
     expect(all).not.toMatch(/would (make|create) kubernetes_config_map_v1_data|plan does not make kubernetes_config_map_v1_data/);
   });
   it("a later run on a recovered estate: an update's [?] text names no old state file", async () => {

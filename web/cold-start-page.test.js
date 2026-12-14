@@ -1023,6 +1023,12 @@ describe("the recovery report a team signs: each claim backed", () => {
     expect(acct).toContain("aws_thing.app[0] app Written to the account: publish: false to true, db_password. Old value not kept. No difference");
     expect(acct).toContain("aws_thing.app[1] app Recorded in state only: confirmation_timeout_in_minutes. The import could not read it back. No difference");
     expect(acct).toContain("The second scan shows no difference on aws_thing.app[0] and aws_thing.app[1]. The scan reads only what the cloud reports for each resource.");
+    // On a cluster the same sentence says what the cluster reports for each object.
+    const onCluster = mixed();
+    onCluster.run.nouns = { scope: "cluster", place: "namespace" };
+    const cl = text(pageOf(coldStartPage(onCluster, WHEN), "account"));
+    expect(cl).toContain("The scan reads only what the cluster reports for each object. The cluster does not report");
+    expect(cl).not.toContain("what the cloud reports");
     const acc = text(pageOf(html, "accepted"));
     expect(acc).toContain("aws_thing.app[0] app publish false true");
     expect(acc).toContain("aws_thing.app[0] app db_password not kept not kept");

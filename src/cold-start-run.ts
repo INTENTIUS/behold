@@ -6793,7 +6793,7 @@ export async function readColdStartFacts(dir: string, env: NodeJS.ProcessEnv = p
     const host = kept.oldService?.host ?? "";
     facts.oldService = {
       cutOff: false,
-      checks: (oldBackendSteps(host) as string[]).map((text) => ({ text, done: false })),
+      checks: (oldBackendSteps(host, estateFamilies([...new Set(facts.units.map((u) => u.root))].map((r) => join(dir, r)))) as string[]).map((text) => ({ text, done: false })),
       ...(host ? { host } : {}),
       remaining: o.hits.map((h) => `${h.file}:${h.line}: ${h.text}`),
       outputs: o.folders.filter((f) => f.outputs.length).map((f) => `${f.dir}${f.workspace ? ` (workspace ${f.workspace})` : ""}: ${f.outputs.join(", ")}`),

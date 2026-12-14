@@ -2380,10 +2380,11 @@ export function oldBackendLine(host) {
   return `${host || "The old backend"} may still hold a state for these folders. Switch it off there before you change anything with this state.`;
 }
 
-/** The four follow-ups that switch the old backend off, each naming what to do. */
-export function oldBackendSteps(host) {
+/** The four follow-ups that switch the old backend off, each naming what to do. `families`: the estate's provider families; a cluster's own words when every one is kubernetes. */
+export function oldBackendSteps(host, families = [NOUNS.family]) {
   const h = host || "the old backend";
-  return [`Lock or delete these folders' workspaces on ${h}.`, "Remove its webhook from this repository.", "Remove the cloud role or keys it used.", "Stop CI from planning or applying through it."];
+  const cluster = families.length > 0 && families.every((f) => f === "kubernetes");
+  return [`Lock or delete these folders' workspaces on ${h}.`, "Remove its webhook from this repository.", cluster ? "Remove the cluster credentials it used." : "Remove the cloud role or keys it used.", "Stop CI from planning or applying through it."];
 }
 
 /** The old service's cut-off, ticked before the first apply (kept: an older guide record holds these). */
@@ -2570,8 +2571,8 @@ export function statelessFacts(state, facts) {
       // The engine's last tagging write in its own counts: what it stamped (now or before), and the addresses it named so.
       tagWrite: last ? { tagged: taggedNow, addresses: last.stampedAddresses || [] } : null,
       empty,
-      // What the person left out of this folder's code, as the wizard kept it.
-      leftOut: (facts.matchOut && Array.isArray(facts.matchOut[u.key]) && facts.matchOut[u.key]) || [],
+      // What the person left out of this folder: the matches taken out, and every block a leave-out set aside in its code, readers included.
+      leftOut: [...new Set([...((facts.matchOut && Array.isArray(facts.matchOut[u.key]) && facts.matchOut[u.key]) || []), ...asideBlocksIn(facts, u.dir)])],
       marked: done ? Math.max(listed, found ? found.resources : 0) : 0,
       found,
       approveLine: approveLine(u.dir, runs, u, name),
@@ -2603,6 +2604,15 @@ export function statelessFacts(state, facts) {
     terms: STATELESS_TERMS,
     statement: `The line below is the one write to your ${NOUNS.scope}. You run it yourself. It checks the matches again and writes the tags at 0 to add and 0 to destroy.`,
   };
+}
+
+/** The blocks set aside in a folder's own files and not put back, by address, as the guide's code edits keep them. */
+export function asideBlocksIn(facts, dir) {
+  const edits = (facts && facts.guide && Array.isArray(facts.guide.codeEdits) && facts.guide.codeEdits) || [];
+  const folderOf = (f) => (String(f).includes("/") ? String(f).slice(0, String(f).lastIndexOf("/")) : ".");
+  const out = [];
+  for (const c of edits) if (c && c.kind === "set_aside" && c.address && !c.removed && folderOf(c.file) === (dir || ".") && !out.includes(String(c.address))) out.push(String(c.address));
+  return out;
 }
 
 /**
