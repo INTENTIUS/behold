@@ -2710,6 +2710,55 @@ export const OWN_CHANGES = {
 };
 
 /**
+ * What a cloud settles on its own after an object is created, per family (the
+ * listing key's first segment): a provisioning state reaching its terminal
+ * success value, a count the server keeps, and an object the platform makes
+ * beside one it hosts (matched on the decoded listing key). A difference made
+ * only of these is no one's change. Data: control flow names no type.
+ */
+export const SETTLED = {
+  azure: {
+    terminal: [{ path: /(^|\.)provisioningState$/i, value: /^Succeeded$/i }],
+    counters: [/(^|\.)numberOf[A-Z][A-Za-z]*$/, /(^|\.)(messageCount|sizeInBytes|countDetails\.[A-Za-z]+|currentNumberOfWorkers)$/i, /(^|\.)accessedAt$/i],
+    made: [/\/microsoft\.insights\/actiongroups\/application insights smart detection$/i],
+  },
+};
+
+/** The family's settling table for a listing key, or undefined. */
+function settledFor(key) {
+  return SETTLED[String(key || "").split("/")[0]];
+}
+
+/** Whether every property of a change is one the cloud settles on its own (SETTLED). */
+export function settledOnly(key, properties) {
+  const t = settledFor(key);
+  if (!t || !properties.length) return false;
+  return properties.every((p) => {
+    const path = String((p && p.path) || "");
+    if (t.counters.some((re) => re.test(path))) return true;
+    return t.terminal.some((x) => x.path.test(path) && typeof p.after === "string" && x.value.test(p.after) && p.before !== p.after);
+  });
+}
+
+/** Whether an object created between the listings is one the platform makes on its own (SETTLED). */
+export function platformMade(key) {
+  const t = settledFor(key);
+  if (!t) return false;
+  let k = String(key || "");
+  try {
+    k = decodeURIComponent(k);
+  } catch {
+    // kept as it was
+  }
+  return t.made.some((re) => re.test(k));
+}
+
+/** The sentence for objects the cloud settled on its own after they were created, or "". */
+export function settledLine(n) {
+  return n ? `${n} more settled on ${n === 1 ? "its" : "their"} own after ${n === 1 ? "it was" : "they were"} created.` : "";
+}
+
+/**
  * A listed path that is a creation or modification time. A time that moved
  * alone is never a change: an update that keeps every value still moves it,
  * and a listing may read it again at another value.
@@ -2760,7 +2809,7 @@ export function recoveryTouched(accepted, pairing, gained = []) {
  */
 export function someoneElses(diff, touched = () => false, appliedSet = new Set(), owners = new Map()) {
   const all = (diff && diff.diff && diff.diff.nodes) || {};
-  const own = { reading: 0, status: 0, record: 0, copied: 0 };
+  const own = { reading: 0, status: 0, record: 0, copied: 0, settled: 0 };
   const tagsOf = new Map(((diff && diff.tagChanges) || []).map((c) => [c.key, c]));
   const list = (xs) => (Array.isArray(xs) ? xs : []);
   // Owned, at any depth, by an object this recovery touched: a ReplicaSet of a stamped Deployment.
@@ -2794,9 +2843,19 @@ export function someoneElses(diff, touched = () => false, appliedSet = new Set()
       own.copied++;
       continue;
     }
+    // A provisioning state that reached success, or a count the server keeps: the cloud settling, said in one sentence.
+    if (!tagMoves && settledOnly(n.key, properties)) {
+      own.settled++;
+      continue;
+    }
     if (properties.length || tagMoves) changed.push({ node: n, properties, tags: t || null });
   }
-  return { added: list(all.added).filter(kept), removed: list(all.removed).filter(kept), changed, uncompared, own };
+  const added = list(all.added).filter(kept).filter((n) => {
+    if (!platformMade(n && n.key)) return true;
+    own.settled++;
+    return false;
+  });
+  return { added, removed: list(all.removed).filter(kept), changed, uncompared, own };
 }
 
 /** The sentence for objects that carry the engine's marker because their controller copied it, or "". */
@@ -2845,7 +2904,7 @@ export function listingDifferences(diff, applied, appliedSet = new Set(), touche
   const removed = d.removed;
   const changed = d.changed.map((c) => c.node);
   const res = (n) => `${n} resource${n === 1 ? "" : "s"}`;
-  const ownSay = [own.record ? `The applies wrote ${own.record} of their own ${OWN_CHANGES.records[0].what}.` : "", own.reading + own.status ? `${res(own.reading + own.status)} changed only in what the platform reports: readings and status.` : "", copiedLine(own.copied), uncomparedLine(d.uncompared)].filter(Boolean);
+  const ownSay = [own.record ? `The applies wrote ${own.record} of their own ${OWN_CHANGES.records[0].what}.` : "", own.reading + own.status ? `${res(own.reading + own.status)} changed only in what the platform reports: readings and status.` : "", copiedLine(own.copied), settledLine(own.settled), uncomparedLine(d.uncompared)].filter(Boolean);
   if (!added.length && !removed.length && !changed.length) return ownSay;
   const out = [];
   const made = [added.length ? `created ${res(added.length)}: ${names(added)}` : "", removed.length ? `deleted ${res(removed.length)}: ${names(removed)}` : ""].filter(Boolean);

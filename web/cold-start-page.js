@@ -14,7 +14,7 @@
 // can disagree. The report names no product but its own maker, in the small
 // provenance line on page 1. The page has no script and loads nothing: its
 // style is inline and its pictures are inline SVG.
-import { MARKER_TAGS, addressTable, appliedNames, closingCount, indexSources, ownershipLine, ownershipReasons, OWNERSHIP_RUNGS, shellWord, someoneElses, uncomparedLine, appliedQuietLine, stampWords, copiedLine, stampedKeys, diffOwners, markerChanges, noImportWords } from "./cold-start-steps.js";
+import { MARKER_TAGS, addressTable, appliedNames, closingCount, indexSources, ownershipLine, ownershipReasons, OWNERSHIP_RUNGS, shellWord, someoneElses, uncomparedLine, appliedQuietLine, stampWords, copiedLine, settledLine, stampedKeys, diffOwners, markerChanges, noImportWords } from "./cold-start-steps.js";
 
 /**
  * The nouns the page says the estate's cloud with: the run's own (one
@@ -536,6 +536,7 @@ export function deckView(facts) {
   const outside = [];
   let uncompared = 0;
   let copied = 0;
+  let settled = 0;
   if (hasDiff) {
     const ownNames = appliedNames(units.flatMap((u) => u.accepted.map((a) => a.address)), graph && graph.pairing);
     // A tag write is the new backend's: in the state ending a marker tag is no write of this recovery.
@@ -553,6 +554,7 @@ export function deckView(facts) {
     const d = someoneElses(f.diff, touched, ownNames, diffOwners(f.diff));
     uncompared = d.uncompared;
     copied = d.own.copied;
+    settled = d.own.settled;
     for (const n of d.added) outside.push({ key: str(n.key), name: resourceWords(n.key), what: ["Created"] });
     for (const n of d.removed) outside.push({ key: str(n.key), name: resourceWords(n.key), what: ["Deleted"] });
     for (const c of d.changed) {
@@ -693,6 +695,7 @@ export function deckView(facts) {
     outside,
     uncompared,
     copied,
+    settled,
     notInCode,
     notInCodeScopes,
     scopeListings: list(run && run.scopeListings).filter((x) => obj(x) && typeof x.where === "string").map((x) => ({ where: str(x.where), first: listing(x.first), second: listing(x.second) })),
@@ -1331,7 +1334,7 @@ function pageAccount(v) {
     const deleted = v.units.reduce((a, u) => a + (u.applied ? u.applied.destroy : 0), 0) || M.readers.filter((r) => r.effect === "replace").length;
     const cd = `${created ? `${created} created.` : "None created."} ${deleted ? `${deleted} deleted.` : "None deleted."}`;
     const still = stillN ? `<p class="say" data-closing="quiet-updates">${esc(appliedQuietLine(stillState, stillN - stillState, pageThings(), PN.scope))}</p>` : "";
-    const copies = v.copied ? `<p class="say" data-closing="copied">${esc(copiedLine(v.copied))}</p>` : "";
+    const copies = `${v.copied ? `<p class="say" data-closing="copied">${esc(copiedLine(v.copied))}</p>` : ""}${v.settled ? `<p class="say" data-closing="settled">${esc(settledLine(v.settled))}</p>` : ""}`;
     const made = `<h3 data-closing="made">Changed by this recovery's applies: <span class="c">${plural(madeN, "resource")}</span>. ${cd}</h3>${madeN ? table(["Resource", "What this recovery did", ...(scanCol ? ["Second scan"] : [])], madeRows) : `<p class="say">None.</p>`}${copies}${still}${why}${records}`;
     const out = v.outside.length
       ? `<h3 class="bad" data-closing="outside">Not made by this recovery: <span class="c">${v.outside.length}</span></h3><p class="say bad strong">${esc(outsideSentence(v.outside.length))}</p>${table(

@@ -6224,6 +6224,57 @@ describe("behold cold-start: Done's list of changes someone else made", () => {
     expect(page).toContain("The two listings give no comparison for 1 resource, counted here apart from the list.");
     expect(page).not.toMatch(/(wrote|writes?) nothing|changed nothing/);
   });
+
+  it("a provisioning state that reached success, a count the server keeps and an object the platform made are the cloud settling: one sentence, never someone else's change", async () => {
+    const SUB = "00000000-0000-0000-0000-000000000000";
+    const az = (type: string, id: string) => `azure/${SUB}/eastus2/${encodeURIComponent(type)}//subscriptions/${SUB}/resourceGroups/rg/providers/${id}`;
+    const settling = {
+      diff: {
+        unchanged: false,
+        nodes: {
+          added: [{ key: `azure/${SUB}/global/${encodeURIComponent("microsoft.insights/actiongroups")}//subscriptions/${SUB}/resourceGroups/rg/providers/microsoft.insights/actiongroups/Application Insights Smart Detection` }],
+          removed: [],
+          changed: [
+            { key: az("microsoft.keyvault/vaults", "Microsoft.KeyVault/vaults/kv"), properties: [{ path: "properties.provisioningState", before: "RegisteringDns", after: "Succeeded" }] },
+            { key: az("microsoft.web/serverfarms", "Microsoft.Web/serverFarms/plan"), properties: [{ path: "properties.numberOfSites", before: 0, after: 1 }] },
+            // A provisioning state that left success is someone's change.
+            { key: az("microsoft.storage/storageaccounts", "Microsoft.Storage/storageAccounts/st"), properties: [{ path: "properties.provisioningState", before: "Succeeded", after: "Failed" }] },
+          ],
+          notObserved: [],
+        },
+      },
+      tagChanges: [],
+    };
+    const h = harness({ classify: "quiet" });
+    const base = h.io().intercept!;
+    const intercept: ColdStartCliIO["intercept"] = (path, init) => (path.split("?")[0] === "/api/graphdb/index-diff" ? Response.json(settling) : base(path, init));
+    let argv = FIRST;
+    let out = "";
+    for (let i = 0; i < 30; i++) {
+      const r = await h.run(argv, { intercept });
+      out = r.out;
+      if (r.code === EXIT.recovered || (r.code !== EXIT.apply && !/^(Then run:|Answer them all|Once each line)/m.test(r.out))) break;
+      if (r.code === EXIT.apply) {
+        h.apply(/cd (\w+) && \S*terraform apply/m.exec(r.out)![1]!);
+        argv = [];
+        continue;
+      }
+      argv = pasted(r.out);
+    }
+    const flat = out.replace(/\s+/g, " ");
+    expect(flat).toContain("1 change in the account was not made by this recovery.");
+    expect(flat).toContain("3 more settled on their own after they were created.");
+    expect(flat).not.toContain("Smart Detection");
+    expect(flat).toMatch(/1 resource changed by someone else: \S*storageAccounts\/st\. /);
+    expect(flat).not.toMatch(/vaults\/kv|serverFarms\/plan/);
+    const io = h.io();
+    const app = createApp({ projectDir: h.dir, port: 0, coldStartRun: { env: io.env, ...io.coldStartRun } });
+    const get = async (p: string) => ((await intercept(p)) ?? (await app.request(`http://127.0.0.1${p}`))).json();
+    const html: string = coldStartPage({ files: await get("/api/cold-start"), graph: await get("/api/graphdb"), diff: await get("/api/graphdb/index-diff"), run: await get("/api/cold-start/facts"), ending: "state" }, "2026-01-02T00:00:00Z");
+    const page = html.replace(/<[^>]+>/g, " ").replace(/&#39;/g, "'").replace(/\s+/g, " ");
+    expect(page).toContain("3 more settled on their own after they were created.");
+    expect(page).not.toContain("Smart Detection");
+  });
 });
 
 describe("behold cold-start: Done's offer to write answered values, per deployment", () => {
