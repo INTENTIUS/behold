@@ -612,6 +612,22 @@ describe("a provider's scope from a shell setting the shell lacks", () => {
     expect(after).not.toContain("Which subscription");
   });
 
+  it("--status takes ARM_SUBSCRIPTION_ID from the sign-in as the walk does, and keeps and says nothing", async () => {
+    const io = { scopeValue: (kind: string) => (kind === "subscription" ? { value: "sub-guess", source: "the az default subscription" } : undefined), scopeList: () => [{ value: "sub-guess", name: "only" }] };
+    const h = harness({ azure: true, io });
+    const r = await h.run(["--state", "local", "--status"]);
+    expect(r.code, r.out + r.err).not.toBe(EXIT.usage);
+    expect(r.out).not.toContain("ARM_SUBSCRIPTION_ID is not set");
+    expect(r.err).not.toContain("for this session");
+    // Several subscriptions: the one picked in the walk is the one --status reads.
+    const two = harness({ azure: true, io: { scopeValue: () => ({ value: "sub-b", source: "the az default subscription" }), scopeList: () => [{ value: "sub-a", name: "dev" }, { value: "sub-b", name: "prod" }] } });
+    await two.run(["--state", "local", "--answer", "scope.ARM_SUBSCRIPTION_ID=sub-a"]);
+    const st = await two.run(["--state", "local", "--status"]);
+    expect(st.code, st.out).not.toBe(EXIT.usage);
+    expect(st.out).not.toContain("ARM_SUBSCRIPTION_ID is not set");
+    expect(st.out).not.toContain("Which subscription");
+  });
+
   it("asks for ARM_SUBSCRIPTION_ID only when no signed-in tool names one", async () => {
     const h = harness({ azure: true, io: { scopeValue: () => undefined, scopeList: () => [] } });
     const r = await h.run(["--state", "local", "--json"]);

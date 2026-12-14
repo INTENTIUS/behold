@@ -2189,7 +2189,7 @@ export function contextFinds(s: Pick<Session, "project" | "F" | "io" | "memory">
  */
 function takeScope(s: Session, a: Action | undefined): Action | undefined | "again" {
   const need = (a as Any)?.need;
-  if (!need || need.what !== "env" || !ENV_SCOPE[need.name] || s.o.status) return a;
+  if (!need || need.what !== "env" || !ENV_SCOPE[need.name]) return a;
   const kind = ENV_SCOPE[need.name]!;
   const g = (s.io.scopeValue ?? defaultScopeValue)(kind, s.io.env);
   const all = (s.io.scopeList ?? defaultScopeList)(kind, s.io.env);
@@ -2198,10 +2198,12 @@ function takeScope(s: Session, a: Action | undefined): Action | undefined | "aga
   const before = (s.kept.scopes ?? {})[need.name];
   const kept = before && list.some((x) => x.value === before) ? before : g && list.length <= 1 ? g.value : "";
   if (kept) {
-    s.setForSession(need.name, kept);
+    // --status reads the scope as the walk takes it, and keeps nothing and says nothing.
+    if (s.o.status) s.io.env[need.name] = kept;
+    else s.setForSession(need.name, kept);
     return "again";
   }
-  if (list.length < 2) return a;
+  if (list.length < 2 || s.o.status) return a;
   const code = `scope.${need.name}`;
   const pick = g ? g.value : "";
   return {
