@@ -116,6 +116,22 @@ export function publishedOutputs(doc: unknown): string[] {
   return Object.keys(doc as Record<string, unknown>).sort();
 }
 
+/**
+ * The published outputs an engine `output -json` document gives a plain value
+ * for: a string, number or boolean that is not sensitive. A sensitive output,
+ * or one of another shape, is left to the code that reads it.
+ */
+export function publishedValues(doc: unknown): Record<string, string> {
+  if (!doc || typeof doc !== "object" || Array.isArray(doc)) return {};
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(doc as Record<string, unknown>)) {
+    const o = v as { sensitive?: unknown; value?: unknown } | null;
+    if (!o || typeof o !== "object" || o.sensitive === true) continue;
+    if (typeof o.value === "string" || typeof o.value === "number" || typeof o.value === "boolean") out[k] = String(o.value);
+  }
+  return out;
+}
+
 /** What an engine plan's text would change: the resources it names and the outputs. */
 export interface OutputsPlan {
   /** The plan changes nothing at all. */

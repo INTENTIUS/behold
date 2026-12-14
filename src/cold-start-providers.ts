@@ -260,13 +260,16 @@ export function argValue(dir: string, expr: string | undefined, vars: Readonly<R
   if (expr === undefined) return undefined;
   const lit = literal(expr);
   if (lit !== undefined) return { value: lit, from: "your code" };
-  const r = /^data\.terraform_remote_state\.([A-Za-z_][A-Za-z0-9_-]*)\.outputs\.([A-Za-z_][A-Za-z0-9_-]*)$/.exec(expr.trim());
+  const r = outputRead(expr);
   if (r && upstream && depth < 4) {
-    // Another folder's output: read in that folder, when its value is a literal or one of its variables.
-    const up = upstream(dir, r[1]!);
-    const out = up ? outputExpression(up.dir, r[2]!) : undefined;
+    // Another folder's output: the value that folder has published, else read in that folder, when its value is a literal or one of its variables.
+    const name = r.output;
+    const up = upstream(dir, r.read, r.kind);
+    const published = up?.published?.[name];
+    if (up && published !== undefined) return { value: published, from: `${up.label}'s published output ${name}` };
+    const out = up ? outputExpression(up.dir, name) : undefined;
     const got = up && out !== undefined ? argValue(up.dir, out, vars, env, upstream, depth + 1) : undefined;
-    if (got && !("expression" in got)) return "value" in got ? { value: got.value, from: `${up!.label}'s output ${r[2]}` } : { variable: got.variable, via: `${up!.label}'s output ${r[2]}`, at: got.at ?? up!.label };
+    if (got && !("expression" in got)) return "value" in got ? { value: got.value, from: `${up!.label}'s output ${name}` } : { variable: got.variable, via: `${up!.label}'s output ${name}`, at: got.at ?? up!.label };
   }
   // A local, or another resource's argument in the same folder: followed to its own expression.
   const loc = /^local\.([A-Za-z_][A-Za-z0-9_-]*)$/.exec(expr.trim())?.[1];
@@ -284,8 +287,24 @@ export function argValue(dir: string, expr: string | undefined, vars: Readonly<R
   return found ? { value: found, from: "your code", defaultOf: v } : { variable: v };
 }
 
-/** The folder a `data.terraform_remote_state.<name>` read in `dir` names, in this repository, if it names one. */
-export type Upstream = (dir: string, read: string) => { dir: string; label: string } | undefined;
+/** An expression that reads one output of another folder: the data source, its name, and the output. */
+export function outputRead(expr: string): { kind: UpstreamKind; read: string; output: string } | undefined {
+  const r =
+    /^data\.(terraform_remote_state)\.([A-Za-z_][A-Za-z0-9_-]*)\.outputs(?:\.([A-Za-z_][A-Za-z0-9_-]*)|\[\s*"([^"]+)"\s*\])$/.exec(expr.trim()) ??
+    /^data\.(terraform_estate_outputs)\.([A-Za-z_][A-Za-z0-9_-]*)\.values(?:\.([A-Za-z_][A-Za-z0-9_-]*)|\[\s*"([^"]+)"\s*\])$/.exec(expr.trim());
+  return r ? { kind: r[1] as UpstreamKind, read: r[2]!, output: (r[3] ?? r[4])! } : undefined;
+}
+
+/** The data source a read of another folder's outputs goes through. */
+export type UpstreamKind = "terraform_remote_state" | "terraform_estate_outputs";
+
+/**
+ * The folder a `data.terraform_remote_state.<name>` or
+ * `data.terraform_estate_outputs.<name>` read in `dir` names, in this
+ * repository, if it names one: with the plain values that folder has
+ * published, once the engine read them back.
+ */
+export type Upstream = (dir: string, read: string, kind?: UpstreamKind) => { dir: string; label: string; published?: Readonly<Record<string, string>> } | undefined;
 
 /** A `locals` entry's expression in a folder's own files. */
 export function localExpression(dir: string, name: string): string | undefined {
@@ -479,7 +498,13 @@ function kubernetesScope(dir: string, label: string, cfg: ProviderConfig | undef
   const file = p && "value" in p ? { path: resolve(dir, tilde(p.value, home)), from: p.from === "your code" ? "your code" : p.from } : defaultKubeconfig(ctx.env, home);
   const c = argValue(dir, attrs.config_context, vars, ctx.env, ctx.upstream);
   if (c && "variable" in c) return stop("usage", [`${label}: its kubernetes provider names its context with ${varWords(c)}, which has no value. behold lists no context the code does not name.`], [`--var ${c.variable}=<context>`]);
-  if (c && "expression" in c) return stop("fix", [`${label}: its kubernetes provider names its context with ${c.expression}. behold cannot read that before the folder is planned, and lists no context the code does not name.`, "Set config_context to a name or a variable. Then run behold cold-start again."]);
+  if (c && "expression" in c) {
+    // Another folder's output this repository holds: the folder waits until that folder has published it, and asks nothing of the code.
+    const o = outputRead(c.expression);
+    const up = o && ctx.upstream ? ctx.upstream(dir, o.read, o.kind) : undefined;
+    if (o && up && !up.published) return stop("fix", [`${label}: its kubernetes provider names its context with ${up.label}'s output ${o.output}. behold reads it once ${up.label} has published it, and lists the cluster then.`]);
+    return stop("fix", [`${label}: its kubernetes provider names its context with ${c.expression}. behold cannot read that before the folder is planned, and lists no context the code does not name.`, "Set config_context to a name or a variable. Then run behold cold-start again."]);
+  }
   let doc: Rec;
   try {
     doc = (parseYAML(readFileSync(file.path, "utf8")) ?? {}) as Rec;

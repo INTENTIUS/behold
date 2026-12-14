@@ -551,7 +551,8 @@ export function cloudWorkspaceName(dir: string): string | undefined {
 // ---------------------------------------------------------------------------
 
 export interface RemoteRead {
-  kind: "terraform_remote_state" | "tfe_outputs";
+  /** terraform_estate_outputs: a read the engine serves from an estate's published outputs, listed only when asked for. */
+  kind: "terraform_remote_state" | "tfe_outputs" | "terraform_estate_outputs";
   /** The data source's name: `data.terraform_remote_state.<name>`. */
   name: string;
   address: string;
@@ -565,13 +566,21 @@ export interface RemoteRead {
   key: string;
   /** The outputs the folder's code reads from it, by name. */
   outputs: string[];
+  /** For a terraform_estate_outputs read: the estate it names. */
+  estate?: string;
 }
 
 const DATA_BLOCK = /^[ \t]*data\s+"(terraform_remote_state|tfe_outputs)"\s+"([^"]+)"\s*\{/gm;
+const DATA_BLOCK_ESTATE = /^[ \t]*data\s+"(terraform_remote_state|tfe_outputs|terraform_estate_outputs)"\s+"([^"]+)"\s*\{/gm;
 const lineAt = (src: string, at: number) => src.slice(0, at).split("\n").length;
 
-/** Every remote read in a folder, with the outputs the folder's code reads from each. */
-export function remoteReads(dir: string): RemoteRead[] {
+/**
+ * Every remote read in a folder, with the outputs the folder's code reads from
+ * each. With `estateOutputs`, the folder's reads of an estate's published
+ * outputs (`data "terraform_estate_outputs"`) too, each with the estate it names.
+ */
+export function remoteReads(dir: string, estateOutputs = false): RemoteRead[] {
+  const BLOCK = estateOutputs ? DATA_BLOCK_ESTATE : DATA_BLOCK;
   const out: RemoteRead[] = [];
   const texts: string[] = [];
   for (const path of tfFiles(dir)) {
@@ -582,7 +591,7 @@ export function remoteReads(dir: string): RemoteRead[] {
       continue;
     }
     texts.push(src);
-    for (let m = DATA_BLOCK.exec(src); m; m = DATA_BLOCK.exec(src)) {
+    for (let m = BLOCK.exec(src); m; m = BLOCK.exec(src)) {
       const open = m.index + m[0].length - 1;
       const close = closingBrace(src, open);
       if (close < 0) continue;
@@ -597,15 +606,16 @@ export function remoteReads(dir: string): RemoteRead[] {
         line: lineAt(src, m.index + (m[0].length - m[0].trimStart().length)),
         backend: kind === "tfe_outputs" ? "" : (/^\s*backend\s*=\s*"([^"]+)"/m.exec(body)?.[1] ?? ""),
         workspace: ws ?? "",
-        key: /\b(?:key|path)\s*=\s*"([^"]*)"/.exec(body)?.[1] ?? "",
+        key: kind === "terraform_estate_outputs" ? "" : (/\b(?:key|path)\s*=\s*"([^"]*)"/.exec(body)?.[1] ?? ""),
         outputs: [],
+        ...(kind === "terraform_estate_outputs" ? { estate: /^\s*estate\s*=\s*"([^"]*)"/m.exec(body)?.[1] ?? "" } : {}),
       });
     }
-    DATA_BLOCK.lastIndex = 0;
+    BLOCK.lastIndex = 0;
   }
   const all = texts.join("\n");
   for (const r of out) {
-    const field = r.kind === "tfe_outputs" ? "(?:nonsensitive_)?values" : "outputs";
+    const field = r.kind === "tfe_outputs" ? "(?:nonsensitive_)?values" : r.kind === "terraform_estate_outputs" ? "values" : "outputs";
     const base = `data\\.${r.kind}\\.${r.name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\.${field}`;
     const names = new Set<string>();
     for (const m of all.matchAll(new RegExp(`${base}\\.([A-Za-z_][A-Za-z0-9_-]*)`, "g"))) names.add(m[1]!);
@@ -1875,4 +1885,125 @@ export function putBackEdit(projectDir: string, root: string, address: string): 
     return fileEditOf(root, path.slice(dir.length + 1), src, after);
   }
   return { none: `${address} is not set aside in ${root}.` };
+}
+
+/** The marker the guide writes above a for_each it took one key out of, naming that key. */
+export const INSTANCE_ASIDE_MARK = "# Set aside by the cold-start guide until after the import, from this for_each: ";
+
+/** The items of a `{ }` or `[ ]` at `open` in masked code, split at commas and line breaks at its own depth. */
+function itemsIn(k: string, open: number): { close: number; items: { start: number; end: number }[] } | undefined {
+  const items: { start: number; end: number }[] = [];
+  let depth = 0;
+  let from = open + 1;
+  const push = (a: number, b: number) => {
+    while (a < b && /[\s@]/.test(k[a]!)) a++;
+    while (b > a && /[\s@]/.test(k[b - 1]!)) b--;
+    if (b > a) items.push({ start: a, end: b });
+  };
+  for (let i = open; i < k.length; i++) {
+    const c = k[i]!;
+    if ("([{".includes(c)) depth++;
+    else if (")]}".includes(c)) {
+      if (--depth === 0) {
+        push(from, i);
+        return { close: i, items };
+      }
+    } else if ((c === "," || c === "\n") && depth === 1) {
+      push(from, i);
+      from = i + 1;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * The edit that takes one instance of a `for_each` block out of the code: its
+ * key leaves the literal set, list or map the block's for_each names, with a
+ * marker line above naming the key. `wide` when the code names the keys in a
+ * way this edit cannot narrow (a variable, a local, a function of them, or
+ * `count`): then only the whole block can leave, and `expr` says what it reads.
+ */
+export function instanceAsideEdit(projectDir: string, root: string, address: string): FileEdit | { none: string; wide?: true; expr?: string } {
+  const m = /^(.+?)\[(.+)\]$/.exec(address);
+  if (!m) return { none: `${address} is not one instance of a block.` };
+  const block = m[1]!;
+  let key: unknown;
+  try {
+    key = JSON.parse(m[2]!);
+  } catch {
+    return { none: `behold did not read the key of ${address}.` };
+  }
+  const b = resourceBlock(join(projectDir, root), block);
+  if (!b) return { none: `behold did not find the block of ${block} in ${root}.` };
+  const k = codeMask(b.src);
+  const kids = childrenOf(k, b.open, b.close);
+  const fe = kids.find((c) => !c.block && c.name === "for_each");
+  if (!fe) {
+    const count = kids.find((c) => !c.block && c.name === "count");
+    return { none: `${block} makes its instances with count.`, wide: true, expr: count ? b.src.slice(count.at, count.end).trim() : "count" };
+  }
+  const exprText = b.src.slice(fe.at, fe.end).trim();
+  const wide = { none: `${block} takes its keys from ${exprText}.`, wide: true as const, expr: exprText };
+  if (typeof key !== "string") return wide;
+  let at = fe.at;
+  while (at < fe.end && /\s/.test(k[at]!)) at++;
+  let open = -1;
+  let isMap = false;
+  const toset = /^toset\s*\(\s*/.exec(k.slice(at, fe.end));
+  if (toset && k[at + toset[0].length] === "[") open = at + toset[0].length;
+  else if (k[at] === "[") open = at;
+  else if (k[at] === "{") {
+    open = at;
+    isMap = true;
+  }
+  if (open < 0) return wide;
+  const list = itemsIn(k, open);
+  if (!list) return wide;
+  // The whole value is the literal (and its toset call): anything after it reads something else.
+  const tail = k.slice(list.close + 1, fe.end).replace(/[\s@]/g, "");
+  if (tail !== (toset ? ")" : "")) return wide;
+  const keyOf = (x: { start: number; end: number }): string | undefined => {
+    const text = b.src.slice(x.start, x.end);
+    if (!isMap) {
+      const s = /^"((?:[^"\\$]|\\.)*)"$/.exec(text);
+      return s ? (JSON.parse(`"${s[1]}"`) as string) : undefined;
+    }
+    const kv = /^(?:"((?:[^"\\$]|\\.)*)"|([A-Za-z_][A-Za-z0-9_-]*))\s*[=:]/.exec(text);
+    return kv ? (kv[1] !== undefined ? (JSON.parse(`"${kv[1]}"`) as string) : kv[2]) : undefined;
+  };
+  const keys = list.items.map(keyOf);
+  if (keys.some((x) => x === undefined)) return wide;
+  const at2 = keys.indexOf(key);
+  if (at2 < 0) return { none: `${block}'s for_each names no key "${key}".` };
+  const item = list.items[at2]!;
+  const oneLine = !b.src.slice(open, list.close).includes("\n");
+  let after: string;
+  if (oneLine) {
+    const rest = list.items.filter((_, i) => i !== at2).map((x) => b.src.slice(x.start, x.end));
+    after = `${b.src.slice(0, open + 1)}${rest.join(", ")}${b.src.slice(list.close)}`;
+  } else {
+    // Its own lines go: from its line's start to the end of the line it ends on, its comma included.
+    const from = b.src.lastIndexOf("\n", item.start - 1) + 1;
+    let to = b.src.indexOf("\n", item.end);
+    if (to < 0) to = b.src.length;
+    if (b.src.slice(from, item.start).trim() || b.src.slice(item.end, to).replace(/^\s*,?/, "").replace(/[\s@]*(#.*|\/\/.*)?$/, "").trim()) {
+      const rest = list.items.filter((_, i) => i !== at2).map((x) => b.src.slice(x.start, x.end));
+      after = `${b.src.slice(0, open + 1)}${rest.join(", ")}${b.src.slice(list.close)}`;
+    } else after = b.src.slice(0, from) + b.src.slice(to + 1);
+  }
+  // The marker line goes above the for_each line, at its indent.
+  const line = b.src.lastIndexOf("\n", fe.start - 1) + 1;
+  const indent = /^[ \t]*/.exec(b.src.slice(line))![0];
+  after = `${after.slice(0, line)}${indent}${INSTANCE_ASIDE_MARK}${JSON.stringify(key)}${eolOf(b.src)}${after.slice(line)}`;
+  return fileEditOf(root, b.file, b.src, after);
+}
+
+/** The resource blocks of a folder whose code names one instance, `type.name["key"]`, as written. */
+export function instanceReaders(dir: string, address: string): string[] {
+  const out: string[] = [];
+  for (const b of blocksOf(dir, "resource").filter((x) => x.labels.length >= 2)) {
+    const a = `${b.labels[0]}.${b.labels[1]}`;
+    if (!address.startsWith(`${a}[`) && b.body.includes(address)) out.push(a);
+  }
+  return out;
 }
