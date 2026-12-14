@@ -5456,6 +5456,32 @@ describe("behold cold-start: moving to a new backend, every folder counted to th
     expect(order, all).toContain("tag edge");
   });
 
+  it("every write screen, the tag write and the publish, offers the set-aside; running the line yourself is a key beside yes, never a course of its own", async () => {
+    const h = harness({ deploy: true, more: ["edge"] });
+    h.engine.bucketOk = true;
+    h.engine.outputs = { net: ["vpc_id"], app: ["namespace"] };
+    const order: string[] = [];
+    const seen: { line: string; env: NodeJS.ProcessEnv }[] = [];
+    let shown = false;
+    // At the first tag write, l shows the line once; every other typed-yes prompt takes yes.
+    const t = autoTerm(120, (x) => (/still run terraform/.test(x) ? "1" : /This writes ownership tags/.test(x) && !shown ? ((shown = true), "l") : undefined));
+    await h.run(ARGS, { env: env(h), term: t as never, runLine: replanning(h, order, seen), openUrl: () => undefined, copy: () => true }).catch(() => undefined);
+    const screens = t.screens();
+    const all = screens.join("\n=====\n");
+    const tags = screens.filter((x) => /This writes ownership tags/.test(x));
+    const publish = screens.filter((x) => /Its plan changes outputs only/.test(x) && /Type yes to run the apply/.test(x));
+    expect(tags.length, all).toBeGreaterThan(1);
+    expect(publish.length, all).toBeGreaterThan(0);
+    expect(tags.some((x) => x.replace(/\s+/g, " ").includes("s sets this folder aside."))).toBe(true);
+    expect(publish.some((x) => x.replace(/\s+/g, " ").includes("s sets this folder aside."))).toBe(true);
+    expect(all).not.toContain("Or run the line in another terminal");
+    // The line, shown on l: done is a key beside yes, copy and the set-aside.
+    const withLine = tags.find((x) => /live-import .*-approve/.test(x)) ?? "";
+    expect(withLine, all).toContain("done after you run the line yourself.");
+    expect(withLine).toContain("Type yes to run the apply.");
+    expect(order, all).toContain("tag edge");
+  });
+
   it("takes a resource left out at Match out of the folder's plan in one edit, readers first, shown before it is written, before the folder's dry run", async () => {
     const h = harness({ report: { app: () => ({ unmatched: [{ address: "aws_sqs_queue.q", type: "aws_sqs_queue", reason: "No listed aws_sqs_queue has the name q.", candidates: [] }] }) } });
     writeFileSync(join(h.dir, "app", "queue.tf"), 'resource "aws_sqs_queue" "q" {\n  name = "q"\n}\n\nresource "aws_sqs_queue_policy" "p" {\n  queue_url = aws_sqs_queue.q.id\n}\n');

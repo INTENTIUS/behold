@@ -6521,7 +6521,7 @@ async function decideStateless(s: Session): Promise<Action | undefined> {
     // Before the first write of tags: whether the old backend can still run terraform here.
     const ob = oldBackendHold(s);
     if (ob) return { kind: "hold", holds: [ob] };
-    return { kind: "apply", unit: u, command: r.approveLine, ...(offer ? { offer } : {}), text: [`${r.label}: ${r.dry.line}`, ...needsText(s, u), ...(s.wizard ? [] : signInText(s, r.dir)), f.statement, G.STOCK_TERRAFORM_WARNING, "It exits with status 2 when a resource was denied. Each is named. Fix it and run the line again. Then run behold cold-start again: the engine's release dry run looks for the tags."] };
+    return { kind: "apply", unit: u, command: r.approveLine, ...(offer ? { offer } : {}), ...(s.wizard ? { aside: true } : {}), text: [`${r.label}: ${r.dry.line}`, ...needsText(s, u), ...(s.wizard ? [] : signInText(s, r.dir)), f.statement, G.STOCK_TERRAFORM_WARNING, "It exits with status 2 when a resource was denied. Each is named. Fix it and run the line again. Then run behold cold-start again: the engine's release dry run looks for the tags."] };
   }
   return undefined;
 }
@@ -6660,9 +6660,9 @@ async function decideOutputs(s: Session, f: Any, r: Any): Promise<Action | undef
       const stopped = s.wizard ? stoppedApply(s, up) : undefined;
       if (stopped) return stopped;
       const saved = s.wizard ? taggedOffer(s, up, x) : undefined;
-      if (saved) return { kind: "apply", unit: up, command: saved.line, offer: { ...saved, effect: `This publishes the outputs of ${upRow.label}. ${saved.effect}` }, text: [`${r.label}: ${x.text.replace(/ You run it yourself\.$/, "")}`] };
+      if (saved) return { kind: "apply", unit: up, command: saved.line, offer: { ...saved, effect: `This publishes the outputs of ${upRow.label}. ${saved.effect}` }, aside: true, text: [`${r.label}: ${x.text.replace(/ You run it yourself\.$/, "")}`] };
       const offer: Offer | undefined = s.wizard ? { kind: "tags", line: x.publish, effect: `This publishes the outputs of ${upRow.label}. ${x.text}`, unit: up } : undefined;
-      return { kind: "apply", unit: up, command: x.publish, ...(offer ? { offer } : {}), text: [`${r.label}: ${x.text}`, ...needsText(s, up), ...(s.wizard ? [] : signInText(s, up.dir)), x.note || PUBLISH_NOTE] };
+      return { kind: "apply", unit: up, command: x.publish, ...(offer ? { offer } : {}), ...(s.wizard ? { aside: true } : {}), text: [`${r.label}: ${x.text}`, ...needsText(s, up), ...(s.wizard ? [] : signInText(s, up.dir)), x.note || PUBLISH_NOTE] };
     }
     if (x.status === "repoint") {
       const e = x.edit;
@@ -9365,10 +9365,11 @@ async function applyScreen(s: Session, t: Term, out: Outcome, same: boolean): Pr
   // The tool's own plan of a tagged folder: no state file is written, so the screen says the plan is unchanged.
   let note = same ? (offer && offer.planRun === "outputsplan" ? "The folder's plan has not changed yet." : "The state has not changed yet.") : "";
   const shownHash = offer && offer.planFile ? fileHash(offer.planFile) : "";
-  // A folder this apply belongs to may wait while the others go on: s sets it aside, and the line is on screen from the start.
+  // A folder this apply belongs to may wait while the others go on: s sets it aside, and l shows the line.
   // On every showing: a deployment set aside once and back (picked again, or its inputs changed) may be set aside again.
   const asideDir = out.aside && out.unit ? asideFolder(s, out.unit, true) : "";
-  let showLine = !offer || !!asideDir;
+  // The imports menu keeps the line on screen beside its set-aside; at a typed yes the line waits behind a key.
+  let showLine = !offer || (!!asideDir && offer.kind === "imports");
   const bk = beholdKey(s, out.unit ?? "", offer && offer.kind !== "imports" ? "[v] shows this folder and what changes" : "");
   const copy = () => {
     const ok = (s.io.copy ?? copyLine)(out.command ?? "");
@@ -9412,7 +9413,7 @@ async function applyScreen(s: Session, t: Term, out: Outcome, same: boolean): Pr
       say(t, text[0] ?? "Your apply.", offer.effect, ...oldLine);
       if (showLine) {
         t.write("\n");
-        say(t, ...line, ...needs, "", "Or run the line in another terminal: type done once the apply has finished.");
+        say(t, ...line, ...needs);
       }
       if (note) {
         t.write("\n");
@@ -9422,7 +9423,8 @@ async function applyScreen(s: Session, t: Term, out: Outcome, same: boolean): Pr
       // One line of keys: b names what it shows here.
       t.write("\n");
       // One line, never wrapped: the keys of this screen read together.
-      say(t, asIs(dim(t, `Type yes to run the apply. ${showLine ? "c copies the line" : "s shows the line"}.${asideDir ? " s sets this folder aside." : ""} v shows this folder and what changes.${old ? " ? shows how." : ""} q then Enter stops.`)));
+      // Running the line in another terminal stays a key beside the others: done, once the line is on screen.
+      say(t, asIs(dim(t, `Type yes to run the apply. ${showLine ? "c copies the line" : `${asideDir ? "l" : "s"} shows the line`}.${asideDir ? " s sets this folder aside." : ""} v shows this folder and what changes.${old ? " ? shows how." : ""}${showLine ? " done after you run the line yourself." : ""} q then Enter stops.`)));
       let v: string;
       try {
         v = (await t.line("> ")).trim();
@@ -9437,7 +9439,7 @@ async function applyScreen(s: Session, t: Term, out: Outcome, same: boolean): Pr
         const r = await run();
         if (r) return r;
       } else if (v === "s" && asideDir) return `aside:${asideDir}`;
-      else if (v === "s") showLine = true;
+      else if (v === "s" || v === "l") showLine = true;
       else if (v === "c") copy();
       else if (v === "v") note = await bk.b();
       else if (v === "?" && old) note = steps.join("\n");
