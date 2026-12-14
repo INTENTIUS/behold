@@ -1150,7 +1150,9 @@ class Session {
   /** The hints shown this run: each once. */
   readonly hints = new Set<string>();
   /** The wizard's header, read at most once a second. */
-  whereCache: { at: number; v: Where & { inState: { done: number; total: number } } } | undefined;
+  whereCache: { at: number; step?: string; v: Where & { inState: { done: number; total: number } } } | undefined;
+  /** The step of the question the walk asks now (its decision's step), for the header: unset, the first step not yet done. */
+  atStep: string | undefined;
 
   /** A new pass in the same process, as a new run of the command would start: what was tried is tried again. */
   newPass(): void {
@@ -6933,6 +6935,7 @@ async function decide(s: Session): Promise<Action> {
   // Once the rest has nothing more to do, each one set aside is the person's: picked again, or left set aside for Done to name.
   if (s.aside.size && (a.kind === "recovered" || (a.kind === "fix" && (a.end || (!!a.unit && asideHas(s, a.unit)))))) {
     const asked = asideEndHolds(s);
+    s.atStep = "done";
     if (asked.length) a = { kind: "hold", holds: asked };
     else if (a.kind === "recovered") a = { ...a, text: [...a.text, ...asideDoneLines(s)] };
     else a = { kind: "recovered", text: [...a.text.slice(0, 1), ...asideDoneLines(s)] };
@@ -7002,20 +7005,24 @@ function asideDoneLines(s: Session): string[] {
 }
 
 async function decideInner(s: Session): Promise<Action> {
+  s.atStep = undefined;
   const back = await putBack(s);
   if (back) return back;
   // A local store keeps each folder's records inside it: a read between folders needs a store they share, said before any work.
   const local = localStoreReads(s);
   if (local) return { kind: "usage", text: [local.text] };
-  for (const step of [decideOpen, decideList, decideCheck, decidePair, decideLater]) {
+  // The header shows the step of the question asked: the step whose decision asks it.
+  for (const [step, id] of [[decideOpen, "open"], [decideList, "list"], [decideCheck, "check"], [decidePair, "pair"], [decideLater, "pair"]] as const) {
     const a = await step(s);
-    if (a) return a;
+    if (a) return (s.atStep = id), a;
   }
+  s.atStep = "choose";
   await decideEnding(s);
   const a = s.state.choice === "stateless" ? await decideStateless(s) : await decideState(s);
   if (a) return a;
   const g = await decideGenerate(s);
   if (g) return g;
+  s.atStep = "done";
   const F = { ...s.F, cut: s.state.cut };
   if (!G.completed(F, "choose", s.state)) {
     const order = G.orderFacts(s.state, s.F);
@@ -7971,7 +7978,7 @@ async function answerHolds(s: Session, holds: Hold[], note?: string[]): Promise<
 /** Where the recovery stands, for the header: steps, and folders in state. Read at most once a second while work runs. */
 function where(s: Session): Where & { inState: { done: number; total: number } } {
   const now = Date.now();
-  if (s.whereCache && now - s.whereCache.at < 1000) return s.whereCache.v;
+  if (s.whereCache && now - s.whereCache.at < 1000 && s.whereCache.step === s.atStep) return s.whereCache.v;
   const F = { ...s.F, cut: s.state.cut };
   // The view's own step facts (doneIds), read in step order: a step is done only when every step before it is.
   const ids: string[] = s.F.files ? G.doneIds(s.state, F) : [];
@@ -7992,9 +7999,13 @@ function where(s: Session): Where & { inState: { done: number; total: number } }
   // Done is reached only when no folder waits but one the person set aside.
   const open = s.held.some((h) => !(s.kept.heldAside ?? {})[h.dir]);
   if (open && steps.length) steps[steps.length - 1] = { ...steps[steps.length - 1]!, done: false };
+  // A question on screen: its own step is the current one, every step before it done, every step after it to come.
+  const at = s.atStep ? (G.COLD_START_STEPS as Any[]).findIndex((x) => x.id === s.atStep) : -1;
+  // Done keeps its own mark: filled once the recovery is through.
+  if (at >= 0) for (let i = 0; i < steps.length; i++) steps[i] = { ...steps[i]!, done: i < at || (i === at && s.atStep === "done" && steps[i]!.done) };
   const noun = [...s.units(), ...s.waitingUnits].some((u: Unit) => u.deployment) ? "deployment" : "folder";
   const v = { steps, noun, folders: { done, total }, inState: { done, total } };
-  s.whereCache = { at: now, v };
+  s.whereCache = { at: now, ...(s.atStep ? { step: s.atStep } : {}), v };
   return v;
 }
 
@@ -8146,7 +8157,11 @@ async function holdScreen(s: Session, t: Term, h: Hold, ctx: { same: number; top
   const { question, help: own } = holdWords(h);
   const help = firstHelp(s, own);
   const body = holdBody(t, h);
+  // A match question is Match's, whichever decision asks it (a would-create's "match it now" comes back to it).
+  const was = s.atStep;
+  if (/^match\./.test(h.code)) s.atStep = "pair";
   const w = where(s);
+  s.atStep = was;
   const bk = beholdKey(s, h.unit ?? "", /^match\./.test(h.code) ? "[v] shows this folder's candidates" : "");
   // A value with no choices beside it is typed at once; Esc there opens its screen, where [s] does more than skip.
   let screenFirst = h.choices.length > 0;

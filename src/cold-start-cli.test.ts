@@ -5883,6 +5883,27 @@ describe("behold cold-start: a resource the plan would make", () => {
     expect(r.out).not.toContain("add.app.aws_sqs_queue.x=match");
   });
 
+  it("in the wizard, the header shows the step of the question on screen: the would-create question at Choose, its match question back at Match", async () => {
+    const h = harness({ planAdds: { app: ["aws_sqs_queue.x"] } });
+    writeFileSync(join(h.dir, "app", "q.tf"), 'resource "aws_sqs_queue" "x" {}\n');
+    await toPlan(h);
+    const numberOf = (x: string, re: RegExp) => /(\d+)\s+(.*)/.exec(x.split("\n").find((l) => re.test(l)) ?? "")?.[1];
+    let matched = false;
+    const t = autoTerm(12, (x) => {
+      if (/Type its import id/.test(x)) return "q";
+      if (/The plan would make aws_sqs_queue\.x/.test(x) && /match it now/.test(x) && !matched) return (matched = true), numberOf(x, /^\W*\d+\s+match it now/i);
+      return undefined;
+    });
+    await h.run([], { term: t as never, runLine: async () => 0, openUrl: () => undefined, copy: () => true }).catch(() => undefined);
+    const screens = t.screens();
+    const add = screens.find((x) => /The plan would make aws_sqs_queue\.x\.\n/.test(x) && x.includes("match it now"));
+    expect(add, screens.join("\n=====\n")).toBeDefined();
+    expect(add!.split("\n")[0]).toContain("● Match ◉ Choose ○ Done");
+    const m = screens.find((x) => /Type its import id/.test(x));
+    expect(m, screens.join("\n=====\n")).toBeDefined();
+    expect(m!.split("\n")[0]).toContain("● Check ◉ Match ○ Choose ○ Done");
+  });
+
   it("it is new: keep it for later sets its block aside with the same edit, said as one to put back", async () => {
     const h = harness({ planAdds: { app: ["aws_sqs_queue.x"] } });
     writeFileSync(join(h.dir, "app", "q.tf"), 'resource "aws_sqs_queue" "x" {}\n');
@@ -6001,6 +6022,12 @@ describe("behold cold-start: a resource the plan would make", () => {
     const w = await h.run(FIRST.slice(0, 0), { term: t as never, ...runner }).catch((e) => ({ code: -1, out: String(e), err: "" }));
     const all = t.screens().join("\n=====\n");
     expect(all, all).toContain("leave it for me (recommended)");
+    // Each screen's header shows the step of its own question.
+    const asked = t.screens().filter((x) => x.includes("The plan would make aws_ssm_parameter.tok") && x.includes("leave it for me"));
+    expect(asked.length).toBeGreaterThan(0);
+    for (const x of asked) expect(x.split("\n")[0]).toContain("● Match ◉ Choose ○ Done");
+    const end = t.screens().filter((x) => x.includes("is set aside, and the rest of the estate has nothing more to do"));
+    for (const x of end) expect(x.split("\n")[0]).toMatch(/● Choose [◉●] Done/);
     expect(all).not.toContain("Stopped: you chose to stop here.");
     const flat = all.replace(/\s+/g, " ");
     expect(flat).toContain("Set aside by you, 1 waits: app.");
