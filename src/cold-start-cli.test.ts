@@ -6453,6 +6453,91 @@ describe("behold cold-start: moving to a new backend, a dry run that refuses a p
   });
 });
 
+describe("behold cold-start: moving to a new backend, a folder some of whose blocks left the code", () => {
+  const STALE = "No resource block aws_sqs_queue.gone is declared in the root module. A marker at an address no block declares is one the next plan would act on as undeclared, so it is never written. Nothing is written for it.";
+  const LOST = { address: "tls_private_key.k", type: "tls_private_key", provider: "hashicorp/tls", consumers: [] };
+  const dryDoc = (entries: unknown[], plan: Record<string, unknown>) => ({ live_import_ids: "v1", estate: "acme-small", approve: false, bar_holds: false, bar_reason: "with every pair that would be written marked, the root's plan has 1 to create (tls_private_key.k).", wrote: false, counts: { pairs: 2, refused: entries.length - 1, missing: 0, would_write: 1, found_by_configuration: 0, record_carried: 0, would_record: 0, not_written: 0 }, entries: [{ address: "aws_vpc.main", status: "VERIFIED", carrier: "tags" }, ...entries], plan: { ran: true, error: "", creates: [], updates: [], deletes: [], replaces: [], ...plan }, imports: null });
+  const MOVE = ["--account", ACCT, "--regions", "us-east-1", "--ending", "stateless", "--bucket", "recs", "--bucket-region", "us-east-1", "--answer", "old-backend=off"];
+  const setup = (o: Parameters<typeof harness>[0]) => {
+    const h = harness(o);
+    const bin = join(h.base, "choudoufu");
+    writeFileSync(bin, "");
+    h.engine.bucketOk = true;
+    return { h, env: { PATH: "", XDG_DATA_HOME: join(h.base, "data"), CHOUDOUFU_BIN: bin } };
+  };
+  const toDry = async (h: ReturnType<typeof harness>, env: Record<string, string>) => {
+    let r = await h.run(MOVE, { env });
+    let err = r.err;
+    for (let i = 0; i < 6 && !/--answer '?(dry|add|lost)\.|not ready yet/.test(r.out) && /^(Then run:|Answer them all|Once each line)/m.test(r.out); i++) {
+      r = await h.run([...MOVE, ...pasted(r.out)], { env });
+      err += r.err;
+    }
+    return { ...r, err };
+  };
+  const GONE = '# Set aside by the cold-start guide until after the import: aws_sqs_queue.gone\n# resource "aws_sqs_queue" "gone" {\n#   name = "gone"\n# }\n';
+
+  it("takes a pair line out of the pairs an engine run is handed once its block is out of the code, says so, and puts it back with the block", async () => {
+    const { h, env } = setup({ rootOnly: true, report: { small: () => ({ pairs: [{ address: "aws_vpc.main", id: "vpc-1" }, { address: "aws_sqs_queue.gone", id: "q-1" }] }) } });
+    writeFileSync(join(h.dir, "q.tf"), GONE);
+    const r = await toDry(h, env);
+    const pairs = () => readFileSync(join(h.dir, "pairs.jsonl"), "utf8");
+    expect(pairs(), r.out + r.err).not.toContain("aws_sqs_queue.gone");
+    expect(pairs()).toContain("aws_vpc.main");
+    expect(r.err).toContain("pairs.jsonl no longer pairs aws_sqs_queue.gone: its block is out of the code. It goes back with it.");
+    // The block back in the code: its line is back too.
+    writeFileSync(join(h.dir, "q.tf"), 'resource "aws_sqs_queue" "gone" {\n  name = "gone"\n}\n');
+    const b = await h.run(MOVE, { env });
+    expect(pairs(), b.err).toContain("aws_sqs_queue.gone");
+  });
+
+  it("asks a value only the lost state had beside a refused pair: the lost value's question marks leaving it out, with no reader left, and the old-value sentence never stands alone", async () => {
+    const { h, env } = setup({ rootOnly: true, report: { small: () => ({ pairs: [{ address: "aws_vpc.main", id: "vpc-1" }], unpaired: [{ address: "tls_private_key.k", type: "tls_private_key", status: "not_listed", reason: "tls_private_key.k is a value terraform generated; no listing holds it." }] }) }, dry: () => dryDoc([{ address: "aws_sqs_queue.gone", status: "REFUSED", reason: STALE, ownership: "none" }], { creates: ["tls_private_key.k"], generated: [LOST] }) });
+    // Its one reader was left out earlier: the key's block stays, nothing reads it.
+    writeFileSync(join(h.dir, "q.tf"), `resource "tls_private_key" "k" {\n  algorithm = "RSA"\n}\n\n${GONE}`);
+    const r = await toDry(h, env);
+    expect(r.code, r.out).toBe(EXIT.hold);
+    expect(r.out).not.toContain("check again");
+    const holds = (await h.json([...MOVE, "--status"], { env })).doc.holds as Hq[];
+    const lost = holds.find((x) => /^lost\..*tls_private_key\.k$/.test(x.code))!;
+    expect(lost, JSON.stringify(holds.map((x) => x.code))).toBeDefined();
+    expect(lost.choices.map((c) => c.value), JSON.stringify(lost) + readFileSync(join(h.dir, "q.tf"), "utf8") + r.out).toEqual(["leave"]);
+    expect(lost.choices[0]!.text).toMatch(/\(recommended\)$/);
+    expect(lost.detail).toContain("Nothing that stays reads its computed value.");
+    expect(lost.detail.join("\n")).toContain('+ # resource "tls_private_key" "k" {');
+    // The refused pair of a block out of the code is out of the pairs file: no question of its own.
+    expect(holds.some((x) => /aws_sqs_queue\.gone$/.test(x.code))).toBe(false);
+    expect(r.out).not.toMatch(/asks for the old value/);
+    // Leaving it out comments the key out.
+    await h.run([...MOVE, "--answer", `${lost.code}=leave`], { env });
+    expect(readFileSync(join(h.dir, "q.tf"), "utf8")).toContain("# Set aside by the cold-start guide until after the import: tls_private_key.k");
+  });
+
+  it("in the wizard, a dry run no question covers stops with set-aside of the folder beside check again: the folder behind it goes on", async () => {
+    const { h, env } = setup({ dry: (root: string) => (root === "net" ? dryDoc([], { deletes: ["aws_vpc.old"] }) : undefined) });
+    const screens: string[] = [];
+    const term = autoTerm(40, (x) => (/still run terraform/.test(x) ? "1" : /not ready yet/.test(x) && /set this folder aside/.test(x) ? "s" : undefined));
+    const runLine = async (line: string, _c: string, _e: NodeJS.ProcessEnv, on: (l: string) => void) => {
+      const root = /^cd (\w+) /.exec(line)?.[1] ?? "";
+      if (line.includes("-approve")) {
+        h.engine.stamped.add(root);
+        on("1 resource(s) stamped, 0 refused");
+      } else if (/ apply /.test(line)) {
+        for (const n of h.engine.outputs[root] ?? ["vpc_id"]) h.engine.published.add(n);
+        on("Apply complete! Resources: 0 added, 0 changed, 0 destroyed.");
+      }
+      return 0;
+    };
+    const ended = await h.run(MOVE.slice(0, -2), { env, term: term as never, runLine, openUrl: () => undefined, copy: () => true }).catch((e) => ({ out: String(e), err: "", code: -1 }));
+    screens.push(...term.screens(), ended.out, ended.err);
+    const stop = screens.find((x) => /net: .*not ready|not ready yet/.test(x));
+    expect(stop, screens.join("\n=====\n")).toBeDefined();
+    expect(stop).toContain("[s] set this folder aside");
+    expect(stop).toContain("check again");
+    // Set aside, the walk goes on to the other folder and ends naming net as waiting.
+    expect(screens.join("\n")).toMatch(/Set aside by you, 1 waits: net\./);
+  });
+});
+
 describe("behold cold-start: moving to a new backend on a cluster, in the wizard", () => {
   const NOIMP = 'kubernetes_config_map_v1_data takes no import: its provider answered "resource kubernetes_config_map_v1_data doesn\'t support import:" when asked to import it, so no pair can adopt it. Its block is applied as written, or set aside.';
   /** A kube folder beside net and app, walked to Done in the wizard: its namespace matched, and a ConfigMap patch whose kind takes no import. */

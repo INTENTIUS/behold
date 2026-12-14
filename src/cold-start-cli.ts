@@ -45,7 +45,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve } from "node:pat
 import { pathToFileURL } from "node:url";
 import { createApp, type ServerOptions } from "./server.ts";
 import { dropCachedPlans, dropHeldPlan, dropHeldPlans, estateFileText, RECORD_DIR, codeEditedAfter, createdIn, planStale as planInputsStale, COLD_START_RUN_TABLE, type RunId, type RunRecord, type RunnerDeps, ACCOUNT, REGION, BUCKET, VAR_NAME, DEPLOYMENT, VAR_FILE, GENERATED_IMPORTS_FILE, openBatch, dropTypedSecrets, ENGINE_VERSION, findEngine, dataDir, pairsReportAt, readPairsReport, personFiles, unitEnv, unitFiles, planAnswers, answerEnv, codePrint, parseInputs, fileGivenNames } from "./cold-start-run.ts";
-import { localStatePath, moduleInstanceOf, oldBackendHost, outsideResources, sensitiveVariables, variableReaders } from "./cold-start-backend.ts";
+import { localStatePath, moduleInstanceOf, oldBackendHost, outsideResources, sensitiveVariables, undeclaredAddresses, variableReaders } from "./cold-start-backend.ts";
 import { unreadStop, familyOfType, READ_PERMISSION, heldFolders, candidateFilter, untakenFilter, decideFamilyLists, decideFamilyRelists, estateScopes, familyPairs, familyScopeLines, listedFamilyNames, rootUpstream, usesAws, type EnvNeed, type VarNeed } from "./cold-start-families.ts";
 import { ACCOUNT_SCOPED, estateFamilies, estateNouns, FAMILY_WORDS, folderFamilies, kubeContextsFor, namedFamilies, PUBLIC_FAMILIES, providerSignInEnv, providerSignInLines, providersOfFamily } from "./cold-start-providers.ts";
 import { checksBucket, chosenStore, localStoreReads, parseRecordsUrl, recordsGiven, recordsUrl, storesHold, type StoreSplit } from "./cold-start-records.ts";
@@ -1015,6 +1015,8 @@ interface Kept {
   asideHeld?: string[];
   /** Per unit set aside at a question whose folder waits whole, the sentence Done says for it: its matched resources and why they wait. */
   asideWhy?: Record<string, string>;
+  /** Per pairs file (project-relative), the lines taken out because their block left the code: each goes back once its block is back. */
+  pairsOut?: Record<string, string[]>;
   /** Per variable answered at a question, the units it was asked for: a deployment of a folder deployed more than once takes it only when it is one of them. A --var answers every unit. */
   valueUnits?: Record<string, string[]>;
   /** Per deployment of a folder deployed more than once, the plain values answered for it alone. */
@@ -1272,6 +1274,7 @@ class Session {
           ...(obj(k.valueUnits) ? { valueUnits: Object.fromEntries(Object.entries(k.valueUnits).filter(([n, x]) => VAR_NAME.test(n) && Array.isArray(x)).map(([n, x]) => [n, (x as unknown[]).filter((a): a is string => typeof a === "string")])) } : {}),
           ...(obj(k.unitValues) ? { unitValues: Object.fromEntries(Object.entries(k.unitValues).filter(([, x]) => obj(x)).map(([u, x]) => [u, Object.fromEntries(Object.entries(x as Record<string, unknown>).filter(([n, v]) => VAR_NAME.test(n) && typeof v === "string")) as Record<string, string>])) } : {}),
           ...(Array.isArray(k.asideHeld) ? { asideHeld: k.asideHeld.filter((x): x is string => typeof x === "string") } : {}),
+          ...(obj(k.pairsOut) ? { pairsOut: Object.fromEntries(Object.entries(k.pairsOut).filter(([f, x]) => Array.isArray(x) && /^[^\0]{1,500}$/.test(f)).map(([f, x]) => [f, (x as unknown[]).filter((l): l is string => typeof l === "string" && l.length < 20_000)])) } : {}),
           ...(obj(k.asideWhy) ? { asideWhy: Object.fromEntries(Object.entries(k.asideWhy).filter(([key, x]) => typeof x === "string" && x.length < 4000 && /^[^\0]{1,300}$/.test(key))) as Record<string, string> } : {}),
           ...(obj(k.asideDone) ? { asideDone: Object.fromEntries(Object.entries(k.asideDone).filter(([key, x]) => typeof x === "string" && /^[^\0]{1,300}$/.test(key))) as Record<string, string> } : {}),
           ...(obj(k.aside) ? { aside: Object.fromEntries(Object.entries(k.aside).filter(([key, x]) => typeof x === "string" && /^[^\0]{1,300}$/.test(key))) as Record<string, string> } : {}),
@@ -1386,6 +1389,57 @@ class Session {
     if (this.o.status) return;
     this.kept.aside = { ...(this.kept.aside ?? {}), [key]: this.asidePrint(key) };
     this.save();
+  }
+
+  /**
+   * Each unit's pairs file against its folder's code: a line whose address no
+   * block declares (commented out by a leave-out or a set-aside, or a for_each
+   * key taken out) is taken out and kept, and a kept line goes back once its
+   * block is declared again. One line on stderr names each move.
+   */
+  /** Per unit, when syncPairs last moved a line of its pairs file. */
+  pairsMovedAt = new Map<string, string>();
+
+  syncPairs(): void {
+    let units: Unit[] = [];
+    try {
+      units = [...this.units(), ...this.waitingUnits];
+    } catch {
+      return;
+    }
+    const seen = new Set<string>();
+    let moved = false;
+    for (const u of units) {
+      const name = String((u.data && u.data.pairs) || (u.deployment ? `${u.deployment}.pairs.jsonl` : "pairs.jsonl"));
+      const rel = u.dir === "." ? name : `${u.dir}/${name}`;
+      if (seen.has(rel)) continue;
+      seen.add(rel);
+      const file = join(this.project, rel);
+      const text = readFileSafeCli(file);
+      const kept = (this.kept.pairsOut ?? {})[rel] ?? [];
+      if (!text && !kept.length) continue;
+      const addr = (l: string): string => {
+        try {
+          return String((JSON.parse(l) as { address?: string }).address ?? "");
+        } catch {
+          return "";
+        }
+      };
+      const lines = text.split("\n").filter((l) => l.trim());
+      const dir = join(this.project, u.dir);
+      const gone = new Set(undeclaredAddresses(dir, lines.map(addr).filter(Boolean)));
+      const back = kept.filter((l) => addr(l) && !undeclaredAddresses(dir, [addr(l)]).length && !lines.some((x) => addr(x) === addr(l)));
+      if (!gone.size && !back.length) continue;
+      const out = lines.filter((l) => !gone.has(addr(l)));
+      const drop = lines.filter((l) => gone.has(addr(l)));
+      writeFileSync(file, `${[...out, ...back].join("\n")}\n`);
+      this.kept.pairsOut = { ...(this.kept.pairsOut ?? {}), [rel]: [...kept.filter((l) => !back.includes(l)), ...drop] };
+      moved = true;
+      this.pairsMovedAt.set(String(u.key), new Date(this.now()).toISOString());
+      if (drop.length) this.io.stderr(`${rel} no longer pairs ${listWords(drop.map(addr))}: ${drop.length === 1 ? "its block is" : "their blocks are"} out of the code. ${drop.length === 1 ? "It goes" : "They go"} back with ${drop.length === 1 ? "it" : "them"}.\n`);
+      if (back.length) this.io.stderr(`${rel} pairs ${listWords(back.map(addr))} again: ${back.length === 1 ? "its block is" : "their blocks are"} back in the code.\n`);
+    }
+    if (moved) this.save();
   }
 
   /** Whether the person set this unit aside, rather than skipping its questions. */
@@ -1685,6 +1739,8 @@ class Session {
 
   /** Read everything the panel reads (web/app.js coldRefresh), in the same order. */
   async refresh(reread = false): Promise<void> {
+    // The pairs each engine run is handed name only blocks the code declares: a block out of the code takes its line out, and back with it.
+    if (!this.o.status) this.syncPairs();
     // Read the repository and the graph again only when a file they read changed since the last read, or a listing ran.
     if (reread) {
       const now = projectPrint(this.project);
@@ -3775,11 +3831,15 @@ async function dryRunHolds(s: Session, r: Any): Promise<Hold[] | undefined> {
   if ((plan.deletes || []).length || plan.error) return undefined;
   const lost = new Set<string>(((r.dry.generated || []) as Any[]).map((g) => g.address));
   const creates: string[] = ((r.dry.creates || []) as string[]).filter((a) => !lost.has(a));
-  const refused: Any[] = ((doc.entries || []) as Any[]).filter((e) => e && e.status === "REFUSED" && typeof e.address === "string");
+  const refused0: Any[] = ((doc.entries || []) as Any[]).filter((e) => e && e.status === "REFUSED" && typeof e.address === "string");
+  // A pair whose block is out of the code is out of the pairs file too (Session.syncPairs): the next dry run is handed none of them, so none is a question.
+  const stale = new Set(undeclaredAddresses(join(s.project, r.dir), refused0.map((e) => String(e.address))));
+  const refused = refused0.filter((e) => !stale.has(String(e.address)));
   const replaces: string[] = ((plan.replaces || []) as string[]).filter((a) => typeof a === "string");
   // Only these kinds: a missing id or a lost value keeps its own stop.
   if (!creates.length && !refused.length && !replaces.length) return undefined;
-  if (r.dry.todo.length !== creates.length + refused.length + replaces.length) return undefined;
+  // A value only the lost state had is asked beside these, by its own question.
+  if (r.dry.todo.length !== creates.length + refused0.length + replaces.length + lost.size) return undefined;
   const report = (G.pairFacts(s.state, s.F).rows as Any[]).find((x) => x.key === r.key)?.section?.report || {};
   const stop = [`${r.label}: ${r.dry.line}`, ...r.dry.todo];
   const pairs = pairsAddressesOf(join(s.project, r.dir, (r.unit && r.unit.data && r.unit.data.pairs) || "pairs.jsonl"));
@@ -6137,8 +6197,10 @@ async function decideStateless(s: Session): Promise<Action | undefined> {
     if (!r.initialized || (init && init.state !== "succeeded" && init.state !== "running")) return runOrFail(s, "init", u);
     const dry = s.rec("dryrun", u);
     // Code changed since the dry run (each leave-out edit of the folder, say): it runs again, however often it ran in this pass.
-    if (dry && dry.state === "succeeded" && codeStale(s, r, dry)) s.tried.delete(`dryrun@${r.key}`);
-    if (!dry || dry.state !== "succeeded" || codeStale(s, r, dry)) {
+    // Pairs taken out (or put back) since the dry run: it runs again on the pairs as they are.
+    const pairsNewer = !!dry && at(s.pairsMovedAt.get(r.key)) > at(dry.startedAt);
+    if (dry && dry.state === "succeeded" && (codeStale(s, r, dry) || pairsNewer)) s.tried.delete(`dryrun@${r.key}`);
+    if (!dry || dry.state !== "succeeded" || codeStale(s, r, dry) || (pairsNewer && !s.tried.has(`dryrun@${r.key}`))) {
       const a = runOrFail(s, "dryrun", u);
       if (a.kind !== "failed" || !r.dry) return a;
     }
@@ -6164,30 +6226,54 @@ async function decideStateless(s: Session): Promise<Action | undefined> {
       }
       // What the dry run would create, the pairs it refuses and what it would replace: each a question with its courses, the edit shown first.
       const dryHolds = await dryRunHolds(s, r);
-      if (dryHolds) return { kind: "hold", holds: dryHolds };
-      // A value that lived only in the lost state: its old value, typed with echo off, becomes its match.
+      // A value that lived only in the lost state: its old value, typed with echo off, becomes its match; or it leaves the code with the readers that need its computed value.
       const lost: Any[] = (r.dry && r.dry.generated) || [];
-      if (lost.length && r.dry && r.dry.todo.length === lost.length && !r.dry.waits.length) {
+      // A refused pair whose block is out of the code is out of the pairs file already: it is no question, and asks nothing beside the lost values.
+      const staleN = undeclaredAddresses(join(s.project, r.dir), (((r.unit && r.unit.data && r.unit.data.dryRun && r.unit.data.dryRun.entries) || []) as Any[]).filter((e) => e && e.status === "REFUSED" && typeof e.address === "string").map((e) => String(e.address))).length;
+      if (dryHolds || (lost.length && r.dry && r.dry.todo.length === lost.length + staleN && !r.dry.waits.length)) {
         return {
           kind: "hold",
-          holds: await Promise.all(lost.map(async (g: Any) => {
+          holds: [...(dryHolds ?? []), ...await Promise.all(lost.map(async (g: Any) => {
             // Its provider imports no such value: no old value can be kept, so a new value or leaving it and its readers out are the courses.
             if (g.noImport) return newOrLeaveHold(s, r, g);
             const code = `lost.${r.key}.${g.address}`;
             // The engine read the value back from the matched resource that holds it: that is its match, as for a generated secret in the first ending.
             const back: Any = ((r.dry && r.dry.recovered) || []).find((v: Any) => v.address === g.address);
             const where = back ? `${back.foundIn}${back.attribute ? ` (${back.attribute})` : ""}` : "";
+            // Leaving it out: its block and every reader that needs its computed value, readers that read an argument keeping that expression.
+            const plan = await leavePlan(s, r, g.address);
+            const writable = !plan.error && plan.order.length > 0;
+            const readers = plan.order.filter((x) => x !== g.address);
+            const paired = pairsAddressesOf(join(s.project, r.dir, (r.unit && r.unit.data && r.unit.data.pairs) || "pairs.jsonl"));
+            const leaveWords = `Leave it${readers.length ? " and its readers" : ""} out for now: behold comments out ${listWords(plan.order)}, then runs the dry run again`;
+            const mark = !back && writable;
+            const body = [readers.length ? readerWords(readers, paired) : `Nothing that stays reads its computed value.`, ...(plan.error ? [plan.error] : []), ...leaveDiffs(plan)];
             return {
               code,
               unit: r.key,
-              text: back ? `${g.address} held a value that only the lost state had. Its live value is in ${where}. behold reads it back from there and matches it with that value as its id. Approving keeps the value in the records bucket. Or type the old value.` : `${g.text} Type its old value: behold matches it with that value as its id. Approving keeps the value in the records bucket.`,
-              screen: { ask: back ? `${g.address} held a value that only the lost state had. Its live value is in ${where}.` : `${g.address} held a value that only the lost state had. What was it?`, typeLabel: "type the old value (echo off)" },
-              choices: back ? [{ value: "read", text: `Read it back from ${where} (recommended)`, label: `read it back from ${where} (recommended)` }] : [],
-              ...(back ? { recommend: "read" } : {}),
+              text: back ? `${g.address} held a value that only the lost state had. Its live value is in ${where}. behold reads it back from there and matches it with that value as its id. Approving keeps the value in the records bucket. Or type the old value.` : `${g.text} Type its old value: behold matches it with that value as its id. Approving keeps the value in the records bucket.${writable ? ` Or ${leaveWords.charAt(0).toLowerCase()}${leaveWords.slice(1)}.` : ""}`,
+              detail: body,
+              screen: { ask: back ? `${g.address} held a value that only the lost state had. Its live value is in ${where}.` : `${g.address} held a value that only the lost state had. Type its old value, or leave it out.`, typeLabel: "type the old value (echo off)", body },
+              choices: [
+                ...(back ? [{ value: "read", text: `Read it back from ${where} (recommended)`, label: `read it back from ${where} (recommended)` }] : []),
+                ...(writable ? [{ value: "leave", text: `${leaveWords}${mark ? " (recommended)" : ""}`, label: `leave it${readers.length ? " and its readers" : ""} out${mark ? " (recommended)" : ""}` }] : []),
+              ],
+              ...(back ? { recommend: "read" } : mark ? { recommend: "leave" } : {}),
               free: true,
               secret: true,
-              flag: answerFlag(code, back ? "read|<old value>" : "<old value>"),
+              flag: answerFlag(code, [...(back ? ["read"] : []), ...(writable ? ["leave"] : []), "<old value>"].join("|")),
               apply: async (answer: string) => {
+                if (answer === "leave" && writable) {
+                  const now = await leavePlan(s, r, g.address);
+                  if (now.error || !now.order.length) return now.error || `${g.address}: the edit changed since it was shown. Look at it again.`;
+                  const err = await writeLeave(s, r, now.order, "");
+                  if (err) return err;
+                  s.kept.matchOut[r.key] = [...new Set([...(s.kept.matchOut[r.key] || []), ...paired.filter((x) => now.order.includes(x) || now.order.includes(x.replace(/\[[^\]]*\]$/, "")))])];
+                  s.save();
+                  s.tried.delete(`dryrun@${r.key}`);
+                  await s.refresh(true);
+                  return undefined;
+                }
                 let value = answer;
                 if (back && answer === "read") {
                   if (!back.secret) value = back.importId;
@@ -6204,10 +6290,11 @@ async function decideStateless(s: Session): Promise<Action | undefined> {
                 return undefined;
               },
             } as Hold;
-          })),
+          }))],
         };
       }
-      return { kind: "fix", unit: u, text: [`${r.label}: ${r.dry ? r.dry.line : "not ready yet"}`, ...(r.dry ? [...r.dry.waits, ...r.dry.todo] : [])] };
+      // The promise of a question is said only beside the question: here the stop says what the dry run found, and offers the folder set aside.
+      return { kind: "fix", unit: u, aside: true, text: [`${r.label}: ${r.dry ? r.dry.line : "not ready yet"}`, ...(r.dry ? [...r.dry.waits, ...r.dry.todo].map((l: string) => l.replace(/ ?behold cold-start asks for the old value[^.]*\.( Approving[^.]*\.)?( A strict[^.]*\.)?/, "")) : [])] };
     }
     // The wizard ran the tagging write and the engine wrote nothing: its reason is the stop, until the code or a value changes.
     // The folder's dry run runs once more first, so a reason the dry run also sees is shown as the dry run's.
@@ -8674,7 +8761,8 @@ async function textScreen(s: Session, t: Term, out: Outcome, repeat = false): Pr
   const again = /^plan again\b/i.test(text[0] ?? "") ? "plan again" : "check again";
   const needs = repeat ? [`This came back unchanged. behold goes on once what it names above is done. Until then ${again} shows this screen.`] : [];
   // A stop of one folder that others need not wait for: s sets it aside on every showing, while another folder is left to go on with.
-  const asideKey = out.aside && out.unit ? asideFolder(s, out.unit, true) : "";
+  // Any stop of one unit offers it: no stop strands the folders behind it.
+  const asideKey = out.unit && (out.aside || out.kind === "fix" || out.kind === "failed") ? asideFolder(s, out.unit, true) : "";
   // Every stop offers a way on that is honoured: the folder set aside while another goes on, else stopping here.
   const keys = [{ key: "enter", label: again, value: "again" }, asideKey ? { key: "s", label: "set this folder aside", value: `aside:${asideKey}` } : { key: "s", label: "stop here, keep everything", value: "stop" }];
   return menu(t, where(s), { question: q || (out.kind === "failed" ? "A run failed." : "Something to fix first."), body: [...body, ...(needs.length ? ["", ...needs] : [])], keys, ...beholdKey(s, out.unit ?? "") });
