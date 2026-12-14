@@ -1284,7 +1284,8 @@ describe("behold cold-start: move to a new backend", () => {
     // The table wraps a long line at 100 columns.
     expect(r.out.replace(/\s+/g, " ")).toContain("net's plan changes 1 resource in place: aws_vpc.main. Read each change below: accept it, or keep the live value. Then behold hands over the apply.");
     for (const l of r.out.split(/\nStep \d/)[0]!.split("\n")) expect(l.length, l).toBeLessThanOrEqual(100);
-    expect(r.out).toContain("--answer changes.net.aws_vpc.main=accept");
+    // A writing update marks neither course: the paste line names both.
+    expect(r.out).toContain("changes.net.aws_vpc.main=accept|keep");
     r = await go(["--answer", "changes.net.aws_vpc.main=accept"]);
     expect(r.code).toBe(EXIT.apply);
     const home0 = h.engine.dryEnv.find((d) => d.root === "net")!.home;
@@ -1471,9 +1472,10 @@ describe("behold cold-start: move to a new backend", () => {
       const { h, env } = await tagged("writing");
       const plain = await h.run(["--var", "token=s3cret", ...FILES], { env });
       expect(plain.code).toBe(EXIT.hold);
-      expect(plain.out).toContain("--answer changes.app.aws_vpc.main=accept");
+      expect(plain.out).toContain("changes.app.aws_vpc.main=accept|keep");
       const ran: { line: string; env: NodeJS.ProcessEnv }[] = [];
-      const t = scriptedTerm(["enter", { line: "yes" }, "q"]);
+      // Neither course is marked: accept is picked by its number.
+      const t = scriptedTerm(["1", { line: "yes" }, "q"]);
       await h.run(["--var", "token=s3cret"], { env, term: t, ...applies(h, ran) });
       const flat = text(t).replace(/\s+/g, " ");
       expect(flat).toContain("app: terraform apply changes aws_vpc.main: example_flag.");
@@ -1615,7 +1617,7 @@ describe("behold cold-start: the engine's classification of the plan it offers",
   it("holds an update the engine says writes, and names the attribute it writes", async () => {
     const { h, r } = await go("writing");
     expect(r.code).toBe(EXIT.hold);
-    expect(r.out).toContain("--answer changes.app.aws_vpc.main=accept");
+    expect(r.out).toContain("changes.app.aws_vpc.main=accept|keep");
     const a = await h.run(["--answer", "changes.app.aws_vpc.main=accept"]);
     expect(a.code).toBe(EXIT.apply);
     expect(a.out).toContain("It also writes to 1 resource in your account: aws_vpc.main (tags).");
@@ -3097,7 +3099,7 @@ describe("behold cold-start: the wizard", () => {
       const out = text(t);
       expect(out).not.toContain("The state has not changed yet.");
       const flat = out.replace(/\s+/g, " ");
-      expect(flat).toContain("app: the engine wrote no tags. It refused 1 of 1 pair. Its reason: the root's plan is the bar, and the root could not be planned: No value for required variable");
+      expect(flat).toContain("app: the engine wrote no tags. It refused 1 of 1 pair. Its reason: \"the root's plan is the bar, and the root could not be planned: No value for required variable");
       // The stop once, with its courses: Enter sets the folder aside, and the same write is never offered again.
       expect(flat.match(/Its reason: /g)).toHaveLength(1);
       expect(flat.match(/Type yes to run the apply\. s shows/g)).toHaveLength(1);
@@ -4107,7 +4109,8 @@ describe("behold cold-start: matches with no import block, by cause", () => {
     const h = harness({ refused: down });
     const r = await h.run([...FIRST, "--answer", "backend.app=write"]);
     expect(r.out.split("got no import block").length - 1).toBe(1);
-    expect(r.out).toContain(`app: 3 resources got no import block, for one cause. ${why}`);
+    // behold's sentence, then the engine's words on a line of their own.
+    expect(r.out).toContain(`app: 3 resources got no import block, for one cause.\n  The engine's words:\n    "${why}"`);
     expect(r.out).toMatch(/again: write the import blocks again: the cause is fixed \(recommended\)/);
     expect(r.out).toMatch(/--answer refused\.app\.cause-[0-9a-f]{8}=again/);
     expect(r.out).not.toMatch(/=out/);
@@ -4144,7 +4147,7 @@ describe("behold cold-start: matches with no import block, by cause", () => {
     const h = harness({ refused: rejects });
     await h.run([...FIRST, "--answer", "backend.app=write"]);
     const u = await h.run(["--answer", "logid.app.aws_vpc.main=use"]);
-    expect(u.out).toContain("The engine did not take vpc-app. A logged or shown id");
+    expect(u.out).toContain('The engine did not take vpc-app. Its words:\n  "A logged or shown id');
     const r = await h.run([]);
     expect(r.out).toContain("aws_vpc.main: the engine did not take the logged id vpc-app.");
     expect(r.out).not.toContain("use: use vpc-app");
@@ -5259,7 +5262,7 @@ describe("behold cold-start: moving to a new backend, readers whose kubernetes p
     expect(unmarked, all).toBeGreaterThan(-1);
     expect(twoCourses).toBeGreaterThan(unmarked);
     expect(tagEdge).toBeGreaterThan(twoCourses);
-    expect(screens[unmarked]!.replace(/\s+/g, " ")).toContain(`The engine says: ${HELM_REASON}`);
+    expect(screens[unmarked]!.replace(/\s+/g, " ")).toContain(`The engine says: "${HELM_REASON.replace(/\s+/g, " ")}"`);
     expect(code("edge", "main.tf")).toMatch(/^# *resource "helm_release" "web"/m);
     expect(code("edge", "main.tf")).toMatch(/^# *resource "tls_private_key" "k"/m);
     expect(code("edge", "main.tf")).toMatch(/^# *resource "kubernetes_secret_v1" "tls"/m);
@@ -5605,7 +5608,7 @@ describe("behold cold-start: moving to a new backend, values and types the tool 
     await h.run(ARGS, { env: env(h), term: t as never, runLine, openUrl: () => undefined, copy: () => true }).catch(() => undefined);
     const screens = t.screens();
     const stop = screens.find((x) => /helm_release\.web is of a type the tool cannot mark/.test(x)) ?? "";
-    expect(stop.replace(/\s+/g, " "), screens.join("\n=====\n")).toContain(`The engine says: ${reason}`);
+    expect(stop.replace(/\s+/g, " "), screens.join("\n=====\n")).toContain(`The engine says: "${reason.replace(/\s+/g, " ")}"`);
     expect(stop).toContain("a folder of its own beside this one");
     expect(stop).toContain("rendered as manifests");
     expect(stop).toContain("Leave it out for now");
@@ -6128,7 +6131,9 @@ describe("behold cold-start: a pair the engine made that does not line up", () =
     const h = setup("VERIFIED");
     const r = await toImports(h);
     expect(r.code).toBe(EXIT.hold);
-    expect(r.out).toContain(`aws_iam_policy.a does not line up. The engine paired it with "${LIVE}": tags Name. The configuration renders "${CODE}". The engine's dry run takes the pair (verified).`);
+    expect(r.out).toContain(`aws_iam_policy.a does not line up. The engine paired it with "${LIVE}". The configuration renders "${CODE}".`);
+    // The engine's words on lines of their own.
+    expect(r.out).toContain('  How the engine paired it:\n    "tags Name"\n  The engine\'s dry run takes the pair (verified).');
     expect(r.out).not.toContain("(recommended)");
     expect(h.engine.dryEnv.some((x) => x.root === "app")).toBe(true);
     const q = (await h.json(["--status"])).doc.holds.find((x: Any) => x.code === "refused.app.aws_iam_policy.a");
@@ -6139,7 +6144,7 @@ describe("behold cold-start: a pair the engine made that does not line up", () =
   it("the dry run refuses the pair too: take it out is marked", async () => {
     const h = setup("REFUSED");
     const r = await toImports(h);
-    expect(r.out).toContain("The engine's dry run refuses the pair too. The pair names another object.");
+    expect(r.out).toContain('The engine\'s dry run refuses the pair too.\n    "The pair names another object."');
     expect(r.out).toContain("take it out of the recovery (recommended)");
     const q = (await h.json(["--status"])).doc.holds.find((x: Any) => x.code === "refused.app.aws_iam_policy.a");
     expect(q.choices.find((c: Any) => c.value === "out").text).toMatch(/\(recommended\)/);
@@ -6324,7 +6329,8 @@ describe("behold cold-start: Done's list of changes someone else made", () => {
     expect(flat).not.toMatch(/(wrote|writes?) nothing|changed nothing/);
     // The engine's words are quoted on a line of their own, never run into the ownership sentence.
     expect(out).toMatch(/^Ownership of the 2 resources: 2 with no marker\.$/m);
-    expect(out).toContain(`aws_vpc.main: "${WHY}"`);
+    expect(out).toMatch(/^ {2}aws_vpc\.main(, aws_vpc\.main)*:$/m);
+    expect(out).toContain(`\n    "${WHY}"`);
     expect(out).not.toMatch(/with no marker: There is/);
     // The rendered report page, from the facts Done read: the same count, and no update said to write nothing.
     const io = h.io();

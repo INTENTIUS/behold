@@ -2292,8 +2292,8 @@ export function dryRunView(doc, reads = [], stateless = true, choices = {}) {
   const todo = [];
   for (const e of doc.entries || []) {
     if (e.status === "MISSING") todo.push(`${e.address}: the id ${e.id} matches no live resource. Find the right one and match it again.`);
-    else if (e.status === "REFUSED") todo.push(`${e.address}: refused.`, ...(e.reason ? [`  ${engineQuote(e.reason)}`] : []));
-    else if (e.status === "UNADMITTED_TYPE") todo.push(`${e.address}: the tool cannot mark its type.`, ...(e.reason ? [`  ${engineQuote(e.reason)}`] : []));
+    else if (e.status === "REFUSED") todo.push(`${e.address}: refused.${e.reason ? `\n  ${engineQuote(e.reason)}` : ""}`);
+    else if (e.status === "UNADMITTED_TYPE") todo.push(`${e.address}: the tool cannot mark its type.${e.reason ? `\n  ${engineQuote(e.reason)}` : ""}`);
   }
   // A resource of a type the tool's markers do not reach: the engine's reason, kept for the folder's own stop.
   const unadmitted = (doc.entries || []).filter((e) => e && e.status === "UNADMITTED_TYPE" && typeof e.address === "string").map((e) => ({ address: e.address, reason: String(e.reason || "") }));
