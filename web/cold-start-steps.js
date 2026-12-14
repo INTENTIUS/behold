@@ -763,7 +763,7 @@ export function runView(run, entry, record, check, block = "", now = Date.now(),
     const left = record.leftOut && record.leftOut.length ? record.leftOut : null;
     if (left) {
       const names = left.map((l) => l.address).join(", ");
-      const why = left.map((l) => `${l.address}: ${l.reason || "the engine gave no reason"}`);
+      const why = left.flatMap((l) => (l.reason ? [`${l.address}:`, `  ${engineQuote(l.reason)}`] : [`${l.address}: the engine gave no reason.`]));
       return { status: "left-out", headline: `Done, and ${left.length} match${left.length === 1 ? " got" : "es got"} no import block: ${names}. The plan shows ${left.length === 1 ? "it" : "them"} as to add.`, detail: ["behold cold-start offers a choice for each, by its cause.", ...why].join("\n"), action: { kind: "go", step: 3, label: "Go to step 4" } };
     }
     return { status: "done", headline: `Done${record.endedAt ? ` at ${new Date(record.endedAt).toLocaleTimeString()}` : ""}.${merged}`, detail: entry ? entry.again : "", action: next || { kind: "retry", label: "Run it again" } };
@@ -1109,6 +1109,19 @@ export function candidateFact(c, all) {
   if (new Set(all.map(parent)).size > 1 && parent(c)) return `on ${parent(c)}`;
   const region = (x) => String(x.node || "").split("/")[2] || "";
   if (new Set(all.map(region)).size > 1 && region(c)) return `in ${region(c)}`;
+  // A creation time the row carries, when the candidates' differ.
+  if (new Set(all.map(createdOf)).size > 1 && createdOf(c)) return `created ${createdOf(c)}`;
+  return "";
+}
+
+/** The names of a creation time a listing row may carry, compared without case or separators. */
+const CREATED_NAMES = new Set(["createtime", "creationtime", "creationtimestamp", "createdat", "createdtime", "created", "creationdate", "createddate", "timecreated", "createdon"]);
+/** A candidate's creation time, from the row itself or its attributes, or "". */
+function createdOf(c) {
+  for (const o of [c, c && c.attrs, c && c.properties]) {
+    if (!o || typeof o !== "object") continue;
+    for (const [k, v] of Object.entries(o)) if ((typeof v === "string" || typeof v === "number") && CREATED_NAMES.has(k.toLowerCase().replace(/[^a-z0-9]/g, ""))) return String(v);
+  }
   return "";
 }
 
@@ -1116,6 +1129,27 @@ export function candidateFact(c, all) {
 function candidateName(c) {
   const id = String(c.name || c.nativeId || c.id || c.node || "");
   return id.startsWith("arn:") ? id.split(":").pop() : id;
+}
+
+/** The engine's id for a candidate: its report's `id`, else the id its pairs line names. */
+function candidateId(c) {
+  if (c && typeof c.id === "string" && c.id) return c.id;
+  try {
+    const l = JSON.parse(String((c && c.line) || ""));
+    return l && typeof l.id === "string" ? l.id : "";
+  } catch {
+    return "";
+  }
+}
+
+/** Where each family shows more about an object than a listing does: its own console, by its own name. A family without one has none. */
+export const FAMILY_CONSOLE = { aws: "The AWS console", gcp: "The Google Cloud console", azure: "The Azure portal", cloudflare: "The Cloudflare dashboard" };
+
+/** The console sentence for candidates, in their own family's words, or "". */
+function consoleWords(cands) {
+  const fam = String((cands[0] && cands[0].node) || "").split("/")[0] || NOUNS.family;
+  const c = FAMILY_CONSOLE[fam];
+  return c ? ` ${c} shows more about each one.` : "";
 }
 
 /**
@@ -1130,10 +1164,12 @@ export function strangerItem(raw) {
   const facts = cands.map((c) => candidateFact(c, cands));
   return {
     text: `${raw.address} could be ${n === 2 ? "either of two" : `any of ${n}`} ${kind.endsWith("s") ? `${kind}es` : /[^aeiou]y$/.test(kind) ? `${kind.slice(0, -1)}ies` : `${kind}s`} in your ${NOUNS.scope}.`,
-    reason: `Nothing in its code tells them apart. Pick the one this code made.${facts.some(Boolean) ? "" : " The listing shows only their ids. The AWS console shows more about each one."}`,
+    reason: `Nothing in its code tells them apart. Pick the one this code made.${facts.some(Boolean) ? "" : ` The listing shows only their ids.${consoleWords(cands)}`}`,
     candidates: cands.map((c, i) => {
       const fact = facts[i];
-      return { text: `${candidateName(c)}${fact ? `, ${fact}` : ""}`, ...(c.line ? { line: c.line } : { reason: "This one has no import id the guide can write. Match it by hand below." }) };
+      const name = candidateName(c);
+      const id = candidateId(c);
+      return { text: `${name}${id && id !== name ? `, id ${id}` : ""}${fact ? `, ${fact}` : ""}`, ...(c.line ? { line: c.line } : { reason: "This one has no import id the guide can write. Match it by hand below." }) };
     }),
   };
 }
@@ -1762,6 +1798,12 @@ export function planView(plan, opts = {}) {
       const why = liveEqualWhy(attrs, liveEq);
       return { address: u.address, attrs, onlyUnread: false, quiet: true, quietKind: "novalue", quietClasses: ["live_equal"], effect: why, text: `${u.address}: ${why}.` };
     }
+    // terraform's own plan: no value changes and only a sensitivity mark differs. terraform records it in state and calls no provider.
+    const marks = !attrs.length && !writingOf.has(u.address) ? (u.marksOnly || []).map(String) : [];
+    if (marks.length) {
+      const why = `only how state marks ${marks.join(", ")} as sensitive changes; the values stay the same`;
+      return { address: u.address, attrs: marks, onlyUnread: false, quiet: true, quietKind: "state", quietClasses: ["sensitivity_only"], effect: why, text: `${u.address}: ${why}.` };
+    }
     // The engine says this update only marks computed values unknown: the code asks no change. Never quiet, never Enter.
     if (unknownOf.has(u.address)) return { address: u.address, attrs, onlyUnread: false, computed: true, effect: COMPUTED_WORDS, text: `${u.address}: ${COMPUTED_WORDS}.` };
     // What the engine says this update writes, by attribute name: the question says those.
@@ -1781,7 +1823,7 @@ export function planView(plan, opts = {}) {
       // The engine names the changed attributes the code leaves unset: the provider plans those.
       const unasked = (unaskedOf.get(u.address) || []).filter((a) => shown.includes(a));
       if (unasked.length) return { address: u.address, attrs: shown, onlyUnread: false, effect: "", unasked, unaskedAll: unasked.length === shown.length, text: unaskedText(u.address, shown, unasked), ...(u.values ? { values: u.values } : {}) };
-      return { address: u.address, attrs: shown, onlyUnread: false, effect: "", text: `${u.address}: ${named}`, ...(u.values ? { values: u.values } : {}) };
+      return { address: u.address, attrs: shown, onlyUnread: false, effect: "", ...(shown.length ? {} : { unnamed: true }), text: `${u.address}: ${named}`, ...(u.values ? { values: u.values } : {}) };
     }
     const unread = (u.unread || []).filter((a) => attrs.includes(a));
     const named = attrs.length ? attrs.join(", ") : "attributes left unnamed in the plan text";
@@ -1789,7 +1831,7 @@ export function planView(plan, opts = {}) {
     const onlyUnread = attrs.length > 0 && unread.length === attrs.length;
     const same = sameValue.get(u.address);
     if (same) return { address: u.address, attrs, onlyUnread: false, effect: "", sameValue: true, text: same.text };
-    return { address: u.address, attrs, onlyUnread, effect: onlyUnread ? unreadEffect(attrs) : "", text: onlyUnread ? `${u.address}: ${unreadEffect(attrs)}.` : `${u.address}: ${named}`, ...(u.values ? { values: u.values } : {}) };
+    return { address: u.address, attrs, onlyUnread, effect: onlyUnread ? unreadEffect(attrs) : "", ...(attrs.length ? {} : { unnamed: true }), text: onlyUnread ? `${u.address}: ${unreadEffect(attrs)}.` : `${u.address}: ${named}`, ...(u.values ? { values: u.values } : {}) };
   });
   // terraform sets what it could not read back: one tick for the group. Each real difference: a tick each.
   const unread = changeList.filter((c) => c.onlyUnread);
@@ -1996,8 +2038,19 @@ export const nouns = () => NOUNS;
  */
 export function applyNames(p) {
   // An update that changes no value (state-only, no value change, or one the provider plans every run) is said apart, not named as a change.
-  const still = new Set([...((p && p.quiet) || []), ...((p && p.computed) || [])].map((x) => x.address));
+  // So is one that names no attribute with no classification of it: unnamedLine says it.
+  const still = new Set([...((p && p.quiet) || []), ...((p && p.computed) || []), ...((p && p.real) || []).filter((x) => x.unnamed)].map((x) => x.address));
   return [...new Set([...((p && p.updates) || []).filter((u) => !still.has(u.address)), ...((p && p.overwrites) || [])].map((u) => u.address).concat(((p && p.generated) || []).filter((g) => g.choice === "accept").map((g) => g.address)).filter(Boolean))];
+}
+
+/** The updates of a plan that name no attribute and that no classification covers: said as that, never counted as a change to the account. */
+export function unnamedUpdates(p) {
+  return [...new Set(((p && p.real) || []).filter((x) => x && x.unnamed).map((x) => x.address))];
+}
+
+/** The sentence for those updates: what the plan shows of them, and no more. */
+export function unnamedLine(names) {
+  return names.length ? `terraform's plan updates ${names.join(", ")} and names no attribute of ${names.length === 1 ? "it" : "them"}; behold has no classification of ${names.length === 1 ? "that update" : "those updates"}.` : "";
 }
 
 export function applyEffect(p) {
@@ -2005,18 +2058,19 @@ export function applyEffect(p) {
   const n = (c.add || 0) + (c.change || 0) + (c.destroy || 0);
   if (!n) return `This line writes the state. The plan changes nothing in your ${NOUNS.scope}.`;
   if (p && p.allQuiet && !c.add && !c.destroy) return `This line writes the state. ${p.quietLine}`;
+  const unnamed = unnamedUpdates(p);
   if (p && p.classified) {
     // The engine classified this plan: what it writes, by attribute, then the updates that change no value.
-    const quietAt = new Set([...(p.quiet || []), ...(p.computed || [])].map((x) => x.address));
+    const quietAt = new Set([...(p.quiet || []), ...(p.computed || []), ...unnamed.map((address) => ({ address }))].map((x) => x.address));
     const writes = [...(p.updates || []).filter((x) => !quietAt.has(x.address)).map((x) => (x.attrs && x.attrs.length ? `${x.address} (${x.attrs.join(", ")})` : x.address)), ...(p.overwrites || []).map((x) => `${x.address} (${x.attrs.join(", ")})`), ...((p.generated || []).filter((g) => g.choice === "accept").map((g) => g.address))];
     const uniq = [...new Set(writes)];
-    const rest = [p.quietLine, p.computedLine].filter(Boolean).join(" ");
+    const rest = [unnamedLine(unnamed), p.quietLine, p.computedLine].filter(Boolean).join(" ");
     const head = uniq.length || c.add || c.destroy ? `It also writes to ${uniq.length + (c.add || 0) + (c.destroy || 0)} resource${uniq.length + (c.add || 0) + (c.destroy || 0) === 1 ? "" : "s"} in your ${NOUNS.scope}${uniq.length ? `: ${uniq.join(", ")}` : ""}.` : "";
     return ["This line writes the state.", head, rest].filter(Boolean).join(" ");
   }
   const names = applyNames(p);
-  const m = names.length ? names.length + (c.add || 0) + (c.destroy || 0) : n;
-  return `This line writes the state. It also changes ${m} resource${m === 1 ? "" : "s"} in your ${NOUNS.scope}${names.length ? `: ${names.join(", ")}` : ""}.${p && p.quietLine ? ` ${p.quietLine}` : ""}`;
+  const m = names.length ? names.length + (c.add || 0) + (c.destroy || 0) : unnamed.length ? (c.add || 0) + (c.destroy || 0) : n;
+  return [`This line writes the state.${m ? ` It also changes ${m} resource${m === 1 ? "" : "s"} in your ${NOUNS.scope}${names.length ? `: ${names.join(", ")}` : ""}.` : ""}`, unnamedLine(unnamed), (p && p.quietLine) || ""].filter(Boolean).join(" ");
 }
 
 // ---------------------------------------------------------------------------
@@ -2238,8 +2292,8 @@ export function dryRunView(doc, reads = [], stateless = true, choices = {}) {
   const todo = [];
   for (const e of doc.entries || []) {
     if (e.status === "MISSING") todo.push(`${e.address}: the id ${e.id} matches no live resource. Find the right one and match it again.`);
-    else if (e.status === "REFUSED") todo.push(`${e.address}: refused. ${e.reason || ""}`.trim());
-    else if (e.status === "UNADMITTED_TYPE") todo.push(`${e.address}: the tool cannot mark its type. ${e.reason || ""}`.trim());
+    else if (e.status === "REFUSED") todo.push(`${e.address}: refused.`, ...(e.reason ? [`  ${engineQuote(e.reason)}`] : []));
+    else if (e.status === "UNADMITTED_TYPE") todo.push(`${e.address}: the tool cannot mark its type.`, ...(e.reason ? [`  ${engineQuote(e.reason)}`] : []));
   }
   // A resource of a type the tool's markers do not reach: the engine's reason, kept for the folder's own stop.
   const unadmitted = (doc.entries || []).filter((e) => e && e.status === "UNADMITTED_TYPE" && typeof e.address === "string").map((e) => ({ address: e.address, reason: String(e.reason || "") }));
@@ -2686,7 +2740,7 @@ export function mergeDiffs(diffs) {
   if (!ds.length) return null;
   if (ds.length === 1) return ds[0];
   const nodes = (k) => ds.flatMap((d) => (d.diff.nodes && d.diff.nodes[k]) || []);
-  return { ...ds[0], diff: { ...ds[0].diff, unchanged: ds.every((d) => d.diff.unchanged), nodes: { added: nodes("added"), removed: nodes("removed"), changed: nodes("changed"), notObserved: nodes("notObserved") } }, tagChanges: ds.flatMap((d) => d.tagChanges || []), owners: Object.assign({}, ...ds.map((d) => d.owners || {})), scopes: ds.length };
+  return { ...ds[0], diff: { ...ds[0].diff, unchanged: ds.every((d) => d.diff.unchanged), nodes: { added: nodes("added"), removed: nodes("removed"), changed: nodes("changed"), notObserved: nodes("notObserved") } }, tagChanges: ds.flatMap((d) => d.tagChanges || []), owners: Object.assign({}, ...ds.map((d) => d.owners || {})), madeBy: Object.assign({}, ...ds.map((d) => d.madeBy || {})), scopes: ds.length };
 }
 
 /** Step 6. */
@@ -2717,7 +2771,7 @@ export function appliedChanges(state, facts, rows) {
     // An update that changes no value is said apart, by its kind: no change asked of the account.
     for (const c of (accepted[r.key] && accepted[r.key].changes) || []) {
       if (c.kind === "quiet") quiet.push({ address: c.address, quietKind: c.quietKind });
-      else (c.kind === "overwrite" ? over : other).push(`${c.address} (${(c.attributes || []).join(", ")})`);
+      else (c.kind === "overwrite" ? over : other).push((c.attributes || []).length ? `${c.address} (${c.attributes.join(", ")})` : `${c.address} (an update that names no attribute)`);
     }
     for (const [address, choice] of Object.entries((state.generated && state.generated[r.key]) || {})) if (choice === "accept") other.push(`${address} (a new value)`);
   }
@@ -2858,9 +2912,35 @@ export function recoveryTouched(accepted, pairing, gained = []) {
  * An object the two listings cannot compare (one read did not observe it, or
  * the diff gives no values for it) is counted in `uncompared`, never listed.
  */
-export function someoneElses(diff, touched = () => false, appliedSet = new Set(), owners = new Map()) {
-  const all = (diff && diff.diff && diff.diff.nodes) || {};
-  const own = { reading: 0, status: 0, record: 0, copied: 0, settled: 0 };
+/** The families whose listed ids name one object whatever their letter case: Microsoft.Web/serverFarms and Microsoft.Web/serverfarms are one. */
+export const CASE_BLIND_IDS = new Set(["azure"]);
+
+/** A listed key as it compares: lower case for a family whose ids are case-blind, else as it is. */
+export function idKey(key) {
+  const k = String(key || "");
+  return CASE_BLIND_IDS.has(k.split("/")[0]) ? k.toLowerCase() : k;
+}
+
+/**
+ * The diff's nodes with one object listed under two spellings of its id taken
+ * out: added under one spelling and removed under the other, where the
+ * family's ids are case-blind. Neither listing saw it made or deleted.
+ */
+function sameObjectSpelledTwice(all) {
+  const added = Array.isArray(all.added) ? all.added : [];
+  const removed = Array.isArray(all.removed) ? all.removed : [];
+  const gone = new Set(removed.map((n) => n && n.key).filter((k) => k && idKey(k) !== k).map(idKey));
+  const both = new Set(added.map((n) => n && n.key).filter((k) => k && idKey(k) !== k && gone.has(idKey(k))).map(idKey));
+  if (!both.size) return all;
+  return { ...all, added: added.filter((n) => !both.has(idKey(n && n.key))), removed: removed.filter((n) => !both.has(idKey(n && n.key))) };
+}
+
+export function someoneElses(diff, touched = () => false, appliedSet = new Set(), owners = new Map(), wrote = () => false) {
+  const all = sameObjectSpelledTwice((diff && diff.diff && diff.diff.nodes) || {});
+  const own = { reading: 0, status: 0, record: 0, copied: 0, settled: 0, followed: 0 };
+  // Made, at any depth, by a resource an apply of this recovery wrote to: a new revision of a rebuilt function, read off the later listing.
+  const madeBy = (diff && diff.madeBy) || {};
+  const madeByWritten = (key, seen = new Set()) => (Array.isArray(madeBy[key]) ? madeBy[key] : []).some((o) => !seen.has(o) && (seen.add(o), wrote(o) || madeByWritten(o, seen)));
   const tagsOf = new Map(((diff && diff.tagChanges) || []).map((c) => [c.key, c]));
   const list = (xs) => (Array.isArray(xs) ? xs : []);
   // Owned, at any depth, by an object this recovery touched: a ReplicaSet of a stamped Deployment.
@@ -2878,6 +2958,10 @@ export function someoneElses(diff, touched = () => false, appliedSet = new Set()
     const tagMoves = !!t && list(t.added).length + list(t.changed).length + list(t.removed).length > 0;
     if (ownedByTouched(n.key)) {
       own.copied++;
+      continue;
+    }
+    if (madeByWritten(n.key)) {
+      own.followed++;
       continue;
     }
     if (!Array.isArray(n.properties)) {
@@ -2902,6 +2986,10 @@ export function someoneElses(diff, touched = () => false, appliedSet = new Set()
     if (properties.length || tagMoves) changed.push({ node: n, properties, tags: t || null });
   }
   const added = list(all.added).filter(kept).filter((n) => {
+    if (madeByWritten(n && n.key)) {
+      own.followed++;
+      return false;
+    }
     if (!platformMade(n && n.key)) return true;
     own.settled++;
     return false;
@@ -2912,6 +3000,11 @@ export function someoneElses(diff, touched = () => false, appliedSet = new Set()
 /** The sentence for objects that carry the engine's marker because their controller copied it, or "". */
 export function copiedLine(n) {
   return n ? `${n} more carry the marker by their controller: ${n === 1 ? "its owner was" : "their owners were"} stamped, and ${n === 1 ? "it changed" : "they changed"} in nothing else.` : "";
+}
+
+/** The sentence for objects new or changed because an apply of this recovery wrote to the resource that made them, or "". */
+export function followedLine(n) {
+  return n ? `${n} more followed from this recovery's applies.` : "";
 }
 
 /** The sentence for the objects the two listings cannot compare, or "". */
@@ -2943,9 +3036,9 @@ export function ownChange(node, names) {
   return "";
 }
 
-export function listingDifferences(diff, applied, appliedSet = new Set(), touched = () => false, owners = new Map()) {
+export function listingDifferences(diff, applied, appliedSet = new Set(), touched = () => false, owners = new Map(), wrote = () => false) {
   // What the platform and the applies made of themselves is said apart, never as someone else's.
-  const d = someoneElses(diff, touched, appliedSet, owners);
+  const d = someoneElses(diff, touched, appliedSet, owners, wrote);
   const own = d.own;
   const names = (xs) => {
     const ns = xs.map(listedName);
@@ -2955,7 +3048,7 @@ export function listingDifferences(diff, applied, appliedSet = new Set(), touche
   const removed = d.removed;
   const changed = d.changed.map((c) => c.node);
   const res = (n) => `${n} resource${n === 1 ? "" : "s"}`;
-  const ownSay = [own.record ? `The applies wrote ${own.record} of their own ${OWN_CHANGES.records[0].what}.` : "", own.reading + own.status ? `${res(own.reading + own.status)} changed only in what the platform reports: readings and status.` : "", copiedLine(own.copied), settledLine(own.settled), uncomparedLine(d.uncompared)].filter(Boolean);
+  const ownSay = [own.record ? `The applies wrote ${own.record} of their own ${OWN_CHANGES.records[0].what}.` : "", own.reading + own.status ? `${res(own.reading + own.status)} changed only in what the platform reports: readings and status.` : "", copiedLine(own.copied), followedLine(own.followed), settledLine(own.settled), uncomparedLine(d.uncompared)].filter(Boolean);
   if (!added.length && !removed.length && !changed.length) return ownSay;
   const out = [];
   const made = [added.length ? `created ${res(added.length)}: ${names(added)}` : "", removed.length ? `deleted ${res(removed.length)}: ${names(removed)}` : ""].filter(Boolean);
@@ -3001,13 +3094,19 @@ export function ownershipLine(rows, counts) {
   return `${parts.length ? `Ownership of the ${plural(total, "resource")}: ${parts.join(", ")}.` : ""}${genLine}`.trim();
 }
 
-/** The engine's reason for each resource with no marker, quoted on a line of its own under one lead line: one line per reason, with the resources it names. [] when it gave none. */
+/** The engine's own words, quoted, for a line of their own: never run into a sentence of behold's. "" when it gave none. */
+export function engineQuote(text) {
+  const t = String(text || "").replace(/\s+/g, " ").trim();
+  return t ? `"${t}"` : "";
+}
+
+/** The engine's reason for each resource with no marker, under one lead line: the resources it names, then its words quoted on a line of their own. [] when it gave none. */
 export function ownershipReasons(rows) {
   const by = new Map();
   for (const x of rows || []) if (x && x.rung === "none" && x.reason && !GENERATED_TYPE.test(String(x.address).replace(/^(module\.[^.]+\.)*/, ""))) by.set(x.reason, [...(by.get(x.reason) || []), x.address]);
   if (!by.size) return [];
   const named = (as) => `${as.slice(0, 3).join(", ")}${as.length > 3 ? ` and ${as.length - 3} more` : ""}`;
-  return ["The engine's reason for each one with no marker:", ...[...by].map(([why, as]) => `  ${named(as)}: "${String(why).replace(/\s+/g, " ").trim()}"`)];
+  return ["The engine's reason for each one with no marker:", ...[...by].flatMap(([why, as]) => [`  ${named(as)}:`, `    ${engineQuote(why)}`])];
 }
 
 /** The ownership rows of every unit, from its newest imports run, else its dry run. */
@@ -3025,6 +3124,13 @@ export function touchedOf(state, facts) {
   const accepted = Object.entries((facts.guide && facts.guide.accepted) || {}).flatMap(([key, a]) => ((a && a.changes) || []).map((c) => ({ unit: units.find((u) => u.key === key) || null, address: c.address })));
   // A tag write is the new backend's: in the state ending a marker tag is no write of this recovery.
   return recoveryTouched(accepted, facts.graph && facts.graph.pairing, state.choice === "stateless" ? stampedKeys(markerChanges(facts.diff).gainedKeys) : []);
+}
+
+/** The test for an object an apply of this recovery wrote to: every accepted change that writes (not one that keeps every value), by its matched listing object. */
+export function wroteOf(state, facts) {
+  const units = unitsOf(state, facts);
+  const accepted = Object.entries((facts.guide && facts.guide.accepted) || {}).flatMap(([key, a]) => ((a && a.changes) || []).filter((c) => c && c.kind !== "quiet").map((c) => ({ unit: units.find((u) => u.key === key) || null, address: c.address })));
+  return recoveryTouched(accepted, facts.graph && facts.graph.pairing);
 }
 
 /** The objects the tag write stamped: those that gained an address marker. A controller's copy of the estate label alone is its own count. */
@@ -3062,7 +3168,7 @@ export function doneFacts(state, facts) {
   const s = stateFacts(state, facts);
   const applied = appliedChanges(state, facts, s.rows);
   const names = appliedNames(Object.values((facts.guide && facts.guide.accepted) || {}).flatMap((a) => ((a && a.changes) || []).map((c) => c.address)), facts.graph && facts.graph.pairing);
-  const differs = facts.diff && facts.diff.diff && !markers.unchanged ? listingDifferences(facts.diff, applied, names, touchedOf(state, facts), diffOwners(facts.diff)) : [];
+  const differs = facts.diff && facts.diff.diff && !markers.unchanged ? listingDifferences(facts.diff, applied, names, touchedOf(state, facts), diffOwners(facts.diff), wroteOf(state, facts)) : [];
   return {
     choice: "state",
     listed,

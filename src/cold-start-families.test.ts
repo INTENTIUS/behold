@@ -375,7 +375,7 @@ function harness(o: { aws?: boolean; engineScopes?: boolean; both?: boolean; azu
     const code = await runColdStartCli([dir, ...argv], io);
     return { code, out: out.join(""), err: err.join("") };
   };
-  return { dir, data, kc, calls, posts, run, cache };
+  return { dir, data, kc, calls, posts, run, cache, io };
 }
 
 describe("behold cold-start on Kubernetes code", () => {
@@ -626,6 +626,26 @@ describe("a provider's scope from a shell setting the shell lacks", () => {
     expect(st.code, st.out).not.toBe(EXIT.usage);
     expect(st.out).not.toContain("ARM_SUBSCRIPTION_ID is not set");
     expect(st.out).not.toContain("Which subscription");
+  });
+
+  it("says the subscription came from the az sign-in, never from ARM_SUBSCRIPTION_ID, on the wizard's header and in --status; a shell setting is named as the shell's", async () => {
+    const io = { scopeValue: (kind: string) => (kind === "subscription" ? { value: "00000000-0000-0000-0000-000000000001", source: "the az default subscription" } : undefined), scopeList: () => [{ value: "00000000-0000-0000-0000-000000000001", name: "only" }] };
+    const t = scriptedTerm(["q"]);
+    const h = harness({ azure: true, io: { ...io, term: t } });
+    h.io.env.BEHOLD_AZURE_TOKEN = "token-for-test";
+    await h.run(["--state", "local"]);
+    // A later process starts with the shell's environment: the value behold set is gone from it.
+    delete h.io.env.ARM_SUBSCRIPTION_ID;
+    const head = t.out.join("");
+    expect(head).not.toContain("(ARM_SUBSCRIPTION_ID)");
+    const st = await h.run(["--state", "local", "--status"]);
+    expect(st.err).toContain("Subscription 00000000-0000-0000-0000-000000000001 (from your az sign-in).");
+    expect(st.out + st.err).not.toContain("(ARM_SUBSCRIPTION_ID)");
+    // Set in the shell: the shell's.
+    h.io.env.ARM_SUBSCRIPTION_ID = "00000000-0000-0000-0000-000000000001";
+    const sh = await h.run(["--state", "local", "--status"]);
+    expect(sh.out + sh.err).not.toContain("from your az sign-in");
+    expect(sh.err).toContain("(ARM_SUBSCRIPTION_ID).");
   });
 
   it("asks for ARM_SUBSCRIPTION_ID only when no signed-in tool names one", async () => {

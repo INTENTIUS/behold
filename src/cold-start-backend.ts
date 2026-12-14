@@ -868,6 +868,8 @@ export interface PlanChange {
   sensitiveRefs?: Record<string, string[]>;
   /** For an update: each changed attribute's old and new value, as {@link planValues} reads them. */
   values?: PlanValues;
+  /** For an update with no changed value: the top-level attributes whose sensitivity mark alone differs. terraform records it in state and calls no provider. */
+  marksOnly?: string[];
 }
 
 export interface GeneratedValue {
@@ -907,7 +909,7 @@ export function planPathKey(steps: unknown): string {
 export interface PlanRead {
   changes: PlanChange[];
   creates: string[];
-  updates: { address: string; attrs: string[]; unknownOnly?: string[]; unread?: string[]; liveEqual?: Record<string, string>; sensitive?: string[]; sensitiveRefs?: Record<string, string[]>; values?: PlanValues }[];
+  updates: { address: string; attrs: string[]; unknownOnly?: string[]; unread?: string[]; liveEqual?: Record<string, string>; sensitive?: string[]; sensitiveRefs?: Record<string, string[]>; values?: PlanValues; marksOnly?: string[] }[];
   deletes: string[];
   replaces: string[];
   /** Replaces of an object the plan also imports: the import set these arguments otherwise than the code. */
@@ -973,6 +975,14 @@ export function sensitiveChanged(change: unknown): string[] {
   return [...keys]
     .filter((k) => marked(u[k]) || JSON.stringify(b[k] ?? null) !== JSON.stringify(a[k] ?? null) || (b[k] === SENSITIVE_MASK && a[k] === SENSITIVE_MASK))
     .sort();
+}
+
+/** The top-level attributes whose sensitivity mark differs between before and after: a change of how state marks them, whatever their values. */
+export function marksChanged(change: unknown): string[] {
+  if (!isRec(change)) return [];
+  const bs = isRec(change.before_sensitive) ? change.before_sensitive : {};
+  const as = isRec(change.after_sensitive) ? change.after_sensitive : {};
+  return [...new Set([...Object.keys(bs), ...Object.keys(as)])].filter((k) => JSON.stringify(bs[k] ?? false) !== JSON.stringify(as[k] ?? false) && (marked(bs[k]) || marked(as[k]))).sort();
 }
 
 /** Every reference an expression makes, walked to any depth. */
@@ -1069,7 +1079,8 @@ export function readPlanJson(doc: unknown): PlanRead | undefined {
     const liveEqual = action === "update" ? liveEqualAttrs(ch, attrs) : {};
     // Attributes that change only by going unknown: computed, set by the provider after the apply, never by the code.
     const unknownOnly = action === "update" ? attrs.filter((k) => isRec(ch.after_unknown) && marked((ch.after_unknown as Record<string, unknown>)[k]) && !sensitive.includes(k)) : [];
-    changes.push({ address: rc.address, type: typeof rc.type === "string" ? rc.type : "", action, importing, attrs: shown, ...(unknownOnly.length ? { unknownOnly } : {}), ...(unread.length ? { unread } : {}), ...(Object.keys(liveEqual).length ? { liveEqual } : {}), ...(typeof idv === "string" ? { id: idv } : {}), ...(sensitive.length ? { sensitive } : {}), ...(Object.keys(values).length ? { values } : {}) });
+    const marksOnly = action === "update" && !shown.length ? marksChanged(ch) : [];
+    changes.push({ address: rc.address, type: typeof rc.type === "string" ? rc.type : "", action, importing, attrs: shown, ...(marksOnly.length ? { marksOnly } : {}), ...(unknownOnly.length ? { unknownOnly } : {}), ...(unread.length ? { unread } : {}), ...(Object.keys(liveEqual).length ? { liveEqual } : {}), ...(typeof idv === "string" ? { id: idv } : {}), ...(sensitive.length ? { sensitive } : {}), ...(Object.keys(values).length ? { values } : {}) });
   }
   // Configuration resources with their module path, to find who refers to whom.
   const configs: { address: string; expressions: unknown }[] = [];
@@ -1122,7 +1133,7 @@ export function readPlanJson(doc: unknown): PlanRead | undefined {
   return {
     changes,
     creates: changes.filter((c) => c.action === "create").map((c) => c.address),
-    updates: changes.filter((c) => c.action === "update").map((c) => ({ address: c.address, attrs: c.attrs, ...(c.unknownOnly ? { unknownOnly: c.unknownOnly } : {}), ...(c.unread ? { unread: c.unread } : {}), ...(c.liveEqual ? { liveEqual: c.liveEqual } : {}), ...(c.sensitive ? { sensitive: c.sensitive, sensitiveRefs: c.sensitiveRefs ?? {} } : {}), ...(c.values ? { values: c.values } : {}) })),
+    updates: changes.filter((c) => c.action === "update").map((c) => ({ address: c.address, attrs: c.attrs, ...(c.marksOnly ? { marksOnly: c.marksOnly } : {}), ...(c.unknownOnly ? { unknownOnly: c.unknownOnly } : {}), ...(c.unread ? { unread: c.unread } : {}), ...(c.liveEqual ? { liveEqual: c.liveEqual } : {}), ...(c.sensitive ? { sensitive: c.sensitive, sensitiveRefs: c.sensitiveRefs ?? {} } : {}), ...(c.values ? { values: c.values } : {}) })),
     deletes: changes.filter((c) => c.action === "delete").map((c) => c.address),
     replaces: changes.filter((c) => c.action === "replace" && !c.importing).map((c) => c.address),
     // The attributes that force the replace (the plan's replace_paths), not every attribute the plan shows changing.
@@ -1809,6 +1820,11 @@ function argLine(b: { body: string; bodyLine: number }, name: string): number {
 }
 
 /** Variables declared `sensitive = true`, with where a literal default sets a value in the code. */
+/** The variables a folder's own code declares, by name. */
+export function declaredVariables(dir: string): Set<string> {
+  return new Set(blocksOf(dir, "variable").map((b) => b.labels[0]).filter((x): x is string => !!x));
+}
+
 export function sensitiveVariables(dir: string): Array<{ name: string } & CodeSpot & { defaultLine: number }> {
   const out: Array<{ name: string } & CodeSpot & { defaultLine: number }> = [];
   for (const b of blocksOf(dir, "variable")) {

@@ -91,7 +91,7 @@ import { KEPT_MARK, keptValueEdits, generatedBlocks, maskSecretImportIds, addVal
 import { valueProvider } from "./cold-start-backend.ts";
 import { applyBackendEdit, applyRemoteStateEdit, backendEdit, editSha, findBackendBlock, hostedJsonFile, lineDiff, ignoreChangesEdit, argumentValueEdit, ignoredNow, removeIgnoreEdit, unfinishedOps, commonStem, oldServiceHits, outputNames, outsideResources, moduleCalls, setAsideEdit, keepReadersPlan, instanceAsideEdit, instanceReaders, readsOnlyForOrder, dropDependsOnEdit, putBackEdit, SET_ASIDE_MARK, sensitiveVariables, tfvarsSetting, planSecrets, type OldServiceHit, moduleCopyTargets, moduleSubdir, moduleSourceEdit, registryName, remoteModules, valuesEdit, versionNotes, writeFileEdit, type FileEdit, cloudWorkspaceName, deploymentHint, findCloudBlock, localStatePath, planSummary, readPlanJson, remoteReads, sensitiveChanged, SENSITIVE_CHANGED, SENSITIVE_MASK, remoteStateEdit, stateKey, supportsLockfile, updatesFromText, upstreamCandidates, type StatePlace, type PlanValues } from "./cold-start-backend.ts";
 // @ts-expect-error plain browser ESM: the old backend's follow-ups, the same words the guide says
-import { oldBackendSteps, ownershipOf } from "../web/cold-start-steps.js";
+import { CASE_BLIND_IDS, oldBackendSteps, ownershipOf } from "../web/cold-start-steps.js";
 import { applyEstateOutputsEdit, enginePlanRead, estateOutputsEdit, publishedOutputs, publishedValues } from "./cold-start-outputs.ts";
 import { userIndexDir } from "./graph-db/sources.ts";
 import { awsCredentialSource, tfFiles } from "./index-defaults.ts";
@@ -2519,6 +2519,7 @@ export function notInCodeByScope(all: readonly UnclaimedObject[]): { where: stri
 export function unclaimedObjects(project: string, held: (root: string, deployment: string) => readonly string[] = () => [], projectCache = ""): { all: UnclaimedObject[]; batch: Map<string, string> } {
   const abs = resolve(project);
   const claimed = new Set<string>();
+  const claimedForms = new Map<string, Set<string>>();
   const batch = new Map<string, string>();
   const seen = new Map<string, UnclaimedObject>();
   const str = (v: unknown) => (typeof v === "string" ? v : "");
@@ -2534,6 +2535,8 @@ export function unclaimedObjects(project: string, held: (root: string, deploymen
         if (typeof id === "string") claimed.add(id);
       }
       const doc = jsonOf(readPairsReport(projectCache, dir, r.dir, d)) as Record<string, unknown> | undefined;
+      const pairLines = readFileSafe(join(dir, pairsFileOf(d))).split(/\r?\n/).filter(isPairsLine).map((l) => JSON.parse(l) as { address: string; id?: string });
+      for (const [t, f] of heldIdForms(join(dir, localStatePath(d) || "terraform.tfstate"), pairLines, doc && Array.isArray(doc.paired) ? (doc.paired as { type?: string; id?: string; native_id?: string }[]) : [])) claimedForms.set(t, new Set([...(claimedForms.get(t) ?? []), ...f]));
       if (!doc) continue;
       for (const k of ["paired", "owned"]) for (const p of Array.isArray(doc[k]) ? (doc[k] as Record<string, unknown>[]) : []) for (const f of ["id", "native_id"]) if (str(p[f])) claimed.add(str(p[f]));
       for (const u of Array.isArray(doc.unclaimed) ? (doc.unclaimed as Record<string, unknown>[]) : []) {
@@ -2548,7 +2551,11 @@ export function unclaimedObjects(project: string, held: (root: string, deploymen
       }
     }
   }
-  const all = [...seen.values()].filter((o) => !claimed.has(o.id) && !claimed.has(o.node.split("/").slice(4).join("/"))).sort((a, b) => a.type.localeCompare(b.type) || a.id.localeCompare(b.id));
+  // Held under any of its ids, of its own type: a name where the listing gives a number, a self link.
+  const heldAs = (o: UnclaimedObject) => {
+    return formsMeet(claimedForms.get(o.type), idForms(o.id, o.name, o.node.split("/").slice(4).join("/")), o.node);
+  };
+  const all = [...seen.values()].filter((o) => !claimed.has(o.id) && !claimed.has(o.node.split("/").slice(4).join("/")) && !heldAs(o)).sort((a, b) => a.type.localeCompare(b.type) || a.id.localeCompare(b.id));
   return { all, batch };
 }
 
@@ -4591,6 +4598,15 @@ export function coldStartRunner(deps: RunnerDeps) {
       else have.delete(o.address);
       now.outOfState = { ...(now.outOfState ?? {}), [unit]: [...have] };
     }
+    if ("leftWhy" in patch) {
+      // {address, why}: why a resource was left out, as its question said it; why null forgets it (it was put back).
+      const o = patch.leftWhy as { address?: unknown; why?: unknown } | null;
+      if (!unit || !o || typeof o.address !== "string" || !/^[A-Za-z0-9_.[\]"-]+$/.test(o.address)) return { ok: false, error: "name the unit and the address left out" };
+      const m = { ...(now.leftWhy?.[unit] ?? {}) };
+      if (Array.isArray(o.why)) m[o.address] = o.why.filter((x): x is string => typeof x === "string" && x.length < 4000).slice(0, 8);
+      else delete m[o.address];
+      now.leftWhy = { ...(now.leftWhy ?? {}), [unit]: m };
+    }
     if ("shared" in patch) {
       // The choices the page and the command both keep (web/cold-start-handoff.js), stamped when kept.
       const f = patch.shared;
@@ -5440,7 +5456,7 @@ export function mountColdStartRuns(app: Hono, runner: ColdStartRunner, deps: Pic
   app.post("/api/cold-start/guide", async (c) => {
     const no = refused(c);
     if (no) return no;
-    const b = await jsonBody(c, new Set(["ending", "unit", "accepted", "target", "oldService", "outOfState", "shared", "stop"]));
+    const b = await jsonBody(c, new Set(["ending", "unit", "accepted", "target", "oldService", "outOfState", "leftWhy", "shared", "stop"]));
     if (!b.ok) return b.res;
     const r = runner.setGuide(deps.projectDir(), b.body);
     // Keeping a value out of the state takes its import block out of the imports file now; the next imports run writes it back otherwise.
@@ -5797,6 +5813,10 @@ export interface ColdStartRunFacts {
     appliedBy?: "behold" | "you";
     /** Resources of providers the listing does not cover, and what became of each. */
     outside?: Array<{ address: string; provider: string; course: "hand" | "set-aside" | "open"; file?: string }>;
+    /** Why each resource was left out, as the question that left it out said it, by address. */
+    leftWhy?: Record<string, string[]>;
+    /** The id the folder's local state holds for each resource in it, by address. */
+    stateIds?: Record<string, string>;
     /** The code edits in this unit's folder. */
     codeEdits?: Array<{ kind: Exclude<CodeEdit["kind"], "set_aside">; file: string; address?: string; attributes?: string[]; removed?: boolean; commit?: string }>;
     /**
@@ -5895,6 +5915,8 @@ export interface GuideKept {
   applied?: Record<string, PlanCounts>;
   /** Per unit key: generated secrets the person keeps out of the state. Their import blocks are taken out of each imports file written. */
   outOfState?: Record<string, string[]>;
+  /** Per unit key, then address: why a resource was left out, as the question that left it out said it, kept at the answer. */
+  leftWhy?: Record<string, Record<string, string[]>>;
   /** The choices the page and the command both keep, in the panel's stored form, and when they were kept. */
   shared?: { at: string; form: string };
   /** Where the terminal command last stopped: its --json document (src/cold-start-cli.ts statusDocument). */
@@ -5948,6 +5970,13 @@ export function readGuideKeptFrom(v: Record<string, unknown>): GuideKept {
   if (obj(v.outOfState)) {
     out.outOfState = {};
     for (const [k, l] of Object.entries(v.outOfState)) if (Array.isArray(l)) out.outOfState[k] = l.filter((x): x is string => typeof x === "string" && /^[A-Za-z0-9_.[\]"-]+$/.test(x));
+  }
+  if (obj(v.leftWhy)) {
+    out.leftWhy = {};
+    for (const [k, m] of Object.entries(v.leftWhy)) {
+      if (!obj(m)) continue;
+      out.leftWhy[k] = Object.fromEntries(Object.entries(m).filter(([a, l]) => /^[A-Za-z0-9_.[\]"-]+$/.test(a) && Array.isArray(l)).map(([a, l]) => [a, (l as unknown[]).filter((x): x is string => typeof x === "string" && x.length < 4000).slice(0, 8)]));
+    }
   }
   if (obj(v.accepted))
     for (const [k, a] of Object.entries(v.accepted)) {
@@ -6017,6 +6046,80 @@ export function localStateMeta(path: string): { lineage?: string; serial?: numbe
     }
   } catch {
     // not a state file
+  }
+  return out;
+}
+
+/** Whether a listed object's ids meet a set of held forms: as they are, or in lower case where its family's ids are case-blind. */
+function formsMeet(held: Set<string> | undefined, forms: readonly string[], node: string): boolean {
+  if (!held) return false;
+  if (forms.some((f) => held.has(f))) return true;
+  if (!CASE_BLIND_IDS.has(node.split("/")[0] ?? "")) return false;
+  const low = new Set([...held].map((x) => x.toLowerCase()));
+  return forms.some((f) => low.has(f.toLowerCase()));
+}
+
+/** Every form an id goes by: itself and its last path segment. */
+function idForms(...ids: unknown[]): string[] {
+  const out = new Set<string>();
+  for (const x of ids) {
+    if (typeof x !== "string" && typeof x !== "number") continue;
+    const v = String(x);
+    if (!v) continue;
+    out.add(v);
+    const last = v.split("/").filter(Boolean).pop();
+    if (last) out.add(last);
+  }
+  return [...out];
+}
+
+/** An attribute of a state instance that names the object: its id, name, self link, or another id. */
+const ID_ATTR = /^(id|name|self_link|arn|.+_id|.+_link)$/;
+
+/**
+ * The ids a unit holds, by resource type, in every form: its pairs lines'
+ * ids, its pairs report's matched ids, and its local state's id, name and
+ * link attributes, each with its last path segment. A listed object of that
+ * type with any of these forms is managed.
+ */
+export function heldIdForms(stateFile: string, lines: readonly { address: string; id?: string }[], paired: readonly { type?: string; id?: string; native_id?: string }[]): Map<string, Set<string>> {
+  const out = new Map<string, Set<string>>();
+  const add = (type: string | undefined, forms: string[]) => {
+    if (!type || !forms.length) return;
+    const set = out.get(type) ?? new Set<string>();
+    for (const f of forms) set.add(f);
+    out.set(type, set);
+  };
+  for (const l of lines) add(l.address.replace(/^(module\.[^.]+\.)*/, "").split(".")[0], idForms(l.id));
+  for (const p of paired) add(p.type, idForms(p.id, p.native_id));
+  try {
+    const doc = JSON.parse(readFileSync(stateFile, "utf8")) as { resources?: { mode?: string; type?: string; instances?: { attributes?: Record<string, unknown> }[] }[] };
+    for (const r of doc.resources ?? []) {
+      if (r.mode !== "managed" || !r.type) continue;
+      for (const i of r.instances ?? []) add(r.type, idForms(...Object.entries(i.attributes ?? {}).filter(([k]) => ID_ATTR.test(k)).map(([, v]) => v)));
+    }
+  } catch {
+    // no state file
+  }
+  return out;
+}
+
+/** Each managed resource's id in a local state file, by its full address (module path and index included). {} without one. */
+export function stateIdsByAddress(stateFile: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  try {
+    const doc = JSON.parse(readFileSync(stateFile, "utf8")) as { resources?: { mode?: string; module?: string; type?: string; name?: string; instances?: { index_key?: string | number; attributes?: Record<string, unknown> }[] }[] };
+    for (const r of doc.resources ?? []) {
+      if (r.mode !== "managed" || !r.type || !r.name) continue;
+      for (const i of r.instances ?? []) {
+        const id = i.attributes?.id;
+        if (typeof id !== "string" || !id) continue;
+        const key = i.index_key === undefined ? "" : typeof i.index_key === "number" ? `[${i.index_key}]` : `[${JSON.stringify(i.index_key)}]`;
+        out[`${r.module ? `${r.module}.` : ""}${r.type}.${r.name}${key}`] = id;
+      }
+    }
+  } catch {
+    // no state file
   }
   return out;
 }
@@ -6416,7 +6519,9 @@ export async function readColdStartFacts(dir: string, env: NodeJS.ProcessEnv = p
   }
   const pairedIds = new Set<string>();
   const notListed = new Set<string>();
-  const unclaimed: { type: string; id: string; name: string }[] = [];
+  const unclaimed: { type: string; id: string; name: string; forms: string[]; node: string }[] = [];
+  // Every id form each type is held under, across the units: a listed object named by any of them is managed.
+  const heldForms = new Map<string, Set<string>>();
   const readers: NonNullable<ColdStartRunFacts["generatedReaders"]> = [];
   const advice: Advice[] = [];
   const writeTimes: number[] = [];
@@ -6499,7 +6604,10 @@ export async function readColdStartFacts(dir: string, env: NodeJS.ProcessEnv = p
       }
       const resources = (lines as { address: string; from?: string }[]).map((l) => ({ address: l.address, how: matchHow(l.from, onOf.get(l.address), generatedAddrs.has(l.address) || genTypes.has(l.address.replace(/^(module\.[^.]+\.)*/, "").split(".")[0]!)) }));
       const how = Object.fromEntries(MATCH_HOWS.map((h) => [h, resources.filter((r) => r.how === h).length])) as Record<MatchHow, number>;
-      for (const u of Array.isArray(report.unclaimed) ? (report.unclaimed as { type?: string; native_id?: string; id?: string; name?: string }[]) : []) unclaimed.push({ type: u.type ?? "", id: u.native_id ?? u.id ?? "", name: u.name ?? "" });
+      for (const u of Array.isArray(report.unclaimed) ? (report.unclaimed as { type?: string; native_id?: string; id?: string; name?: string; node?: string }[]) : []) unclaimed.push({ type: u.type ?? "", id: u.native_id ?? u.id ?? "", name: u.name ?? "", forms: idForms(u.native_id, u.id, u.name), node: u.node ?? "" });
+      for (const [t, f] of heldIdForms(join(rootDir, localStatePath(d) || "terraform.tfstate"), lines as { address: string; id?: string }[], Array.isArray(report.paired) ? (report.paired as { type?: string; id?: string; native_id?: string }[]) : [])) heldForms.set(t, new Set([...(heldForms.get(t) ?? []), ...f]));
+      // The id the state holds for each resource in it: the report shows that spelling, not the listing's.
+      const stateIdOf = stateIdsByAddress(join(rootDir, localStatePath(d) || "terraform.tfstate"));
       // The lines that init and plan this unit, as the guide ran them, less what only behold needs.
       const person = (r: RunRecord | undefined) => (r?.line ?? "").replace(/\s+-(?:out=\S+|no-color|input=false|lock=false)/g, "").trim();
       const cd = root.dir === "." ? "" : `cd ${root.dir} && `;
@@ -6599,6 +6707,8 @@ export async function readColdStartFacts(dir: string, env: NodeJS.ProcessEnv = p
         ...(appliedAt ? { appliedAt } : {}),
         ...(wizardApplied.has(key) ? { appliedBy: "behold" as const } : appliedAt || (sum?.noChanges && paired.size > 0 && (state?.resources ?? 0) > 0) ? { appliedBy: "you" as const } : {}),
         ...(outside.length ? { outside: outside.map((o) => ({ address: o.address, provider: o.provider, course: o.course, ...(o.file ? { file: root.dir === "." ? o.file : `${root.dir}/${o.file}` } : {}) })) } : {}),
+        ...(kept.leftWhy?.[key] && Object.keys(kept.leftWhy[key]!).length ? { leftWhy: kept.leftWhy[key] } : {}),
+        ...(Object.keys(stateIdOf).length ? { stateIds: stateIdOf } : {}),
         ...(engine ? { engine } : {}),
         ...(owned.length ? { ownership: owned } : {}),
       });
@@ -6626,6 +6736,8 @@ export async function readColdStartFacts(dir: string, env: NodeJS.ProcessEnv = p
   const look: { type: string; id: string; why: string }[] = [];
   for (const u of unclaimed) {
     if (!u.id || pairedIds.has(u.id) || seen.has(u.id)) continue;
+    // Held under another of its ids (a name where the listing gives a number, a self link): managed.
+    if (formsMeet(heldForms.get(u.type), u.forms, u.node)) continue;
     seen.add(u.id);
     const last = u.id.split(/[/:]/).filter(Boolean).pop() ?? "";
     const parent = parents.find((p) => u.id.startsWith(`${p}:`) || u.id.startsWith(`${p}/`));

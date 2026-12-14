@@ -44,8 +44,8 @@ import { userIndexDir } from "./graph-db/sources.ts";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { createApp, type ServerOptions } from "./server.ts";
-import { dropCachedPlans, dropHeldPlan, dropHeldPlans, estateFileText, RECORD_DIR, codeEditedAfter, createdIn, planStale as planInputsStale, COLD_START_RUN_TABLE, type RunId, type RunRecord, type RunnerDeps, ACCOUNT, REGION, BUCKET, VAR_NAME, DEPLOYMENT, VAR_FILE, GENERATED_IMPORTS_FILE, openBatch, dropTypedSecrets, ENGINE_VERSION, findEngine, dataDir, pairsReportAt, readPairsReport, personFiles, unitEnv, unitFiles, planAnswers, answerEnv, codePrint, parseInputs, fileGivenNames, planInputFiles } from "./cold-start-run.ts";
-import { localStatePath, moduleInstanceOf, oldBackendHost, outsideResources, sensitiveVariables, undeclaredAddresses, variableReaders } from "./cold-start-backend.ts";
+import { planInputPrint, dropCachedPlans, dropHeldPlan, dropHeldPlans, estateFileText, RECORD_DIR, codeEditedAfter, createdIn, planStale as planInputsStale, COLD_START_RUN_TABLE, type RunId, type RunRecord, type RunnerDeps, ACCOUNT, REGION, BUCKET, VAR_NAME, DEPLOYMENT, VAR_FILE, GENERATED_IMPORTS_FILE, openBatch, dropTypedSecrets, ENGINE_VERSION, findEngine, dataDir, pairsReportAt, readPairsReport, personFiles, unitEnv, unitFiles, planAnswers, answerEnv, codePrint, parseInputs, fileGivenNames, planInputFiles } from "./cold-start-run.ts";
+import { declaredVariables, localStatePath, moduleInstanceOf, oldBackendHost, outsideResources, sensitiveVariables, undeclaredAddresses, variableReaders } from "./cold-start-backend.ts";
 import { unreadStop, familyOfType, READ_PERMISSION, heldFolders, candidateFilter, untakenFilter, decideFamilyLists, decideFamilyRelists, estateScopes, familyPairs, familyScopeLines, listedFamilyNames, rootUpstream, usesAws, type EnvNeed, type VarNeed } from "./cold-start-families.ts";
 import { ACCOUNT_SCOPED, estateFamilies, estateNouns, FAMILY_WORDS, folderFamilies, kubeContextsFor, namedFamilies, PUBLIC_FAMILIES, providerSignInEnv, providerSignInLines, providersOfFamily } from "./cold-start-providers.ts";
 import { checksBucket, chosenStore, localStoreReads, parseRecordsUrl, recordsGiven, recordsUrl, storesHold, type StoreSplit } from "./cold-start-records.ts";
@@ -586,9 +586,11 @@ export function planOffer(p: Any, line: string, planFile: string, readAt: number
     // The count is of the names: an update that changes no value is said apart, neither counted nor named.
     const names: string[] = G.applyNames(p);
     // Every update keeps its values, and the provider's update still runs: the person's apply at a typed yes, said so.
-    if (!names.length && (p.quiet || []).length) return { kind: "changes", line, effect: `This writes the state. ${p.quietLine}`, planFile, readAt, unit };
+    const unnamed: string[] = G.unnamedUpdates(p);
+    const rest = [G.unnamedLine(unnamed), p.quietLine].filter(Boolean).join(" ");
+    if (!names.length && ((p.quiet || []).length || unnamed.length)) return { kind: "changes", line, effect: `This writes the state. ${rest}`, planFile, readAt, unit };
     const n = names.length || c.change;
-    return { kind: "changes", line, effect: `This writes the state. It also changes ${n} resource${n === 1 ? "" : "s"} in your ${G.nouns().scope}${names.length ? `: ${names.join(", ")}` : ""}.`, planFile, readAt, unit };
+    return { kind: "changes", line, effect: `This writes the state. It also changes ${n} resource${n === 1 ? "" : "s"} in your ${G.nouns().scope}${names.length ? `: ${names.join(", ")}` : ""}.${unnamed.length ? ` ${G.unnamedLine(unnamed)}` : ""}`, planFile, readAt, unit };
   }
   return { kind: "imports", line, effect: `This writes the state file. Nothing in your ${G.nouns().scope} changes.`, planFile, readAt, unit };
 }
@@ -969,6 +971,8 @@ interface Kept {
   varNames: string[];
   /** Variables whose value is read back from the cloud on each run of this command, never kept. */
   readBack: Record<string, string>;
+  /** Per secret variable, the live resource its value was read from: where the value lives, never the value. */
+  holders?: Record<string, string>;
   logs: string[];
   logsRead: Record<string, string[]>;
   /** The approve line shown per unit (move to a new backend), to look for its markers after it. */
@@ -1017,6 +1021,8 @@ interface Kept {
   pairRead?: Record<string, { runId: string; print: string }>;
   /** The shell settings this recovery answered (a sign-in's scope, say): names only. */
   envSet?: string[];
+  /** Of envSet, the ones behold took from a signed-in tool, with where from: "from your az sign-in". */
+  envFrom?: Record<string, string>;
   /** Per unit, the addresses open at Match when the folder's open matches were left out: the leave-out stands for those. */
   leftOutAt?: Record<string, string[]>;
   /** Per folder, when its read of another folder's state moved onto that folder's published outputs: it is matched again after. */
@@ -1037,6 +1043,12 @@ interface Kept {
   valueUnits?: Record<string, string[]>;
   /** Per deployment of a folder deployed more than once, the plain values answered for it alone. */
   unitValues?: Record<string, Record<string, string>>;
+  /**
+   * The recovery's end as Done said it, with the print of each unit's plan
+   * inputs after Done's own writes: --status in any later process says the
+   * same while no print moved.
+   */
+  finished?: { prints: Record<string, string>; exit: number; head?: string; text: string[]; after?: string[]; report?: string };
 }
 
 const FOLDER_FILE = /\.(tf|tfvars|tfvars\.json|tfstate)$/;
@@ -1154,6 +1166,8 @@ class Session {
   beholdSaid = false;
   /** Units to plan once more before an unchanged screen is shown again ("*" for every unit not applied). */
   readonly forcePlan = new Set<string>();
+  /** Each set-aside this process wrote, in order: the folder and the address. A question that wrote one left it out. */
+  readonly asideWrites: { dir: string; address: string }[] = [];
   /**
    * Per unit, a tagging write the wizard ran that the engine answered with
    * nothing written: its reason, the log, and the print of the code and values
@@ -1289,6 +1303,16 @@ class Session {
           ...(obj(k.heldAside) ? { heldAside: Object.fromEntries(Object.entries(k.heldAside).filter(([key, x]) => typeof x === "string" && /^[^\0]{1,300}$/.test(key))) as Record<string, string> } : {}),
           ...(obj(k.valueUnits) ? { valueUnits: Object.fromEntries(Object.entries(k.valueUnits).filter(([n, x]) => VAR_NAME.test(n) && Array.isArray(x)).map(([n, x]) => [n, (x as unknown[]).filter((a): a is string => typeof a === "string")])) } : {}),
           ...(obj(k.unitValues) ? { unitValues: Object.fromEntries(Object.entries(k.unitValues).filter(([, x]) => obj(x)).map(([u, x]) => [u, Object.fromEntries(Object.entries(x as Record<string, unknown>).filter(([n, v]) => VAR_NAME.test(n) && typeof v === "string")) as Record<string, string>])) } : {}),
+          ...(obj(k.holders) ? { holders: Object.fromEntries(Object.entries(k.holders).filter(([n, x]) => VAR_NAME.test(n) && typeof x === "string" && x.length < 500)) as Record<string, string> } : {}),
+          ...(obj(k.finished) && obj((k.finished as Any).prints) && Number.isInteger((k.finished as Any).exit) && Array.isArray((k.finished as Any).text)
+            ? {
+                finished: (() => {
+                  const f = k.finished as Any;
+                  const strs = (x: unknown): string[] => (Array.isArray(x) ? x.filter((l): l is string => typeof l === "string") : []);
+                  return { prints: Object.fromEntries(Object.entries(f.prints as Record<string, unknown>).filter(([, x]) => typeof x === "string")) as Record<string, string>, exit: f.exit, text: strs(f.text), ...(typeof f.head === "string" ? { head: f.head } : {}), ...(Array.isArray(f.after) ? { after: strs(f.after) } : {}), ...(typeof f.report === "string" ? { report: f.report } : {}) };
+                })(),
+              }
+            : {}),
           ...(Array.isArray(k.asideHeld) ? { asideHeld: k.asideHeld.filter((x): x is string => typeof x === "string") } : {}),
           ...(obj(k.pairsOut) ? { pairsOut: Object.fromEntries(Object.entries(k.pairsOut).filter(([f, x]) => Array.isArray(x) && /^[^\0]{1,500}$/.test(f)).map(([f, x]) => [f, (x as unknown[]).filter((l): l is string => typeof l === "string" && l.length < 20_000)])) } : {}),
           ...(obj(k.asideWhy) ? { asideWhy: Object.fromEntries(Object.entries(k.asideWhy).filter(([key, x]) => typeof x === "string" && x.length < 4000 && /^[^\0]{1,300}$/.test(key))) as Record<string, string> } : {}),
@@ -1306,6 +1330,7 @@ class Session {
           ...(k.readUpstream && typeof k.readUpstream === "object" ? { readUpstream: Object.fromEntries(Object.entries(k.readUpstream).filter(([, v]) => typeof v === "string")) as Record<string, string> } : {}),
           ...(obj(k.pairRead) ? { pairRead: Object.fromEntries(Object.entries(k.pairRead).filter(([, x]) => obj(x) && typeof (x as Any).runId === "string" && typeof (x as Any).print === "string")) as Record<string, { runId: string; print: string }> } : {}),
           ...(Array.isArray(k.envSet) ? { envSet: k.envSet.filter((x) => typeof x === "string") } : {}),
+          ...(obj(k.envFrom) ? { envFrom: Object.fromEntries(Object.entries(k.envFrom).filter(([n, x]) => /^[A-Z_][A-Z0-9_]*$/.test(n) && typeof x === "string" && x.length < 80)) as Record<string, string> } : {}),
           ...(obj(k.plainRead)
             ? {
                 plainRead: Object.fromEntries(
@@ -1697,6 +1722,8 @@ class Session {
     if (o.records) i.records = o.records;
     if (o.ending && this.state.choice && this.state.choice !== o.ending) said.push(`The ending was ${this.state.choice}; it is ${o.ending} now.`);
     if (o.ending) this.state.choice = o.ending;
+    // A scope variable set in the shell at start is the shell's: it no longer comes from the signed-in tool.
+    if (this.kept.envFrom) this.kept.envFrom = Object.fromEntries(Object.entries(this.kept.envFrom).filter(([n]) => this.io.env[n] === undefined));
     // Values kept from an earlier run, and secrets set in the environment as TF_VAR_<name>, first; a --var wins.
     for (const n of this.kept.varNames) {
       const env = this.io.env[`TF_VAR_${n}`];
@@ -1742,7 +1769,15 @@ class Session {
   async post(path: string, body: unknown): Promise<{ status: number; body: Any }> {
     if (this.o.status) throw new Error(`--status changes nothing (${path})`);
     const r = await this.request(path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
-    return { status: r.status, body: await r.json().catch(() => ({})) };
+    const out = { status: r.status, body: await r.json().catch(() => ({})) };
+    const b = (body || {}) as Any;
+    if (path === "/api/cold-start/set-aside" && out.status === 200 && typeof b.root === "string" && typeof b.address === "string" && b.drop === undefined) {
+      if (b.back) {
+        // Put back: why it was left out is no longer said.
+        for (const u of (this.units() as Any[]).filter((x) => x.dir === b.root)) if ((this.F.guide?.leftWhy?.[u.key] ?? {})[b.address]) await this.post("/api/cold-start/guide", { unit: u.key, leftWhy: { address: b.address, why: null } }).catch(() => undefined);
+      } else this.asideWrites.push({ dir: b.root, address: b.address });
+    }
+    return out;
   }
 
   units(): Unit[] {
@@ -1911,13 +1946,24 @@ class Session {
     const given = this.fileGiven(unit);
     const several = this.deployedSeveral(unit);
     const scope = this.kept.valueUnits ?? {};
+    // A value goes to the folders whose code declares its variable: a secret answered for one folder never reaches another's runs.
+    const declaring = this.declaringFolders();
+    const own = declaredVariables(join(this.project, unit.dir));
     const out: Record<string, string> = {};
     for (const [k, v] of Object.entries(this.memory)) {
       if (given.has(k)) continue;
+      if (declaring.has(k) && !own.has(k)) continue;
       if (several && scope[k] && !scope[k]!.includes(String(unit.key))) continue;
       out[k] = v;
     }
     for (const [k, v] of Object.entries(this.unitMemory[unit.key] ?? {})) if (!given.has(k)) out[k] = v;
+    return out;
+  }
+
+  /** The variable names some folder of the estate declares: a value of one goes to those folders only. */
+  private declaringFolders(): Set<string> {
+    const out = new Set<string>();
+    for (const r of (this.F.files && this.F.files.roots) || []) for (const n of declaredVariables(join(this.project, r.dir))) out.add(n);
     return out;
   }
 
@@ -1965,6 +2011,10 @@ class Session {
     if (G.WRITE_RUNS.includes(run) && gate && gate.status === "clean" && !this.state.gitAck) {
       this.state.gitAck = true;
       this.save();
+    }
+    // A reader the one rule says waits (an upstream is back, its read edit still to write): no pairing run, from any caller. A pairing now is of the old read and would overwrite its pairs file.
+    if (run === "pair" && unit && readerPairing(this, { key: unit.key, dir: unit.dir, unit }) === "wait") {
+      return { check: { checks: [{ key: "reader-waits", status: "pass", text: `${unit.label} waits for its read edit before it is matched.` }] } };
     }
     const key = unit ? `${run}@${unit.key}` : extra.family ? `${run}:${extra.family}` : run;
     this.tried.set(key, (this.tried.get(key) ?? 0) + 1);
@@ -2279,10 +2329,13 @@ function takeScope(s: Session, a: Action | undefined): Action | undefined | "aga
   // A scope picked in an earlier run of this recovery, still one the tool lists: taken again.
   const before = (s.kept.scopes ?? {})[need.name];
   const kept = before && list.some((x) => x.value === before) ? before : g && list.length <= 1 ? g.value : "";
+  const from = `from your ${kind === "subscription" ? "az" : "gcloud"} sign-in`;
   if (kept) {
     // --status reads the scope as the walk takes it, and keeps nothing and says nothing.
     if (s.o.status) s.io.env[need.name] = kept;
     else s.setForSession(need.name, kept);
+    s.kept.envFrom = { ...(s.kept.envFrom ?? {}), [need.name]: from };
+    if (!s.o.status) s.save();
     return "again";
   }
   if (list.length < 2 || s.o.status) return a;
@@ -2301,6 +2354,7 @@ function takeScope(s: Session, a: Action | undefined): Action | undefined | "aga
         apply: async (choice: string) => {
           if (!list.some((x) => x.value === choice)) return `${choice} is not a ${kind} the signed-in tool lists.`;
           s.setForSession(need.name, choice);
+          s.kept.envFrom = { ...(s.kept.envFrom ?? {}), [need.name]: from };
           s.kept.scopes = { ...(s.kept.scopes ?? {}), [need.name]: choice };
           s.save();
           return undefined;
@@ -2384,7 +2438,8 @@ function factTop(s: Session): string[] {
 /** The facts behold read and acts on: whose credentials, which regions. One line, said once. */
 function factLine(s: Session): string {
   const regions: string[] = G.listRegions(s.state.inputs, s.F.files);
-  const others = familyScopeLines(s);
+  // A scope variable behold set from the signed-in tool, not the shell: said as where it came from.
+  const others = familyScopeLines(s).map((l) => Object.entries(s.kept.envFrom ?? {}).reduce((x, [n, from]) => x.replace(`(${n}).`, `(${from}).`), l));
   if (!usesAws(s)) return others.join(" ");
   return [`Account ${s.state.inputs.account}${s.o.account ? "" : " (your credentials)"}, region${regions.length === 1 ? "" : "s"} ${regions.join(", ")}${s.o.regions ? "" : " (your code)"}.`, ...others].join(" ");
 }
@@ -2639,6 +2694,7 @@ function valueHold(s: Session, r: Any, x: Any, found: (Found & { pick?: boolean 
         if (res.status !== 200 || typeof res.body.value !== "string") return readBackFailed(s, r, x.name, res.body);
         give(res.body.value);
         s.kept.readBack[x.name] = r.dir;
+        if (typeof res.body.address === "string" && res.body.address) s.kept.holders = { ...(s.kept.holders ?? {}), [x.name]: res.body.address };
         s.save();
         s.io.stderr(`Filled ${x.name} from ${res.body.address || "the matched resource"}. Runs from here get it.\n`);
         return undefined;
@@ -2695,10 +2751,10 @@ function valueHold(s: Session, r: Any, x: Any, found: (Found & { pick?: boolean 
 export function readBackFailed(s: { project: string; halt: Action | undefined }, r: Any, name: string, body: Any): string {
   const reason = typeof body.reason === "string" ? body.reason : "";
   const holder = typeof body.address === "string" && body.address ? body.address : "the resource that holds it";
-  const said = reason ? `The engine could not read ${holder}: ${reason.replace(/\s+/g, " ").trim()}` : body.error || "The value could not be read back.";
+  const said = reason ? `The engine could not read ${holder}. Its words:\n  ${G.engineQuote(reason)}` : body.error || "The value could not be read back.";
   if (reason && environmentCause(reason)) {
     const signIn = folderFamilies(join(s.project, r.dir)).map((f) => PUBLIC_FAMILIES[f.family].signIn);
-    s.halt = { kind: "fix", unit: r.unit, text: [`${r.label}: ${name} could not be read back from ${holder}.`, said, `Fix the sign-in it names in this shell, then check again.${signIn.length ? ` Sign-in: ${signIn.join(" ")}` : ""}`] };
+    s.halt = { kind: "fix", unit: r.unit, text: [`${r.label}: ${name} could not be read back from ${holder}.`, ...said.split("\n"), `Fix the sign-in it names in this shell, then check again.${signIn.length ? ` Sign-in: ${signIn.join(" ")}` : ""}`] };
   }
   return said;
 }
@@ -3091,7 +3147,16 @@ function pairReadStale(s: Session, unit: Unit): boolean {
   const since = at(rec.startedAt);
   const written = [s.rec("imports", unit), s.rec("pairimports", unit)].some((x) => !!x && x.state === "succeeded" && at(x.startedAt) >= since);
   if (written) return false;
+  // --status in another process holds no secret the walk was given: its print cannot match, and that alone says nothing changed. The walk's own next step is the answer.
+  if (s.o.status && secretsAbsent(s, unit)) return false;
   return was.print !== pairReadPrint(s, unit);
+}
+
+/** Whether a secret variable this unit's code declares has no value in this process: the walk had it in memory only. */
+function secretsAbsent(s: Session, unit: Unit): boolean {
+  const declared = declaredVariables(join(s.project, unit.dir));
+  const given = s.secrets(unit);
+  return [...s.secretNames()].some((n) => declared.has(n) && given[n] === undefined && s.io.env[`TF_VAR_${n}`] === undefined);
 }
 
 /** A reader's read edit was written (pointed at its upstream's recovered state, or at its published outputs): it is matched again before anything else of it. */
@@ -4125,14 +4190,31 @@ function narrowLeftOut(s: Session): boolean {
 
 /** Whether the match report holds nothing a left-out resource could be: then it may be gone from the cloud. */
 function nothingListed(s: Session, key: string, address: string): boolean {
-  const row = (G.pairFacts(s.state, s.F).rows as Any[]).find((x) => x.key === key);
+  return listedWhere(s, key, address) === "nowhere";
+}
+
+/**
+ * What the listing says of a left-out resource: "live" when it holds a
+ * candidate or an unclaimed object of its kind; "nowhere" only when the
+ * listing covered its kind (the engine's match was of the listing's rows of
+ * it, or another resource of its kind was matched to a listed row) and holds
+ * no such object; "" when the listing says nothing either way.
+ */
+function listedWhere(s: Session, key: string, address: string): "live" | "nowhere" | "" {
+  const rows = G.pairFacts(s.state, s.F).rows as Any[];
+  const row = rows.find((x) => x.key === key);
   const report = (row && row.section && row.section.report) || {};
   const raw = [...(report.ambiguous || []), ...(report.unmatched || [])].find((x: Any) => x && x.address === address);
-  // An id the engine could not read (its provider could not be set up), or a match it could not try (an argument not known, a kind the listing does not hold), says nothing about what the listing holds.
-  if (!raw || (raw.candidates || []).length || /could not be (read|configured)|not known|does not hold this kind|no ARM resource type|no listed row/i.test(String(raw.reason || ""))) return false;
+  const type = String((raw && raw.type) || address.replace(/^(module\.[^.]+\.)*/, "").split(".")[0]);
+  const reports = rows.map((x) => (x.section && x.section.report) || {});
   // A live object of its kind that no code claims, in any folder's listing: it may be this one.
-  const type = String(raw.type || address.replace(/^(module\.[^.]+\.)*/, "").split(".")[0]);
-  return !(G.pairFacts(s.state, s.F).rows as Any[]).some((x) => (((x.section && x.section.report && x.section.report.unclaimed) || []) as Any[]).some((o) => o && o.type === type));
+  if ((raw && (raw.candidates || []).length) || reports.some((r) => ((r.unclaimed || []) as Any[]).some((o) => o && o.type === type))) return "live";
+  // An id the engine could not read (its provider could not be set up), or a match it could not try (an argument not known, a kind the listing does not hold), says nothing about what the listing holds.
+  if (!raw || /could not be (read|configured)|not known|does not hold this kind|no ARM resource type|no listed row/i.test(String(raw.reason || ""))) return "";
+  // Covered: the engine compared it with the listing's rows of its kind, or matched another of its kind to a listed row.
+  const compared = /\bno listed\b|matches nothing listed|no counterpart in the listing/i.test(String(raw.reason || ""));
+  const matchedListed = reports.some((r) => ((r.paired || []) as Any[]).some((p) => p && p.type === type && (p.node || p.listed_type || p.listedType)));
+  return compared || matchedListed ? "nowhere" : "";
 }
 
 /** The addresses an open match's import id is built from, as the engine names them. */
@@ -4767,13 +4849,14 @@ async function decideState(s: Session): Promise<Action | undefined> {
           kind: "fix",
           unit: u,
           text: [
-            `behold could not read the value of ${addr} back${row.foundIn ? ` from ${row.foundIn}` : ""}. The tool said: ${typeof res.body.reason === "string" && res.body.reason ? res.body.reason.replace(/\s+/g, " ").trim() : res.body.error || "no value came back."}`,
+            ...(typeof res.body.reason === "string" && res.body.reason ? [`behold could not read the value of ${addr} back${row.foundIn ? ` from ${row.foundIn}` : ""}. The tool said:`, `  ${G.engineQuote(res.body.reason)}`] : [`behold could not read the value of ${addr} back${row.foundIn ? ` from ${row.foundIn}` : ""}. ${res.body.error || "No value came back."}`]),
             `Run behold cold-start again without --answer generated.${r.key}.${addr}=import: it asks how to keep ${addr} once more. Leave it out of the state (--answer generated.${r.key}.${addr}=out), or give its value with ${varFlag(name)}.`,
           ],
         };
       }
       s.memory[name] = res.body.value;
       s.kept.readBack[name] = r.dir;
+      if (typeof res.body.address === "string" && res.body.address) s.kept.holders = { ...(s.kept.holders ?? {}), [name]: res.body.address };
       s.save();
       s.io.stderr(`Filled ${name} from ${res.body.address || "the matched resource"}. Runs from here get it.\n`);
     }
@@ -5265,15 +5348,17 @@ function refusedAction(s: Session, r: Any, entries: { address: string; reason?: 
         const pair = pairedOn(report, x.address);
         const verdict = pair && dry ? dry.get(x.address) : undefined;
         const mark = !pair || (!!verdict && verdict.status === "REFUSED");
-        const said = pair ? `${x.address} does not line up. The engine paired it with "${pair.id}": ${pair.on.replace(/\.$/, "")}. The configuration renders "${x.code}".` : `${x.address} does not line up. The code names ${idName(x.code)}. The live one is ${idName(x.live)}.`;
-        const dryWords = !pair ? [] : !verdict ? ["The engine's dry run gave no verdict on this pair."] : verdict.status === "REFUSED" ? [`The engine's dry run refuses the pair too.${verdict.reason ? ` ${verdict.reason}` : ""}`] : [`The engine's dry run takes the pair (${String(verdict.status).toLowerCase()}).`];
+        const said = pair ? `${x.address} does not line up. The engine paired it with "${pair.id}". The configuration renders "${x.code}".` : `${x.address} does not line up. The code names ${idName(x.code)}. The live one is ${idName(x.live)}.`;
+        // The engine's own words go on lines of their own: how it paired, and why its dry run refuses.
+        const onWords = pair && pair.on ? ["How the engine paired it:", `  ${G.engineQuote(pair.on)}`] : [];
+        const dryWords = !pair ? [] : !verdict ? ["The engine's dry run gave no verdict on this pair."] : verdict.status === "REFUSED" ? ["The engine's dry run refuses the pair too.", ...(verdict.reason ? [`  ${G.engineQuote(verdict.reason)}`] : [])] : [`The engine's dry run takes the pair (${String(verdict.status).toLowerCase()}).`];
         const outLabel = `take it out of the recovery${mark ? " (recommended)" : ""}`;
         holds.push({
           code: one,
           unit: r.key,
-          text: [said, ...dryWords].join(" "),
-          detail: [x.reason, ...dryWords],
-          ...(mark ? {} : { screen: { ask: said, body: [...dryWords, x.reason], noDefault: true } }),
+          text: said,
+          detail: [x.reason, ...onWords, ...dryWords],
+          ...(mark ? {} : { screen: { ask: said, body: [...onWords, ...dryWords, x.reason], noDefault: true } }),
           choices: [
             ...others.map((c) => ({ value: `id:${c.id}`, text: `${c.name || c.id}: listed, not taken by another block`, label: String(c.name || c.id), source: "listed, no block took it" })),
             { value: "out", text: outLabel, label: outLabel },
@@ -5327,7 +5412,7 @@ function refusedAction(s: Session, r: Any, entries: { address: string; reason?: 
     // The logged id already given as the person's own and still refused: the engine rejected it. Its words, and typing the id.
     const rejected = !!logged && (logged as Any).from === "hand";
     const ask = rejected
-      ? `${x.address}: the engine did not take the logged id ${logged!.id}. ${engineWordsOf(x.reason)}`.trim()
+      ? `${x.address}: the engine did not take the logged id ${logged!.id}.`
       : logged
         ? `${x.address}: the CI log gives the id ${logged.id}, but a log cannot prove that is the id this kind of resource imports by.`
         : `${x.address}: a log gave its id, but a log cannot prove that is the id this kind of resource imports by.`;
@@ -5336,7 +5421,8 @@ function refusedAction(s: Session, r: Any, entries: { address: string; reason?: 
       code,
       unit: r.key,
       text: ask,
-      screen: { ask, allLabel: "use all the logged ids" },
+      ...(rejected && engineWordsOf(x.reason) ? { detail: ["The engine's words:", `  ${G.engineQuote(engineWordsOf(x.reason))}`] } : {}),
+      screen: { ask, allLabel: "use all the logged ids", ...(rejected && engineWordsOf(x.reason) ? { body: ["The engine's words:", `  ${G.engineQuote(engineWordsOf(x.reason))}`] } : {}) },
       choices: [
         ...(useIt ? [{ value: "use", text: `use ${logged!.id}: behold checks it by reading the resource (recommended)`, label: `use ${logged!.id} (recommended)`, source: "behold checks it by reading the resource" }] : []),
         { value: "id:<import id>", text: `Type its import id: a match by hand${rejected ? " (recommended)" : ""}`, label: `type its import id${rejected ? " (recommended)" : ""}` },
@@ -5362,7 +5448,7 @@ function refusedAction(s: Session, r: Any, entries: { address: string; reason?: 
         await s.run("imports", u);
         // The plan that follows reads it from the cloud: a resource the provider cannot find stops there, with take-out offered.
         const still = (s.rec("imports", u)?.leftOut || []).find((y: Any) => y.address === x.address);
-        return still ? `The engine did not take ${logged!.id}. ${engineWordsOf(still.reason) || "It gave no reason."} Type its import id, or take it out.` : undefined;
+        return still ? `The engine did not take ${logged!.id}. ${engineWordsOf(still.reason) ? `Its words:\n  ${G.engineQuote(engineWordsOf(still.reason))}\n` : "It gave no reason. "}Type its import id, or take it out.` : undefined;
       },
     });
   }
@@ -5379,9 +5465,9 @@ function refusedAction(s: Session, r: Any, entries: { address: string; reason?: 
     holds.push({
       code,
       unit: r.key,
-      text: `${r.label}: ${what} ${reason || "The engine gave no reason."}`,
-      ...(one ? {} : { detail: group.map((x) => `  ${x.address}`) }),
-      screen: { ask: `${r.label}: ${what}`, body: [reason || "The engine gave no reason.", ...(one ? [] : group.map((x) => `  ${x.address}`))] },
+      text: `${r.label}: ${what}${reason ? "" : " The engine gave no reason."}`,
+      detail: [...(reason ? ["The engine's words:", `  ${G.engineQuote(reason)}`] : []), ...(one ? [] : group.map((x) => `  ${x.address}`))],
+      screen: { ask: `${r.label}: ${what}`, body: [...(reason ? ["The engine's words:", `  ${G.engineQuote(reason)}`] : ["The engine gave no reason."]), ...(one ? [] : group.map((x) => `  ${x.address}`))] },
       choices: env
         ? [
             { value: "again", text: "write the import blocks again: the cause is fixed (recommended)", label: "write the import blocks again (recommended)" },
@@ -5859,6 +5945,11 @@ async function keepAccepted(s: Session, r: Any, p: Any): Promise<void> {
  * endings use it: terraform's plan in the first, the tool's plan of a tagged
  * folder in the second.
  */
+/** A writing update's screen, before its two courses: the plan names the change and the pick is the person's. */
+const WRITING_PICK = "The plan names the settings this apply writes. Whether the code's value or the live one is the wanted one is yours to say.";
+/** What accept does beyond sending the value: the provider's update runs, and a resource built or deployed from the setting is built or deployed again. */
+const WRITING_ACCEPT = "The provider runs its update, so a resource built or deployed from this setting is built or deployed again.";
+
 /** A setting whose change is the code uploaded again: a content hash or a local file path (the report's own test). */
 const UPLOAD_SETTING = /(_hash|^filename|^source_code_\w+)$/;
 
@@ -5875,7 +5966,8 @@ export function changeAsk(address: string, c: Any): string {
     const n = shown(v.after);
     return b && n && b.length <= 60 && n.length <= 60 ? `${a} from ${b} to ${n}` : a;
   });
-  return `terraform apply changes ${address}: ${words.length ? words.join(", ") : "settings the plan does not name"}.`;
+  if (!words.length) return `terraform's plan updates ${address} and names no attribute of it.`;
+  return `terraform apply changes ${address}: ${words.join(", ")}.`;
 }
 
 async function planChoiceHolds(s: Session, r: Any, p: Any): Promise<Hold[]> {
@@ -5942,7 +6034,7 @@ async function planChoiceHolds(s: Session, r: Any, p: Any): Promise<Hold[]> {
       detail,
       ...(screen ? { screen } : {}),
       choices: [{ value: "accept", text: G.UPDATE_COURSES.accept.label, label: "accept" }, ...(keep ? [{ value: "keep", text: G.UPDATE_COURSES.keep.label, label: "keep the live value" }] : [])],
-      ...(keep ? { recommend: "accept" } : {}),
+      // A writing update with keep: the classify output names the attributes it writes and no reason the code's value is the wanted one, so neither course is marked.
       flag: answerFlag(codePart, keep ? "accept|keep" : "accept"),
       apply: async (choice) => {
         if (choice === "keep" && keep) return writeKeep(s, r, key, keep.attrs, keep.e);
@@ -5978,7 +6070,7 @@ async function planChoiceHolds(s: Session, r: Any, p: Any): Promise<Hold[]> {
         const dead = attrs.length ? deadKeep(s, r, key, attrs) : undefined;
         const e = attrs.length && dead === undefined ? await s.get(`/api/cold-start/lifecycle-edit?root=${encodeURIComponent(r.dir)}&address=${encodeURIComponent(key)}&attrs=${encodeURIComponent(attrs.join(","))}`).catch(() => null) : null;
         const keep = e && e.edit ? { attrs, e } : undefined;
-        const detail = [...(dead !== undefined ? [dead] : []), ...(keep ? [`accept: ${G.UPDATE_COURSES.accept.cost}`, `keep: ${G.UPDATE_COURSES.keep.cost}`, "The edit for keep:", ...e.edit.diff] : [])];
+        const detail = [...(dead !== undefined ? [dead] : []), ...(keep ? [WRITING_PICK, `accept: ${G.UPDATE_COURSES.accept.cost} ${WRITING_ACCEPT}`, `keep: ${G.UPDATE_COURSES.keep.cost}`, "The edit for keep:", ...e.edit.diff] : [])];
         // Only what the plan shows: an attribute it names, never a difference it does not show.
         // An update the code asks for in part or not at all says so; the provider plans the rest.
         const unasked: string[] = (c && c.unasked) || [];
@@ -5988,7 +6080,7 @@ async function planChoiceHolds(s: Session, r: Any, p: Any): Promise<Hold[]> {
           : asked.length
             ? `The plan updates ${key}. Your code sets ${asked.join(", ")}; the provider plans ${unasked.join(", ")}.`
             : `The plan updates ${key} (${unasked.join(", ")}). ${G.UNASKED_WORDS[0].toUpperCase()}${G.UNASKED_WORDS.slice(1)}.`;
-        holds.push(tick(key, says, detail, `changes.${r.key}.${key}`, { ask: `${r.label ? `${r.label}: ` : ""}${changeAsk(key, c)}`, ...(detail.length ? { body: detail } : {}) }, keep));
+        holds.push(tick(key, says, detail, `changes.${r.key}.${key}`, { ask: `${r.label ? `${r.label}: ` : ""}${changeAsk(key, c)}`, ...(detail.length ? { body: detail } : {}), ...(keep ? { noDefault: true } : {}) }, keep));
       }
     }
     return holds;
@@ -6320,7 +6412,7 @@ async function decideStateless(s: Session): Promise<Action | undefined> {
           const h = await addHold(s, r, x.address, report, stop, (r.dry && r.dry.creates) || [], {
             code: `unmarked.${r.key}.${x.address}`,
             ask: `${x.address} is of a type the tool cannot mark. Leave it out for now?`,
-            lead: [`The engine says: ${x.reason || "its type is outside the marker subset."}`, ...UNMARKED_COURSES],
+            lead: [...(x.reason ? ["The engine says:", `  ${G.engineQuote(x.reason)}`] : ["The engine says its type is outside the marker subset."]), ...UNMARKED_COURSES],
             noMatch: true,
             unmarked: true,
           });
@@ -6383,7 +6475,7 @@ async function decideStateless(s: Session): Promise<Action | undefined> {
                   if (!back.secret) value = back.importId;
                   else {
                     const res = await s.post("/api/cold-start/read-value", { root: r.dir, variable: back.variable, inputs: s.inputs(u) });
-                    if (res.status !== 200 || typeof res.body.value !== "string") return `behold could not read it back from ${where}: ${(res.body && (res.body.reason || res.body.error)) || "the engine gave no value"}. Type the old value.`;
+                    if (res.status !== 200 || typeof res.body.value !== "string") return res.body && res.body.reason ? `behold could not read it back from ${where}. The engine's words:\n  ${G.engineQuote(res.body.reason)}\nType the old value.` : `behold could not read it back from ${where}: ${(res.body && res.body.error) || "the engine gave no value"}. Type the old value.`;
                     value = res.body.value;
                   }
                 }
@@ -6797,7 +6889,29 @@ function planYourself(s: Session, facts: Any): string[] {
     return [];
   }
   if (!lines.length) return [];
-  return [`To plan ${lines.length === 1 ? "it" : "each one"} yourself, run its two lines. terraform plan says No changes:`, ...lines.flatMap((x) => [`  ${x.init}`, `  ${x.plan}`])];
+  return [`To plan ${lines.length === 1 ? "it" : "each one"} yourself, run its two lines. terraform plan says No changes:`, ...lines.flatMap((x) => [...secretSetLines(s, x.label).map((l) => `  ${l}`), `  ${x.init}`, `  ${x.plan}`])];
+}
+
+/**
+ * Before a folder's plan line: each secret variable its plan needs that no
+ * variables file gives, with where its value lives (the live resource it was
+ * read from), never the value. [] for a folder with none.
+ */
+function secretSetLines(s: Session, label: string): string[] {
+  const u = (s.units() as Any[]).find((x) => x.label === label);
+  if (!u) return [];
+  const dir = join(s.project, u.dir);
+  const given = s.fileGiven(u);
+  const declared = declaredVariables(dir);
+  const secret = s.secretNames();
+  // A secret with a literal default plans without it.
+  const sens = sensitiveVariables(dir);
+  const defaulted = new Set(sens.filter((v) => v.defaultLine > 0).map((v) => v.name));
+  const names = [...new Set([...sens.map((v) => v.name), ...[...secret].filter((n) => declared.has(n))])].filter((n) => declared.has(n) && !defaulted.has(n) && !given.has(n) && s.io.env[`TF_VAR_${n}`] === undefined).sort();
+  return names.flatMap((n) => {
+    const holder = (s.kept.holders ?? {})[n] || ((s.kept.siteRead ?? {})[n] || {}).address;
+    return [holder ? `Set TF_VAR_${n} to the value in ${holder} first:` : `Set TF_VAR_${n} to its value first:`, `  ${exportLine(n)}`];
+  });
 }
 
 /** The sentence for a unit whose reads wait on folders not back yet: "tracker waits for cluster's outputs. ...", or "" when it waits on none. */
@@ -7027,8 +7141,11 @@ export function leftOutLines(s: Session, facts?: Any): string[] {
   const finds: string[] = [];
   const gone: string[] = [];
   const live: string[] = [];
+  const whys: string[] = [];
   const backs: { u: Any; a: string }[] = [];
   for (const u of s.units()) {
+    // Why each was left out, as the question that left it out said it at the answer.
+    const keptWhy: Record<string, string[]> = (s.F.guide && s.F.guide.leftWhy && s.F.guide.leftWhy[u.key]) || {};
     const ru = runUnits.find((x: Any) => (x.root || ".") === u.dir && (x.deployment || "") === (u.deployment || ""));
     const tbl = ru ? G.addressTable(ru) : null;
     const prefix = u.dir === "." ? "" : `${u.dir}/`;
@@ -7038,8 +7155,12 @@ export function leftOutLines(s: Session, facts?: Any): string[] {
       const file = fileOf(a);
       named.push(`${u.label} ${a}${file ? ` (set aside in ${file})` : ""}`);
       if (file && !finds.some((f) => f.includes(shellWord(a.replace(/\[.*$/, ""))))) finds.push(`  grep -n ${shellWord(a.replace(/\[.*$/, ""))} ${shellWord(join(s.project, file))}`);
-      // What is true of each: listed nowhere (it may be gone), or still in the cloud and only out of the state.
-      (nothingListed(s, u.key, a) ? gone : live).push(a);
+      // What is true of each: listed nowhere (it may be gone), still in the cloud and only out of the state, or neither said.
+      const where = listedWhere(s, u.key, a);
+      if (where === "nowhere") gone.push(a);
+      else if (where === "live") live.push(a);
+      const why = keptWhy[a] || keptWhy[a.replace(/\[[^\]]*\]$/, "")];
+      if (why && why.length) whys.push(`  ${u.label} ${a}: ${why[0]}`, ...why.slice(1).map((l) => `    ${l}`));
     }
     // Each resource named above is put back by its own block's line, first; then any other block set aside in the folder.
     const block = (a: string) => a.replace(/\[[^\]]*\]$/, "");
@@ -7048,11 +7169,13 @@ export function leftOutLines(s: Session, facts?: Any): string[] {
   }
   if (!named.length) return [];
   const say: string[] = [];
-  if (live.length) say.push(`${live.length === 1 ? "It is" : `${live.length} are`} in the ${G.nouns().scope} and out of the state only${gone.length ? `: ${live.join(", ")}` : ""}. Put ${live.length === 1 ? "it" : "each"} back and match ${live.length === 1 ? "it" : "them"} to import ${live.length === 1 ? "it" : "them"}.`);
-  if (gone.length) say.push(`${gone.length === 1 ? "It is" : `${gone.length} are`} listed nowhere${live.length ? `: ${gone.join(", ")}` : ""}. Once you are sure ${gone.length === 1 ? "it is" : "they are"} gone, delete ${gone.length === 1 ? "its" : "each"} commented block.`);
+  const several = named.length > 1;
+  if (live.length) say.push(`${live.length === 1 ? (several ? "One is" : "It is") : `${live.length} are`} in the ${G.nouns().scope} and out of the state only${several ? `: ${live.join(", ")}` : ""}. Put ${live.length === 1 ? "it" : "each"} back and match ${live.length === 1 ? "it" : "them"} to import ${live.length === 1 ? "it" : "them"}.`);
+  if (gone.length) say.push(`${gone.length === 1 ? (several ? "One is" : "It is") : `${gone.length} are`} listed nowhere${several ? `: ${gone.join(", ")}` : ""}. Once you are sure ${gone.length === 1 ? "it is" : "they are"} gone, delete ${gone.length === 1 ? "its" : "each"} commented block.`);
   const backLine = (b: { u: Any; a: string }) => `${againLine(s)} ${answerFlag(`put-back.${readableCode(`x.${b.u.key}`).slice(2)}.${b.a}`, "write")}`;
   return [
     `Left out of the state: ${named.join(", ")}.`,
+    ...(whys.length ? ["Why each was left out, as its question said it:", ...whys] : []),
     ...say,
     ...(finds.length ? [`${finds.length === 1 ? "This line finds it" : "These lines find each one"}:`, ...finds] : []),
     ...(backs.length === 1 ? [`To put it back and match it: ${backLine(backs[0]!)}`] : backs.length ? ["To put one back and match it, its line:", ...backs.map((b) => `  ${b.u.label} ${b.a}: ${backLine(b)}`)] : []),
@@ -7150,8 +7273,44 @@ async function decide(s: Session): Promise<Action> {
     else a = { kind: "recovered", text: [...a.text.slice(0, 1), ...asideDoneLines(s)] };
   }
   if (a.kind === "hold") a = loneLeaveStop(s, a);
-  if (a.kind === "hold") for (const h of a.holds) withRecommend(h);
+  if (a.kind === "hold") for (const h of a.holds) keepLeaveWhy(s, withRecommend(h));
   return a;
+}
+
+/** Why a question leaves a resource out, as its screen says it: its question, and the engine's words quoted on a line of their own. */
+function holdWhy(h: Hold): string[] {
+  const ask = String((h.screen && h.screen.ask) || h.text || "").replace(/\s+/g, " ").trim();
+  const quote = h.engine ? G.engineQuote(h.engine) : "";
+  return [ask, ...(quote && !ask.includes(String(h.engine).replace(/\s+/g, " ").trim()) ? [quote] : [])].filter(Boolean);
+}
+
+const keptWhy = new WeakSet<Hold>();
+/**
+ * A question of a folder, answered: each resource its answer left out (out of
+ * the imports, or its block set aside) keeps why, as this question said it,
+ * unless an earlier question already left it out. Done and the report say it.
+ */
+function keepLeaveWhy(s: Session, h: Hold): void {
+  if (!h.unit || !h.apply || keptWhy.has(h)) return;
+  keptWhy.add(h);
+  const apply = h.apply;
+  h.apply = async (choice) => {
+    const unit = (s.units() as Any[]).find((u) => u.key === h.unit);
+    const before = new Set(s.kept.matchOut[h.unit!] || []);
+    const from = s.asideWrites.length;
+    const err = await apply(choice);
+    if (err || !unit || s.o.status) return err;
+    const block = (a: string) => a.replace(/\[[^\]]*\]$/, "");
+    const left = [...(s.kept.matchOut[h.unit!] || []).filter((a) => !before.has(a)), ...s.asideWrites.slice(from).filter((w) => w.dir === unit.dir).map((w) => w.address)];
+    const have = (s.F.guide && s.F.guide.leftWhy && s.F.guide.leftWhy[h.unit!]) || {};
+    const why = holdWhy(h);
+    for (const a of new Set(left.map(block))) {
+      if (have[a] || !why.length) continue;
+      have[a] = why;
+      await s.post("/api/cold-start/guide", { unit: h.unit, leftWhy: { address: a, why } }).catch(() => undefined);
+    }
+    return err;
+  };
 }
 
 /**
@@ -7793,6 +7952,21 @@ function toOutcome(a: Action, status: boolean): Outcome {
   }
 }
 
+/** Each unit's plan inputs (its .tf and variables files) as they are now, by unit key. */
+function finishPrints(s: Session): Record<string, string> {
+  return Object.fromEntries((s.units() as Any[]).map((u) => [String(u.key), planInputPrint(join(s.project, u.dir), u.deployment || "")]));
+}
+
+/** The kept end of a finished recovery, when every unit's plan inputs are as Done left them. */
+function finishedOutcome(s: Session): Outcome | undefined {
+  const f = s.kept.finished;
+  if (!f) return undefined;
+  const now = finishPrints(s);
+  const keys = Object.keys(f.prints);
+  if (!keys.length || keys.length !== Object.keys(now).length || keys.some((k) => now[k] !== f.prints[k])) return undefined;
+  return { exit: f.exit, kind: "recovered", text: [...f.text], ...(f.head ? { head: f.head } : {}), ...(f.after ? { after: [...f.after] } : {}), ...(f.report && existsSync(f.report) ? { report: f.report } : {}) };
+}
+
 /** The command: answers its exit status. */
 export async function runColdStartCli(argv: string[], io: ColdStartCliIO = defaultIO()): Promise<number> {
   const parsed = parseOptions(argv);
@@ -7946,6 +8120,9 @@ async function runBody(s: Session, o: Options, io: ColdStartCliIO, wiz: boolean)
   }
   /** One pass: decide and run until a stop is left for a person. */
   const drive = async (): Promise<Outcome> => {
+    // --status after a finished recovery: Done's own result, while no folder's code moved since.
+    const fin = o.status ? finishedOutcome(s) : undefined;
+    if (fin) return fin;
     let stop = false;
     const onInt = () => {
       stop = true;
@@ -8115,6 +8292,14 @@ async function runBody(s: Session, o: Options, io: ColdStartCliIO, wiz: boolean)
     } else if (out.kind === "recovered") {
       const report = join(s.cache, "report", "cold-start.html");
       if (existsSync(report)) out.report = report;
+    }
+    // A finished recovery is kept as Done said it: a later --status says the same until the code changes.
+    if (out.kind === "recovered" && !o.status) {
+      s.kept.finished = { prints: finishPrints(s), exit: out.exit, text: out.text, ...(out.head ? { head: out.head } : {}), ...(out.after ? { after: out.after } : {}), ...(out.report ? { report: out.report } : {}) };
+      s.save();
+    } else if (!o.status && s.kept.finished && out.kind !== "recovered") {
+      delete s.kept.finished;
+      s.save();
     }
     return out;
   };
@@ -9144,7 +9329,7 @@ async function runOffer(s: Session, offer: Offer, shownHash: string): Promise<{ 
     s.approveRefused.set(u.key, {
       at: s.now(),
       print: approvePrint(s, u),
-      text: [`${u.label}: the engine wrote no tags.${refusedWords} Its reason: ${none.reason}`, ...(quoted.length ? ["The engine's lines:", ...quoted.map((l) => `  ${l}`)] : []), "Fix that, then check again: behold runs the folder's dry run again before it offers the write.", `The whole output: ${log}`],
+      text: [`${u.label}: the engine wrote no tags.${refusedWords} Its reason:`, `  ${G.engineQuote(none.reason)}`, ...(quoted.length ? ["The engine's lines:", ...quoted.map((l) => `  ${l}`)] : []), "Fix that, then check again: behold runs the folder's dry run again before it offers the write.", `The whole output: ${log}`],
     });
     await s.refresh(true);
     return { ok: true };

@@ -14,7 +14,7 @@
 // can disagree. The report names no product but its own maker, in the small
 // provenance line on page 1. The page has no script and loads nothing: its
 // style is inline and its pictures are inline SVG.
-import { MARKER_TAGS, pairedTypes, addressTable, appliedNames, closingCount, indexSources, ownershipLine, ownershipReasons, OWNERSHIP_RUNGS, shellWord, someoneElses, uncomparedLine, appliedQuietLine, stampWords, copiedLine, settledLine, stampedKeys, diffOwners, markerChanges, noImportWords } from "./cold-start-steps.js";
+import { MARKER_TAGS, pairedTypes, addressTable, appliedNames, closingCount, indexSources, ownershipLine, ownershipReasons, OWNERSHIP_RUNGS, shellWord, someoneElses, uncomparedLine, appliedQuietLine, stampWords, copiedLine, followedLine, settledLine, stampedKeys, diffOwners, markerChanges, noImportWords } from "./cold-start-steps.js";
 
 /**
  * The nouns the page says the estate's cloud with: the run's own (one
@@ -375,9 +375,13 @@ export function deckView(facts) {
       // A resource set aside on purpose is not work left: it counts in no total, and is listed apart with the reason.
       const asideSet = new Set(aside);
       const whyOf = new Map(list(u.left).filter(obj).map((l) => [str(l.address), str(l.why)]));
+      // Why each was left out, as the question that left it out said it at the answer: its line, then the engine's words on a line of their own.
+      const keptWhy = obj(u.leftWhy) ? u.leftWhy : {};
+      const outsideGuide = new Set(list(u.outside).filter(obj).map((o) => str(o.address)));
       const asideRows = aside.map((a) => {
         const o = others.find((x) => x.address === a);
-        return { address: a, file: o ? o.file : "", why: whyOf.get(a) || (o && o.provider && o.provider !== "aws" ? `provider ${o.provider} is outside this guide` : "") };
+        const said = list(keptWhy[a]).map(str).filter(Boolean);
+        return { address: a, file: o ? o.file : "", why: said.length ? said.join("\n") : whyOf.get(a) || (o && outsideGuide.has(a) && o.provider && o.provider !== "aws" ? `provider ${o.provider} is outside this guide` : "") };
       });
       const inCode = new Set(code.map((n) => str(n.address)));
       const extra = code.length ? others.filter((o) => o.course !== "set-aside" && !inCode.has(o.address)).map((o) => o.address) : [];
@@ -397,7 +401,13 @@ export function deckView(facts) {
       const folder = folderName(root);
       const pb = u.planBefore && typeof u.planBefore === "object" && typeof u.planBefore.add === "number" ? { add: num(u.planBefore.add) } : null;
       // Ids by deployment; a folder deployed once may read its folder-wide pairs file.
-      const pairOf = (address) => paired.get(`${root}|${deployment}|${address}`) || (perRoot.get(root) === 1 ? paired.get(`${root}||${address}`) : undefined);
+      const listedPair = (address) => paired.get(`${root}|${deployment}|${address}`) || (perRoot.get(root) === 1 ? paired.get(`${root}||${address}`) : undefined);
+      // A resource in state shows the id state holds; the listing may spell it otherwise.
+      const held = obj(u.stateIds) ? u.stateIds : {};
+      const pairOf = (address) => {
+        const p = listedPair(address);
+        return p && typeof held[address] === "string" && held[address] ? { ...p, ids: [held[address]] } : p;
+      };
       return {
         root,
         folder,
@@ -540,24 +550,33 @@ export function deckView(facts) {
   let uncompared = 0;
   let copied = 0;
   let settled = 0;
+  let followed = 0;
   if (hasDiff) {
     const ownNames = appliedNames(units.flatMap((u) => u.accepted.map((a) => a.address)), graph && graph.pairing);
     // A tag write is the new backend's: in the state ending a marker tag is no write of this recovery.
     // Stamped: an address marker gained (a label copied alone is a controller's, counted apart).
     const touchedKeys = new Set([...(stateless ? stampedKeys(markerChanges(f.diff).gainedKeys) : []), ...readerWrites.map((r) => r.node).filter(Boolean)]);
     const touchedIds = [];
+    // The resources an apply wrote to (an update that keeps every value writes nothing): what follows from them is this recovery's.
+    const wroteKeys = new Set();
+    const wroteIds = [];
     for (const u of units)
       for (const a of u.accepted) {
         const p = u.pairOf(a.address) || u.pairOf(String(a.address).replace(/\[[^\]]*\]$/, ""));
         if (!p) continue;
         if (p.node) touchedKeys.add(p.node);
         touchedIds.push(...p.ids);
+        if (a.kind === "quiet") continue;
+        if (p.node) wroteKeys.add(p.node);
+        wroteIds.push(...p.ids);
       }
     const touched = (key) => touchedKeys.has(str(key)) || touchedIds.some((id) => str(key) === id || str(key).endsWith(`/${id}`));
-    const d = someoneElses(f.diff, touched, ownNames, diffOwners(f.diff));
+    const wrote = (key) => wroteKeys.has(str(key)) || wroteIds.some((id) => str(key) === id || str(key).endsWith(`/${id}`));
+    const d = someoneElses(f.diff, touched, ownNames, diffOwners(f.diff), wrote);
     uncompared = d.uncompared;
     copied = d.own.copied;
     settled = d.own.settled;
+    followed = d.own.followed;
     for (const n of d.added) outside.push({ key: str(n.key), name: resourceWords(n.key), what: ["Created"] });
     for (const n of d.removed) outside.push({ key: str(n.key), name: resourceWords(n.key), what: ["Deleted"] });
     for (const c of d.changed) {
@@ -699,6 +718,7 @@ export function deckView(facts) {
     outside,
     uncompared,
     copied,
+    followed,
     settled,
     notInCode,
     notInCodeScopes,
@@ -971,7 +991,7 @@ export function reportView(facts) {
   if (owned) notes.push(owned);
   // The engine's own words for each one with no marker: quoted after the count, never inside its sentence.
   const why = ownershipReasons(v.units.flatMap((u) => u.ownership || []));
-  if (why.length) notes.push(why.map((l) => l.trim()).join(" "));
+  // Each line of its own on the page: the lead, the resources, and the engine's words quoted under them.
   if (v.asideRows.length) notes.push(`${v.asideRows.length} set aside: ${v.asideRows.map((x) => `${x.address}${x.file ? ` (${x.file})` : ""}`).join(", ")}.`);
   if (v.unconfirmed) {
     if (stateless) notes.push(v.run ? `${v.unconfirmed} wait for their folder's release dry run and a clean plan.` : `${v.unconfirmed} wait for a second listing.`);
@@ -1000,6 +1020,7 @@ export function reportView(facts) {
     before: { big: `0 of ${v.total}`, small: inWord(v) },
     after: { big: `${v.tracked} of ${v.total}`, small: inWord(v) },
     note: notes.join(" "),
+    ...(why.length ? { quotes: why.map((l) => l.trim()) } : {}),
     tone: complete ? "ok" : "warn",
   });
   let planAfter;
@@ -1172,7 +1193,7 @@ function pageOne(r, v, day, stamp) {
   const meta = [r.name ? `Repository ${r.name}` : "", day, r.account, v.scope.length ? placesText(v.scope) : ""].filter(Boolean).map((x) => `<span>${esc(x)}</span>`).join("");
   const cell = (c, side, tone) => `<div class="${side}${side === "a" ? ` ${tone}` : ""}"><span class="big">${esc(c.big)}</span>${c.small ? `<span class="small">${esc(c.small)}</span>` : ""}`;
   const rows = r.rows
-    .map((row) => `<div class="row"><div class="l" data-row="${row.key}">${esc(row.label)}</div>${cell(row.before, "b")}</div>${cell(row.after, "a", row.tone)}${row.note ? `<span class="note warn" data-note="${row.key}">${esc(row.note)}</span>` : ""}</div></div>`)
+    .map((row) => `<div class="row"><div class="l" data-row="${row.key}">${esc(row.label)}</div>${cell(row.before, "b")}</div>${cell(row.after, "a", row.tone)}${row.note ? `<span class="note warn" data-note="${row.key}">${esc(row.note)}</span>` : ""}${(row.quotes || []).map((q) => `<span class="note quote" data-quote="${row.key}">${esc(q)}</span>`).join("")}</div></div>`)
     .join("\n");
   const prov = `Written${stamp ? ` ${esc(stamp)}` : ""} by <code>behold export --cold-start</code>${v.version ? ` from listing <code>${esc(v.version)}</code>` : ""}. This report is a snapshot.`;
   return `<div class="top">
@@ -1343,7 +1364,7 @@ function pageAccount(v) {
     const deleted = v.units.reduce((a, u) => a + (u.applied ? u.applied.destroy : 0), 0) || M.readers.filter((r) => r.effect === "replace").length;
     const cd = `${created ? `${created} created.` : "None created."} ${deleted ? `${deleted} deleted.` : "None deleted."}`;
     const still = stillN ? `<p class="say" data-closing="quiet-updates">${esc(appliedQuietLine(stillState, stillN - stillState, pageThings(), PN.scope))}</p>` : "";
-    const copies = `${v.copied ? `<p class="say" data-closing="copied">${esc(copiedLine(v.copied))}</p>` : ""}${v.settled ? `<p class="say" data-closing="settled">${esc(settledLine(v.settled))}</p>` : ""}`;
+    const copies = `${v.copied ? `<p class="say" data-closing="copied">${esc(copiedLine(v.copied))}</p>` : ""}${v.followed ? `<p class="say" data-closing="followed">${esc(followedLine(v.followed))}</p>` : ""}${v.settled ? `<p class="say" data-closing="settled">${esc(settledLine(v.settled))}</p>` : ""}`;
     const made = `<h3 data-closing="made">Changed by this recovery's applies: <span class="c">${plural(madeN, "resource")}</span>. ${cd}</h3>${madeN ? table(["Resource", "What this recovery did", ...(scanCol ? ["Second scan"] : [])], madeRows) : `<p class="say">None.</p>`}${copies}${still}${why}${records}`;
     const out = v.outside.length
       ? `<h3 class="bad" data-closing="outside">Not made by this recovery: <span class="c">${v.outside.length}</span></h3><p class="say bad strong">${esc(outsideSentence(v.outside.length))}</p>${table(
@@ -1561,7 +1582,7 @@ function otherBlock(v) {
 /** Resources set aside on purpose: where their code is, why, and what to do. */
 function asideBlock(v) {
   if (!v.asideRows.length) return "";
-  const rows = v.asideRows.map((x) => `<tr><td><code>${esc(x.address)}</code></td><td>${esc(x.folder)}</td><td>${x.file ? `<code>${esc(x.file)}</code>` : ""}</td><td>${esc(x.why)}</td><td>${esc(asideTodo(x.why, x.address))}</td></tr>`);
+  const rows = v.asideRows.map((x) => `<tr><td><code>${esc(x.address)}</code></td><td>${esc(x.folder)}</td><td>${x.file ? `<code>${esc(x.file)}</code>` : ""}</td><td>${esc(x.why).replace(/\n/g, "<br>")}</td><td>${esc(asideTodo(x.why, x.address))}</td></tr>`);
   return `<h3 data-closing="set-aside">Set aside: <span class="c">${rows.length}</span></h3>${table(["Resource", "Folder", "File", "Why", "To do"], rows)}`;
 }
 

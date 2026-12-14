@@ -219,7 +219,9 @@ describe("the cold-start report deck", () => {
     ];
     const note = reportView(f).rows[1].note;
     expect(note).toContain("2 by tag, 1 by record, 1 with no marker.");
-    expect(note).toContain(`The engine's reason for each one with no marker: aws_iam_role_policy_attachment.x: "the type carries no tags"`);
+    // The engine's words are their own lines in the row, never part of behold's note.
+    expect(note).not.toContain("the type carries no tags");
+    expect(reportView(f).rows[1].quotes).toEqual(["The engine's reason for each one with no marker:", "aws_iam_role_policy_attachment.x:", '"the type carries no tags"']);
   });
 
   it("tags ending without a second listing: nothing is tracked yet, and the account sentence is neutral", () => {
