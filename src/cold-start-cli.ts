@@ -8628,9 +8628,9 @@ const QUIT_TYPED = "\u0000quit";
 /** The [?] hint for an old state file, on the first screen only. */
 export const FROM_HINT = "I have an old state file: run behold cold-start again with --from <file.tfstate>. behold reads matches from it.";
 
-/** A screen's [?] lines: the session's first screen also names --from, once, unless a log or state was given. */
+/** A screen's [?] lines: the session's first screen also names --from, once, unless a log or state was given or a folder is recovered already. */
 function firstHelp(s: Session, help: string[]): string[] {
-  const out = !s.fromHinted && !s.kept.logs.length ? [...help, FROM_HINT] : help;
+  const out = !s.fromHinted && !s.kept.logs.length && where(s).folders.done === 0 ? [...help, FROM_HINT] : help;
   s.fromHinted = true;
   return out;
 }

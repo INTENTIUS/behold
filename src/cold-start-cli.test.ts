@@ -6834,6 +6834,20 @@ describe("behold cold-start: moving to a new backend on a cluster, in the wizard
     expect(flat(screens[done]!)).toContain("kube kubernetes_config_map_v1_data.info (set aside in kube/main.tf): its block has no import: an apply of it writes the values in the code onto the existing object.");
     expect(all).not.toMatch(/would (make|create) kubernetes_config_map_v1_data|plan does not make kubernetes_config_map_v1_data/);
   });
+  it("a later run on a recovered estate: an update's [?] text names no old state file", async () => {
+    const { h, env } = await walk();
+    // An edit after Done: kube's plan updates a resource, and the engine rates it a writing update.
+    h.engine.plan = "inplace";
+    h.engine.planIn = "kube";
+    h.engine.classify = "writing";
+    writeFileSync(join(h.dir, "kube", "main.tf"), `${readFileSync(join(h.dir, "kube", "main.tf"), "utf8")}# edited\n`);
+    let asked = 0;
+    const t = autoTerm(40, (x) => (/terraform apply changes aws_vpc\.main/.test(x) && asked++ === 0 ? "?" : /terraform apply changes|still run terraform/.test(x) ? "q" : undefined));
+    await h.run([], { env, term: t as never, runLine: async () => 0, openUrl: () => undefined, copy: () => true }).catch(() => undefined);
+    const all = t.screens().join("\n=====\n");
+    expect(asked, all).toBeGreaterThan(0);
+    expect(all).not.toContain("I have an old state file");
+  });
   it("Done counts the tag write's own objects and their controllers' copies as this recovery's, lists only someone else's change, and reads the address from a cluster object's annotation", async () => {
     const k = (path: string) => `kubernetes/kind-qfl/${path}`;
     const ADDR = "attrs.metadata.annotations.choudoufu.intentius.io/tofu-address";
