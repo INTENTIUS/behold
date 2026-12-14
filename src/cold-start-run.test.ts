@@ -11,6 +11,7 @@ import { Hono } from "hono";
 import { describe, expect, it, vi } from "vitest";
 import {
   readGuideKeptFrom,
+  mergeAccepted,
   dropTypedSecrets,
   splitTypedVars,
   ACCOUNT,
@@ -1764,6 +1765,25 @@ describe("walk 2's findings", () => {
     expect((await h.post("/api/cold-start/guide", { ending: "other" })).status).toBe(400);
     const again = coldStartRunner({ projectDir: () => h.dir, cacheRoot: () => h.cache });
     expect(again.guide(h.dir)).toEqual({ ending: "state", accepted: { net: { at: "t1", changes: [{ address: "aws_x.a", attributes: ["filename"], kind: "unread" }] } }, targets: { net: "net/terraform.tfstate" }, version: 3 });
+  });
+
+  it("moving to a new backend, a later engine plan's accept adds to the recovery's earlier ones and never drops them; a new accept of the same plan keeps them too", async () => {
+    const h = harness();
+    expect((await h.post("/api/cold-start/guide", { ending: "stateless" })).status).toBe(200);
+    const first = { address: "kubernetes_config_map_v1.settings", attributes: ["metadata"], kind: "real" };
+    const quiet = { address: "kubernetes_service_v1.this", attributes: ["wait_for_load_balancer"], kind: "quiet", quietKind: "novalue" };
+    const later = { address: "kubernetes_deployment_v1.this", attributes: ["wait_for_rollout"], kind: "quiet", quietKind: "novalue" };
+    await h.post("/api/cold-start/guide", { unit: "orders", accepted: { at: "engine-plan:2026-12-14T20:26:00.000Z", changes: [first, quiet] } });
+    await h.post("/api/cold-start/guide", { unit: "orders", accepted: { at: "engine-plan:2026-12-14T20:30:00.000Z", changes: [later] } });
+    const kept = coldStartRunner({ projectDir: () => h.dir, cacheRoot: () => h.cache }).guide(h.dir).accepted.orders;
+    expect(kept.at).toBe("engine-plan:2026-12-14T20:30:00.000Z");
+    expect(kept.changes).toEqual([later]);
+    expect(kept.earlier).toEqual([first, quiet]);
+    // The same plan accepted again keeps the earlier ones.
+    await h.post("/api/cold-start/guide", { unit: "orders", accepted: { at: "engine-plan:2026-12-14T20:30:00.000Z", changes: [later] } });
+    expect(coldStartRunner({ projectDir: () => h.dir, cacheRoot: () => h.cache }).guide(h.dir).accepted.orders.earlier).toEqual([first, quiet]);
+    // The state ending's ticks are the newest plan's alone.
+    expect(mergeAccepted({ at: "t1", changes: [first as never] }, { at: "t2", changes: [later as never] })).toEqual({ at: "t2", changes: [later] });
   });
 
   it("never replaces a deployment's backend file it did not write unread: the edit is shown, and written only from that diff", async () => {

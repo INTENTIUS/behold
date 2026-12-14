@@ -136,10 +136,11 @@ describe("statelessDone: the end of moving to a new backend, from the tool's rea
     expect(d.line).toBe("The engine tagged 5 resources in 1 folder, with 4 records in the records bucket. The release dry run reads the tags on 3 of them. Each folder's plan adds and destroys nothing.");
     expect(d.count).toMatchObject({ tagged: 5, read: 3 });
     expect(d.listing).toBe("The second listing shows the tags on 1 of those. It shows none on the other 2 (aws_iam_role 1, aws_vpc 1): the listing holds no tags for 2 kinds, so the tool's own reading is the count.");
-    expect(d.notes[0]).toBe("net: the tag write stamped aws_eks_access_entry.admin, and the release dry run settles no identity for it. The tool says: its identity could not be settled, so it was not read. Before any release, take its tofu-* tags off with the cloud's own tools.");
-    expect(d.notes[0]).not.toMatch(/could not read/);
+    expect(d.notes[0]).toBe("net: 3 recovered.");
+    expect(d.notes[1]).toBe("net: the tag write stamped aws_eks_access_entry.admin, and the release dry run settles no identity for it. The tool says: its identity could not be settled, so it was not read. Before any release, take its tofu-* tags off with the account's own tools.");
+    expect(d.notes[1]).not.toMatch(/could not read/);
     // One the write did not name keeps the way back's own words.
-    expect(d.notes[1]).toBe("net: aws_s3_bucket.u: the way back could not read its tags. The tool says: not settled");
+    expect(d.notes[2]).toBe("net: aws_s3_bucket.u: the way back could not read its tags. The tool says: not settled");
   });
 
   it("counts deployments as deployments once a folder is deployed more than once, and a folder with nothing to tag by every resource its leave-outs took", () => {
@@ -147,6 +148,18 @@ describe("statelessDone: the end of moving to a new backend, from the tool's rea
     expect(d.line).toMatch(/^The engine tagged 9 resources in 3 deployments, with 12 records in the records bucket\./);
     const edge = row("edge", { empty: true, dry: { carriers: { configuration: 0 } }, leftOut: ["helm_release.web", "kubernetes_secret_v1.tls", "tls_private_key.k", "tls_self_signed_cert.c"], afterTag: null });
     expect(statelessDone([row("net"), edge], listing).notes).toContain("edge: 0 recovered, 4 left out.");
+  });
+
+  it("gives every deployment its own count line: what it recovered, how many of those a record carries, and what was left out of it", () => {
+    const tagsAnd = (tags, records) => ({ dry: { carriers: { tags, configuration: 0, records } } });
+    const d = statelessDone([row("access", tagsAnd(6, 0)), row("orders", tagsAnd(11, 1)), row("observability", { ...tagsAnd(3, 0), leftOut: ["helm_release.metrics_server"] }), row("vault", tagsAnd(0, 2)), row("edge", { empty: true, dry: { carriers: { tags: 0, configuration: 0, records: 0 } }, leftOut: ["a.b", "c.d", "e.f", "g.h"], afterTag: null })], listing);
+    expect(d.notes.slice(0, 5)).toEqual(["access: 6 recovered.", "orders: 12 recovered, 1 of them by record.", "observability: 3 recovered, 1 left out.", "vault: 2 recovered by record.", "edge: 0 recovered, 4 left out."]);
+  });
+
+  it("counts the records the engine wrote apart from the outputs it published, edge's outputs too", () => {
+    const d = statelessDone([row("platform", { found: { resources: 15, records: 8, outputs: 6, objects: 15 } }), row("edge", { empty: true, found: { resources: 0, records: 0, outputs: 3, objects: 4 }, dry: { carriers: { tags: 0, configuration: 0, records: 0 } }, leftOut: [], afterTag: null })], listing);
+    expect(d.line).toMatch(/^The engine tagged 15 resources in 2 folders, with 8 records and 9 published outputs in the records bucket\./);
+    expect(d.count).toMatchObject({ records: 8, outputs: 9 });
   });
 
   it("names each address a plan would create, with what to do", () => {
@@ -158,7 +171,7 @@ describe("statelessDone: the end of moving to a new backend, from the tool's rea
   it("asks for the reads it has not made, and notes what the way back could not read", () => {
     const d = statelessDone([row("net", { found: null }), row("app", {}, { release: { resources: [], unread: [{ address: "aws_s3_bucket.u", reason: "not settled" }] } })]);
     expect(d.open).toEqual(["net: behold reads its tags with the release dry run. Run behold cold-start again."]);
-    expect(d.notes).toEqual(["app: aws_s3_bucket.u: the way back could not read its tags. The tool says: not settled"]);
+    expect(d.notes).toEqual(["app: 3 recovered.", "app: aws_s3_bucket.u: the way back could not read its tags. The tool says: not settled"]);
   });
   it("names a folder whose tagging write left objects untagged as N of M tagged, K failed, never done", () => {
     const partial = { tagged: 5, total: 6, failed: 1, failedAddresses: ["kubernetes_secret_v1.ci_token"], line: "5 of 6 tagged, 1 failed" };

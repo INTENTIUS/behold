@@ -91,7 +91,7 @@ import { KEPT_MARK, keptValueEdits, generatedBlocks, maskSecretImportIds, addVal
 import { valueProvider } from "./cold-start-backend.ts";
 import { applyBackendEdit, applyRemoteStateEdit, backendEdit, editSha, findBackendBlock, hostedJsonFile, lineDiff, ignoreChangesEdit, argumentValueEdit, ignoredNow, removeIgnoreEdit, unfinishedOps, commonStem, oldServiceHits, outputNames, outsideResources, moduleCalls, localModuleDirs, setAsideEdit, keepReadersPlan, instanceAsideEdit, instanceReaders, readsOnlyForOrder, dropDependsOnEdit, putBackEdit, SET_ASIDE_MARK, sensitiveVariables, tfvarsSetting, planSecrets, type OldServiceHit, moduleCopyTargets, moduleSubdir, moduleSourceEdit, registryName, remoteModules, valuesEdit, versionNotes, writeFileEdit, type FileEdit, cloudWorkspaceName, deploymentHint, findCloudBlock, localStatePath, planSummary, readPlanJson, remoteReads, sensitiveChanged, SENSITIVE_CHANGED, SENSITIVE_MASK, remoteStateEdit, stateKey, supportsLockfile, updatesFromText, upstreamCandidates, type StatePlace, type PlanValues } from "./cold-start-backend.ts";
 // @ts-expect-error plain browser ESM: the old backend's follow-ups, the same words the guide says
-import { CASE_BLIND_IDS, oldBackendSteps, ownershipOf } from "../web/cold-start-steps.js";
+import { bucketObjects, CASE_BLIND_IDS, oldBackendSteps, ownershipOf } from "../web/cold-start-steps.js";
 import { applyEstateOutputsEdit, enginePlanRead, estateOutputsEdit, publishedOutputs, publishedValues } from "./cold-start-outputs.ts";
 import { userIndexDir } from "./graph-db/sources.ts";
 import { awsCredentialSource, tfFiles } from "./index-defaults.ts";
@@ -4636,7 +4636,10 @@ export function coldStartRunner(deps: RunnerDeps) {
       if (!unit) return { ok: false, error: "name the unit the changes are for" };
       const a = patch.accepted as { at?: unknown; changes?: unknown } | null;
       if (a === null) delete now.accepted[unit];
-      else now.accepted = { ...now.accepted, ...readGuideKeptFrom({ accepted: { [unit]: a } }).accepted };
+      else {
+        const got = readGuideKeptFrom({ accepted: { [unit]: a } }).accepted[unit];
+        if (got) now.accepted = { ...now.accepted, [unit]: mergeAccepted(now.accepted[unit], { at: got.at, changes: got.changes }) };
+      }
     }
     if ("target" in patch) {
       if (!unit) return { ok: false, error: "name the unit the target is for" };
@@ -5853,7 +5856,7 @@ export interface ColdStartRunFacts {
     matched: number;
     handMatched: number;
     /** A generated value: imported, made new, left out of the plan, or kept out of state by the person ("out", with the resource that holds it). */
-    generated: Array<{ address: string; course: "import" | "new" | "left-out" | "out"; foundIn?: string }>;
+    generated: Array<{ address: string; course: "import" | "new" | "left-out" | "out" | "record"; foundIn?: string }>;
     /** A deployment the guide names that has no pairs file yet: nothing of it is matched. */
     unmatched?: boolean;
     plan?: { at: string; imports: number; add: number; change: number; destroy: number; noChanges: boolean; afterImport: boolean };
@@ -5896,7 +5899,7 @@ export interface ColdStartRunFacts {
      * says whether the code and the account agree; its outputs read names
      * what it has published. Read-only, all of it.
      */
-    engine?: { estate?: string; bucket?: string; tagged: number; addresses?: string[]; stamped?: number; records: number; unread: Array<{ address: string; why: string; stamped?: boolean }>; plan?: { at: string; noChanges: boolean; add: number; change: number; destroy: number; outputsOnly: boolean }; published: string[] };
+    engine?: { estate?: string; bucket?: string; tagged: number; addresses?: string[]; stamped?: number; records: number; outputs?: number; unread: Array<{ address: string; why: string; stamped?: boolean }>; plan?: { at: string; noChanges: boolean; add: number; change: number; destroy: number; outputsOnly: boolean }; published: string[] };
   }>;
   /** Every edit of the code the guide made or wrote from a button, with the commit that holds it once committed. */
   codeEdits?: Array<{ kind: Exclude<CodeEdit["kind"], "set_aside">; file: string; address?: string; attributes?: string[]; removed?: boolean; commit?: string }>;
@@ -5977,7 +5980,7 @@ export interface GuideKept {
   oldService?: OldService;
   ending: "" | "state" | "stateless";
   /** Per unit key: the plan changes the person ticked, for the plan read at `at`. */
-  accepted: Record<string, { at: string; changes: { address: string; attributes: string[]; kind: "unread" | "real" | "overwrite" | "quiet"; why?: string; values?: PlanValues }[] }>;
+  accepted: Record<string, { at: string; changes: AcceptedChange[]; earlier?: AcceptedChange[] }>;
   /** Per unit key: where its state lives, as a location string. */
   targets: Record<string, string>;
   /** Per unit key: the last plan with something to do, as terraform counted it. */
@@ -5994,6 +5997,26 @@ export interface GuideKept {
   stop?: { at: string; doc: string };
   /** One higher on each write: a reader tells a new record from the one it has. */
   version?: number;
+}
+
+/** One plan change the person accepted, as kept. */
+export type AcceptedChange = { address: string; attributes: string[]; kind: "unread" | "real" | "overwrite" | "quiet"; quietKind?: "state" | "novalue"; why?: string; values?: PlanValues };
+
+/**
+ * A unit's accepted changes after a new accept: moving to a new backend, a
+ * later plan's accept adds to the recovery's, and the changes of the earlier
+ * engine plans stay as `earlier` (each said once), until a new recovery
+ * starts. In the state ending the newest plan's ticks replace the old ones.
+ */
+export function mergeAccepted(had: GuideKept["accepted"][string] | undefined, now: GuideKept["accepted"][string]): GuideKept["accepted"][string] {
+  const engine = (x: { at: string }) => x.at.startsWith("engine-plan:");
+  if (!had || !engine(had) || !engine(now)) return now;
+  if (had.at === now.at) return had.earlier && had.earlier.length ? { ...now, earlier: had.earlier } : now;
+  const id = (c: AcceptedChange) => `${c.address}\u0000${c.kind}\u0000${c.attributes.join(",")}`;
+  const mine = new Set(now.changes.map(id));
+  const earlier: AcceptedChange[] = [];
+  for (const c of [...(had.earlier ?? []), ...had.changes]) if (!mine.has(id(c)) && !earlier.some((e) => id(e) === id(c))) earlier.push(c);
+  return earlier.length ? { ...now, earlier } : now;
 }
 
 /** Whether a string is a JSON object. */
@@ -6052,10 +6075,9 @@ export function readGuideKeptFrom(v: Record<string, unknown>): GuideKept {
   if (obj(v.accepted))
     for (const [k, a] of Object.entries(v.accepted)) {
       if (!obj(a) || typeof a.at !== "string" || !Array.isArray(a.changes)) continue;
-      out.accepted[k] = {
-        at: a.at,
-        changes: a.changes.filter((c): c is { address: string; attributes: string[]; kind: "unread" | "real" | "overwrite" | "quiet"; quietKind?: unknown; why?: string; values?: unknown } => obj(c) && typeof c.address === "string" && Array.isArray(c.attributes) && (c.kind === "unread" || c.kind === "real" || c.kind === "overwrite" || c.kind === "quiet")).map((c) => ({ address: c.address, attributes: c.attributes.map(String), kind: c.kind, ...(c.kind === "quiet" && (c.quietKind === "state" || c.quietKind === "novalue") ? { quietKind: c.quietKind } : {}), ...(typeof (c as { why?: unknown }).why === "string" ? { why: (c as { why: string }).why } : {}), ...(obj(c.values) ? { values: keptValues(c.values, c.attributes.map(String)) } : {}) })),
-      };
+      const read = (list: unknown[]): AcceptedChange[] => list.filter((c): c is { address: string; attributes: string[]; kind: "unread" | "real" | "overwrite" | "quiet"; quietKind?: unknown; why?: string; values?: unknown } => obj(c) && typeof c.address === "string" && Array.isArray(c.attributes) && (c.kind === "unread" || c.kind === "real" || c.kind === "overwrite" || c.kind === "quiet")).map((c) => ({ address: c.address, attributes: c.attributes.map(String), kind: c.kind, ...(c.kind === "quiet" && (c.quietKind === "state" || c.quietKind === "novalue") ? { quietKind: c.quietKind } : {}), ...(typeof (c as { why?: unknown }).why === "string" ? { why: (c as { why: string }).why } : {}), ...(obj(c.values) ? { values: keptValues(c.values, c.attributes.map(String)) } : {}) }));
+      const earlier = Array.isArray(a.earlier) ? read(a.earlier) : [];
+      out.accepted[k] = { at: a.at, changes: read(a.changes), ...(earlier.length ? { earlier } : {}) };
     }
   for (const field of ["planned", "applied"] as const) {
     const m = v[field];
@@ -6525,6 +6547,25 @@ function keptTagWrites(cache: string): Record<string, { tagged: number; addresse
   }
 }
 
+/**
+ * A dry run's values the engine read back and carries by a record: each
+ * address with the place it read the value from (its `from`, "read:<holder
+ * address and path>"), when its live read returned the value. Never the value.
+ */
+export function recordReadBack(doc: unknown): Map<string, string> {
+  const out = new Map<string, string>();
+  const d = doc && typeof doc === "object" ? (doc as { entries?: unknown; live_values?: unknown }) : {};
+  const lives = Array.isArray(d.live_values) ? (d.live_values as Array<{ variable?: unknown; read?: unknown }>) : [];
+  for (const e of Array.isArray(d.entries) ? (d.entries as Array<{ address?: unknown; carrier?: unknown; from?: unknown; id?: unknown }>) : []) {
+    if (typeof e.address !== "string" || e.carrier !== "record" || typeof e.from !== "string" || !e.from.startsWith("read:")) continue;
+    const variable = typeof e.id === "string" ? e.id.replace(/^var\./, "") : "";
+    const live = lives.find((x) => x && x.variable === variable);
+    if (live && live.read !== "returned") continue;
+    out.set(e.address, e.from.slice("read:".length));
+  }
+  return out;
+}
+
 function engineFacts(rootDir: string, relRec: RunRecord | undefined, relOut: string, planRec: RunRecord | undefined, planOut: string, outRec: RunRecord | undefined, outOut: string, deployment: string, wrote?: { tagged: number; addresses: string[] }): NonNullable<ColdStartRunFacts["units"][number]["engine"]> | undefined {
   if (!relRec || relRec.state !== "succeeded") return undefined;
   const doc = jsonOf(relOut) as { resources?: unknown[]; unread?: Array<{ address?: string; reason?: string }>; records?: { objects?: unknown[] }; estate?: string } | undefined;
@@ -6546,7 +6587,9 @@ function engineFacts(rootDir: string, relRec: RunRecord | undefined, relOut: str
     addresses: (Array.isArray(doc.resources) ? doc.resources : []).map((r) => (r && typeof r === "object" ? (r as { address?: unknown }).address : undefined)).filter((a): a is string => typeof a === "string"),
     // The engine's own count of its tagging write, beside the release dry run's reading.
     ...(wrote ? { stamped: wrote.tagged } : {}),
-    records: Array.isArray(doc.records?.objects) ? doc.records!.objects!.length : 0,
+    // The records the engine wrote for this estate, and the outputs it published, each counted apart: one count for Done, --status and the report.
+    records: bucketObjects(doc).records,
+    outputs: bucketObjects(doc).outputs,
     unread: (doc.unread ?? []).filter((u) => typeof u.address === "string").map((u) => ({ address: u.address!, why: u.reason ?? "", ...(wrote && wrote.addresses.includes(u.address!) ? { stamped: true } : {}) })),
     ...(plan ? { plan } : {}),
     // What the engine read back as published, and every output the code declares once the folder's plan has none left to publish.
@@ -6661,7 +6704,9 @@ export async function readColdStartFacts(dir: string, env: NodeJS.ProcessEnv = p
       // A value the person kept out of state: its import block was taken out, and the resource that holds it keeps the live value.
       const keptOut = new Set(kept.outOfState?.[unitKey(root.dir, d)] ?? []);
       const holder = (a: string) => recovered.find((x) => x.address === a)?.found_in?.address;
-      const generated = [...generatedAddrs].sort().map((address) => (keptOut.has(address) ? { address, course: "out" as const, ...(holder(address) ? { foundIn: holder(address)! } : {}) } : { address, course: (paired.has(address) || recoveredOk.has(address) || byHand.has(address) ? "import" : read?.creates.includes(address) ? "new" : "left-out") as "import" | "new" | "left-out" }));
+      // Moving to a new backend: a generated value the engine read back from the resource that holds it, and carries by a record.
+      const readBack = recordReadBack(jsonOf(out("dryrun", root.dir, d)));
+      const generated = [...generatedAddrs].sort().map((address) => (keptOut.has(address) ? { address, course: "out" as const, ...(holder(address) ? { foundIn: holder(address)! } : {}) } : readBack.has(address) ? { address, course: "record" as const, foundIn: readBack.get(address)! } : { address, course: (paired.has(address) || recoveredOk.has(address) || byHand.has(address) ? "import" : read?.creates.includes(address) ? "new" : "left-out") as "import" | "new" | "left-out" }));
       const key = unitKey(root.dir, d);
       const acc = kept.accepted[key];
       // How each match was made.
@@ -6767,7 +6812,8 @@ export async function readColdStartFacts(dir: string, env: NodeJS.ProcessEnv = p
             }
           : {}),
         // Changes the person accepted: for the current plan, or for the plan they applied before a plan said no changes.
-        acceptedChanges: engineAccepted ? acc!.changes : acc && planRec && (acc.at === (planRec.endedAt ?? "") || (sum?.noChanges && Date.parse(acc.at) <= Date.parse(planRec.startedAt))) ? acc.changes : [],
+        // Moving to a new backend, every engine plan's accepted changes of this recovery: a later run adds to the earlier ones.
+        acceptedChanges: engineAccepted ? [...(acc!.earlier ?? []), ...acc!.changes] : acc && planRec && (acc.at === (planRec.endedAt ?? "") || (sum?.noChanges && Date.parse(acc.at) <= Date.parse(planRec.startedAt))) ? acc.changes : [],
         ...(kept.applied?.[key] && sum?.noChanges ? { applied: { import: kept.applied[key]!.import, add: kept.applied[key]!.add, change: kept.applied[key]!.change, destroy: kept.applied[key]!.destroy } } : {}),
         ...(target ? { stateTarget: target } : {}),
         left,

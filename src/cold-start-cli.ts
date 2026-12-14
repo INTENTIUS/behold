@@ -4485,7 +4485,7 @@ function matchHold(s: Session, r: Any, report: Any, engineRaw: Any): Hold {
     const said = raw.reason && !parents.length ? engineWords(raw.address, String(raw.reason)) : null;
     gone = !!(said && said.gone);
     leaveOut = !!(said && said.out);
-    text = raw.notListed ? `${raw.address}${where}: the listing does not hold this kind of resource, so behold cannot find it there. Give its import id.` : said && said.text !== String(raw.reason).trim() ? said.text.replace(raw.address, `${raw.address}${where}`) : `${raw.address}${where} matches nothing listed.`;
+    text = raw.notListed ? `${raw.address}${where}: the listing does not hold this kind of resource, so behold cannot find it there.` : said && said.text !== String(raw.reason).trim() ? said.text.replace(raw.address, `${raw.address}${where}`) : `${raw.address}${where} matches nothing listed.`;
     if (parents.length) {
       detail.push(`Its import id is built from ${parents.join(" and ")}, and the tool cannot render it. Type it.`, ...parentIds(s, r, parents).map((x) => `  ${x}`));
     } else if (said && said.text === String(raw.reason).trim()) detail.push(said.text);
@@ -6038,6 +6038,11 @@ const WRITING_PICK = "The plan names the settings this apply writes. Whether the
 /** What accept does beyond sending the value: the provider's update runs, and a resource built or deployed from the setting is built or deployed again. */
 const WRITING_ACCEPT = "The provider runs its update, so a resource built or deployed from this setting is built or deployed again.";
 
+/** A writing update of tags, labels or annotations only, before its two courses. */
+const WRITING_TAGS = "The plan names only tags, labels or annotations. The apply changes them and nothing the resource runs.";
+/** What accept does for such an update. */
+const WRITING_TAGS_ACCEPT = "The provider writes the new metadata. Nothing built or deployed from the resource runs again.";
+
 /** A setting whose change is the code uploaded again: a content hash or a local file path (the report's own test). */
 const UPLOAD_SETTING = /(_hash|^filename|^source_code_\w+)$/;
 
@@ -6115,14 +6120,15 @@ async function planChoiceHolds(s: Session, r: Any, p: Any): Promise<Hold[]> {
   if (p.status === "read-changes") {
     const holds: Hold[] = [];
     // keep: the ignore edit for an update that writes, shown in the hold and written on keep.
-    const tick = (key: string, text: string, detail: string[], codePart: string, screen?: Hold["screen"], keep?: { attrs: string[]; e: Any }): Hold => ({
+    const tick = (key: string, text: string, detail: string[], codePart: string, screen?: Hold["screen"], keep?: { attrs: string[]; e: Any }, mark?: boolean): Hold => ({
       code: `${codePart}`,
       unit: r.key,
       text,
       detail,
       ...(screen ? { screen } : {}),
-      choices: [{ value: "accept", text: G.UPDATE_COURSES.accept.label, label: "accept" }, ...(keep ? [{ value: "keep", text: G.UPDATE_COURSES.keep.label, label: "keep the live value" }] : [])],
-      // A writing update with keep: the classify output names the attributes it writes and no reason the code's value is the wanted one, so neither course is marked.
+      choices: [{ value: "accept", text: G.UPDATE_COURSES.accept.label, label: `accept${mark ? " (recommended)" : ""}` }, ...(keep ? [{ value: "keep", text: G.UPDATE_COURSES.keep.label, label: "keep the live value" }] : [])],
+      // A writing update with keep: accept is marked when the engine names only tags, labels or annotations (a change of metadata, never a rebuild); else neither course is.
+      ...(mark ? { recommend: "accept" } : {}),
       flag: answerFlag(codePart, keep ? "accept|keep" : "accept"),
       apply: async (choice) => {
         if (choice === "keep" && keep) return writeKeep(s, r, key, keep.attrs, keep.e);
@@ -6158,7 +6164,9 @@ async function planChoiceHolds(s: Session, r: Any, p: Any): Promise<Hold[]> {
         const dead = attrs.length ? deadKeep(s, r, key, attrs) : undefined;
         const e = attrs.length && dead === undefined ? await s.get(`/api/cold-start/lifecycle-edit?root=${encodeURIComponent(r.dir)}&address=${encodeURIComponent(key)}&attrs=${encodeURIComponent(attrs.join(","))}`).catch(() => null) : null;
         const keep = e && e.edit ? { attrs, e } : undefined;
-        const detail = [...(dead !== undefined ? [dead] : []), ...(keep ? [WRITING_PICK, `accept: ${G.UPDATE_COURSES.accept.cost} ${WRITING_ACCEPT}`, `keep: ${G.UPDATE_COURSES.keep.cost}`, "The edit for keep:", ...e.edit.diff] : [])];
+        // The engine's writing update names only tags, labels or annotations: accept changes metadata, and nothing is built or deployed again.
+        const mark = !!keep && G.tagOnlyUpdate(attrs);
+        const detail = [...(dead !== undefined ? [dead] : []), ...(keep ? [mark ? WRITING_TAGS : WRITING_PICK, `accept: ${G.UPDATE_COURSES.accept.cost} ${mark ? WRITING_TAGS_ACCEPT : WRITING_ACCEPT}`, `keep: ${G.UPDATE_COURSES.keep.cost}`, "The edit for keep:", ...e.edit.diff] : [])];
         // Only what the plan shows: an attribute it names, never a difference it does not show.
         // An update the code asks for in part or not at all says so; the provider plans the rest.
         const unasked: string[] = (c && c.unasked) || [];
@@ -6168,7 +6176,7 @@ async function planChoiceHolds(s: Session, r: Any, p: Any): Promise<Hold[]> {
           : asked.length
             ? `The plan updates ${key}. Your code sets ${asked.join(", ")}; the provider plans ${unasked.join(", ")}.`
             : `The plan updates ${key} (${unasked.join(", ")}). ${G.UNASKED_WORDS[0].toUpperCase()}${G.UNASKED_WORDS.slice(1)}.`;
-        holds.push(tick(key, says, detail, `changes.${r.key}.${key}`, { ask: `${r.label ? `${r.label}: ` : ""}${changeAsk(key, c)}`, ...(detail.length ? { body: detail } : {}), ...(keep ? { noDefault: true } : {}) }, keep));
+        holds.push(tick(key, says, detail, `changes.${r.key}.${key}`, { ask: `${r.label ? `${r.label}: ` : ""}${changeAsk(key, c)}`, ...(detail.length ? { body: detail } : {}), ...(keep && !mark ? { noDefault: true } : {}) }, keep, mark));
       }
     }
     return holds;
@@ -6669,6 +6677,8 @@ async function decideTagged(s: Session, f: Any, r: Any): Promise<Action | undefi
   // An apply of this folder that stopped is the stop, until the folder's inputs change: the same line is not offered again.
   const stopped = s.wizard ? stoppedApply(s, u) : undefined;
   if (stopped) return stopped;
+  // The updates that change no value are kept for the report without a tick, beside this recovery's earlier ones.
+  if (t.view && ((t.view.quiet || []).length || (t.view.computed || []).length) && !s.o.status) await keepAccepted(s, { key: r.key, planAt: t.planAt }, t.view);
   if (!s.o.status) {
     s.kept.shown[key] = new Date(s.now()).toISOString();
     s.save();
@@ -6714,10 +6724,12 @@ function taggedOffer(s: Session, u: Unit, t: Any): Offer | undefined {
   const writes: string[] = t.writes ?? t.inPlace ?? [];
   const quiet: string[] = t.quiet ?? [];
   const scope = G.nouns().scope;
+  // Every kind of update the plan holds, each with its count and sentence, as the Choose screen says them: the writes, then the ones that change no value.
+  const quietSaid = quiet.length ? t.quietSaid || G.quietLine(quiet.map((address) => ({ address }))) : "";
   const said = writes.length
-    ? `This changes ${writes.length} resource${writes.length === 1 ? "" : "s"} in your ${scope}: ${writes.join(", ")}.`
+    ? [`This changes ${writes.length} resource${writes.length === 1 ? "" : "s"} in your ${scope}: ${writes.join(", ")}.`, quietSaid].filter(Boolean).join(" ")
     : quiet.length
-      ? `This applies the plan. ${t.quietSaid || G.quietLine(quiet.map((address) => ({ address })))}`
+      ? `This applies the plan. ${quietSaid}`
       : `This applies the plan. Nothing in your ${scope} changes.`;
   return { kind: "changes", line: savedPlanLine(u.dir, s.F.runs, u, d.planFile), effect: said, planFile: d.planFile, readAt: at(plan.endedAt ?? plan.at), unit: u, planRun: "outputsplan" };
 }
@@ -7000,12 +7012,43 @@ function planYourself(s: Session, facts: Any): string[] {
   return [`To plan ${lines.length === 1 ? "it" : "each one"} yourself, run its two lines. terraform plan says No changes:`, ...lines.flatMap((x) => [...secretSetLines(s, x.label).map((l) => `  ${l}`), `  ${x.init}`, `  ${x.plan}`])];
 }
 
-/** Moving to a new backend, Done's line per recovered unit that plans it: the engine's own plan, from its folder, named by its estate. */
+/**
+ * Moving to a new backend, Done's line per recovered unit that plans it, as it
+ * runs from the repository root in a fresh shell: the engine sets the folder
+ * up, then plans with its estate name and every non-secret value behold was
+ * given (as -var); each secret is set from where it lives first.
+ */
 function enginePlanYourself(s: Session, d: Any): string[] {
   const plans: Any[] = ((d && d.plans) || []).filter((p: Any) => !s.aside.has(p.key) && p.line);
   if (!plans.length) return [];
-  const label = (p: Any) => ((s.units() as Any[]).find((u) => u.key === p.key) || {}).label || p.dir;
-  return [`To plan ${plans.length === 1 ? "it" : "each one"} yourself, run its line. The plan says No changes:`, ...plans.flatMap((p) => [...secretSetLines(s, label(p)).map((l) => `  ${l}`), `  ${p.line}`])];
+  const unitOf = (p: Any): Any => (s.units() as Any[]).find((u) => u.key === p.key) || null;
+  const label = (p: Any) => (unitOf(p) || {}).label || p.dir;
+  const state = s.state;
+  const line = (p: Any) => {
+    const u = unitOf(p);
+    if (!u) return p.line;
+    return G.runnablePlanLine(u.dir, s.F.runs, u, G.estateForUnit(state, u), plainVarFlags(s, u));
+  };
+  return [
+    `To plan ${plans.length === 1 ? "it" : "each one"} yourself, run its line from the repository root. The plan says No changes:`,
+    ...plans.flatMap((p) => [...secretSetLines(s, label(p)).map((l) => `  ${l}`), `  ${line(p)}`]),
+    G.engineWhich(s.F.runs),
+  ];
+}
+
+/** A unit's non-secret values behold was given, as the -var flags of a line the person runs: the ones its code declares and leaves unmarked. */
+function plainVarFlags(s: Session, u: Unit): string[] {
+  const answers = planAnswers(s.io.coldStartRun?.env ?? s.io.env, join(s.project, u.dir), parseInputs(s.inputs(u), s.project).inputs);
+  const rootDir = join(s.project, u.dir);
+  const declared = new Set(personFiles(rootDir).flatMap((f) => [...readFileSafeCli(join(rootDir, f)).matchAll(/^\s*variable\s+"([^"]+)"/gm)].map((m) => m[1]!)));
+  const sensitive = new Set(sensitiveVariables(rootDir).map((v) => v.name));
+  const secret = s.secretNames();
+  return Object.keys(answers)
+    .filter((k) => k.startsWith("TF_VAR_"))
+    .map((k) => k.slice("TF_VAR_".length))
+    .filter((n) => declared.has(n) && !secret.has(n) && !sensitive.has(n))
+    .sort()
+    .map((n) => `-var ${shellWord(`${n}=${answers[`TF_VAR_${n}`]}`)}`);
 }
 
 /**
@@ -7288,7 +7331,7 @@ export function leftOutLines(s: Session, facts?: Any): string[] {
   const several = named.length > 1;
   if (live.length) say.push(`${live.length === 1 ? (several ? "One is" : "It is") : `${live.length} are`} in the ${G.nouns().scope} and out of the state only${several ? `: ${live.join(", ")}` : ""}. Put ${live.length === 1 ? "it" : "each"} back and match ${live.length === 1 ? "it" : "them"} to import ${live.length === 1 ? "it" : "them"}.`);
   if (gone.length) say.push(`${gone.length === 1 ? (several ? "One is" : "It is") : `${gone.length} are`} listed nowhere${several ? `: ${gone.join(", ")}` : ""}. Once you are sure ${gone.length === 1 ? "it is" : "they are"} gone, delete ${gone.length === 1 ? "its" : "each"} commented block.`);
-  const backLine = (b: { u: Any; a: string }) => `${againLine(s)} ${answerFlag(`put-back.${readableCode(`x.${b.u.key}`).slice(2)}.${b.a}`, "write")}`;
+  const backLine = (b: { u: Any; a: string }) => `${againLine(s)} ${G.putBackFlag(b.u.key, b.a)}`;
   return [
     `Left out of the state: ${named.join(", ")}.`,
     ...(whys.length ? ["Why each was left out, as its question said it:", ...whys] : []),
@@ -7334,7 +7377,7 @@ function patchLeftOut(s: Session): string[] {
     }
   }
   if (!named.length) return [];
-  const backLine = (b: { u: Any; a: string }) => `${againLine(s)} ${answerFlag(`put-back.${readableCode(`x.${b.u.key}`).slice(2)}.${b.a}`, "write")}`;
+  const backLine = (b: { u: Any; a: string }) => `${againLine(s)} ${G.putBackFlag(b.u.key, b.a)}`;
   return [
     `Left out: ${named.join(", ")}.`,
     ...(whys.length ? ["Why each was left out, as its question said it:", ...whys] : []),

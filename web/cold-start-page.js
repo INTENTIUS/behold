@@ -14,7 +14,7 @@
 // can disagree. The report names no product but its own maker, in the small
 // provenance line on page 1. The page has no script and loads nothing: its
 // style is inline and its pictures are inline SVG.
-import { MARKER_TAGS, pairedTypes, addressTable, appliedNames, closingCount, indexSources, ownershipLine, ownershipReasons, OWNERSHIP_RUNGS, shellWord, someoneElses, uncomparedLine, appliedQuietLine, stampWords, copiedLine, followedLine, settledLine, stampedKeys, diffOwners, markerChanges, noImportWords } from "./cold-start-steps.js";
+import { MARKER_TAGS, pairedTypes, addressTable, appliedNames, closingCount, indexSources, ownershipLine, ownershipReasons, OWNERSHIP_RUNGS, shellWord, someoneElses, uncomparedLine, appliedQuietLine, stampWords, copiedLine, followedLine, settledLine, stampedKeys, diffOwners, markerChanges, noImportWords, bucketWords, putBackFlag, unitKeyOf } from "./cold-start-steps.js";
 
 /**
  * The nouns the page says the estate's cloud with: the run's own (one
@@ -24,6 +24,8 @@ import { MARKER_TAGS, pairedTypes, addressTable, appliedNames, closingCount, ind
 let PN = { scope: "account", place: "region" };
 /** The page's word for what the estate holds: cluster objects for a cluster, resources elsewhere. */
 const pageThings = () => (PN.scope === "cluster" ? "cluster objects" : "resources");
+/** One live thing a resource block stands for, in the estate's nouns: a cluster object, else a live resource. */
+const liveThing = () => (PN.scope === "cluster" ? "cluster object" : "live resource");
 /** An update said apart that keeps every value while the provider's update still runs (older records say no kind: read as this one). */
 const keptValues = (x) => x.kind === "quiet" && x.quietKind !== "state";
 /** An update said apart that changes only how state marks a value's sensitivity: recorded in state, no provider called. */
@@ -212,7 +214,7 @@ function planText(p, proven) {
   return parts.length ? parts.join(", ") : "Not run";
 }
 
-const COURSES = { import: "Read back", new: "Generated new", "left-out": "Left out", out: "Kept out of state" };
+const COURSES = { import: "Read back", new: "Generated new", "left-out": "Left out", out: "Kept out of state", record: "Recovered by record" };
 
 const obj = (v) => !!v && typeof v === "object" && !Array.isArray(v);
 
@@ -381,12 +383,16 @@ export function deckView(facts) {
       const asideRows = aside.map((a) => {
         const o = others.find((x) => x.address === a);
         const said = list(keptWhy[a]).map(str).filter(Boolean);
-        return { address: a, file: o ? o.file : "", why: said.length ? said.join("\n") : whyOf.get(a) || (o && outsideGuide.has(a) && o.provider && o.provider !== "aws" ? `provider ${o.provider} is outside this guide` : "") };
+        const file = o ? o.file : "";
+        // A block set aside in a file is put back by the line Done and --status print, run from the repository root.
+        return { address: a, file, why: said.length ? said.join("\n") : whyOf.get(a) || (o && outsideGuide.has(a) && o.provider && o.provider !== "aws" ? `provider ${o.provider} is outside this guide` : ""), ...(file ? { back: `behold cold-start . ${putBackFlag(unitKeyOf(root, deployment), a)}` } : {}) };
       });
       const inCode = new Set(code.map((n) => str(n.address)));
       const extra = code.length ? others.filter((o) => o.course !== "set-aside" && !inCode.has(o.address)).map((o) => o.address) : [];
       // The record's own count covers the code's regenerated values too; they are listed apart.
-      const declared = (code.length ? code.filter((n) => !asideSet.has(str(n.address))).length : Math.max(0, num(u.declared) - generated.length - aside.filter((a) => whyOf.has(a)).length)) + extra.length;
+      // Moving to a new backend, a folder whose run named no resource (every one left out) declares none: a left-out resource counts as left out, never as managed.
+      const named = stateless && Array.isArray(u.resources);
+      const declared = (code.length ? code.filter((n) => !asideSet.has(str(n.address))).length : named ? 0 : Math.max(0, num(u.declared) - generated.length - aside.filter((a) => whyOf.has(a)).length)) + extra.length;
       const leftBase = list(u.left).map((l) => ({ address: str(l.address), why: str(l.why) })).filter((l) => !asideSet.has(l.address));
       const open = others.filter((o) => o.course === "open");
       const left = tbl
@@ -397,7 +403,8 @@ export function deckView(facts) {
       const ep = engine && obj(engine.plan) ? engine.plan : null;
       const plan = ep ? { at: str(ep.at), imports: 0, add: num(ep.add), change: num(ep.change), destroy: num(ep.destroy), noChanges: ep.noChanges === true || ep.outputsOnly === true, afterImport: true } : u.plan && typeof u.plan === "object" ? u.plan : null;
       // Moving to a new backend, a unit is proven by its own reading: the release dry run finds its tags or records, and the tool's plan after the last apply changes nothing.
-      const proven = stateless ? !!(engine && num(engine.tagged) + num(engine.records) > 0 && ep && (ep.noChanges === true || ep.outputsOnly === true)) : !!(plan && plan.afterImport && plan.noChanges);
+      // A folder with nothing left to manage (every resource left out) is proven by its clean plan alone.
+      const proven = stateless ? !!(engine && (num(engine.tagged) + num(engine.records) > 0 || declared === 0) && ep && (ep.noChanges === true || ep.outputsOnly === true)) : !!(plan && plan.afterImport && plan.noChanges);
       const folder = folderName(root);
       const pb = u.planBefore && typeof u.planBefore === "object" && typeof u.planBefore.add === "number" ? { add: num(u.planBefore.add) } : null;
       // Ids by deployment; a folder deployed once may read its folder-wide pairs file.
@@ -448,7 +455,7 @@ export function deckView(facts) {
         versions: obj(u.versions) ? { terraform: str(u.versions.terraform), providers: list(u.versions.providers).filter(obj).map((x) => ({ source: str(x.source), version: str(x.version) })), lockFileCommitted: typeof u.versions.lockFileCommitted === "boolean" ? u.versions.lockFileCommitted : null } : null,
         state: obj(u.state) && str(u.state.backend) ? { backend: str(u.state.backend), lineage: str(u.state.lineage), serial: typeof u.state.serial === "number" ? num(u.state.serial) : null, sha256: str(u.state.sha256), resources: typeof u.state.resources === "number" ? num(u.state.resources) : null, versioning: str(u.state.versioning), encryption: str(u.state.encryption), locking: str(u.state.locking) } : null,
         commands: obj(u.commands) && str(u.commands.init) && str(u.commands.plan) ? { init: str(u.commands.init), plan: str(u.commands.plan) } : null,
-        engine: engine ? { tagged: num(engine.tagged), addresses: list(engine.addresses).map(str).filter(Boolean), ...(Number.isInteger(engine.stamped) ? { stamped: num(engine.stamped) } : {}), records: num(engine.records), bucket: str(engine.bucket), estate: str(engine.estate), published: list(engine.published).map(str).filter(Boolean), unread: list(engine.unread).filter(obj).map((x) => ({ address: str(x.address), why: str(x.why), ...(x.stamped === true ? { stamped: true } : {}) })) } : null,
+        engine: engine ? { tagged: num(engine.tagged), addresses: list(engine.addresses).map(str).filter(Boolean), ...(Number.isInteger(engine.stamped) ? { stamped: num(engine.stamped) } : {}), records: num(engine.records), outputs: num(engine.outputs), bucket: str(engine.bucket), estate: str(engine.estate), published: list(engine.published).map(str).filter(Boolean), unread: list(engine.unread).filter(obj).map((x) => ({ address: str(x.address), why: str(x.why), ...(x.stamped === true ? { stamped: true } : {}) })) } : null,
         pairOf,
       };
     });
@@ -700,6 +707,7 @@ export function deckView(facts) {
     engine: engineRead
       ? {
           records: sum((u) => (u.engine ? u.engine.records : 0)),
+          outputs: sum((u) => (u.engine ? u.engine.outputs : 0)),
           buckets: [...new Set(units.map((u) => (u.engine ? u.engine.bucket : "")).filter(Boolean))].sort(),
           published: units.filter((u) => u.engine && u.engine.published.length).map((u) => ({ folder: u.label, estate: u.engine.estate, names: u.engine.published })),
           unread: units.flatMap((u) => (u.engine ? u.engine.unread.map((x) => ({ ...x, folder: u.label })) : [])),
@@ -928,7 +936,7 @@ export function followUps(facts, pageOf = () => 0) {
   for (const g of v.generated.filter((x) => x.course === "out")) out.push({ key: "out", text: `${g.address} is kept out of state.${g.foundIn ? ` Its value lives only in ${g.foundIn}. Change it there by hand when it needs to change.` : " Terraform no longer manages its value."}${at("generated")}` });
   if (v.ignored && !has.has(C.ignored))
     for (const e of v.edits.filter((x) => x.kind === "ignore_changes" && x.attributes.length))
-      out.push({ key: "ignored", text: `${e.file} sets ${e.address} to ignore ${andList(e.attributes)}. Changes to ${e.attributes.length === 1 ? "it" : "them"} in the code have no effect. Remove ${e.attributes.length === 1 ? "it" : "them"} from ignore_changes once the code holds the value the account holds; terraform plan then shows no changes.${at("accepted")}` });
+      out.push({ key: "ignored", text: `${e.file} sets ${e.address} to ignore ${andList(e.attributes)}. Changes to ${e.attributes.length === 1 ? "it" : "them"} in the code have no effect. Remove ${e.attributes.length === 1 ? "it" : "them"} from ignore_changes once the code holds the value the ${PN.scope} holds; terraform plan then shows no changes.${at("accepted")}` });
   const up = [...new Set(v.made.settings.filter((s) => s.kind === "upload").map((s) => s.address))];
   if (up.length) out.push({ key: "upload", text: `${v.engine ? "The applies" : "terraform apply"} ${uploadSay(up)}${at("accepted")}` });
   const set = v.made.settings.filter((s) => s.kind === "real" || s.kind === "unread" || stateMark(s));
@@ -956,7 +964,7 @@ export function followUps(facts, pageOf = () => 0) {
   if (v.openCount && !has.has(C.outsideOpen)) out.push({ key: "outside-open", text: `${plural(v.openCount, "resource")} of other providers ${v.openCount === 1 ? "is" : "are"} not matched.${otherAt}` });
   // A resource the way back could not read: it may carry tags no release line takes off.
   // One the engine stamped in this recovery is said as stamped: the release line reads tags by identity, and settles none for it.
-  if (v.engine) for (const u of v.engine.unread) out.push({ key: "unread", text: u.stamped ? `${u.folder}: the tag write stamped ${u.address}, and the release line settles no identity for it. Before any release, take its tofu- tags off with the cloud's own tools.` : `${u.folder}: the release line could not read ${u.address}. Check it for tofu- tags with the cloud's own tools before any release.` });
+  if (v.engine) for (const u of v.engine.unread) out.push({ key: "unread", text: u.stamped ? `${u.folder}: the tag write stamped ${u.address}, and the release line settles no identity for it. Before any release, take its tofu- tags off with the ${PN.scope}'s own tools.` : `${u.folder}: the release line could not read ${u.address}. Check it for tofu- tags with the ${PN.scope}'s own tools before any release.` });
   if (v.ending === "stateless" && !has.has(C.stock)) out.push({ key: "stock", text: "Any run of stock terraform apply in these folders removes the tags." });
   return out;
 }
@@ -985,9 +993,9 @@ export function reportView(facts) {
   if (done) status.note = v.engine ? "Each resource now carries its owner in its tags. The records bucket holds the rest." : stateless ? "Terraform's records were rebuilt from the live resources." : `Terraform's state was rebuilt from the live ${PN.scope}.`;
 
   const notes = [];
-  if (v.leftCount) notes.push(`${v.leftCount} ${v.leftCount === 1 ? "is" : "are"} not linked to a cloud resource yet.`);
+  if (v.leftCount) notes.push(`${v.leftCount} ${v.leftCount === 1 ? "is" : "are"} not linked to a ${liveThing()} yet.`);
   // Counted on the table Done counts: the resources in state, the generated values apart.
-  const owned = ownershipLine(v.units.flatMap((u) => u.ownership || []), { res: v.tracked, genIn: v.generated.filter((g) => g.course === "import" || g.course === "new").length });
+  const owned = ownershipLine(v.units.flatMap((u) => u.ownership || []), { res: v.tracked, genIn: v.generated.filter((g) => g.course === "import" || g.course === "new" || g.course === "record").length });
   if (owned) notes.push(owned);
   // The engine's own words for each one with no marker: quoted after the count, never inside its sentence.
   const why = ownershipReasons(v.units.flatMap((u) => u.ownership || []));
@@ -1008,7 +1016,7 @@ export function reportView(facts) {
     label: stateless ? "State" : "State file",
     before: { big: "None", small: "" },
     after: stateless
-      ? { big: "New backend", small: v.engine ? `Tags on ${v.made.tags} resources. ${plural(v.engine.records, "record")} in the records bucket. No state lock.` : v.records ? `Tags on ${v.total - v.records} resources. Records for ${v.records}. No state lock.` : "Tags on each resource. No state lock." }
+      ? { big: "New backend", small: v.engine ? `Tags on ${v.made.tags} resources. ${capWord(bucketWords(v.engine.records, v.engine.outputs))} in the records bucket. No state lock.` : v.records ? `Tags on ${v.total - v.records} resources. Records for ${v.records}. No state lock.` : "Tags on each resource. No state lock." }
       : v.run
         ? { big: `${v.stateFiles.length} of ${v.units.length}`, small: `state files${v.stateWord && v.stateFiles.length ? ` in ${v.stateWord}` : ""}` }
         : { big: "No record", small: "of a new state" },
@@ -1017,8 +1025,9 @@ export function reportView(facts) {
   rows.push({
     key: "resources",
     label: "Resources",
-    before: { big: `0 of ${v.total}`, small: inWord(v) },
-    after: { big: `${v.tracked} of ${v.total}`, small: inWord(v) },
+    // Moving to a new backend, the total is the resources recovered plus those left out, each with its noun.
+    before: { big: `0 of ${v.total + (stateless ? v.asideCount : 0)}`, small: inWord(v) },
+    after: { big: `${v.tracked} of ${v.total + (stateless ? v.asideCount : 0)}`, small: stateless && v.asideCount ? `${inWord(v)}, ${v.asideCount} left out` : inWord(v) },
     note: notes.join(" "),
     ...(why.length ? { quotes: why.map((l) => l.trim()) } : {}),
     tone: complete ? "ok" : "warn",
@@ -1235,7 +1244,7 @@ ${next}
 
 /** The note on what the counts count, said where counts appear. */
 function countNote(v) {
-  return v.generated.length ? " Counts cover cloud resources. Generated values are listed apart and not counted." : "";
+  return v.generated.length ? ` Counts cover ${PN.scope === "cluster" ? "cluster objects" : "live resources"}. Generated values are listed apart and not counted.` : "";
 }
 
 function pageFolders(v) {
@@ -1246,7 +1255,7 @@ function pageFolders(v) {
     .map((u) => {
       const flag = u.left.length || !u.proven;
       const before = u.planBefore ? `Would create ${u.planBefore.add}` : "No state";
-      return `<tr data-unit="${esc(u.label)}"><td class="name" data-h="Folder">${esc(u.folder)}${u.deployment ? ` <span class="sub">${esc(u.deployment)}</span>` : ""}</td><td class="n" data-h="Resources">${u.declared}</td><td class="n dim" data-h="${word} before">0</td><td class="n after" data-h="${word} after">${u.tracked}${flag ? ` <span class="sub warn">not done</span>` : ""}</td><td class="dim gap" data-h="Plan before">${esc(before)}</td><td data-h="Plan after">${esc(u.plan)}${u.left.length ? ` <span class="sub warn">${u.left.length} left</span>` : ""}${u.aside.length ? ` <span class="sub warn">${u.aside.length} set aside</span>` : ""}</td></tr>`;
+      return `<tr data-unit="${esc(u.label)}"><td class="name" data-h="Folder">${esc(u.folder)}${u.deployment ? ` <span class="sub">${esc(u.deployment)}</span>` : ""}</td><td class="n" data-h="Resources">${u.declared + (v.ending === "stateless" ? u.aside.length : 0)}</td><td class="n dim" data-h="${word} before">0</td><td class="n after" data-h="${word} after">${u.tracked}${flag ? ` <span class="sub warn">not done</span>` : ""}</td><td class="dim gap" data-h="Plan before">${esc(before)}</td><td data-h="Plan after">${esc(u.plan)}${u.left.length ? ` <span class="sub warn">${u.left.length} left</span>` : ""}${u.aside.length ? ` <span class="sub warn">${u.aside.length} ${v.ending === "stateless" ? "left out" : "set aside"}</span>` : ""}</td></tr>`;
     })
     .join("\n");
   // Each cloud resource in one row: matched one way, not matched, or set aside. The rows sum to the total, or the table is left out.
@@ -1270,7 +1279,7 @@ function pageFolders(v) {
 <tbody>
 ${rows}
 </tbody>
-<tfoot><tr><td data-h="">All</td><td class="n" data-h="Resources">${v.total}</td><td class="n" data-h="${word} before">0</td><td class="n" data-h="${word} after">${v.tracked}</td><td class="gap" data-h="">${v.planBefore !== null ? `Would create ${v.planBefore}` : ""}</td><td data-h="Plan after">${v.plansClean} of ${v.units.length} ${v.units.length === 1 ? "plan shows" : "plans show"} no changes${v.ignored ? `, with ${plural(v.ignored, "setting")} ignored` : ""}</td></tr></tfoot>
+<tfoot><tr><td data-h="">All</td><td class="n" data-h="Resources">${v.total + (v.ending === "stateless" ? v.asideCount : 0)}</td><td class="n" data-h="${word} before">0</td><td class="n" data-h="${word} after">${v.tracked}</td><td class="gap" data-h="">${v.planBefore !== null ? `Would create ${v.planBefore}` : ""}</td><td data-h="Plan after">${v.plansClean} of ${v.units.length} ${v.units.length === 1 ? "plan shows" : "plans show"} no changes${v.ignored ? `, with ${plural(v.ignored, "setting")} ignored` : ""}</td></tr></tfoot>
 </table></div>
 ${applies}
 ${how}`;
@@ -1333,8 +1342,10 @@ function pageAccount(v) {
     const row = (cls, res, what, scan) => `<tr${cls}><td data-h="Resource">${res}</td><td data-h="What this recovery did">${what}</td>${scanCol ? `<td data-h="Second scan">${scan}</td>` : ""}</tr>`;
     const madeRows = [];
     // Each count as what it is: the engine's write, the release dry run's reading, the second scan.
-    const read = M.tagsRead && M.tagsRead < M.tags ? ` The release dry run reads the tags on ${M.tagsRead} of them.` : "";
-    const scan = M.tagsListed < (read ? M.tagsRead : M.tags) ? ` The second scan shows them on ${M.tagsListed}. A scan does not read the tags of every type.` : "";
+    // The engine's count and the release dry run's reading, in Done's words, whenever the dry run read them.
+    const fewer = !!M.tagsRead && M.tagsRead < M.tags;
+    const read = M.tagsRead ? ` The engine tagged ${plural(M.tags, "resource")}. The release dry run reads the tags on ${M.tagsRead} of them.` : "";
+    const scan = M.tagsListed < (fewer ? M.tagsRead : M.tags) ? ` The second scan shows them on ${M.tagsListed}. A scan does not read the tags of every type.` : "";
     const seen = `${read}${scan}${scan && !read ? ` The tool's own reading of each folder counts all ${M.tags}.` : ""}`;
     if (M.tags) madeRows.push(row("", plural(M.tags, "resource"), `Tags added${M.tagNames.length ? `: ${esc(M.tagNames.join(", "))}` : ""}.${esc(seen)}`, ""));
     const over = (t) => t.settings.some((x) => x.kind === "overwrite");
@@ -1359,9 +1370,9 @@ function pageAccount(v) {
     for (const r of M.readers) madeRows.push(row("", `<code>${esc(r.address)}</code> <span class="sub">${esc(r.folder)}</span>`, `${r.effect === "replace" ? "Replaced" : "Updated in place"}: it reads ${esc(r.value)}, which is new.`, ""));
     const same = unchangedInScan(v);
     const why = same.length
-      ? `<p class="say" data-closing="scan-same">${esc(`The second scan shows no difference on ${same.length <= 3 ? andList(same.map((t) => t.address)) : `${same.length} of these resources`}. The scan reads only what the ${PN.scope === "cluster" ? "cluster" : "cloud"} reports for each ${PN.scope === "cluster" ? "object" : "resource"}. The ${PN.scope === "cluster" ? "cluster" : "cloud"} does not report ${same.length === 1 ? "this setting" : "these settings"}, or reports the same value as before.${same.some((t) => t.settings.some((x) => x.kind === "upload")) ? " The scan does not read uploaded code." : ""}`)}</p>`
+      ? `<p class="say" data-closing="scan-same">${esc(`The second scan shows no difference on ${same.length <= 3 ? andList(same.map((t) => t.address)) : `${same.length} of these resources`}. The scan reads only what the ${PN.scope} reports for each ${PN.scope === "cluster" ? "object" : "resource"}. The ${PN.scope} does not report ${same.length === 1 ? "this setting" : "these settings"}, or reports the same value as before.${same.some((t) => t.settings.some((x) => x.kind === "upload")) ? " The scan does not read uploaded code." : ""}`)}</p>`
       : "";
-    const records = v.engine && v.engine.records ? `<p class="say" data-closing="records">The records bucket${v.engine.buckets.length ? ` ${esc(andList(v.engine.buckets))}` : ""} holds ${plural(v.engine.records, "record")}: what the tags cannot carry.</p>` : v.records ? `<p class="say" data-closing="records">${plural(v.records, "resource")} that cannot carry tags ${v.records === 1 ? "is" : "are"} recorded in the records bucket.</p>` : "";
+    const records = v.engine && (v.engine.records || v.engine.outputs) ? `<p class="say" data-closing="records">The records bucket${v.engine.buckets.length ? ` ${esc(andList(v.engine.buckets))}` : ""} holds ${bucketWords(v.engine.records, v.engine.outputs)}.${v.engine.records ? " The records hold what the tags cannot carry." : ""}</p>` : v.records ? `<p class="say" data-closing="records">${plural(v.records, "resource")} that cannot carry tags ${v.records === 1 ? "is" : "are"} recorded in the records bucket.</p>` : "";
     const created = v.units.reduce((a, u) => a + (u.applied ? u.applied.add : 0), 0) || M.readers.filter((r) => r.effect === "replace").length;
     const deleted = v.units.reduce((a, u) => a + (u.applied ? u.applied.destroy : 0), 0) || M.readers.filter((r) => r.effect === "replace").length;
     const cd = `${created ? `${created} created.` : "None created."} ${deleted ? `${deleted} deleted.` : "None deleted."}`;
@@ -1447,11 +1458,14 @@ function pageGenerated(v) {
   const overwritten = new Set(v.made.settings.filter((s) => s.kind === "overwrite").map((s) => s.address));
   const live = (g) => ((g.foundIn && overwritten.has(g.foundIn)) || (v.readersOf.get(g.address) || []).some((r) => overwritten.has(r.address) || (g.course === "new" && r.effect !== "none")) ? "The live value changed." : "The live value did not change.");
   const what = (g) => `${live(g)} ${held(g)}`;
+  // Moving to a new backend, a record holds each value: no sentence names a state.
+  const keeper = v.ending === "stateless" ? "Its record" : "State";
   const held = (g) => {
-    if (g.course === "import") return "State holds the old value, imported.";
-    if (g.course === "out") return `Left out of state.${g.foundIn ? ` ${g.foundIn} ${g.ignoredIn ? "ignores changes to it in the code" : "holds it"}.` : ""}`;
-    if (g.course === "new") return v.readersOf.has(g.address) || !g.clean ? "State holds a new value." : "State holds a new value. terraform plan shows no changes, so nothing that uses it changed.";
-    return "Left out. It is not in the state yet.";
+    if (g.course === "record") return `Recovered by record, read back from ${g.foundIn}.`;
+    if (g.course === "import") return `${keeper} holds the old value, imported.`;
+    if (g.course === "out") return `Left out of ${v.ending === "stateless" ? "the records" : "state"}.${g.foundIn ? ` ${g.foundIn} ${g.ignoredIn ? "ignores changes to it in the code" : "holds it"}.` : ""}`;
+    if (g.course === "new") return v.readersOf.has(g.address) || !g.clean ? `${keeper} holds a new value.` : `${keeper} holds a new value. terraform plan shows no changes, so nothing that uses it changed.`;
+    return v.ending === "stateless" ? "Left out. No record carries it yet." : "Left out. It is not in the state yet.";
   };
   const readers = (g) => (v.readersOf.get(g.address) || []).map((r) => `${r.address} (${effect[r.effect]})`).join(", ");
   const any = v.generated.some((g) => v.readersOf.has(g.address));
@@ -1463,7 +1477,7 @@ ${table(["Resource", "Folder", "What happened", ...(any ? ["Read by"] : [])], v.
 function pageHand(v) {
   const n = v.handMatched.reduce((a, h) => a + h.n, 0);
   return `<h2>Manual matches</h2>
-<p class="lede">A person chose the cloud resource for ${plural(n, "resource")}.</p>
+<p class="lede">A person chose the ${liveThing()} for ${plural(n, "resource")}.</p>
 <p class="say">A clean plan confirms each object fits the code. It cannot tell apart objects the code describes identically.</p>
 ${table(["Folder", "Resources"], v.handMatched.map((h) => `<tr><td class="name">${esc(h.folder)}</td><td>${h.n}</td></tr>`))}`;
 }
@@ -1481,7 +1495,7 @@ function inStateWords(n, u) {
   const gen = u.generated.filter((g) => g.course !== "left-out").length;
   // Split only when the parts add up to the state's own count.
   if (!gen || n !== u.declared + gen) return plural(n, "resource");
-  return `${plural(n, "resource")}: ${plural(n - gen, "cloud resource")} and ${plural(gen, "generated value")}`;
+  return `${plural(n, "resource")}: ${plural(n - gen, liveThing())} and ${plural(gen, "generated value")}`;
 }
 
 function pageWhere(v) {
@@ -1584,7 +1598,7 @@ function otherBlock(v) {
 /** Resources set aside on purpose: where their code is, why, and what to do. */
 function asideBlock(v) {
   if (!v.asideRows.length) return "";
-  const rows = v.asideRows.map((x) => `<tr><td><code>${esc(x.address)}</code></td><td>${esc(x.folder)}</td><td>${x.file ? `<code>${esc(x.file)}</code>` : ""}</td><td>${esc(x.why).replace(/\n/g, "<br>")}</td><td>${esc(asideTodo(x.why, x.address))}</td></tr>`);
+  const rows = v.asideRows.map((x) => `<tr><td><code>${esc(x.address)}</code></td><td>${esc(x.folder)}</td><td>${x.file ? `<code>${esc(x.file)}</code>` : ""}</td><td>${esc(x.why).replace(/\n/g, "<br>")}</td><td>${esc(asideTodo(x.why, x.address))}${x.back ? `<br>To put it back: <code>${esc(x.back)}</code>` : ""}</td></tr>`);
   return `<h3 data-closing="set-aside">Set aside: <span class="c">${rows.length}</span></h3>${table(["Resource", "Folder", "File", "Why", "To do"], rows)}`;
 }
 
@@ -1657,7 +1671,7 @@ ${commitBlock(v)}
   for (const u of v.units) {
     if (u.proven && !u.left.length) continue;
     const p = u.planRaw;
-    if (u.left.length) steps.push(`${u.label}: ${plural(u.left.length, "resource")} ${u.left.length === 1 ? "is" : "are"} not linked to a cloud resource. Each is listed below.`);
+    if (u.left.length) steps.push(`${u.label}: ${plural(u.left.length, "resource")} ${u.left.length === 1 ? "is" : "are"} not linked to a ${liveThing()}. Each is listed below.`);
     else if (v.ending === "stateless") steps.push(`${u.label}: scan the ${PN.scope} a second time.`);
     else if (!p) steps.push(`${u.label}: run terraform plan.`);
     else if (!p.afterImport && num(p.imports) > 0) steps.push(`${u.label}: run terraform apply to import ${plural(num(p.imports), "resource")}. Then run terraform plan.`);

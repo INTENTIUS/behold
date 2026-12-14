@@ -111,6 +111,9 @@ export const DEPLOYMENT = /^[a-z0-9][a-z0-9_-]{0,62}$/;
 /** A unit's key: the folder, or `<folder>#<deployment>`. */
 export const unitKeyOf = (root, deployment = "") => (deployment ? `${root}#${deployment}` : root);
 
+/** The answer that puts a set-aside block of a unit back: Done, --status and the report print the same flag. */
+export const putBackFlag = (key, address) => `--answer ${shellWord(`put-back.${String(key).replace(/^\.(?=#|$)/, "root")}.${String(address).replace(/\[[^\]]*\]$/, "")}=write`)}`;
+
 /** The pairs file of a unit, as the pairing view finds it beside the folder. */
 export const pairsFileOf = (deployment = "") => (deployment ? `${deployment}.pairs.jsonl` : "pairs.jsonl");
 export const importsFileOf = (deployment = "") => (deployment ? `imports.${deployment}.tf` : "imports.tf");
@@ -355,6 +358,26 @@ export function approveLine(root, runs, unit = null, estate = "") {
 /** Move to a new backend, per unit: the plan from now on. */
 export function planLine(root, runs, unit = null, estate = "") {
   return inRoot(root, `${engineCommand(runs)} plan${estateFlag(unit, estate)}${varFlags(unit && unit.dep)}`);
+}
+
+/**
+ * Move to a new backend, per unit: the plan a person runs from the repository
+ * root in a fresh shell. The engine sets the folder up first (its lock file,
+ * providers and modules, in the folder), then plans with the estate name, the
+ * deployment's variables file and `flags` (each non-secret value behold was
+ * given, as -var). It asks for nothing: a value it lacks stops the plan.
+ */
+export function runnablePlanLine(root, runs, unit = null, estate = "", flags = []) {
+  const cmd = engineCommand(runs);
+  const dep = unit && unit.dep;
+  const file = dep && dep.varFile ? ` ${shellWord(`-var-file=${dep.varFile}`)}` : "";
+  return inRoot(root, `${cmd} init -input=false && ${cmd} plan -input=false${estateFlag(unit, estate)}${file}${flags.map((f) => ` ${f}`).join("")}`);
+}
+
+/** The sentence that names the engine a printed line runs: its name on PATH, or the file behold ran. */
+export function engineWhich(runs) {
+  const cmd = engineCommand(runs);
+  return cmd.includes("/") ? `The line runs the engine behold ran, by its path: ${cmd}.` : `The line runs ${cmd} from your PATH, the engine behold ran.`;
 }
 
 /** Move to a new backend, per unit: the apply from now on, with the same name and values as its plan. */
@@ -2361,7 +2384,32 @@ export function markersFound(runs, unit, doc) {
   const dry = rec(runs, "dryrun", unit.key);
   if (!doc || !r || r.state !== "succeeded" || !dry || Date.parse(r.startedAt) < Date.parse(dry.endedAt || dry.startedAt)) return null;
   const v = releaseView(doc);
-  return v ? { resources: v.resources, records: v.records } : null;
+  return v ? { resources: v.resources, records: v.records, outputs: v.outputs, objects: v.objects } : null;
+}
+
+/**
+ * The records bucket's objects a release dry run lists, by what each one is:
+ * the published outputs (under tofu-outputs/), the engine's own hints (under
+ * tofu-hints/, counted nowhere), and the records it wrote for the estate
+ * (every other object). One count for Done, --status and the report.
+ */
+export function bucketObjects(doc) {
+  const objects = (doc && doc.records && Array.isArray(doc.records.objects) && doc.records.objects) || [];
+  const keyOf = (o) => String(typeof o === "string" ? o : (o && o.key) || "");
+  let records = 0;
+  let outputs = 0;
+  for (const o of objects) {
+    const k = keyOf(o);
+    if (/(^|\/)tofu-outputs\//.test(k)) outputs++;
+    else if (!/(^|\/)tofu-hints\//.test(k)) records++;
+  }
+  return { records, outputs, objects: objects.length };
+}
+
+/** The records bucket's count in words, the same everywhere: "27 records", or "27 records and 15 published outputs". */
+export function bucketWords(records, outputs = 0) {
+  const n = (k, w) => `${k} ${w}${k === 1 ? "" : "s"}`;
+  return `${n(records, "record")}${outputs ? ` and ${n(outputs, "published output")}` : ""}`;
 }
 
 /** Said before the approve line: a run that does not know the tags takes them off. */
@@ -2475,13 +2523,15 @@ export function recordFacts(run) {
 export function releaseView(doc) {
   if (!doc || typeof doc !== "object") return null;
   const resources = Array.isArray(doc.resources) ? doc.resources : [];
-  const records = (doc.records && Array.isArray(doc.records.objects) && doc.records.objects) || [];
+  const b = bucketObjects(doc);
   const unread = Array.isArray(doc.unread) ? doc.unread : [];
   return {
     resources: resources.length,
-    records: records.length,
+    records: b.records,
+    outputs: b.outputs,
+    objects: b.objects,
     unread: unread.map((x) => `${x.address}: ${x.reason || "not read"}`),
-    line: `It would remove the tags from ${resources.length} resource${resources.length === 1 ? "" : "s"} and ${records.length} record${records.length === 1 ? "" : "s"}. Every other tag stays.`,
+    line: `It would remove the tags from ${resources.length} resource${resources.length === 1 ? "" : "s"} and ${b.objects} record${b.objects === 1 ? "" : "s"}. Every other tag stays.`,
   };
 }
 
@@ -2548,7 +2598,7 @@ export function statelessFacts(state, facts) {
     const partial = last && (last.failed > 0 || taggedNow < last.total) && !(found && found.resources >= last.total) ? { tagged: taggedNow, total: last.total, failed: last.failed, failedAddresses: last.failedAddresses || [], line: `${taggedNow} of ${last.total} tagged${last.failed ? `, ${last.failed} failed` : ""}` } : null;
     // A ready dry run with nothing to tag and no record to write: the folder has no tag write, and goes on to its outputs and its plan.
     const empty = !!(dry && dry.ready && !last && dryWrites(d.dryRun) === 0);
-    const done = !partial && !!(listed || (found && found.resources + found.records > 0) || empty);
+    const done = !partial && !!(listed || (found && found.resources + found.objects > 0) || empty);
     const ownsFile = !firstOfFolder.has(u.dir);
     firstOfFolder.add(u.dir);
     return {
@@ -2655,8 +2705,23 @@ export function closingCount(nodes, pairing) {
  */
 export function markerPath(path) {
   const p = String(path || "").replace(/^attrs\./, "");
-  const m = /^(?:metadata\.)?(?:tags|Tags|labels|annotations)\.(.+)$/.exec(p);
-  return !!m && MARKER_TAGS.test(String(m[1]).split("/").pop() || "");
+  const m = TAG_PATH.exec(p);
+  return !!m && !!m[1] && MARKER_TAGS.test(String(m[1]).split("/").pop() || "");
+}
+
+/**
+ * Where each family keeps its tags, the same paths the tag write stamps: an
+ * account's or subscription's tags (with the provider's merged tags_all), a
+ * project's labels, a cluster object's metadata labels and annotations.
+ */
+export const TAG_ATTRIBUTES = Object.freeze(["tags", "Tags", "tags_all", "labels", "annotations", "metadata.labels", "metadata.annotations"]);
+/** A path under one of TAG_ATTRIBUTES; its first group is the key below it. */
+const TAG_PATH = new RegExp(`^(?:${TAG_ATTRIBUTES.map((a) => a.replace(/\./g, "\\.")).join("|")})(?:\\.(.+))?$`);
+
+/** Whether a writing update names only tags, labels or annotations: an apply of it changes metadata, never what the resource runs. */
+export function tagOnlyUpdate(attributes) {
+  const a = (attributes || []).map(String);
+  return a.length > 0 && a.every((x) => TAG_PATH.test(x.replace(/^attrs\./, "")));
 }
 
 /** A path the server keeps on every object and moves when any controller writes it: never a change someone made. */
@@ -2709,7 +2774,7 @@ export function markerChanges(diff) {
     removed: n("removed"),
     changed: n("changed"),
     unchanged,
-    line: diff && diff.diff ? `${marked.length} resource${marked.length === 1 ? "" : "s"} gained tags between the first listing and the last` : "needs two listings of the same account",
+    line: diff && diff.diff ? `${marked.length} resource${marked.length === 1 ? "" : "s"} gained tags between the first listing and the last` : `needs two listings of the same ${NOUNS.scope}`,
   };
 }
 
@@ -3102,7 +3167,9 @@ export function ownershipLine(rows, counts) {
   if (n("none")) parts.push(`${n("none")} with no marker`);
   if (total > res.length) parts.push(`${total - res.length} no import run named`);
   const plural = (k, one) => `${k} ${one}${k === 1 ? "" : "s"}`;
-  const genLine = genN ? ` ${genN === 1 ? "The generated value holds" : `The ${genN} generated values hold`} no cloud marker.` : "";
+  // A generated value has no live object of its own to mark: the engine's record carries it, or nothing does.
+  const genRec = rows.filter((x) => gen(x.address) && x.rung === "record").length;
+  const genLine = !genN ? "" : genRec >= genN ? ` ${genN === 1 ? "The generated value is" : `The ${genN} generated values are`} carried by a record.` : genRec ? ` ${genRec} of the ${genN} generated values ${genRec === 1 ? "is" : "are"} carried by a record. The others carry no marker.` : ` ${genN === 1 ? "The generated value carries" : `The ${genN} generated values carry`} no marker.`;
   return `${parts.length ? `Ownership of the ${plural(total, "resource")}: ${parts.join(", ")}.` : ""}${genLine}`.trim();
 }
 

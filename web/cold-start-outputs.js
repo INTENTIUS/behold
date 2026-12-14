@@ -10,7 +10,7 @@
 // secret it overwrites has its own stop. Then the guide hands over the line
 // and says what the apply changes. src/cold-start-outputs.ts makes the edit.
 
-import { engineApplyLine, engineCommand, engineEnv, engineGenerated, engineQuiet, notRunOf, planView, quietLine, readVariables, shellWord } from "./cold-start-steps.js";
+import { bucketWords, nouns, engineApplyLine, engineCommand, engineEnv, engineGenerated, engineQuiet, notRunOf, planView, quietLine, readVariables, shellWord } from "./cold-start-steps.js";
 
 const joinAnd = (xs) => (xs.length <= 1 ? xs.join("") : `${xs.slice(0, -1).join(", ")} and ${xs[xs.length - 1]}`);
 const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
@@ -223,6 +223,8 @@ export function statelessDone(rows, markers = null) {
   let tagged = 0;
   let read = 0;
   let records = 0;
+  let outputs = 0;
+  const counted = [];
   const unlisted = new Map();
   const gained = new Set();
   for (const g of (markers && markers.gainedKeys) || []) {
@@ -240,23 +242,24 @@ export function statelessDone(rows, markers = null) {
       open.push(`${r.label}: not tagged yet. ${r.dry ? r.dry.line : "Dry run it first."}`);
       continue;
     }
-    // Nothing to tag: no write and no release reading. Done says what the folder holds.
-    if (r.empty) {
-      const by = Number(r.dry && r.dry.carriers && r.dry.carriers.configuration) || 0;
-      notes.push(`${r.label}: ${by} recovered${by ? " by configuration" : ""}, ${r.leftOut ? r.leftOut.length : 0} left out.`);
-    } else if (!r.found || !doc) {
+    if (!r.empty && (!r.found || !doc)) {
       open.push(`${r.label}: behold reads its tags with the release dry run. Run behold cold-start again.`);
       continue;
     }
+    // Every deployment's own count: what it recovered, how many of those a record or its configuration carries, and what was left out of it.
+    counted.push(recoveredLine(r));
     const wrote = r.tagWrite && Number.isInteger(r.tagWrite.tagged) ? r.tagWrite : null;
+    if (r.found) {
+      records += r.found.records;
+      outputs += Number(r.found.outputs) || 0;
+    }
     if (!r.empty) {
       tagged += wrote ? Math.max(wrote.tagged, r.found.resources) : r.found.resources;
       read += r.found.resources;
-      records += r.found.records;
       for (const x of doc.resources || []) if (!gained.has(`${r.name}|${tagAddress(x.address)}`)) unlisted.set(x.type, (unlisted.get(x.type) || 0) + 1);
     }
     // An object the tag write stamped is said as stamped: the release dry run reads tags by identity, and settles none for it.
-    for (const u of (doc && doc.unread) || []) notes.push(wrote && (wrote.addresses || []).includes(u.address) ? `${r.label}: the tag write stamped ${u.address}, and the release dry run settles no identity for it.${u.reason ? ` The tool says: ${u.reason}` : ""} Before any release, take its tofu-* tags off with the cloud's own tools.` : `${r.label}: ${u.address}: the way back could not read its tags.${u.reason ? ` The tool says: ${u.reason}` : ""}`);
+    for (const u of (doc && doc.unread) || []) notes.push(wrote && (wrote.addresses || []).includes(u.address) ? `${r.label}: the tag write stamped ${u.address}, and the release dry run settles no identity for it.${u.reason ? ` The tool says: ${u.reason}` : ""} Before any release, take its tofu-* tags off with the ${nouns().scope}'s own tools.` : `${r.label}: ${u.address}: the way back could not read its tags.${u.reason ? ` The tool says: ${u.reason}` : ""}`);
     const t = r.afterTag;
     if (r.empty && !t) continue;
     if (!plan || !t || t.status === "plan" || t.status === "read") {
@@ -277,11 +280,31 @@ export function statelessDone(rows, markers = null) {
   const plural = (n, w) => `${n} ${w}${n === 1 ? "" : "s"}`;
   // A row is a deployment once any folder is deployed more than once: the count says what it counts.
   const unit = rows.some((r) => r.deployment) ? "deployment" : "folder";
-  const where = `in ${plural(folders, unit)}, with ${plural(records, "record")} in the records bucket.`;
+  const where = `in ${plural(folders, unit)}, with ${bucketWords(records, outputs)} in the records bucket.`;
   // Each count as what it is: the engine's tagging write, the release dry run's reading, and (below) the second listing.
   const line = `The engine tagged ${plural(tagged, "resource")} ${where} The release dry run reads the tags on ${read} of them.${ready ? " Each folder's plan adds and destroys nothing." : ""}`;
   const missed = [...unlisted.values()].reduce((a, b) => a + b, 0);
   const types = [...unlisted.entries()].sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1)).map(([t, n]) => `${t} ${n}`);
   const listing = markers && markers.line && /gained/.test(markers.line) ? `The second listing shows the tags on ${read - missed} of ${read < tagged ? "those" : "them"}.${missed ? ` It shows none on the other ${missed} (${types.join(", ")}): the listing holds no tags for ${plural(unlisted.size, "kind")}, so the tool's own reading is the count.` : ""}` : "";
-  return { ready, line, listing, open, notes, count: { tagged, read, records, folders } };
+  return { ready, line, listing, open, notes: [...counted, ...notes], count: { tagged, read, records, outputs, folders } };
+}
+
+/**
+ * One deployment's count on Done: "orders: 12 recovered, 1 of them by record.",
+ * "observability: 3 recovered, 1 left out.". The recovered count is the dry
+ * run's entries each carrier holds (tags, a record, the configuration), else
+ * the release dry run's reading.
+ */
+export function recoveredLine(r) {
+  const c = (r.dry && r.dry.carriers) || null;
+  const byRecord = c ? Number(c.records) || 0 : 0;
+  const byConfig = c ? Number(c.configuration) || 0 : 0;
+  const fromDry = c ? (Number(c.tags) || 0) + byRecord + byConfig : 0;
+  const n = c && (fromDry || r.empty) ? fromDry : r.found ? r.found.resources : 0;
+  const left = r.leftOut ? r.leftOut.length : 0;
+  const by = [byRecord ? [byRecord, "by record"] : null, byConfig ? [byConfig, "by configuration"] : null].filter(Boolean);
+  // All of them by one carrier: "2 recovered by record". Some: "12 recovered, 1 of them by record".
+  const whole = by.length === 1 && by[0][0] === n;
+  const carried = whole ? ` ${by[0][1]}` : by.length ? `, ${by.map(([k, w], i) => `${k}${i ? "" : " of them"} ${w}`).join(" and ")}` : "";
+  return `${r.label}: ${n} recovered${carried}${left ? `, ${left} left out` : ""}.`;
 }
