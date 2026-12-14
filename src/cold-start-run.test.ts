@@ -47,6 +47,10 @@ import {
   listedScopes,
   outsideOf,
   redactPlanJson,
+  keptPlanJson,
+  keptReadOut,
+  stateAddresses,
+  planTags,
   maskSecrets,
   RECORD_DIR,
   importsDoc,
@@ -2102,6 +2106,65 @@ describe("advice, each resting on what the guide read", () => {
     expect(out).toContain('"length":48');
   });
 
+  describe("the plan read kept on disk", () => {
+    const S = { out: "Endpoint=sb://planted-output-0001;SharedAccessKey=k", attr: "planted-attribute-0002", id: "planted-import-id-0003", lit: "planted-literal-0004", drift: "planted-drift-0005", plain: "planted-plain-arg-0006", varv: "planted-variable-0007" };
+    // The shape of the walk's notifications plan: a sensitive map output in the prior state, planned values and output changes, a sensitive resource argument, and an import whose id is a secret.
+    const doc = {
+      format_version: "1.2",
+      terraform_version: "1.9.0",
+      variables: { env: { value: S.varv } },
+      configuration: { root_module: { variables: { env: {} }, resources: [{ address: "azurerm_key_vault_secret.s", mode: "managed", type: "azurerm_key_vault_secret", name: "s", expressions: { value: { constant_value: S.lit }, key_vault_id: { references: ["azurerm_key_vault.v.id", "azurerm_key_vault.v"] } } }], module_calls: { m: { source: "./m", module: { resources: [{ address: "random_password.p", expressions: { length: { constant_value: 16 } } }] } } } } },
+      resource_drift: [{ address: "azurerm_key_vault_secret.s", change: { actions: ["update"], before: { value: S.drift }, after: { value: S.drift } } }],
+      resource_changes: [
+        { address: "azurerm_key_vault_secret.s", mode: "managed", type: "azurerm_key_vault_secret", name: "s", provider_name: "registry.terraform.io/hashicorp/azurerm", change: { actions: ["no-op"], importing: { id: S.id }, before: { id: "https://v/secrets/s", name: "s", value: S.attr, content_type: S.plain }, after: { id: "https://v/secrets/s", name: "s", value: S.attr, content_type: S.plain }, before_sensitive: { value: true }, after_sensitive: { value: true } } },
+        { address: "azurerm_key_vault_secret.t", mode: "managed", type: "azurerm_key_vault_secret", name: "t", change: { actions: ["update"], before: { name: "t", value: S.attr, tags: { a: "1" } }, after: { name: "t", value: S.attr, tags: { a: "2" } }, after_unknown: {}, before_sensitive: { value: true }, after_sensitive: { value: true } } },
+      ],
+      planned_values: { outputs: { conn: { sensitive: true, value: { email: S.out } }, ids: { sensitive: false, value: ["a"] } }, root_module: { resources: [{ address: "azurerm_key_vault_secret.s", mode: "managed", type: "azurerm_key_vault_secret", values: { id: "https://v/secrets/s", value: S.attr, content_type: S.plain, tags: { team: "a" } }, sensitive_values: { value: true } }] } },
+      prior_state: { format_version: "1.0", values: { outputs: { conn: { sensitive: true, type: ["object", {}], value: { email: S.out, sms: S.out } } }, root_module: { resources: [{ address: "azurerm_key_vault_secret.s", mode: "managed", type: "azurerm_key_vault_secret", values: { id: "https://v/secrets/s", value: S.attr, tags: { team: "a" } }, sensitive_values: { value: true } }] } } },
+      output_changes: { conn: { actions: ["no-op"], before: { email: S.out }, after: { email: S.out }, before_sensitive: true, after_sensitive: true } },
+    };
+
+    it("masks the prior state's sensitive outputs, the hole the walk found", () => {
+      const masked = JSON.stringify(redactPlanJson(doc));
+      expect(masked).not.toContain(S.out);
+      expect(masked).not.toContain(S.attr);
+    });
+
+    it("keeps only the parts later steps read: no planted value, no import id, no literal, no drift, no variable value", () => {
+      const kept = JSON.stringify(keptPlanJson(doc));
+      for (const [k, v] of Object.entries(S)) expect(kept.includes(v), k).toBe(false);
+      const d = JSON.parse(kept);
+      expect(d.resource_changes[0].change).toEqual({ actions: ["no-op"], importing: {}, before: { id: "https://v/secrets/s", name: "s" }, after: { id: "https://v/secrets/s", name: "s" }, before_sensitive: { value: true }, after_sensitive: { value: true }, behold_sensitive_changed: [] });
+      expect(d.prior_state.values.outputs).toEqual({ conn: { sensitive: true } });
+      expect(d.planned_values.outputs).toEqual({ conn: { sensitive: true }, ids: { sensitive: false } });
+      expect(d.output_changes).toEqual({ conn: { actions: ["no-op"], sensitive: true } });
+      expect(d.configuration.root_module.resources[0].expressions).toEqual({ value: {}, key_vault_id: { references: ["azurerm_key_vault.v.id", "azurerm_key_vault.v"] } });
+      expect(d.prior_state.values.root_module.resources[0].values).toEqual({ id: "https://v/secrets/s", tags: { team: "a" } });
+      expect(d.variables).toBeUndefined();
+      expect(d.resource_drift).toBeUndefined();
+    });
+
+    it("reads the same from the kept document as from the plan masked whole, and keeping it again changes nothing", () => {
+      const kept = keptPlanJson(doc);
+      expect(readPlanJson(kept)).toEqual(readPlanJson(redactPlanJson(doc)));
+      expect(stateAddresses(kept)).toEqual(stateAddresses(doc));
+      expect(stateIds(kept)).toEqual(stateIds(doc));
+      expect(planTags(kept)).toEqual(planTags(doc));
+      expect(planSecrets(kept)).toEqual(planSecrets(doc));
+      expect(keptPlanJson(kept)).toEqual(kept);
+    });
+
+    it("keeps an output read's value only where it says sensitive: false, and never an inner object of a cut read", () => {
+      const whole = keptReadOut("outputs", `note: a line first\n${JSON.stringify({ conn: { sensitive: true, type: "map", value: { email: S.out } }, name: { sensitive: false, type: "string", value: "plain" }, odd: { value: S.attr } })}`, []);
+      expect(whole).not.toContain(S.out);
+      expect(whole).not.toContain(S.attr);
+      expect(JSON.parse(whole).name).toEqual({ sensitive: false, type: "string", value: "plain" });
+      const cut = `{"conn":{"sensitive":true,"type":"map","value":{"email":"${S.out}"}},"name":{"sensi`;
+      expect(keptReadOut("outputs", cut, [])).toBe("");
+      expect(keptReadOut("tfshow", JSON.stringify(doc).slice(0, 400), [])).toBe("");
+    });
+  });
+
   it("masks a value marked on one side only on both sides, so a sensitivity-only update claims no change", () => {
     const KEY = "k".repeat(88);
     const doc = { resource_changes: [{ address: "azurerm_function_app_flex_consumption.h", mode: "managed", type: "azurerm_function_app_flex_consumption", change: { actions: ["update"], importing: { id: "/x" }, before: { name: "h", storage_access_key: KEY }, after: { name: "h", storage_access_key: KEY }, after_unknown: {}, before_sensitive: {}, after_sensitive: { storage_access_key: true } } }] };
@@ -2619,9 +2682,9 @@ describe("a secret in a recovery never reaches behold's cache", () => {
     const live = `postgres://orders:${encodeURIComponent(PWD)}@db.internal:5432/orders`;
     const show = { format_version: "1.2", resource_changes: [{ address: "aws_ssm_parameter.dsn", change: { actions: ["no-op"], importing: { id: "/orders/dsn" }, before: { name: "/orders/dsn", value: live }, after: { name: "/orders/dsn", value: live }, before_sensitive: { value: true }, after_sensitive: { value: true } } }, { address: "random_password.orders_db", change: { actions: ["create"], before: null, after: { length: 15 }, after_sensitive: { result: true } } }] };
     await run(h, "tfshow", {}, JSON.stringify(show));
-    // On disk, the plan read holds the mask, never the value.
+    // On disk, the plan read holds the marks and the names, never the value.
     expect(allText(h.cache)).not.toContain(encodeURIComponent(PWD));
-    expect(allText(h.cache)).toContain("(sensitive value)");
+    expect(allText(h.cache)).toContain('"after_sensitive":{"value":true}');
     const site = (await h.get("/api/cold-start/value-site?root=net&address=random_password.orders_db&deployment=")) as { solved?: { address: string; argument: string; value: string } };
     expect(site.solved).toEqual({ address: "aws_ssm_parameter.dsn", argument: "value", value: PWD });
     expect(allText(h.cache)).not.toContain(encodeURIComponent(PWD));

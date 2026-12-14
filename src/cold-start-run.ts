@@ -3798,10 +3798,10 @@ export function coldStartRunner(deps: RunnerDeps) {
       if (id === "tfshow" && state === "succeeded") {
         const text = readFileSafe(outFile);
         done.planSha256 = heldSha || createHash("sha256").update(text).digest("hex");
-        // The plan read keeps no secret on disk: every value its marks call sensitive, and every variable the page filled, is masked in the cache.
+        // The plan read keeps no secret on disk: only the parts later steps read, every value its marks call sensitive and every variable the page filled masked first.
         const doc = jsonOf(text);
         if (doc && typeof doc === "object") {
-          const masked = JSON.stringify(redactPlanJson(doc, Object.keys(inputs.secrets ?? {})));
+          const masked = JSON.stringify(keptPlanJson(doc, Object.keys(inputs.secrets ?? {})));
           writeFileSync(outFile, masked, { mode: 0o600 });
           writeFileSync(logFile, `$ ${root !== undefined && root !== "." ? `cd ${root} && ` : ""}${r.line}\nbehold: the plan read is kept with its sensitive values masked.\n`, { mode: 0o600 });
         }
@@ -6026,34 +6026,150 @@ export function redactPlanJson(doc: unknown, secretNames: readonly string[] = []
   };
   walk(d.planned_values?.root_module);
   walk(d.prior_state?.values?.root_module);
-  for (const [k, o] of Object.entries((d.planned_values?.outputs ?? {}) as Record<string, { sensitive?: boolean; value?: unknown }>)) if (o?.sensitive) d.planned_values.outputs[k].value = MASKED;
-  for (const [k, o] of Object.entries((d.output_changes ?? {}) as Record<string, any>)) if (o) d.output_changes[k] = { ...o, before: maskBy(o.before, o.before_sensitive), after: maskBy(o.after, o.after_sensitive) };
+  // An output is kept in clear only when the plan says it is not sensitive; the prior state's outputs are values too.
+  for (const outs of [d.planned_values?.outputs, d.prior_state?.values?.outputs]) {
+    if (!outs || typeof outs !== "object") continue;
+    for (const [k, o] of Object.entries(outs as Record<string, { sensitive?: boolean; value?: unknown }>)) if (o && typeof o === "object" && o.sensitive !== false && "value" in o) outs[k] = { ...o, value: MASKED };
+  }
+  for (const [k, o] of Object.entries((d.output_changes ?? {}) as Record<string, any>)) if (o) d.output_changes[k] = { ...o, before: maskBy(o.before, unionMarks(o.before_sensitive, o.after_sensitive)), after: maskBy(o.after, unionMarks(o.before_sensitive, o.after_sensitive)) };
   return d;
 }
+
+/** The arguments of a planned or prior resource the later steps read: its id, its arn and its tags. */
+const KEPT_RESOURCE_VALUES = ["id", "arn", "tags", "tags_all"] as const;
+/** The arguments of a change that is no update and no replace the later steps read: what names the object. */
+const KEPT_CHANGE_VALUES = ["id", "name", "bucket"] as const;
+
+const isObj = (v: unknown): v is Record<string, any> => !!v && typeof v === "object" && !Array.isArray(v);
+const pickKeys = (v: unknown, keys: readonly string[]): unknown => (isObj(v) ? Object.fromEntries(keys.filter((k) => k in v).map((k) => [k, v[k]])) : v === null || v === undefined ? v : undefined);
+const scalarOf = (v: unknown): unknown => (typeof v === "string" || typeof v === "number" || typeof v === "boolean" || v === null ? v : undefined);
+
+/** An expression of the configuration with its references kept and every literal value left behind. */
+function referencesOnly(expr: unknown): unknown {
+  if (Array.isArray(expr)) return expr.map(referencesOnly);
+  if (!isObj(expr)) return undefined;
+  return Object.fromEntries(Object.entries(expr).filter(([k]) => k !== "constant_value").map(([k, v]) => [k, k === "references" && Array.isArray(v) ? v.filter((x) => typeof x === "string") : referencesOnly(v)]));
+}
+
+/** A plan's module of planned or prior values: each managed or data resource's address and naming arguments, masked by its own marks. */
+function keptModule(m: unknown): unknown {
+  if (!isObj(m)) return undefined;
+  return {
+    ...(typeof m.address === "string" ? { address: m.address } : {}),
+    resources: (Array.isArray(m.resources) ? m.resources : []).filter(isObj).map((r) => ({
+      ...Object.fromEntries(["address", "mode", "type", "name", "provider_name"].filter((k) => typeof r[k] === "string").map((k) => [k, r[k]])),
+      ...(r.index !== undefined ? { index: scalarOf(r.index) } : {}),
+      values: pickKeys(maskBy(r.values, r.sensitive_values), KEPT_RESOURCE_VALUES),
+      ...(r.sensitive_values !== undefined ? { sensitive_values: r.sensitive_values } : {}),
+    })),
+    child_modules: (Array.isArray(m.child_modules) ? m.child_modules : []).map(keptModule).filter(Boolean),
+  };
+}
+
+/** A configuration module: resources with their references, module calls, and which variables are sensitive. Literal values stay behind. */
+function keptConfig(m: unknown): unknown {
+  if (!isObj(m)) return undefined;
+  return {
+    resources: (Array.isArray(m.resources) ? m.resources : []).filter(isObj).map((r) => ({
+      ...Object.fromEntries(["address", "mode", "type", "name", "provider_config_key"].filter((k) => typeof r[k] === "string").map((k) => [k, r[k]])),
+      expressions: referencesOnly(r.expressions) ?? {},
+    })),
+    ...(isObj(m.module_calls) ? { module_calls: Object.fromEntries(Object.entries(m.module_calls).filter(([, c]) => isObj(c)).map(([n, c]) => [n, { ...(typeof c.source === "string" ? { source: c.source } : {}), module: keptConfig(c.module) }])) } : {}),
+    ...(isObj(m.variables) ? { variables: Object.fromEntries(Object.entries(m.variables).map(([n, v]) => [n, { sensitive: isObj(v) && v.sensitive === true }])) } : {}),
+  };
+}
+
+/** The outputs of planned values or a prior state: each name and whether it is sensitive. No value is kept. */
+const keptOutputs = (o: unknown): Record<string, { sensitive: boolean }> | undefined => (isObj(o) ? Object.fromEntries(Object.entries(o).map(([k, v]) => [k, { sensitive: !(isObj(v) && v.sensitive === false) }])) : undefined);
+
+/**
+ * What a plan read keeps on disk: the parts of `terraform show -json` the later
+ * steps read, derived in memory, with every value the plan marks sensitive
+ * replaced first ({@link redactPlanJson}). Kept: each change's address,
+ * actions, replace paths, sensitivity masks, after_unknown, and its before and
+ * after for an update or a replace (masked); for any other change only the
+ * arguments that name the object. Of planned and prior values, each
+ * resource's id, arn and tags; of outputs and output changes, names,
+ * actions and sensitivity; of the configuration, references, module calls and
+ * which variables are sensitive. Dropped: the variables' values, drift, import
+ * ids, literal expressions, output values and every other argument. A later
+ * step that needs the whole plan runs `show -json` again from the held plan.
+ */
+export function keptPlanJson(doc: unknown, secretNames: readonly string[] = []): Record<string, unknown> {
+  const d = redactPlanJson(doc, secretNames) as Record<string, any>;
+  if (!isObj(d)) return {};
+  const changeKept = (rc: Record<string, any>) => {
+    const ch = isObj(rc.change) ? rc.change : {};
+    const actions = Array.isArray(ch.actions) ? ch.actions.filter((x: unknown) => typeof x === "string") : [];
+    const whole = actions.includes("update") || (actions.includes("delete") && actions.includes("create"));
+    return {
+      ...Object.fromEntries(["address", "module_address", "mode", "type", "name", "provider_name", "action_reason"].filter((k) => typeof rc[k] === "string").map((k) => [k, rc[k]])),
+      ...(rc.index !== undefined ? { index: scalarOf(rc.index) } : {}),
+      change: {
+        actions,
+        // Whether it imports is kept; the import id is not (a generated secret's id is the secret).
+        ...(ch.importing ? { importing: {} } : {}),
+        before: whole ? ch.before : pickKeys(ch.before, KEPT_CHANGE_VALUES),
+        after: whole ? ch.after : pickKeys(ch.after, KEPT_CHANGE_VALUES),
+        ...Object.fromEntries(["after_unknown", "before_sensitive", "after_sensitive", "replace_paths", SENSITIVE_CHANGED].filter((k) => ch[k] !== undefined).map((k) => [k, ch[k]])),
+      },
+    };
+  };
+  return {
+    ...Object.fromEntries(["format_version", "terraform_version", "applyable", "complete", "errored"].filter((k) => scalarOf(d[k]) !== undefined && d[k] !== null).map((k) => [k, d[k]])),
+    resource_changes: (Array.isArray(d.resource_changes) ? d.resource_changes : []).filter(isObj).map(changeKept),
+    ...(isObj(d.planned_values) ? { planned_values: { root_module: keptModule(d.planned_values.root_module), outputs: keptOutputs(d.planned_values.outputs) ?? {} } } : {}),
+    ...(isObj(d.prior_state) ? { prior_state: { values: { root_module: keptModule(d.prior_state.values?.root_module), outputs: keptOutputs(d.prior_state.values?.outputs) ?? {} } } } : {}),
+    ...(isObj(d.output_changes) ? { output_changes: Object.fromEntries(Object.entries(d.output_changes).map(([k, o]) => [k, { actions: isObj(o) && Array.isArray(o.actions) ? o.actions : [], sensitive: isObj(o) && (o.sensitive === true || planMarked(o.before_sensitive) || planMarked(o.after_sensitive)) }])) } : {}),
+    ...(isObj(d.configuration) ? { configuration: { root_module: keptConfig(d.configuration.root_module) } } : {}),
+  };
+}
+
+const planMarked = (mark: unknown): boolean => mark === true || (Array.isArray(mark) && mark.some(planMarked)) || (isObj(mark) && Object.values(mark).some(planMarked));
 
 /** The most a plan read or an output read holds in memory before it is masked; a larger one is not kept. */
 export const HELD_CAP = 64 * 1024 * 1024;
 
-/** `terraform output -json` with each output marked sensitive masked. */
+/**
+ * `output -json` as kept: each output's name, whether it is sensitive, its
+ * type, and its value only when the document says `sensitive: false`. An
+ * entry of any other shape keeps its name and the mask.
+ */
 export function redactOutputsJson(doc: unknown): unknown {
-  if (!doc || typeof doc !== "object" || Array.isArray(doc)) return doc;
-  return Object.fromEntries(Object.entries(doc as Record<string, { sensitive?: boolean; value?: unknown }>).map(([k, o]) => [k, o && typeof o === "object" && o.sensitive ? { ...o, value: MASKED } : o]));
+  if (!isObj(doc)) return doc;
+  return Object.fromEntries(Object.entries(doc).map(([k, o]) => [k, isObj(o) && o.sensitive === false ? { sensitive: false, ...(o.type !== undefined ? { type: o.type } : {}), value: o.value } : { sensitive: true, value: MASKED }]));
+}
+
+/** A read's document: the whole of its stdout, or from its first line that opens a JSON object to its end. Never an inner object of a cut document. */
+function wholeDocument(out: string): unknown {
+  const t = out.trim();
+  for (const at of [0, ...[...t.matchAll(/\n\{/g)].map((m) => m.index! + 1)]) {
+    if (t[at] !== "{") continue;
+    try {
+      return JSON.parse(t.slice(at));
+    } catch {
+      // a line of text before the document, or a document cut short
+    }
+  }
+  return undefined;
 }
 
 /**
- * What a held read keeps on disk: the whole document, masked, or "". A plan
- * read must parse whole: an inner object of a cut document would be taken
- * for the plan and kept unmasked.
+ * What a held read keeps on disk, or "": a plan read as {@link keptPlanJson}
+ * derives it, an output read as {@link redactOutputsJson} keeps it. The read
+ * must parse whole: an inner object of a cut document would be taken for the
+ * document and kept unmasked.
  */
 export function keptReadOut(id: RunId, out: string, secretNames: readonly string[]): string {
-  let doc: unknown;
-  try {
-    doc = JSON.parse(out.trim());
-  } catch {
-    doc = id === "outputs" ? jsonOf(out) : undefined;
-  }
-  if (!doc || typeof doc !== "object" || Array.isArray(doc)) return "";
-  if (id === "tfshow") return JSON.stringify(redactPlanJson(doc, secretNames));
+  const doc = id === "outputs" ? wholeDocument(out) : (() => {
+    try {
+      return JSON.parse(out.trim()) as unknown;
+    } catch {
+      return undefined;
+    }
+  })();
+  if (!isObj(doc)) return "";
+  if (id === "tfshow") return JSON.stringify(keptPlanJson(doc, secretNames));
   return JSON.stringify(redactOutputsJson(doc));
 }
 
