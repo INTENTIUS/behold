@@ -38,7 +38,7 @@ export interface ColdStartRunFacts {
     declared: number;
     matched: number;
     handMatched: number;
-    generated: Array<{ address: string; course: "import" | "new" | "left-out" | "out"; foundIn?: string }>;
+    generated: Array<{ address: string; course: "import" | "new" | "left-out" | "out" | "record"; foundIn?: string }>;
     unmatched?: boolean;
     plan?: { at: string; imports: number; add: number; change: number; destroy: number; noChanges: boolean; afterImport: boolean };
     /** A plan recorded before the import, when the guide kept one: what applying the code would have created. Page 1 shows it as the plan's Before when every unit has it. */
@@ -51,7 +51,7 @@ export interface ColdStartRunFacts {
     /** Edits to the code made to reach a clean plan. */
     codeEdits?: Array<{ kind: "ignore_changes" | "remote_state" | "estate_outputs" | "estate_file" | "backend" | "module_source" | "variable_file" | "set_aside" | "generated_code" | "other"; file: string; address?: string; attributes?: string[]; commit?: string }>;
     /** Moving to a new backend: the tool's own reads of the unit (its release dry run, its plan and its published outputs). */
-    engine?: { estate?: string; bucket?: string; tagged: number; records: number; unread: Array<{ address: string; why: string }>; plan?: { at: string; noChanges: boolean; add: number; change: number; destroy: number; outputsOnly: boolean }; published: string[] };
+    engine?: { estate?: string; bucket?: string; tagged: number; records: number; outputs?: number; unread: Array<{ address: string; why: string }>; plan?: { at: string; noChanges: boolean; add: number; change: number; destroy: number; outputsOnly: boolean }; published: string[] };
     /** Resources of providers the guide does not list, and what became of each: "hand" is matched by a person, "set-aside" is commented out until after the import, "open" is not matched. */
     outside?: Array<{ address: string; provider: string; course: "hand" | "set-aside" | "open"; file?: string }>;
     versions?: { terraform?: string; providers?: Array<{ source: string; version: string }>; lockFileCommitted?: boolean };

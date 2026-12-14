@@ -21,6 +21,8 @@ import {
   bucketFixLines,
   dryRunCounts,
   markersFound,
+  bucketObjects,
+  bucketWords,
   recordsBucketLines,
   COLD_START_STEPS,
   CUT_OFF,
@@ -435,7 +437,16 @@ describe("step 5, run without a state", () => {
     // A release dry run from before the dry run cannot have seen the write.
     expect(with_({ "dryrun@net": rec("dryrun", 5, 6), "releasedry@net": rec("releasedry", 0, 1) }, release).rows[0].done).toBe(false);
     expect(markersFound(runs({ "dryrun@net": rec("dryrun", 0, 1), "releasedry@net": rec("releasedry", 5, 6, "failed") }), { key: "net" }, release)).toBeNull();
-    expect(markersFound(runs(after), { key: "net" }, release)).toEqual({ resources: 1, records: 1 });
+    expect(markersFound(runs(after), { key: "net" }, release)).toEqual({ resources: 1, records: 1, outputs: 0, objects: 1 });
+  });
+
+  it("counts the records the engine wrote for the estate, the outputs it published apart, and its hints nowhere", () => {
+    const keys = ["tofu-hints/e/guided", "tofu-outputs/e/YQ", "tofu-outputs/e/Yg", "tofu-records/e/t/YQ", "tofu-records/e/t/Yg", "tofu-records/e/u/Yw"];
+    const doc = { live_release: "v1", resources: [], records: { prefixes: ["tofu-records/e/", "tofu-outputs/e/", "tofu-hints/e/"], objects: keys.map((key) => ({ key })) }, unread: [] };
+    expect(bucketObjects(doc)).toEqual({ records: 3, outputs: 2, objects: 6 });
+    expect(releaseView(doc)).toMatchObject({ records: 3, outputs: 2, objects: 6 });
+    expect(bucketWords(27, 15)).toBe("27 records and 15 published outputs");
+    expect(bucketWords(1)).toBe("1 record");
   });
 
   it("prints every line that makes a records bucket the tool takes, and reads the tool's bucket check", () => {
@@ -886,9 +897,10 @@ describe("the engine's ownership rungs", () => {
       { address: "random_id.callback_token", rung: "record", reason: "" },
       { address: "random_password.webhook", rung: "record", reason: "" },
     ];
-    expect(ownershipLine(rows, { res: 5, genIn: 3 })).toBe("Ownership of the 5 resources: 3 by tag, 1 by record, 1 by configuration. The 3 generated values hold no cloud marker.");
+    expect(ownershipLine(rows, { res: 5, genIn: 3 })).toBe("Ownership of the 5 resources: 3 by tag, 1 by record, 1 by configuration. 2 of the 3 generated values are carried by a record. The others carry no marker.");
     // A resource in state that no import run named counts too.
-    expect(ownershipLine(rows, { res: 6, genIn: 1 })).toBe("Ownership of the 6 resources: 3 by tag, 1 by record, 1 by configuration, 1 no import run named. The generated value holds no cloud marker.");
+    expect(ownershipLine(rows, { res: 6, genIn: 1 })).toBe("Ownership of the 6 resources: 3 by tag, 1 by record, 1 by configuration, 1 no import run named. The generated value is carried by a record.");
+    expect(ownershipLine([{ address: "kubernetes_secret_v1.s", rung: "label", reason: "" }, { address: "tls_private_key.k", rung: "none", reason: "" }], { res: 1, genIn: 1 })).toBe("Ownership of the 1 resource: 1 by label. The generated value carries no marker.");
   });
 });
 

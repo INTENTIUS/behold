@@ -1,12 +1,12 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 // behold cold-start: the guide in a terminal. The run table is stubbed the way
 // src/cold-start-run.test.ts stubs it (a fake spawn, a fake identity, the
 // tools resolved to fixed paths); the graph pane and the repository read are
 // answered in front of the app. Nothing here runs a tool or reads a cloud.
 import { EventEmitter } from "node:events";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { PassThrough } from "node:stream";
 import { describe, expect, it } from "vitest";
 import { createApp } from "./server.ts";
@@ -25,6 +25,24 @@ import { IMPORT_READ_NOTE, IGNORE_UNREAD_NOTE, tfvarsValues, wizWords, valueDeta
 import { findSecrets, zipOf } from "./secret-scan.ts";
 import { diffIndexVersions } from "@intentius/chant/lifecycle/index-diff";
 import { madeByOf } from "./graph-db/index-diff-routes.ts";
+
+/**
+ * The engine as a person's shell runs it: init writes the folder's lock file;
+ * plan, with -input=false, wants that lock file and a value (-var or
+ * TF_VAR_<name>) for every variable with no default, then says No changes.
+ */
+const ENGINE_PLAN_DOUBLE = `#!/usr/bin/env node
+const fs = require("fs");
+const a = process.argv.slice(2);
+if (a[0] === "init") { fs.writeFileSync(".terraform.lock.hcl", ""); process.exit(0); }
+if (a[0] !== "plan" || !a.includes("-input=false")) process.exit(2);
+if (!fs.existsSync(".terraform.lock.hcl")) { console.log("Error: Inconsistent dependency lock file"); process.exit(1); }
+const given = new Set(a.filter((x, i) => a[i - 1] === "-var").map((x) => x.split("=")[0]));
+for (const k of Object.keys(process.env)) if (k.startsWith("TF_VAR_")) given.add(k.slice(7));
+const src = fs.readdirSync(".").filter((f) => f.endsWith(".tf")).map((f) => fs.readFileSync(f, "utf8")).join("\\n");
+for (const m of src.matchAll(/variable\\s+"([^"]+)"\\s*\\{([^}]*)\\}/g)) if (!/default\\s*=/.test(m[2]) && !given.has(m[1])) { console.log("Error: No value for required variable " + m[1]); process.exit(1); }
+console.log("No changes. Your infrastructure matches the configuration.");
+`;
 import { estateNouns } from "./cold-start-providers.ts";
 import { forgetPlanAnswers } from "./cold-start-run.ts";
 import { heldPlanFile, unitCacheDir, coldStartReportFor, COLD_START_RUN_TABLE, defaultGit, IMPORTS_HEADER, IMPORTS_NOTE, RUN_IDS, headerFirst, TERMINAL_DRIVES, type ReadIdentity, type ResolveTool, type SpawnRun } from "./cold-start-run.ts";
@@ -158,7 +176,7 @@ function harness(o: Opts = {}) {
   const gen = (root: string) => !!o.secret && root === "app";
   let listed = false;
   /** The engine's side of moving to a new backend: the bucket's settings, the folders the person's line stamped, and what each dry run was given. */
-  const engine = { outputs: { net: ["vpc_id"] } as Record<string, string[]>, values: {} as Record<string, string>, bucketOk: false, initFails: false, dryFails: false, stamped: new Set<string>(), dryEnv: [] as { root: string; home: string; vars: string[] }[], published: new Set<string>(), plan: "" as "" | "add" | "inplace" | "secret" | "unread" | "tls", planIn: "net", planError: "", classify: "" as "" | "unread" | "writing" | "state" | "novalue", releaseUnread: {} as Record<string, { address: string; reason: string }[]>, initSays: "" };
+  const engine = { outputs: { net: ["vpc_id"] } as Record<string, string[]>, values: {} as Record<string, string>, bucketOk: false, initFails: false, dryFails: false, stamped: new Set<string>(), dryEnv: [] as { root: string; home: string; vars: string[] }[], published: new Set<string>(), plan: "" as "" | "add" | "inplace" | "secret" | "unread" | "tls" | "two", planIn: "net", planError: "", classify: "" as "" | "unread" | "writing" | "state" | "novalue" | "mixed", releaseUnread: {} as Record<string, { address: string; reason: string }[]>, initSays: "" };
   const calls: { cmd: string; args: string[]; cwd: string }[] = [];
   /** Every run the runner started, with the environment it was given. */
   const runEnvs: { args: string[]; cwd: string; env: NodeJS.ProcessEnv }[] = [];
@@ -234,7 +252,9 @@ function harness(o: Opts = {}) {
       // The tool's show of its saved plan: the update the unread mode plans, else nothing.
       if (sub === "show") {
         const mine = root === engine.planIn ? engine.plan : "";
-        return out(c, JSON.stringify(planted({ resource_changes: mine === "unread" ? [{ address: "aws_vpc.main", mode: "managed", type: "aws_vpc", provider_name: "registry.terraform.io/hashicorp/aws", change: { actions: ["update"], before: { example_flag: null }, after: { example_flag: true }, after_unknown: {} } }] : [] })));
+        const vpc = { address: "aws_vpc.main", mode: "managed", type: "aws_vpc", provider_name: "registry.terraform.io/hashicorp/aws", change: { actions: ["update"], before: { example_flag: null }, after: { example_flag: true }, after_unknown: {} } };
+        const route = { address: "aws_route.r", mode: "managed", type: "aws_route", provider_name: "registry.terraform.io/hashicorp/aws", change: { actions: ["update"], before: { example_flag: null }, after: { example_flag: true }, after_unknown: {} } };
+        return out(c, JSON.stringify(planted({ resource_changes: mine === "unread" ? [vpc] : mine === "two" ? [vpc, route] : [] })));
       }
       if (sub === "output") return out(c, JSON.stringify({ ...Object.fromEntries([...engine.published].filter((n) => (engine.outputs[root] ?? []).includes(n)).map((n) => [n, { sensitive: false, type: "string", value: engine.values[n] ?? `${n}-${root}` }])), ...(o.plant ? { conn: { sensitive: true, type: "string", value: o.plant.output } } : {}) }));
       if (sub === "plan" && engine.planError && root === engine.planIn) return out(c, engine.planError, 1);
@@ -251,7 +271,7 @@ function harness(o: Opts = {}) {
         const outputs = !unpublished.length ? "" : `Changes to Outputs:\n${unpublished.map((n) => `  + ${n} = "${engine.values[n] ?? (n === "vpc_id" ? "vpc-net" : `${n}-${root}`)}"\n`).join("")}\nYou can apply this plan to save these new output values to the OpenTofu\nstate, without changing any real infrastructure.\n`;
         const mine = root === engine.planIn ? engine.plan : "";
         const inPlace = (line: string) => `  # aws_vpc.main will be updated in-place\n  ~ resource "aws_vpc" "main" {\n${line}\n        id = "vpc-${root}"\n    }\n\n`;
-        const res = mine === "unread" ? `${inPlace("      + example_flag = true")}Plan: 0 to add, 1 to change, 0 to destroy.\n\n` : mine === "add" ? `  # aws_s3_bucket.extra will be created\n  + resource "aws_s3_bucket" "extra" {\n    }\n\nPlan: 1 to add, 0 to change, 0 to destroy.\n\n` : mine === "inplace" ? `${inPlace("      + endpoint_auto_confirms = false")}Plan: 0 to add, 1 to change, 0 to destroy.\n\n` : mine === "secret" ? `${inPlace("      ~ password = (sensitive value)")}Plan: 0 to add, 1 to change, 0 to destroy.\n\n` : mine === "tls" ? `  # tls_private_key.k will be created\n  + resource "tls_private_key" "k" {\n    }\n\n  # aws_secretsmanager_secret_version.s will be updated in-place\n  ~ resource "aws_secretsmanager_secret_version" "s" {\n      ~ secret_string = (sensitive value)\n    }\n\nPlan: 1 to add, 1 to change, 0 to destroy.\n\n` : "";
+        const res = mine === "unread" ? `${inPlace("      + example_flag = true")}Plan: 0 to add, 1 to change, 0 to destroy.\n\n` : mine === "two" ? `${inPlace("      + example_flag = true")}  # aws_route.r will be updated in-place\n  ~ resource "aws_route" "r" {\n      + example_flag = true\n        id = "r-${root}"\n    }\n\nPlan: 0 to add, 2 to change, 0 to destroy.\n\n` : mine === "add" ? `  # aws_s3_bucket.extra will be created\n  + resource "aws_s3_bucket" "extra" {\n    }\n\nPlan: 1 to add, 0 to change, 0 to destroy.\n\n` : mine === "inplace" ? `${inPlace("      + endpoint_auto_confirms = false")}Plan: 0 to add, 1 to change, 0 to destroy.\n\n` : mine === "secret" ? `${inPlace("      ~ password = (sensitive value)")}Plan: 0 to add, 1 to change, 0 to destroy.\n\n` : mine === "tls" ? `  # tls_private_key.k will be created\n  + resource "tls_private_key" "k" {\n    }\n\n  # aws_secretsmanager_secret_version.s will be updated in-place\n  ~ resource "aws_secretsmanager_secret_version" "s" {\n      ~ secret_string = (sensitive value)\n    }\n\nPlan: 1 to add, 1 to change, 0 to destroy.\n\n` : "";
         const outs = outputs;
         return out(c, res + outs || "No changes. Your infrastructure matches the configuration.\n");
       }
@@ -406,6 +426,8 @@ function harness(o: Opts = {}) {
     // The newer engine's two lists: a state-only update, and one that keeps every value while the provider's update runs.
     if (engine.classify === "state") return out(c, JSON.stringify({ format: "live-import-classify/v1", plan_file: "p", plan: { ran: true, update: 1, quiet_updates: [{ address: "aws_vpc.main", classes: ["sensitivity_only"] }], no_value_change_updates: [], writing_updates: [] } }));
     if (engine.classify === "novalue") return out(c, JSON.stringify({ format: "live-import-classify/v1", plan_file: "p", plan: { ran: true, update: 1, quiet_updates: [], no_value_change_updates: [{ address: "aws_vpc.main", classes: ["unread_only"], unread_only: ["example_flag"], attribute_classes: { example_flag: "unread_only" }, reason: "The provider never reads example_flag back." }], writing_updates: [] } }));
+    // A writing update beside one that keeps every value: both kinds in one plan.
+    if (engine.classify === "mixed") return out(c, JSON.stringify({ format: "live-import-classify/v1", plan_file: "p", plan: { ran: true, update: 2, quiet_updates: [], no_value_change_updates: [{ address: "aws_route.r", classes: ["unread_only"], unread_only: ["example_flag"], attribute_classes: { example_flag: "unread_only" }, reason: "The provider never reads example_flag back." }], writing_updates: [{ address: "aws_vpc.main", attributes: ["example_flag"] }] } }));
     if (engine.classify === "writing") return out(c, JSON.stringify({ format: "live-import-classify/v1", plan_file: "p", plan: { ran: true, update: 1, quiet_updates: [], writing_updates: [{ address: "aws_vpc.main", attributes: ["example_flag"] }] } }));
     if (o.classifyPlan) return out(c, JSON.stringify({ format: "live-import-classify/v1", plan_file: "p", plan: o.classifyPlan }));
     const plan = o.classify === "quiet" ? { ran: true, update: 1, quiet_updates: [{ address: "aws_vpc.main", classes: ["merged_view_unchanged"], merged_view_unchanged: ["tags.team:tags_all"], attribute_classes: { "tags.team:tags_all": "merged_view_unchanged" } }], writing_updates: [] } : { ran: true, update: 1, quiet_updates: [], writing_updates: ["aws_vpc.main", "aws_subnet.a"].filter((x) => text.includes(`"${x}"`)).map((x) => ({ address: x, attributes: ["tags"], ...(o.writing || {}) })) };
@@ -1367,14 +1389,14 @@ describe("behold cold-start: move to a new backend", () => {
   describe("a tagged folder's own plan, in the wizard", () => {
     const text = (t: ReturnType<typeof scriptedTerm>) => t.out.join("");
     /** Both folders tagged; app's plan updates aws_vpc.main's example_flag, classified as the engine says. */
-    const tagged = async (classify: "unread" | "writing" | "state" | "novalue") => {
+    const tagged = async (classify: "unread" | "writing" | "state" | "novalue" | "mixed") => {
       const h = harness();
       const bin = join(h.base, "choudoufu");
       writeFileSync(bin, "");
       const env = { PATH: "", XDG_DATA_HOME: join(h.base, "data"), CHOUDOUFU_BIN: bin };
       h.engine.bucketOk = true;
       h.engine.planIn = "app";
-      h.engine.plan = "unread";
+      h.engine.plan = classify === "mixed" ? "two" : "unread";
       h.engine.classify = classify;
       expect((await h.run([...MOVE, ...FILES], { env })).code).toBe(EXIT.apply);
       h.engine.stamped.add("app");
@@ -1480,6 +1502,17 @@ describe("behold cold-start: move to a new backend", () => {
       const flat = text(t).replace(/\s+/g, " ");
       expect(flat).toContain("app: terraform apply changes aws_vpc.main: example_flag.");
       expect(flat).toContain("This changes 1 resource in your account: aws_vpc.main.");
+      expect(ran).toHaveLength(1);
+    });
+
+    it("a plan with a writing update and one that keeps every value: the apply screen says both kinds, each with its count and sentence", async () => {
+      const { h, env } = await tagged("mixed");
+      const ran: { line: string; env: NodeJS.ProcessEnv }[] = [];
+      const t = scriptedTerm(["1", { line: "yes" }, "q"]);
+      await h.run(["--var", "token=s3cret"], { env, term: t, ...applies(h, ran) });
+      const flat = text(t).replace(/\s+/g, " ");
+      expect(flat).toContain("app: terraform apply changes aws_vpc.main: example_flag.");
+      expect(flat).toContain("This changes 1 resource in your account: aws_vpc.main. 1 update keeps every value your live resources report; the provider still runs its update, so the cloud may record a new modification time.");
       expect(ran).toHaveLength(1);
     });
 
@@ -5329,7 +5362,11 @@ describe("behold cold-start: moving to a new backend, readers whose kubernetes p
     expect(flat).toContain("edge helm_release.web: helm_release.web is of a type the tool cannot mark.");
     // The tag sentence and each folder's plan line, the engine's own.
     expect(flat).toMatch(/The engine tagged \d+ resources? in 4 folders, with \d+ records? in the records bucket\. The release dry run reads the tags on \d+ of them\./);
-    expect(flat).toMatch(/To plan each one yourself, run its line\. The plan says No changes: (cd \w+ && \S+ plan ?)+/);
+    expect(flat).toMatch(/To plan each one yourself, run its line from the repository root\. The plan says No changes: (cd \w+ && \S+ init -input=false && \S+ plan -input=false\S* ?)+/);
+    expect(flat).toContain(`The line runs the engine behold ran, by its path: ${bin}.`);
+    // The value behold was given goes on net's line, the folder that declares it.
+    expect(flat).toContain("cd net && ");
+    expect(flat).toMatch(/cd net && \S+ init -input=false && \S+ plan -input=false -var kube_context=kind-kind-qfl/);
     // --status says the same.
     const st = await h.run(["--status"], { env });
     for (const a of ["helm_release.web", "tls_private_key.k", "kubernetes_secret_v1.tls"]) expect(st.out.replace(/\s+/g, " ")).toContain(`edge ${a} (set aside in edge/main.tf)`);
@@ -5344,6 +5381,18 @@ describe("behold cold-start: moving to a new backend, readers whose kubernetes p
     // Every folder that published is listed, the one no other folder reads too.
     expect(page).toMatch(/Outputs published: 3 .* kube apps_namespace/);
     expect(page).toMatch(/Outputs published: 3 .* net kube_context ?, vpc_id/);
+    // Each printed plan line runs as printed from the repository root in a fresh shell: the engine double wants its lock file (made by init) and a value for every variable with no default, and asks for nothing.
+    // Read from --status, whose plain lines are not wrapped to a screen.
+    const planLines = st.out.split("\n").map((l) => l.trim()).filter((l) => /^cd \w+ && .* plan -input=false/.test(l));
+    expect(planLines.length, st.out).toBe(4);
+    writeFileSync(bin, ENGINE_PLAN_DOUBLE);
+    chmodSync(bin, 0o755);
+    const shellEnv = { PATH: `${dirname(process.execPath)}:/usr/bin:/bin`, HOME: h.base };
+    for (const l of planLines) {
+      const res = spawnSync("bash", ["-c", l], { cwd: h.dir, env: shellEnv, encoding: "utf8" });
+      expect(res.status, `${l}\n${res.stdout}${res.stderr}`).toBe(0);
+      expect(res.stdout).toContain("No changes.");
+    }
   });
 });
 
@@ -5422,7 +5471,8 @@ describe("behold cold-start: moving to a new backend, every folder counted to th
     expect(all).not.toContain("when the apply has finished");
     expect(order, all).not.toContain("tag net");
     expect(order, all).not.toContain("apply net");
-    expect(all.replace(/\s+/g, " ")).toContain("net: 0 recovered, 0 left out.");
+    // Every deployment has its line; a left-out count is said when there is one.
+    expect(all.replace(/\s+/g, " ")).toContain("net: 0 recovered.");
   });
 
   /** The engine's apply of a deployment's saved plan, as the engine does it under live markers: a fresh plan with the variables a plain apply collects, refused when it differs from the approved one. */
@@ -7024,6 +7074,66 @@ describe("behold cold-start: moving to a new backend on a cluster, in the wizard
   });
 });
 
+describe("behold cold-start: a cluster-only estate says every place in the cluster's own nouns", () => {
+  it("Done, --status and every report page name no cloud, account, subscription or project", async () => {
+    const k8sMain = (root: string) => `terraform {\n  cloud {\n    organization = "acme"\n    workspaces {\n      name = "${root}"\n    }\n  }\n}\n\nprovider "kubernetes" {\n  config_context = "kind-kind-qfl"\n}\n\nresource "kubernetes_namespace_v1" "${root}" {\n  metadata {\n    name = "${root}"\n  }\n}\n`;
+    const STOCK = { live_import_ids: "v1", approve: false, bar_holds: true, bar_reason: "", wrote: false, plan: { ran: true, error: "", creates: [], updates: [], deletes: [], replaces: [] }, imports: null };
+    const h = harness({
+      k8s: true,
+      more: ["kube"],
+      // app's generated value is listed nowhere: the engine carries it by a record.
+      report: Object.fromEntries(["net", "app", "kube"].map((r) => [r, () => ({ pairs: [{ address: `kubernetes_namespace_v1.${r}`, id: r }], ...(r === "app" ? { unpaired: [{ address: "random_password.app", type: "random_password", status: "not_listed", reason: "random_password.app is a value terraform generated; no listing holds it." }] } : {}) })])),
+      dry: (root) => ({ ...STOCK, estate: `acme-${root}`, counts: { pairs: 1, refused: 0, missing: 0, would_write: 1, found_by_configuration: 0, record_carried: root === "app" ? 1 : 0, would_record: root === "app" ? 1 : 0, not_written: 0 }, entries: [{ address: `kubernetes_namespace_v1.${root}`, status: "VERIFIED", carrier: "tags", ownership: "label" }, ...(root === "app" ? [{ address: "random_password.app", status: "UNTAGGABLE", carrier: "record", ownership: "record", from: 'read:kubernetes_secret_v1.app.data["key"]' }] : [])] }),
+    });
+    for (const r of ["net", "app", "kube"]) writeFileSync(join(h.dir, r, "main.tf"), k8sMain(r));
+    writeFileSync(join(h.dir, "app", "key.tf"), 'resource "random_password" "app" {\n  length = 16\n}\n');
+    const kc = join(h.base, "kubeconfig");
+    writeFileSync(kc, KUBECONFIG);
+    h.engine.bucketOk = true;
+    const bin = join(h.base, "choudoufu");
+    writeFileSync(bin, "");
+    const env = { PATH: "", XDG_DATA_HOME: join(h.base, "data"), CHOUDOUFU_BIN: bin, KUBE_CONFIG_PATH: kc };
+    const runLine = async (line: string, _c: string, _e: NodeJS.ProcessEnv, on: (l: string) => void) => {
+      const root = /^cd (\w+) /.exec(line)?.[1] ?? "";
+      if (line.includes("-approve")) {
+        h.engine.stamped.add(root);
+        on("1 resource(s) stamped, 0 refused");
+      } else if (/ apply /.test(line)) {
+        for (const n of h.engine.outputs[root] ?? []) h.engine.published.add(n);
+        on("Apply complete! Resources: 0 added, 0 changed, 0 destroyed.");
+      }
+      return 0;
+    };
+    const t = autoTerm(80, (x) => (/still run terraform/.test(x) ? "1" : undefined));
+    await h.run(["--ending", "stateless", "--bucket", "recs", "--bucket-region", "us-east-1"], { env, term: t as never, runLine, openUrl: () => undefined, copy: () => true }).catch(() => undefined);
+    const screens = t.screens();
+    const all = screens.join("\n=====\n");
+    const done = screens.filter((x) => /[●◉] Done/.test(x) && /Recovered\./.test(x)).at(-1) ?? "";
+    expect(done, all).toBeTruthy();
+    const st = await h.run(["--status"], { env });
+    const io = h.io({ env });
+    const app = createApp({ projectDir: h.dir, port: 0, coldStartRun: { env, ...io.coldStartRun } });
+    const get = async (p: string) => (await app.request(`http://127.0.0.1${p}`)).json();
+    const html: string = coldStartPage({ files: await get("/api/cold-start"), graph: await get("/api/graphdb"), diff: await get("/api/graphdb/index-diff"), run: await get("/api/cold-start/facts"), ending: "stateless" }, "2026-01-02T00:00:00Z");
+    const page = html.replace(/<style>[\s\S]*?<\/style>/, "").replace(/<[^>]+>/g, " ").replace(/&#39;/g, "'").replace(/&quot;/g, '"').replace(/\s+/g, " ");
+    // A noun of place names where resources live; a product or flag name is no place.
+    const allowed = /Google Cloud|Cloud Storage|--account|--project|--subscription|cloud \{|cloud block|cloud\/|terraform_remote_state/g;
+    const places = (text: string) => (text.replace(allowed, "").match(/.{0,50}\b(cloud|account|subscription|project)s?\b.{0,30}/gi) ?? []);
+    expect(places(done.replace(/\s+/g, " "))).toEqual([]);
+    expect(places(st.out.replace(/\s+/g, " "))).toEqual([]);
+    expect(places(page)).toEqual([]);
+    // Every deployment gets its own line on Done and --status, with nothing left out too; the value carried by a record is said so.
+    for (const text of [done.replace(/\s+/g, " "), st.out.replace(/\s+/g, " ")]) {
+      expect(text).toMatch(/\bnet: 1 recovered\./);
+      expect(text).toMatch(/\bkube: 1 recovered\./);
+      expect(text).toMatch(/\bapp: 2 recovered, 1 of them by record\./);
+    }
+    // The report's generated value: recovered by record, read back from its holder; no state in this ending.
+    expect(page).toContain('Recovered by record, read back from kubernetes_secret_v1.app.data["key"].');
+    expect(page).not.toMatch(/It is not in the state yet/);
+  });
+});
+
 describe("behold cold-start: a finished recovery read back by --status in a later process", () => {
   it("after Done wrote each folder's answered values, --status and --status --json say recovered with Done's exit code and counts", async () => {
     const h = harness({ needs: { app: [{ name: "project" }], net: [{ name: "project" }] } });
@@ -7260,6 +7370,26 @@ describe("behold cold-start: a left-out resource's reason, as its question gave 
   });
 });
 
+describe("behold cold-start: a kind the listing does not hold, left out at its own screen", () => {
+  it("in the wizard: the reason Done and the report keep is the screen's, which marked leaving it out and asks for no import id", async () => {
+    const h = harness({ report: { app: () => ({ unpaired: [{ address: "aws_iam_policy.p", type: "aws_iam_policy", status: "not_listed" }] }) } });
+    writeFileSync(join(h.dir, "app", "policy.tf"), 'resource "aws_iam_policy" "p" {\n  name = "p"\n}\n');
+    const t = autoTerm(80);
+    const r = await h.run(FIRST, { term: t as never, ...applyRunner(h) });
+    const screens = t.screens();
+    const ask = screens.find((x) => /aws_iam_policy\.p.*the listing does not hold this kind/.test(x.replace(/\s+/g, " "))) ?? "";
+    expect(ask, screens.slice(-2).join("\n=====\n")).toMatch(/Leave it out.*\(recommended\)/);
+    expect(r.code, screens.slice(-2).join("\n=====\n")).toBe(EXIT.recovered);
+    const io = h.io();
+    const app = createApp({ projectDir: h.dir, port: 0, coldStartRun: { env: io.env, ...io.coldStartRun } });
+    const get = async (p: string) => (await app.request(`http://127.0.0.1${p}`)).json();
+    const html: string = coldStartPage({ files: await get("/api/cold-start"), graph: await get("/api/graphdb"), diff: await get("/api/graphdb/index-diff"), run: await get("/api/cold-start/facts"), ending: "state" }, "2026-01-02T00:00:00Z");
+    const page = html.replace(/<[^>]+>/g, " ").replace(/&#39;/g, "'").replace(/\s+/g, " ");
+    expect(page).toContain("aws_iam_policy.p: the listing does not hold this kind of resource, so behold cannot find it there.");
+    expect(page).not.toContain("Give its import id");
+  });
+});
+
 describe("behold cold-start: a hand match among candidates of one name, in the wizard", () => {
   it("shows each candidate's engine id beside its name, and the console of the estate's own family", async () => {
     const cands = [1, 2, 3, 4].map((i) => ({ node: `aws/${ACCT}/us-east-1/AWS::CloudWatch::Alarm/a-${i}`, listed_type: "AWS::CloudWatch::Alarm", listedType: "AWS::CloudWatch::Alarm", native_id: `example-alarm-${i}`, id: `example-alarm-${i}`, name: "example rejected ssh", tags: {}, owner: "", type: "aws_cloudwatch_metric_alarm", line: JSON.stringify({ address: "aws_cloudwatch_metric_alarm.r", id: `example-alarm-${i}`, from: "hand" }) }));
@@ -7322,8 +7452,8 @@ describe("behold cold-start: plan-it-yourself lines for a folder with a secret v
 });
 
 describe("behold cold-start: a writing update's two courses, with neither marked", () => {
-  it("in the wizard: the classify output names the attributes and no reason, so neither accept nor keep is marked, Enter alone picks nothing, and the screen says what each course does", async () => {
-    const h = harness({ classify: "writing" });
+  it("in the wizard: the classify output names a setting beyond tags and no reason, so neither accept nor keep is marked, Enter alone picks nothing, and the screen says what each course does", async () => {
+    const h = harness({ classify: "writing", writing: { attributes: ["cidr_block"] } });
     const numberOf = (x: string, re: RegExp) => /(\d+)\s+(.*)/.exec(x.split("\n").find((l) => re.test(l)) ?? "")?.[1];
     const seen: string[] = [];
     const t = autoTerm(80, (x) => {
@@ -7343,6 +7473,27 @@ describe("behold cold-start: a writing update's two courses, with neither marked
     // Enter alone took nothing: the same question came back, and keep then wrote its edit.
     expect(seen[1]).toContain("terraform apply changes aws_vpc.main");
     expect(t.screens().join("\n")).toMatch(/ignore_changes/);
+  });
+
+  it("in the wizard: the classify output names only tags, so accept is marked, Enter takes it, and the screen says the apply changes metadata only", async () => {
+    const h = harness({ classify: "writing" });
+    const seen: string[] = [];
+    const t = autoTerm(80, (x) => {
+      if (!/terraform apply changes aws_vpc\.main/.test(x)) return undefined;
+      seen.push(x);
+      return "enter";
+    });
+    await h.run(FIRST, { term: t as never, ...applyRunner(h) }).catch(() => undefined);
+    expect(seen.length, t.screens().slice(-2).join("\n=====\n")).toBe(1);
+    const screen = seen[0]!;
+    expect(screen).toMatch(/^›.*accept.*\(recommended\)/im);
+    const flat = screen.replace(/\s+/g, " ");
+    expect(flat).toContain("The plan names only tags, labels or annotations. The apply changes them and nothing the resource runs.");
+    expect(flat).toContain("accept: The apply sends the code's value. The provider writes the new metadata. Nothing built or deployed from the resource runs again.");
+    expect(flat).toContain("keep: The code ignores the setting");
+    // Enter took accept: no ignore was written into the code.
+    const code = readdirSync(join(h.dir, "app")).filter((f) => f.endsWith(".tf")).map((f) => readFileSync(join(h.dir, "app", f), "utf8")).join("\n");
+    expect(code).not.toMatch(/ignore_changes/);
   });
 });
 

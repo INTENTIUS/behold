@@ -20,7 +20,9 @@ import { fileURLToPath } from "node:url";
 import { beholdVersion, createApp, graphSessionOf, type ServerOptions } from "./server.ts";
 import { COLD_START_PAGE_FILE, coldStartPage } from "../web/cold-start-page.js";
 // @ts-expect-error plain browser ESM, shared with the page
-import { mergeDiffs } from "../web/cold-start-steps.js";
+import { diffRequests, mergeDiffs } from "../web/cold-start-steps.js";
+// @ts-expect-error plain browser ESM: the URL of the comparison of two listings
+import { diffUrl } from "../web/index-diff.js";
 import { readColdStartFacts } from "./cold-start-run.ts";
 import { GRAPHDB_FILE, GRAPHDB_MODULE_FILE, LBUG_MODULE_FILE, LBUG_WORKER_FILE } from "./graph-db/graphdb-file.ts";
 import { GraphDbExportRefusal, WASM_LICENSE_FILE, WASM_PACKAGE, browserModule, checkAssetSize, findWasmCore, graphDbFile, staticGraphHtml, type GraphBundle, type WasmCore } from "./graph-db/export-graphdb.ts";
@@ -631,8 +633,12 @@ export async function runExport(cfg: ServerOptions, outDir: string, opts: Export
     const graph = (await get("/api/graphdb")) as { sources?: { source?: string; scopeKey?: string; indexVersion?: string }[] } | null;
     if (!files || !graph) throw new ExportRefusal("--cold-start: the repository's files or the graph pane did not load");
     // Every listed scope's comparison (each family's listings), as one: the report's changes cover them all.
+    // Each scope from the recovery's first listing to its newest, as Done compares them: a later listing adds to the comparison, never replaces it with its own last step.
     const scopes = [...new Set((graph.sources ?? []).filter((x) => x.source === "index" && x.scopeKey).map((x) => String(x.scopeKey)))];
-    const diff = mergeDiffs(await Promise.all(scopes.map((scope) => get(`/api/graphdb/index-diff?scope=${encodeURIComponent(scope)}`))));
+    const runs = await get("/api/cold-start/runs");
+    const wants = (diffRequests(runs, graph) as { scope: string; from: string; to: string }[]).filter((w) => w.scope);
+    for (const scope of scopes) if (!wants.some((w) => w.scope === scope)) wants.push({ scope, from: "", to: "" });
+    const diff = mergeDiffs(await Promise.all(wants.map((w) => get(diffUrl(w.scope, w.from, w.to)))));
     // What the guide's runs proved, and the files it wrote for the undo line. Each may be absent: the deck then says only what the listings prove.
     const run = await readColdStartFacts(cfg.projectDir).catch(() => null);
     const roots = (await get("/api/cold-start/roots")) as { written?: unknown } | null;

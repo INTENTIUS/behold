@@ -246,7 +246,7 @@ describe("the cold-start report deck", () => {
     expect(cells(html)[0]).toEqual(["state", "None", "3 of 4", "state files in S3"]);
     expect(cells(html)[1]).toEqual(["resources", "0 of 9", "7 of 9", "in state"]);
     expect(cells(html)[2]).toEqual(["plan", "No state", "3 of 4", "plans show no changes"]);
-    expect(html).toContain('data-note="resources">1 is not linked to a cloud resource yet. 1 wait for a clean terraform plan.</span>');
+    expect(html).toContain('data-note="resources">1 is not linked to a live resource yet. 1 wait for a clean terraform plan.</span>');
     expect(html).toContain('<p class="line none" data-closing="account-line">');
     const p2 = pageOf(html, "folders");
     expect(p2).toMatch(/data-unit="app">.*data-h="In state after">0 <span class="sub warn">not done<\/span>.*1 to add <span class="sub warn">1 left<\/span>/);
@@ -263,7 +263,7 @@ describe("the cold-start report deck", () => {
     // Next: the safety line, the step, and the left row; no product.
     const next = text(pageOf(html, "next"));
     expect(next).toContain("Do not run terraform apply in app yet.");
-    expect(next).toContain("app: 1 resource is not linked to a cloud resource. Each is listed below.");
+    expect(next).toContain("app: 1 resource is not linked to a live resource. Each is listed below.");
     expect(next).toContain("aws_thing.app_1 app No function in the account has this name.");
   });
 
@@ -520,7 +520,7 @@ describe("the cold-start report deck", () => {
     expect([...html.matchAll(/data-page="([\w-]+)"/g)].map((m) => m[1])).toEqual(["before-after", "rely", "folders", "account", "accepted", "generated", "hand", "where", "undo", "resources", "next"]);
     expect(html).toContain("Page 10 of 11");
     expect(html).toContain("Page 11 of 11");
-    expect(text(pageOf(html, "hand"))).toContain("Manual matches A person chose the cloud resource for 2 resources. A clean plan confirms each object fits the code. It cannot tell apart objects the code describes identically. Folder Resources net 2");
+    expect(text(pageOf(html, "hand"))).toContain("Manual matches A person chose the live resource for 2 resources. A clean plan confirms each object fits the code. It cannot tell apart objects the code describes identically. Folder Resources net 2");
     expect(pageOf(html, "resources")).toContain('<td data-h="Address">aws_thing.net_0</td><td data-h="Folder">net</td><td data-h="Deployment"></td><td data-h="ID" class="id">vpc-0abc</td>');
   });
 
@@ -602,7 +602,7 @@ describe("the cold-start report deck", () => {
       ["resources", "0 of 7", "0 of 7", "in state"],
       ["plan", "No state", "No record", "of a plan"],
     ]);
-    expect(html).toContain('data-note="resources">6 are not linked to a cloud resource yet. 1 of 7 found in the account.</span>');
+    expect(html).toContain('data-note="resources">6 are not linked to a live resource yet. 1 of 7 found in the account.</span>');
     expect(text(pageOf(html, "next"))).toContain("aws_thing.app_0 app No match is on record.");
     expect(accountLine(html)).toBe("Two scans show nothing created, changed or deleted in us-east-1.");
     expect(html).toContain('<p class="line none" data-closing="account-line">');
@@ -874,7 +874,7 @@ describe("resources of other providers", () => {
     const html = coldStartPage(f, WHEN);
     expect(status(html)[1]).toBe("Not finished. 1 of 9 resources is not in state yet.");
     expect(cells(html).find((c) => c[0] === "resources")[2]).toBe("8 of 9");
-    expect(text(pageOf(html, "hand"))).toContain("A person chose the cloud resource for 1 resource.");
+    expect(text(pageOf(html, "hand"))).toContain("A person chose the live resource for 1 resource.");
     expect(text(pageOf(html, "next"))).toContain("aws_thing.app_0 app provider datadog is outside this guide");
     const open = pageOf(html, "next");
     expect(text(open)).toContain("aws_thing.app_0 app datadog Match it by hand.");
@@ -1022,7 +1022,7 @@ describe("the recovery report a team signs: each claim backed", () => {
     expect(acct).toContain("Changed by this recovery's applies: 2 resources");
     expect(acct).toContain("aws_thing.app[0] app Written to the account: publish: false to true, db_password. Old value not kept. No difference");
     expect(acct).toContain("aws_thing.app[1] app Recorded in state only: confirmation_timeout_in_minutes. The import could not read it back. No difference");
-    expect(acct).toContain("The second scan shows no difference on aws_thing.app[0] and aws_thing.app[1]. The scan reads only what the cloud reports for each resource.");
+    expect(acct).toContain("The second scan shows no difference on aws_thing.app[0] and aws_thing.app[1]. The scan reads only what the account reports for each resource.");
     // On a cluster the same sentence says what the cluster reports for each object.
     const onCluster = mixed();
     onCluster.run.nouns = { scope: "cluster", place: "namespace" };
@@ -1071,7 +1071,7 @@ describe("the recovery report a team signs: each claim backed", () => {
     // The regenerated value is in the state and listed apart, never in the resource count.
     expect(cells(html)[1][0]).toBe("resources");
     expect(cells(html)[1][1]).toBe("0 of 9");
-    expect(text(where)).toContain("4 resources: 3 cloud resources and 1 generated value");
+    expect(text(where)).toContain("4 resources: 3 live resources and 1 generated value");
     // How each was matched sums to the total.
     const how = text(pageOf(html, "folders"));
     expect(how).toContain("How each resource was matched How Resources From the code's own identifiers 7 From tags 1 From matching settings 1 All 9");
@@ -1161,8 +1161,9 @@ describe("the report when moving to a new backend reads the tool's own reading o
     expect(v.plansClean).toBe(4);
     const html = text(coldStartPage(engineFacts()));
     expect(html).toContain("Tags on 20 resources. 24 records in the records bucket. No state lock.");
-    expect(html).toContain("The second scan shows them on 9. A scan does not read the tags of every type. The tool's own reading of each folder counts all 20.");
-    expect(html).toContain("The records bucket recs holds 24 records: what the tags cannot carry.");
+    // Done's sentence: the engine's count and the release dry run's reading, then the scan.
+    expect(html).toContain("The engine tagged 20 resources. The release dry run reads the tags on 20 of them. The second scan shows them on 9. A scan does not read the tags of every type.");
+    expect(html).toContain("The records bucket recs holds 24 records. The records hold what the tags cannot carry.");
   });
 
   it("counts the engine's tagging write where it is kept, says the release dry run's reading beside it, and says a stamped object it settles no identity for as stamped", () => {
@@ -1438,6 +1439,80 @@ describe("the report's nouns follow the estate's provider family", () => {
       expect(hits).toEqual([]);
     });
   }
+});
+
+describe("every page names where resources live in the estate's own family's nouns, both endings", () => {
+  const FAMILIES = {
+    aws: { nouns: { scope: "account", place: "region" }, scopeId: "123456789012", type: "aws_s3_bucket", place: "us-east-1" },
+    kubernetes: { nouns: { scope: "cluster", place: "namespace" }, scopeId: "kind-x", type: "kubernetes_config_map_v1", place: "default" },
+    azure: { nouns: { scope: "subscription", place: "location" }, scopeId: "00000000-0000-0000-0000-000000000000", type: "azurerm_storage_account", place: "eastus" },
+    gcp: { nouns: { scope: "project", place: "location" }, scopeId: "example-project", type: "google_storage_bucket", place: "us-central1" },
+  };
+  // Nouns of place: the scope words of every family, and the cloud (the word of an estate of several families).
+  const PLACE = ["cloud", "account", "subscription", "project", "cluster"];
+  const facts = (family, ending) => {
+    const F = FAMILIES[family];
+    const node = (root, i) => ({ address: `${F.type}.${root}_${i}`, root, source: "engine", ownership: "" });
+    const k = (x) => `cloud/${family}/${F.scopeId}/${F.place}/${F.type}/${x}`;
+    const engine = (n) => ({ estate: `acme-${n}`, bucket: "acme-records", tagged: 2, stamped: 2, records: 1, outputs: 1, addresses: [`${F.type}.${n}_0`, `${F.type}.${n}_1`], unread: [], plan: { at: "2026-12-12T10:10:00Z", noChanges: true, add: 0, change: 0, destroy: 0, outputsOnly: false }, published: [] });
+    const stateless = ending === "stateless";
+    const u = (root, n, o = {}) => {
+      const x = unit(root, n, o);
+      if (!stateless) return x;
+      const { stateTarget: _s, ...rest } = x;
+      return { ...rest, engine: engine(root), resources: Array.from({ length: n }, (_, i) => `${F.type}.${root}_${i}`) };
+    };
+    return {
+      files: { name: "estate", roots: [{ dir: "net" }, { dir: "app" }], declared: { unmapped: [], regions: [] }, nodes: [node("net", 0), node("net", 1), node("app", 0), node("app", 1)] },
+      graph: {
+        sources: [{ source: "index", scopeKey: `cloud/${family}/${F.scopeId}/ab12cd`, indexVersion: "20261212T101500Z-ab12cd34ef56.json", nodes: 5, coverage: { declaredUnlisted: [] } }],
+        pairing: [{ root: "net", report: { paired: [{ address: `${F.type}.net_0`, id: "x-0", native_id: "x-0" }], owned: [] } }],
+      },
+      diff: { diff: { nodes: { added: [{ key: k("stray") }], removed: [], changed: [{ key: k("hand-edited"), properties: [{ path: "attrs.labels.team" }] }] } }, tagChanges: stateless ? [{ key: k("net_0"), added: [{ tag: "tofu-estate", after: "acme-net" }], removed: [], changed: [] }] : [] },
+      run: {
+        ending,
+        nouns: F.nouns,
+        firstListing: { at: "2026-12-12T09:40:00Z", resources: 5 },
+        secondListing: { at: "2026-12-12T10:15:00Z", resources: 6 },
+        units: [
+          u("net", 2, { acceptedChanges: [{ address: `${F.type}.net_0`, attributes: ["labels"], kind: "real", why: "" }], applied: { add: 0, change: 1, destroy: 0 }, handMatched: 1, how: { hand: 1 } }),
+          // A generated value, a resource left out, and (moving to a new backend) one the tag write stamped that the release line reads no identity for.
+          { ...u("app", 2, { generated: [{ address: "random_password.app", course: stateless ? "record" : "import", foundIn: "secret.app" }], left: [{ address: `${F.type}.app_1`, why: "it is not in the state" }] }), ...(stateless ? { engine: { ...engine("app"), unread: [{ address: `${F.type}.app_0`, why: "no identity", stamped: true }] } } : {}) },
+        ],
+      },
+    };
+  };
+  for (const family of Object.keys(FAMILIES))
+    for (const ending of ["state", "stateless"])
+      it(`${family}, ${ending}: says ${FAMILIES[family].nouns.scope}, and no other family's noun of place`, () => {
+        const t = text(coldStartPage(facts(family, ending), WHEN));
+        const own = FAMILIES[family].nouns.scope;
+        expect(t).toContain(own);
+        // Product and flag names hold these words too: the records bucket's name, a Google Cloud product. A noun of place stands alone.
+        const others = PLACE.filter((w) => w !== own);
+        const hits = (t.match(new RegExp(`.{0,50}\\b(${others.join("|")})('s|s)?\\b.{0,50}`, "gi")) || []).filter((h) => !/Google Cloud|cloud\/|--[a-z-]*(project|account)|example-project/i.test(h));
+        expect(hits).toEqual([]);
+      });
+});
+
+describe("moving to a new backend, a folder whose every resource was left out", () => {
+  it("counts its resources as left out, never managed, names no import run, and gives each set-aside block its put-back line", () => {
+    const f = tagsFacts();
+    const eng = (tagged) => ({ estate: "acme", bucket: "acme-records", tagged, stamped: tagged, records: 0, outputs: 0, addresses: [], unread: [], plan: { at: "2026-12-12T10:10:00Z", noChanges: true, add: 0, change: 0, destroy: 0, outputsOnly: false }, published: [] });
+    const edge = ["helm_release.web", "tls_private_key.k", "tls_self_signed_cert.c", "kubernetes_secret_v1.tls"];
+    const units = [
+      { ...unit("net", 3), stateTarget: undefined, resources: ["aws_vpc.a", "aws_vpc.b", "aws_vpc.c"], engine: eng(3) },
+      { ...unit("edge", 4), stateTarget: undefined, resources: [], engine: eng(0), codeEdits: edge.map((address) => ({ kind: "set_aside", address, file: "edge/main.tf" })) },
+    ].map(({ stateTarget: _s, ...u }) => u);
+    const t = text(coldStartPage({ ...f, run: { ...f.run, units } }, WHEN));
+    expect(t).not.toMatch(/no import run named/);
+    expect(t).not.toMatch(/7 of 7 managed/);
+    expect(t).toMatch(/3 of 7 managed, 4 left out/);
+    // Each set-aside block with the line that puts it back, the one Done prints.
+    for (const a of edge) expect(t).toContain(`To put it back: behold cold-start . --answer put-back.edge.${a}=write`);
+    // Done's tag sentence: the engine's count and the release dry run's reading.
+    expect(t).toContain("The engine tagged 3 resources. The release dry run reads the tags on 3 of them.");
+  });
 });
 
 describe("the report's small grammar", () => {
