@@ -2747,15 +2747,19 @@ describe("behold cold-start: the wizard", () => {
       });
       expect(runs).toBe(1);
       const flat = text(t).replace(/\s+/g, " ");
-      expect(flat).toContain("app: the tagging write stopped with exit 2. 0 resource(s) stamped, 1 already stamped");
+      expect(flat).toContain("app: the tagging write stopped with exit 2: 1 of 3 tagged, 2 failed. 0 resource(s) stamped, 1 already stamped");
+      // Four courses at most, one marked: set aside, check again (of use after a change), stop. No block of the failed objects is in the code, so none leaves.
+      expect(flat).toContain("set app aside (recommended)");
+      expect(flat).toContain("check again (once you changed something)");
+      expect(flat).toContain("stop here");
       expect(flat).toContain(`FAILED: ${FAILED_WHY} (2 objects)`);
-      expect(flat.match(/FAILED: Stamping this aws_vpc/g)!.length).toBe(2);
+      expect(flat.match(/FAILED: Stamping this aws_vpc/g)!.length).toBe(1);
       expect(flat).not.toContain("The apply stopped.");
       expect(flat).not.toContain("Cloud configuration ignored");
       expect(flat.match(/Type yes to run the apply\. s shows/g)).toHaveLength(1);
     });
 
-    it("after a partial stamp the folder's plan stopping at unlabelled objects offers the same tagging write again, and it runs on yes", async () => {
+    it("after a partial stamp a restart never offers the same tagging write again: the stop with its courses comes back, and stop here is honoured", async () => {
       const { h, env, bin } = await atTags({ app: [{ name: "kube_context" }] }, ["--var", "kube_context=kind-test"], 'variable "kube_context" {\n  type = string\n}\n');
       h.engine.planIn = "app";
       const unlabelled = [
@@ -2766,7 +2770,8 @@ describe("behold cold-start: the wizard", () => {
         "",
       ].join("\n");
       // The first session: the write stamps part of the folder and fails the rest.
-      const first = scriptedTerm([{ line: "yes" }, "s"]);
+      // Stopped at the write's stop: 3 is "stop here".
+      const first = scriptedTerm([{ line: "yes" }, "3"]);
       await h.run(["--var", "kube_context=kind-test"], {
         env,
         term: first,
@@ -2779,25 +2784,59 @@ describe("behold cold-start: the wizard", () => {
       });
       // In that session the stop quotes the engine's lines, not the plan's dead end.
       expect(text(first).replace(/\s+/g, " ")).toContain(`FAILED: ${FAILED_WHY} (2 objects)`);
-      // The next session: the plan stops at the unlabelled object, and the tagging write is offered again.
+      // The next session: the same write failed for these inputs, so its stop comes back with its courses; stop here ends the walk.
       const ran: string[] = [];
-      const t = scriptedTerm([{ line: "yes" }, "q"]);
-      await h.run(["--var", "kube_context=kind-test"], {
+      const t = scriptedTerm(["3"]);
+      const r = await h.run(["--var", "kube_context=kind-test"], {
         env,
         term: t,
-        runLine: async (line, _cwd, _e, on) => {
+        runLine: async (line) => {
           ran.push(line);
-          on("1 resource(s) stamped, 2 already stamped, 0 recorded, 0 re-recorded for sensitivity only, 0 already recorded, 0 failed, 0 skipped. Plan the root again before anything else.");
-          h.engine.planError = "";
           return 0;
         },
       });
-      const out = text(t);
-      const flat = out.replace(/\s+/g, " ");
-      expect(flat).toContain("app: its plan stops at 1 live object the tagging write left untagged: aws_vpc.other.");
-      expect(flat).toContain("This writes ownership tags on the objects of this folder still untagged.");
-      expect(out).not.toContain("[Enter] check again");
-      expect(ran).toEqual([`cd app && CHOUDOUFU_DATA_HOME=${h.engine.dryEnv.find((d) => d.root === "app")!.home} ${bin} live-import -ids=pairs.jsonl -approve`]);
+      const flat = text(t).replace(/\s+/g, " ");
+      expect(flat, text(t)).toContain("app: the tagging write failed, and behold does not offer it again unchanged.");
+      expect(flat).toContain(`FAILED: ${FAILED_WHY} (2 objects)`);
+      expect(flat).not.toContain("This writes ownership tags on the objects of this folder still untagged.");
+      expect(flat).toContain("Stopped: you chose to stop here.");
+      expect(ran).toEqual([]);
+      expect(r.code).not.toBe(EXIT.recovered);
+      // --status names the partial write, and the folder is not done.
+      const st = await h.json(["--var", "kube_context=kind-test", "--status"]);
+      const row = st.doc.folders.find((x: { unit: string }) => x.unit === "app");
+      expect(row.state).toBe("1 of 3 tagged, 2 failed");
+      expect(row.done).toBe(false);
+      void bin;
+    });
+
+    it("a tagging write that failed for some objects: four courses with set-aside marked, and leaving the failed objects out lists each reader with its pair status, comments them out, and keeps the stamped ones", async () => {
+      const { h, env } = await atTags({ app: [{ name: "kube_context" }] }, ["--var", "kube_context=kind-test"], 'variable "kube_context" {\n  type = string\n}\n');
+      // aws_vpc.main is in the folder's main.tf already.
+      writeFileSync(join(h.dir, "app", "vpcs.tf"), 'resource "aws_vpc" "other" {\n  cidr_block = "10.1.0.0/16"\n}\n\nresource "aws_route_table" "r" {\n  vpc_id = aws_vpc.other.id\n}\n');
+      let runs = 0;
+      // yes runs the write; 2 picks "leave the failed objects out"; then stop.
+      const t = scriptedTerm([{ line: "yes" }, "2", "q"]);
+      await h.run(["--var", "kube_context=kind-test"], {
+        env,
+        term: t,
+        runLine: async (_line, _cwd, _e, on) => {
+          runs++;
+          failedTwice(on, 1);
+          return 2;
+        },
+      });
+      expect(runs).toBe(1);
+      const flat = text(t).replace(/\s+/g, " ");
+      expect(flat).toContain("app: the tagging write failed, and behold does not offer it again unchanged.");
+      expect(flat).toContain("1 of 3 tagged, 2 failed");
+      expect(flat).toMatch(/› 1 set app aside \(recommended\) 2 leave the failed objects out with its readers 3 check again \(once you changed something\) 4 stop here/);
+      expect(flat).toContain("Leaving aws_vpc.main and aws_vpc.other out comments their blocks out of app. 1 block reads them and leaves with them: aws_route_table.r (not paired). The objects it tagged stay tagged.");
+      const code = readFileSync(join(h.dir, "app", "vpcs.tf"), "utf8");
+      for (const a of ["aws_vpc.other", "aws_route_table.r"]) expect(code).toContain(`# Set aside by the cold-start guide until after the import: ${a}`);
+      expect(readFileSync(join(h.dir, "app", "main.tf"), "utf8")).toContain("# Set aside by the cold-start guide until after the import: aws_vpc.main");
+      // The same write is not offered again for these objects: the folder's runs read afresh.
+      expect(flat.match(/Type yes to run the apply\. s shows/g)).toHaveLength(1);
     });
 
     it("an approve that exits 0 having written nothing is one stop with the engine's reason, never the same write offered again", async () => {
@@ -2819,12 +2858,12 @@ describe("behold cold-start: the wizard", () => {
       expect(out).not.toContain("The state has not changed yet.");
       const flat = out.replace(/\s+/g, " ");
       expect(flat).toContain("app: the engine wrote no tags. It refused 1 of 1 pair. Its reason: the root's plan is the bar, and the root could not be planned: No value for required variable");
-      // The stop once, and once more after check again: no apply screen in between.
-      expect(flat.match(/Its reason: /g)).toHaveLength(2);
+      // The stop once, with its courses: Enter sets the folder aside, and the same write is never offered again.
+      expect(flat.match(/Its reason: /g)).toHaveLength(1);
       expect(flat.match(/Type yes to run the apply\. s shows/g)).toHaveLength(1);
-      expect(out).toContain("Fix that, then check again");
-      // Checked again with nothing changed: the same stop, and stopping is offered beside it.
-      expect(out).toContain("This came back unchanged.");
+      expect(flat).toContain("set app aside (recommended)");
+      // Set aside: the walk goes on with the other folder.
+      expect(flat.slice(flat.indexOf("set app aside (recommended)"))).toContain("behold writes this file as net/estate.chdf.hcl.");
       expect(r.code).not.toBe(EXIT.recovered);
     });
   });
@@ -5472,6 +5511,27 @@ describe("behold cold-start: a resource the plan would make", () => {
     expect(r.out).toContain("--answer 'match.app.aws_sqs_queue.x=id:<import id>'");
     r = await h.run(["--answer", "match.app.aws_sqs_queue.x=id:https://sqs/1/x"]);
     expect(readFileSync(join(h.dir, "app", "pairs.jsonl"), "utf8")).toContain("https://sqs/1/x");
+  });
+
+  it("match it now pairs the folder afresh first; found nothing, the hand-match question marks leave it out, and the would-create question never comes back the same", async () => {
+    const h = harness({ planAdds: { app: ["aws_sqs_queue.x"] } });
+    writeFileSync(join(h.dir, "app", "q.tf"), 'resource "aws_sqs_queue" "x" {}\n');
+    await toPlan(h);
+    const pairs = () => h.calls.filter((c) => c.cwd.endsWith("/app") && c.args.some((a) => a.startsWith("-pair-out="))).length;
+    const p0 = pairs();
+    let r = await h.run(["--answer", "add.app.aws_sqs_queue.x=match"]);
+    // A fresh pairing ran before the question.
+    expect(pairs()).toBeGreaterThan(p0);
+    expect(r.out).toContain("The plan would make aws_sqs_queue.x. If it exists, give its import id.");
+    const m = await statusHold(h, "match.app.aws_sqs_queue.x");
+    expect(m.choices.find((c: Any) => c.value === "out").text).toMatch(/\(recommended\)$/);
+    expect(r.out).not.toContain("--answer 'add.app.aws_sqs_queue.x=match");
+    // Left out at its Match question: the next stop sets its block aside, marked; the would-create question with "match it now" never comes back.
+    r = await h.run(["--answer", "match.app.aws_sqs_queue.x=out"]);
+    expect(r.out).toContain("write: Set it aside (recommended)");
+    expect(r.out).not.toContain("add.app.aws_sqs_queue.x=match");
+    r = await h.run(["--answer", "set-aside.app.aws_sqs_queue.x=write"]);
+    expect(r.out).not.toContain("add.app.aws_sqs_queue.x=match");
   });
 
   it("it is new: keep it for later sets its block aside with the same edit, said as one to put back", async () => {
