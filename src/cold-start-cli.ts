@@ -3441,7 +3441,7 @@ function engineCandidates(report: Any, address: string): boolean {
 }
 
 /** A leave-out as the server answers it: the blocks that go, readers first, each with its edit; or why it cannot be written; or, for one instance, what its for_each reads. */
-type LeavePlan = { order: string[]; edits: Map<string, Any>; error?: string; wide?: string; orderOnly?: string[]; readers?: string[] };
+type LeavePlan = { order: string[]; edits: Map<string, Any>; error?: string; wide?: string; orderOnly?: string[]; readers?: string[]; keeps?: { subs: Any[]; edits: Any[] } };
 
 /** What leaving a resource out takes: its block, and every block that reads it, found reader by reader. */
 async function leavePlan(s: Session, r: Any, address: string): Promise<LeavePlan> {
@@ -3459,11 +3459,35 @@ async function leavePlan(s: Session, r: Any, address: string): Promise<LeavePlan
     if (a === address && Array.isArray(res.orderOnly)) firstOrderOnly = res.orderOnly.filter((x: unknown): x is string => typeof x === "string");
     for (const y of (res.readers || []) as string[]) if (!seen.includes(y)) seen.push(y);
   }
-  return { order: [...seen].reverse(), edits, orderOnly: firstOrderOnly };
+  const order = [...seen].reverse();
+  // The readers that stay: each reference to an argument a leaving block sets, put back as that block's own expression.
+  const keeps = await keepReaders(s, r, order);
+  return { order, edits, orderOnly: firstOrderOnly, ...(keeps && keeps.subs.length ? { keeps } : {}) };
+}
+
+/** The edits that keep a leave-out's readers, as the server answers them for the blocks in `order`. */
+async function keepReaders(s: Session, r: Any, order: string[]): Promise<{ subs: Any[]; edits: Any[] } | undefined> {
+  const res = order.length ? await keepReadersQuery(s, r, order) : null;
+  return res && Array.isArray(res.subs) && Array.isArray(res.edits) ? { subs: res.subs, edits: res.edits } : undefined;
+}
+
+function keepReadersQuery(s: Session, r: Any, order: string[]): Promise<Any> {
+  const q = new URLSearchParams({ root: r.dir });
+  for (const x of order) q.append("along", x);
+  return s.request(`/api/cold-start/keep-readers?${q}`).then((x) => x.json()).catch(() => null);
 }
 
 /** Write a leave-out: each block commented out, readers first, the server checking that every reader leaves with it. */
 async function writeLeave(s: Session, r: Any, order: string[], why: string): Promise<string | undefined> {
+  // The readers that stay first: once they read their own copy of each value, the blocks can go.
+  const kept = await keepReadersQuery(s, r, order);
+  for (const e of (kept && Array.isArray(kept.edits) ? kept.edits : []) as Any[]) {
+    const w = await s.post("/api/cold-start/keep-readers", { root: r.dir, along: order, file: e.file, sha: e.sha });
+    if (w.status !== 200) return w.body.error || "The edit was refused.";
+    s.noteEdit(w.body.file || e.file);
+    const n = ((kept.subs || []) as Any[]).filter((x) => x.file === e.file).length;
+    s.io.stderr(`Edited ${w.body.file || e.file}: ${n} reference${n === 1 ? "" : "s"} to ${listWords([...new Set(((kept.subs || []) as Any[]).filter((x) => x.file === e.file).map((x) => String(x.target)))])} now ${n === 1 ? "reads its" : "read their"} own value.\n`);
+  }
   for (const a of order) {
     const q = new URLSearchParams({ root: r.dir, address: a });
     for (const x of order) q.append("along", x);
@@ -3477,12 +3501,23 @@ async function writeLeave(s: Session, r: Any, order: string[], why: string): Pro
   return undefined;
 }
 
-/** The words for a leave-out's edits: each block, its file, and its diff. */
+/** The words for a leave-out's edits: each reader kept and the expression put in its reference's place, then each block, its file, and its diff. */
 function leaveDiffs(p: LeavePlan): string[] {
-  return p.order.flatMap((a) => {
-    const e = p.edits.get(a);
-    return e ? [`${a} (${e.file}):`, ...(e.diff as string[]).map((l) => `  ${l}`)] : [];
-  });
+  const k = p.keeps;
+  const kept = k && k.subs.length
+    ? [
+        `${k.subs.length === 1 ? "1 reference stays: it reads an argument the block sets in its own code, and that expression takes its place" : `${k.subs.length} references stay: each reads an argument the block sets in its own code, and that expression takes its place`}, so terraform computes the same value.`,
+        ...k.subs.map((x: Any) => `  ${x.file}:${x.line}${String(x.place).includes(":") ? "" : ` (${x.place})`}: ${x.ref} becomes ${x.expr}`),
+        ...k.edits.flatMap((e: Any) => [`${e.file}:`, ...(e.diff as string[]).map((l) => `  ${l}`)]),
+      ]
+    : [];
+  return [
+    ...kept,
+    ...p.order.flatMap((a) => {
+      const e = p.edits.get(a);
+      return e ? [`${a} (${e.file}):`, ...(e.diff as string[]).map((l) => `  ${l}`)] : [];
+    }),
+  ];
 }
 
 /** The blocks a leave-out takes with it, counted, each with whether it is matched: a matched one leaves the recovery too. */
@@ -3500,8 +3535,17 @@ export function readerWords(readers: readonly string[], paired: readonly string[
  * same edit, its block set aside for the person to put back after the
  * recovery; or leave it for the person. Making it is never offered.
  */
-async function addHold(s: Session, r: Any, address: string, report: Any, stop: string[], adds: string[]): Promise<Hold> {
-  const code = `add.${r.key}.${address}`;
+/**
+ * How a dry run's stop asks the same question: its own code and first line,
+ * the engine's words quoted first, the replaces that follow from this
+ * resource, whether matching it again is a course (a refused pair is matched
+ * already), and the course to mark (set it aside, for a live resource the
+ * move keeps for later).
+ */
+type AddAsk = { code?: string; ask?: string; lead?: string[]; follows?: string[]; noMatch?: boolean; prefer?: "later"; unmarked?: boolean };
+
+async function addHold(s: Session, r: Any, address: string, report: Any, stop: string[], adds: string[], o: AddAsk = {}): Promise<Hold> {
+  const code = o.code ?? `add.${r.key}.${address}`;
   // A resource a module makes leaves with the module call's instance that makes it: its module block, or one key of its for_each.
   const inModule = moduleInstanceOf(address);
   const target = inModule ?? address;
@@ -3530,10 +3574,14 @@ async function addHold(s: Session, r: Any, address: string, report: Any, stop: s
   const noCandidate = !engineCandidates(report, address);
   const recommend0 = inModule ? (noCandidate && writable && !takenMatched.length && !(whole && siblings.some((x) => paired.includes(x))) ? (whole ? "block" : "out") : "leave") : !plan.error && !whole && noCandidate ? "out" : undefined;
   // One course is always marked: the narrower edit when every reader only orders after it, and leaving it for the person when nothing else can be.
-  const recommend = depsOnly && recommend0 === "out" ? "order" : (recommend0 ?? "leave");
+  // A live resource the dry run stops on: setting its block aside (with its readers) is marked, whatever the pairing offered.
+  const preferred = o.unmarked ? (writable && whole ? "block" : writable ? "out" : "leave") : o.prefer === "later" ? (writable && !whole && !inModule ? "later" : writable && whole ? "block" : writable ? "out" : "leave") : undefined;
+  const recommend = preferred ?? (depsOnly && recommend0 === "out" ? "order" : (recommend0 ?? "leave"));
   const rec = (v: string) => (recommend === v ? " (recommended)" : "");
-  const ask = `The plan would make ${address}${left ? ", which was left out at Match" : ""}.`;
+  const ask = o.ask ?? `The plan would make ${address}${left ? ", which was left out at Match" : ""}.`;
   const notes = [
+    ...(o.lead ?? []),
+    ...(o.follows && o.follows.length ? [`${o.follows.length} more follow${o.follows.length === 1 ? "s" : ""} from this: the dry run would replace ${listWords(o.follows)}, ${o.follows.length === 1 ? "which reads" : "which read"} it.`] : []),
     ...(inModule ? [`${address} is made by ${target}. Leaving it out takes ${takes.length === 1 ? "this resource" : `all ${takes.length} of its resources`} with it: ${listWords(takes)}.${takenMatched.length ? ` ${listWords(takenMatched)} ${takenMatched.length === 1 ? "is" : "are"} matched and leave${takenMatched.length === 1 ? "s" : ""} the match too.` : ""}`] : []),
     ...(readers.length ? [readerWords(readers, paired)] : []),
     ...(depsOnly ? [`${depsOnly.length === 1 ? `${depsOnly[0]} only orders` : `${listWords(depsOnly)} only order`} after it, through depends_on. Dropping that entry keeps ${depsOnly.length === 1 ? "it" : "them"} in ${r.label}.`] : []),
@@ -3545,20 +3593,28 @@ async function addHold(s: Session, r: Any, address: string, report: Any, stop: s
       .map(([name]) => `It holds the secret ${name}, which is left out with it: its plan read an empty value for ${name}. Leaving it out keeps that value out of your ${G.nouns().scope}.`),
   ];
   const body = [...notes, ...leaveDiffs(plan)];
-  const outText = `behold comments out ${listWords(plan.order)}, then plans ${r.label} again`;
+  const keptN = plan.keeps ? plan.keeps.subs.length : 0;
+  const outText = `behold comments out ${listWords(plan.order)}${keptN ? `, puts each kept reader's value in place of ${keptN === 1 ? "its reference" : `its ${keptN} references`}` : ""}, then plans ${r.label} again`;
   const choices: Hold["choices"] = [
     // A module's resource already left out at Match: its Match question has nothing more to write, so it is not offered again.
-    ...((inModule && left) || declined ? [] : [{ value: "match", text: "Match it now: back to its Match question, to type its import id or leave it out", label: "match it now" }]),
+    ...((inModule && left) || declined || o.noMatch ? [] : [{ value: "match", text: "Match it now: back to its Match question, to type its import id or leave it out", label: "match it now" }]),
     ...(depsOnly ? [{ value: "order", text: `Keep ${listWords(depsOnly)}: drop ${depsOnly.length === 1 ? "its" : "their"} depends_on entry for ${address}, then leave ${address} out alone${rec("order")}`, label: `keep ${depsOnly.length === 1 ? "its reader" : "its readers"}, drop the depends_on entry${rec("order")}` }] : []),
-    ...(writable && !whole ? [{ value: "out", text: `${inModule ? `Leave ${target} out` : "Leave it out"}: ${outText}${rec("out")}`, label: `${inModule ? `leave ${target} out` : "leave it out"}${readers.length ? " with its readers" : ""}${rec("out")}` }] : []),
+    ...(writable && !whole ? [{ value: "out", text: `${inModule ? `Leave ${target} out` : o.unmarked ? "Leave it out for now" : "Leave it out"}: ${outText}${rec("out")}`, label: `${inModule ? `leave ${target} out` : o.unmarked ? "leave it out for now" : "leave it out"}${readers.length ? " with its readers" : ""}${rec("out")}` }] : []),
     ...(writable && whole ? [{ value: "block", text: `Leave the whole block out: ${outText}${rec("block")}`, label: `leave the whole block ${block} out${rec("block")}` }] : []),
-    ...(writable && !whole && !inModule ? [{ value: "later", text: "It is new: keep it for later. Its block is set aside in the code, for you to put back after the recovery", label: "it is new: keep it for later" }] : []),
+    ...(writable && !whole && !inModule && !o.unmarked
+      ? [
+          o.prefer === "later"
+            ? { value: "later", text: `Set it aside: ${outText}. Its ${readers.length ? "blocks are" : "block is"} marked in the code, for you to put back after the move${rec("later")}`, label: `set it aside${readers.length ? " with its readers" : ""}${rec("later")}` }
+            : { value: "later", text: "It is new: keep it for later. Its block is set aside in the code, for you to put back after the recovery", label: "it is new: keep it for later" },
+        ]
+      : []),
     { value: "leave", text: `Leave it for me: the folder waits, and the other folders go on${rec("leave")}`, label: `leave it for me${rec("leave")}` },
   ];
   return {
     code,
     unit: r.key,
-    text: [`${ask} If it exists, match it. If it is new, take it out and set its block aside.`, ...notes].join(" "),
+    // A dry run's stop says its engine's words in the detail only, quoted on their own lines.
+    text: o.ask ? ask : [`${ask} If it exists, match it. If it is new, take it out and set its block aside.`, ...notes].join(" "),
     detail: body,
     screen: { ask, body, ...(recommend ? {} : { noDefault: true }) },
     choices,
@@ -3613,7 +3669,7 @@ async function addHold(s: Session, r: Any, address: string, report: Any, stop: s
       s.kept.matchOut[r.key] = [...new Set([...(s.kept.matchOut[r.key] || []), ...matched, ...now.order.filter((x) => x === address || x === block), ...(inModule ? [address] : [])])];
       if (s.kept.matchNow?.[r.key]) s.kept.matchNow[r.key] = s.kept.matchNow[r.key]!.filter((x) => !gone(x));
       s.save();
-      if (matched.length) {
+      if (matched.length && s.state.choice !== "stateless") {
         // The imports file is written again without them.
         s.tried.delete(`imports@${r.key}`);
         await s.run("imports", r.unit);
@@ -3623,6 +3679,86 @@ async function addHold(s: Session, r: Any, address: string, report: Any, stop: s
       return undefined;
     },
   };
+}
+
+/**
+ * Moving to a new backend, a dry run that stops on what its plan would make,
+ * the pairs it refuses, or what it would replace, read from the engine's
+ * document (its plan's creates and replaces, each entry's status and reason,
+ * its bar_reason). Each resource it would create is the state ending's
+ * would-create question. A refused pair is the engine's words quoted once
+ * with its address, and its courses: set it aside with its readers (marked),
+ * leave it out with them, or leave it for the person. A replace that only
+ * follows from one of those (a block that reads it) is said under it. Any
+ * other replace is the forced-replace question where the engine proves its
+ * forcing paths unread, else the same three courses with the engine's
+ * reason. Undefined when the dry run stops on anything else.
+ */
+async function dryRunHolds(s: Session, r: Any): Promise<Hold[] | undefined> {
+  const doc: Any = r.unit && r.unit.data && r.unit.data.dryRun;
+  if (!doc || !r.dry || r.dry.waits.length) return undefined;
+  const plan: Any = doc.plan || {};
+  if ((plan.deletes || []).length || plan.error) return undefined;
+  const lost = new Set<string>(((r.dry.generated || []) as Any[]).map((g) => g.address));
+  const creates: string[] = ((r.dry.creates || []) as string[]).filter((a) => !lost.has(a));
+  const refused: Any[] = ((doc.entries || []) as Any[]).filter((e) => e && e.status === "REFUSED" && typeof e.address === "string");
+  const replaces: string[] = ((plan.replaces || []) as string[]).filter((a) => typeof a === "string");
+  // Only these kinds: a missing id or a lost value keeps its own stop.
+  if (!creates.length && !refused.length && !replaces.length) return undefined;
+  if (r.dry.todo.length !== creates.length + refused.length + replaces.length) return undefined;
+  const report = (G.pairFacts(s.state, s.F).rows as Any[]).find((x) => x.key === r.key)?.section?.report || {};
+  const stop = [`${r.label}: ${r.dry.line}`, ...r.dry.todo];
+  const pairs = pairsAddressesOf(join(s.project, r.dir, (r.unit && r.unit.data && r.unit.data.pairs) || "pairs.jsonl"));
+  const blockOf0 = (a: string) => a.replace(/\[[^\]]*\]$/, "");
+  const roots = [...new Set([...refused.map((e) => String(e.address)), ...creates])];
+  // An instance stands for its block only when every instance the pairing, the dry run and the plan name is one of these.
+  const named = [...new Set([...pairs, ...reportAddresses(report), ...((doc.entries || []) as Any[]).map((e) => String(e && e.address)), ...roots])];
+  const blockOf = (a: string): string => {
+    const b = blockOf0(a);
+    return b !== a && named.filter((x) => x.startsWith(`${b}[`)).every((x) => roots.includes(x)) ? b : a;
+  };
+  const quote = (t: string) => `  "${String(t).replace(/\s+/g, " ").trim()}"`;
+  const claimed = new Set<string>();
+  const holds: Hold[] = [];
+  for (const a of [...new Set(roots.map(blockOf))]) {
+    const mine = refused.filter((e) => e.address === a || blockOf0(e.address) === a);
+    const lp = await leavePlan(s, r, a);
+    const lpWide = lp.wide !== undefined ? await leavePlan(s, r, blockOf0(a)) : lp;
+    const follows = replaces.filter((x) => !claimed.has(x) && (lpWide.order.includes(x) || lpWide.order.includes(blockOf0(x))));
+    for (const x of follows) claimed.add(x);
+    if (mine.length) {
+      const makes = creates.some((c) => c === a || blockOf0(c) === a);
+      holds.push(
+        await addHold(s, r, a, report, stop, creates, {
+          code: `dry.${r.key}.${a}`,
+          ask: `The engine refuses the pair of ${a}${makes ? ", so the dry run would create it" : ""}.`,
+          lead: [mine.length === 1 ? `The engine's words for ${mine[0].address}:` : "The engine's words:", ...mine.flatMap((e) => [...(mine.length === 1 ? [] : [`${e.address}:`]), quote(e.reason || "no reason given")])],
+          follows,
+          noMatch: true,
+          prefer: "later",
+        }),
+      );
+    } else holds.push(await addHold(s, r, a, report, stop, creates, { follows }));
+  }
+  const proofs: Map<string, ReplaceProof[]> | null = G.replaceUnread({ importsRun: doc });
+  for (const a of replaces.filter((x) => !claimed.has(x))) {
+    const l = proofs && proofs.get(a);
+    if (l && l.length && l.every((p) => p.proven)) {
+      const x = { address: a, attrs: [...new Set(l.map((p) => p.path))], forced: true, forcingPaths: l.map((p) => p.key) };
+      holds.push(await importReplaceHold(s, r, { ...x, refs: ignoreRefs(proofs, x) }, `The dry run would replace ${a}: the provider does not read ${x.attrs.join(", ")} from the ${G.nouns().scope === "cluster" ? "cluster" : "cloud"}.`, true, stop));
+      continue;
+    }
+    holds.push(
+      await addHold(s, r, a, report, stop, creates, {
+        code: `dry.${r.key}.${a}`,
+        ask: `The dry run would replace ${a}.`,
+        lead: ["The engine's reason:", quote(doc.bar_reason || "its plan replaces it")],
+        noMatch: true,
+        prefer: "later",
+      }),
+    );
+  }
+  return holds.length && holds.every((h) => h.choices.length) ? holds : undefined;
 }
 
 /** A leave-out's reason that says the block or the instance is out of the code already. */
@@ -3684,12 +3820,14 @@ async function leftOutBatchHold(s: Session, r: Any): Promise<Hold | undefined> {
     for (const a of p.order) if (!order.includes(a)) order.push(a);
     for (const [a, e] of p.edits) if (!edits.has(a)) edits.set(a, e);
   }
-  const merged: LeavePlan = { order, edits };
+  const keeps = await keepReaders(s, r, order);
+  const merged: LeavePlan = { order, edits, ...(keeps && keeps.subs.length ? { keeps } : {}) };
   const code = `left-out.${r.key}`;
   const readers = order.filter((a) => !out.includes(a) && !out.some((x) => x.replace(/\[[^\]]*\]$/, "") === a || moduleInstanceOf(x) === a || moduleInstanceOf(x)?.replace(/\[[^\]]*\]$/, "") === a));
-  const ask = `${r.label} left ${out.length === 1 ? `${out[0]} out` : `${out.length} resources out`} at Match. This edit comments ${order.length === 1 ? "its block" : "the blocks below"} out, ${out.length === 1 ? "so the plan does not make it" : "so the plan makes none of them"}.`;
+  const ask = `${r.label} left ${out.length === 1 ? `${out[0]} out` : `${out.length} resources out`} at Match. This edit comments ${order.length === 1 ? "its block" : "the blocks below"} out, ${out.length === 1 ? (G.noImportWords(out[0]) ? "so the plan does not apply it" : "so the plan does not make it") : "so the plan makes none of them"}.`;
   const them = out.length === 1 ? "it" : "them";
-  const body = [...(readers.length ? [`${listWords(readers)} ${readers.length === 1 ? "reads" : "read"} ${them}, so ${readers.length === 1 ? "it leaves" : "they leave"} with ${them}.`] : []), ...notes, ...leaveDiffs(merged)];
+  const patches = out.filter((a) => G.noImportWords(a)).map((a) => (out.length === 1 ? G.noImportWords(a) : `${a}: ${G.noImportWords(a)}`));
+  const body = [...(readers.length ? [`${listWords(readers)} ${readers.length === 1 ? "reads" : "read"} ${them}, so ${readers.length === 1 ? "it leaves" : "they leave"} with ${them}.`] : []), ...patches, ...notes, ...leaveDiffs(merged)];
   return {
     code,
     unit: r.key,
@@ -3963,6 +4101,9 @@ function matchHold(s: Session, r: Any, report: Any, engineRaw: Any): Hold {
     if (parents.length) {
       detail.push(`Its import id is built from ${parents.join(" and ")}, and the tool cannot render it. Type it.`, ...parentIds(s, r, parents).map((x) => `  ${x}`));
     } else if (said && said.text === String(raw.reason).trim()) detail.push(said.text);
+    // A kind that patches an object something else made: what its apply does, as behold knows it.
+    const patch = G.noImportWords(raw.address);
+    if (patch) detail.push(patch);
     if (help && !gone) detail.push(`Its import id has the form ${help.form}. This read-only line shows the parts:`, `  ${help.line.replace("{region}", region)}`);
   }
   // A match by hand, from the listed resources of its type no other block took: each with its name and tags.
@@ -4129,7 +4270,8 @@ async function decideState(s: Session): Promise<Action | undefined> {
   const order = G.orderFacts(s.state, s.F);
   for (const r of G.inOrder(sf.rows, sf.order)) {
     // A folder whose state is back plans again once code terraform's generator wrote is kept in it.
-    if (r.done && !generatedReplan(s, r)) continue;
+    // One recovered with no plan of its present files (answers this process was not handed, a file written since) plans again: its plan then says whether anything changed.
+    if (r.done && r.plan && !generatedReplan(s, r)) continue;
     const u = r.unit;
     const d = u.data;
     const hold = order.holds[r.key] || null;
@@ -5928,24 +6070,24 @@ async function decideStateless(s: Session): Promise<Action | undefined> {
       const unadmitted: Any[] = (r.dry && r.dry.unadmitted) || [];
       if (unadmitted.length) {
         const holds: Hold[] = [];
+        const report = (G.pairFacts(s.state, s.F).rows as Any[]).find((x) => x.key === r.key)?.section?.report || {};
+        const stop = [`${r.label}: ${r.dry.line}`, ...r.dry.todo];
         for (const x of unadmitted) {
-          const h = await setAsideHold(s, r, x.address, `${x.address} is of a type the tool cannot mark. The engine says: ${x.reason || "its type is outside the marker subset."}`);
-          h.code = `unmarked.${r.key}.${x.address}`;
-          h.flag = answerFlag(h.code, "write");
-          h.detail = [...UNMARKED_COURSES, ...(h.detail || [])];
-          h.choices = h.choices.map((c) => (c.value === "write" ? { ...c, text: "Leave it out for now: its block is commented out, and the rest of the folder goes on", label: "leave it out for now" } : c));
-          if (h.screen) h.screen = { ...h.screen, ask: `${x.address} is of a type the tool cannot mark. Leave it out for now?`, body: [`The engine says: ${x.reason || "its type is outside the marker subset."}`, ...UNMARKED_COURSES, ...(h.screen.body || [])] };
+          // Leaving it out for now is marked: readers that read an argument it sets keep that value in place of the reference; the rest leave with it.
+          const h = await addHold(s, r, x.address, report, stop, (r.dry && r.dry.creates) || [], {
+            code: `unmarked.${r.key}.${x.address}`,
+            ask: `${x.address} is of a type the tool cannot mark. Leave it out for now?`,
+            lead: [`The engine says: ${x.reason || "its type is outside the marker subset."}`, ...UNMARKED_COURSES],
+            noMatch: true,
+            unmarked: true,
+          });
           holds.push(h);
         }
         return { kind: "hold", holds };
       }
-      // Adds the dry run would make, and nothing else in the way: each block set aside on an answer, the edit shown first.
-      const creates: string[] = (r.dry && r.dry.creates) || [];
-      if (creates.length && r.dry && r.dry.todo.length === creates.length && !r.dry.waits.length) {
-        const holds: Hold[] = [];
-        for (const a of creates) holds.push(await setAsideHold(s, r, a, `The dry run would make ${a}. If it is new, set its block aside until after the move.`));
-        if (holds.every((h) => h.choices.length)) return { kind: "hold", holds };
-      }
+      // What the dry run would create, the pairs it refuses and what it would replace: each a question with its courses, the edit shown first.
+      const dryHolds = await dryRunHolds(s, r);
+      if (dryHolds) return { kind: "hold", holds: dryHolds };
       // A value that lived only in the lost state: its old value, typed with echo off, becomes its match.
       const lost: Any[] = (r.dry && r.dry.generated) || [];
       if (lost.length && r.dry && r.dry.todo.length === lost.length && !r.dry.waits.length) {
@@ -6373,6 +6515,15 @@ export async function decideDone(s: Session): Promise<Action | undefined> {
   return { kind: "recovered", text: [line, ...(d.notes || []), ...leftOutLines(s, facts), ...asideLines].filter(Boolean), after: (s.F.written || []).length ? [`To see what undoes the guide's edits: ${againLine(s)} --undo`] : [] };
 }
 
+/** The sentence for a unit whose reads wait on folders not back yet: "tracker waits for cluster's outputs. ...", or "" when it waits on none. */
+function upstreamWait(s: Session, u: Unit): string {
+  const h = G.orderFacts(s.state, s.F).holds[u.key];
+  if (!h || !["upstream", "repoint", "outputs"].includes(h.kind)) return "";
+  const reads = G.readsFacts(s.F);
+  const on: string[] = h.on.length ? h.on : ((reads.waits[u.dir] || []) as string[]).filter((d) => d !== u.dir);
+  return on.length ? G.waitsForLine(u.label, on.map((d) => G.folderLabel(d, s.F)), s.state.choice === "stateless") : "";
+}
+
 /**
  * A folder that waits at the end: everything else is recovered. Fixed and
  * checked again, or set aside by the person, so that Done names it.
@@ -6405,54 +6556,96 @@ function heldHold(s: Session, h: { dir: string; label: string; text: string[] },
   };
 }
 
-/** A folder's declared variables whose non-secret value this recovery was given and no .tfvars file of the folder sets. */
-export function tfvarsValues(dir: string, values: Record<string, string>, secretNames: readonly string[]): Record<string, string> {
+/**
+ * A folder's declared variables whose non-secret value this recovery was given
+ * and no variables file of the folder sets. `files`, when given, names the
+ * variables files that count (a deployment's own and the folder's shared
+ * ones); without it every .tfvars file of the folder counts.
+ */
+export function tfvarsValues(dir: string, values: Record<string, string>, secretNames: Iterable<string>, files?: readonly string[]): Record<string, string> {
   let names: string[] = [];
   let set = "";
   try {
     for (const f of readdirSync(dir)) {
       if (f.endsWith(".tf")) names.push(...[...readFileSync(join(dir, f), "utf8").matchAll(/^\s*variable\s+"([A-Za-z_][A-Za-z0-9_-]*)"/gm)].map((m) => m[1]!));
-      else if (f.endsWith(".tfvars")) set += `\n${readFileSync(join(dir, f), "utf8")}`;
+      else if (/\.tfvars(\.json)?$/.test(f) && (!files || files.includes(f))) set += `\n${readFileSync(join(dir, f), "utf8")}`;
     }
   } catch {
     return {};
   }
   const secret = new Set(secretNames);
-  return Object.fromEntries(names.filter((n) => values[n] !== undefined && !secret.has(n) && !new RegExp(`^\\s*${n}\\s*=`, "m").test(set)).sort().map((n) => [n, values[n]!]));
+  return Object.fromEntries([...new Set(names)].filter((n) => values[n] !== undefined && values[n] !== "" && !secret.has(n) && !new RegExp(`^\\s*"?${n}"?\\s*[=:]`, "m").test(set)).sort().map((n) => [n, values[n]!]));
 }
 
-/** Done's offer: each folder's non-secret values as a terraform.tfvars edit, so a plain terraform plan needs no flags. */
+/** The variables files terraform reads in a folder by itself: terraform.tfvars and each *.auto.tfvars. */
+function sharedVarFiles(dir: string): string[] {
+  try {
+    return readdirSync(dir).filter((f) => /^terraform\.tfvars(\.json)?$|\.auto\.tfvars(\.json)?$/.test(f));
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Done's offer: the non-secret values this recovery was given, as an edit of a
+ * variables file, so a plain terraform plan needs no flags. A folder deployed
+ * once: its terraform.tfvars. A deployment: its own .tfvars file when it has
+ * one, so its plan line (-var-file=<file>) plans with no other value; else the
+ * folder's terraform.tfvars, offered once with only the values every
+ * deployment was given alike. A secret is never offered.
+ */
 async function tfvarsHolds(s: Session): Promise<Hold[]> {
   const out: Hold[] = [];
   const answered = new Set(s.kept.tfvarsAnswered ?? []);
-  for (const u of s.units()) {
-    if (answered.has(u.key) || u.deployment) continue;
-    const values = tfvarsValues(join(s.project, u.dir), s.kept.values, s.kept.secretNames);
+  const secret = s.secretNames();
+  const units = s.units();
+  const offered = new Set<string>();
+  for (const u of units) {
+    const dir = join(s.project, u.dir);
+    const own = u.deployment ? String((u.dep && u.dep.varFile) || "") : "";
+    const ownFile = own && own.endsWith(".tfvars") && !own.includes("/") && existsSync(join(dir, own)) ? own : "";
+    // A deployment with no file of its own shares the folder's: one offer for the folder, of the values its deployments agree on.
+    const key = u.deployment && !ownFile ? `${u.dir}#shared` : u.key;
+    if (answered.has(key) || offered.has(key)) continue;
+    offered.add(key);
+    let file = "terraform.tfvars";
+    let values: Record<string, string>;
+    if (!u.deployment) values = tfvarsValues(dir, s.secrets(u), secret);
+    else if (ownFile) {
+      file = ownFile;
+      values = tfvarsValues(dir, s.secrets(u), secret, [ownFile, ...sharedVarFiles(dir)]);
+    } else {
+      const deps = units.filter((x: Any) => x.dir === u.dir && x.deployment);
+      const each = deps.map((x: Any) => tfvarsValues(dir, s.secrets(x), secret, sharedVarFiles(dir)));
+      values = Object.fromEntries(Object.entries(each[0] ?? {}).filter(([n, v]) => each.every((e) => e[n] === v)));
+    }
     if (!Object.keys(values).length) continue;
-    const res = await s.post("/api/cold-start/values-edit", { root: u.dir, file: "terraform.tfvars", values });
+    const res = await s.post("/api/cold-start/values-edit", { root: u.dir, file, values });
     const e = res.status === 200 && res.body.edit;
     if (!e) continue;
-    const code = `tfvars.${u.key}`;
+    const code = `tfvars.${key}`;
     const done = () => {
-      s.kept.tfvarsAnswered = [...(s.kept.tfvarsAnswered ?? []), u.key];
+      s.kept.tfvarsAnswered = [...(s.kept.tfvarsAnswered ?? []), key];
       s.save();
     };
+    const who = u.deployment && ownFile ? u.label : G.folderLabel(u.dir, s.F);
+    const names = Object.keys(values).join(", ");
     out.push({
       code,
       unit: u.key,
-      text: `${u.label}: a plain terraform plan needs ${Object.keys(values).join(", ")}. behold has them from this recovery. It can write them to ${e.file}, so the folder plans with no flags.`,
+      text: `${who}: a plain terraform plan${ownFile ? ` -var-file=${ownFile}` : ""} needs ${names}. behold has ${Object.keys(values).length === 1 ? "it" : "them"} from this recovery. It can write ${Object.keys(values).length === 1 ? "it" : "them"} to ${e.file}, so ${ownFile ? "that plan" : "the folder"} needs no other value.`,
       detail: e.diff,
-      screen: { ask: `Write ${Object.keys(values).join(", ")} to ${e.file}?`, body: e.diff },
+      screen: { ask: `Write ${names} to ${e.file}?`, body: e.diff },
       choices: [{ value: "write", text: `Write ${e.file}` }, { value: "leave", text: "Leave it: pass them with -var or TF_VAR_<name>" }],
       recommend: "write",
       flag: answerFlag(code, "write|leave"),
       apply: async (choice: string) => {
         if (choice === "leave") return done();
         if (choice !== "write") return `${choice} is not a choice here: write or leave.`;
-        const w = await s.post("/api/cold-start/values-edit", { root: u.dir, file: "terraform.tfvars", values, sha: e.sha });
+        const w = await s.post("/api/cold-start/values-edit", { root: u.dir, file, values, sha: e.sha });
         if (w.status !== 200) return w.body.error || "The edit was refused.";
         s.noteEdit(w.body.file || e.file);
-        s.io.stderr(`Wrote ${w.body.file || e.file}: ${Object.keys(values).join(", ")}.\n`);
+        s.io.stderr(`Wrote ${w.body.file || e.file}: ${names}.\n`);
         done();
         return undefined;
       },
@@ -6540,7 +6733,8 @@ function initMade(s: Session): string[] {
  * longer set aside.
  */
 export function leftOutLines(s: Session, facts?: Any): string[] {
-  if (s.state.choice === "stateless") return [];
+  // Moving to a new backend, the left-out list names the kinds that take no import, each with what its apply does: the rest are said by the tag count.
+  if (s.state.choice === "stateless") return patchLeftOut(s);
   const asideIn = new Map<string, string>();
   for (const c of (s.F.guide && s.F.guide.codeEdits) || []) if (c.kind === "set_aside" && c.address) asideIn.set(`${c.file}\u0000${c.address}`, c.removed ? "" : c.file);
   const runUnits: Any[] = (facts && facts.units) || [];
@@ -6562,20 +6756,40 @@ export function leftOutLines(s: Session, facts?: Any): string[] {
       // What is true of each: listed nowhere (it may be gone), or still in the cloud and only out of the state.
       (nothingListed(s, u.key, a) ? gone : live).push(a);
     }
-    const asideNow: string[] = tbl ? tbl.aside : [...new Set(addrs.filter((a) => fileOf(a)).map((a) => a.replace(/\[[^\]]*\]$/, "")))];
-    for (const a of asideNow) if (!backs.some((b) => b.a === a)) backs.push({ u, a });
+    // Each resource named above is put back by its own block's line, first; then any other block set aside in the folder.
+    const block = (a: string) => a.replace(/\[[^\]]*\]$/, "");
+    const asideNow: string[] = [...addrs.filter((a) => fileOf(a)).map(block), ...(tbl ? tbl.aside : [])];
+    for (const a of asideNow) if (!backs.some((b) => b.u.key === u.key && b.a === a)) backs.push({ u, a });
   }
   if (!named.length) return [];
   const say: string[] = [];
   if (live.length) say.push(`${live.length === 1 ? "It is" : `${live.length} are`} in the ${G.nouns().scope} and out of the state only${gone.length ? `: ${live.join(", ")}` : ""}. Put ${live.length === 1 ? "it" : "each"} back and match ${live.length === 1 ? "it" : "them"} to import ${live.length === 1 ? "it" : "them"}.`);
   if (gone.length) say.push(`${gone.length === 1 ? "It is" : `${gone.length} are`} listed nowhere${live.length ? `: ${gone.join(", ")}` : ""}. Once you are sure ${gone.length === 1 ? "it is" : "they are"} gone, delete ${gone.length === 1 ? "its" : "each"} commented block.`);
-  const first = backs[0];
+  const backLine = (b: { u: Any; a: string }) => `${againLine(s)} ${answerFlag(`put-back.${readableCode(`x.${b.u.key}`).slice(2)}.${b.a}`, "write")}`;
   return [
     `Left out of the state: ${named.join(", ")}.`,
     ...say,
     ...(finds.length ? [`${finds.length === 1 ? "This line finds it" : "These lines find each one"}:`, ...finds] : []),
-    ...(first ? [`To put one back and match it: ${againLine(s)} ${answerFlag(`put-back.${readableCode(`x.${first.u.key}`).slice(2)}.${first.a}`, "write")}`] : []),
+    ...(backs.length === 1 ? [`To put it back and match it: ${backLine(backs[0]!)}`] : backs.length ? ["To put one back and match it, its line:", ...backs.map((b) => `  ${b.u.label} ${b.a}: ${backLine(b)}`)] : []),
   ];
+}
+
+/** Moving to a new backend: each resource of a kind that takes no import, left out, with where its block is and what its apply does. */
+function patchLeftOut(s: Session): string[] {
+  const asideIn = new Map<string, string>();
+  for (const c of (s.F.guide && s.F.guide.codeEdits) || []) if (c.kind === "set_aside" && c.address) asideIn.set(String(c.address), c.removed ? "" : String(c.file));
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const u of s.units()) {
+    for (const a of leftOutOf(s, u.key)) {
+      const words = G.noImportWords(a);
+      if (!words || seen.has(`${u.dir}\u0000${a}`)) continue;
+      seen.add(`${u.dir}\u0000${a}`);
+      const file = asideIn.get(a.replace(/\[[^\]]*\]$/, ""));
+      out.push(`  ${u.label} ${a}${file ? ` (set aside in ${file})` : ""}: ${words.charAt(0).toLowerCase()}${words.slice(1)}`);
+    }
+  }
+  return out.length ? [`Left out, ${out.length === 1 ? "a kind" : "kinds"} that ${out.length === 1 ? "takes" : "take"} no import:`, ...out] : [];
 }
 
 /** A value given on an earlier run and not on this one: behold kept its name only, so it asks again before a run needs it. */
@@ -7593,7 +7807,10 @@ async function runPairs(s: Session, units: Unit[]): Promise<void> {
           })();
           const c = (rep && rep.counts) || null;
           // The engine's own count of declared resources with a pairs line: paired, and kept from the file.
-          if (c && typeof c.declared === "number" && typeof c.paired === "number") s.io.stderr(`matched ${u.label}: ${c.paired + (Number(c.kept) || 0)} of ${c.declared}\n`);
+          // A reader whose upstream is not back: its open matches wait for that folder, and the line says so rather than a count of what it could not match yet.
+          const waits = c && typeof c.declared === "number" && c.paired + (Number(c.kept) || 0) < c.declared ? upstreamWait(s, u) : "";
+          if (waits) s.io.stderr(`${waits}\n`);
+          else if (c && typeof c.declared === "number" && typeof c.paired === "number") s.io.stderr(`matched ${u.label}: ${c.paired + (Number(c.kept) || 0)} of ${c.declared}\n`);
           // Ids read from a log with no check against the type's import format: said, a count line when several.
           const loose = G.unprovenLogged(rep);
           if (loose.length) s.io.stderr(`${[G.unprovenLine(loose), ...(loose.length > 1 ? loose.map((x: Any) => `  ${x.address}: ${x.id} (${x.from})`) : [])].join("\n")}\n`);

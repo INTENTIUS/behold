@@ -14,7 +14,7 @@
 // can disagree. The report names no product but its own maker, in the small
 // provenance line on page 1. The page has no script and loads nothing: its
 // style is inline and its pictures are inline SVG.
-import { MARKER_TAGS, addressTable, appliedNames, closingCount, indexSources, ownChange, ownershipLine, OWNERSHIP_RUNGS, shellWord } from "./cold-start-steps.js";
+import { MARKER_TAGS, addressTable, appliedNames, closingCount, indexSources, ownershipLine, ownershipReasons, OWNERSHIP_RUNGS, shellWord, someoneElses, uncomparedLine, appliedQuietLine, stampWords, copiedLine, stampedKeys, diffOwners, markerChanges, noImportWords } from "./cold-start-steps.js";
 
 /**
  * The nouns the page says the estate's cloud with: the run's own (one
@@ -262,7 +262,10 @@ const RECORD_SAY = "cold-start-record/ holds the import blocks each folder used,
 /** What a person does with a resource set aside on purpose. */
 const ASIDE_TODO = "Delete its block once you are sure it is gone. Or put it back and match it.";
 /** A set-aside resource's to-do, true to why it was set aside: one seen live is put back or imported; any other may be gone. */
-export function asideTodo(why) {
+export function asideTodo(why, address = "") {
+  // A kind that takes no import: matching it is no course, and its apply is said as it is.
+  const patch = noImportWords(address);
+  if (patch) return `${patch} Put its block back when terraform is to keep those values.`;
   // Set aside for a reason that says the resource was seen: for_each keys behold could not settle, an id that did not line up, a refusal.
   if (/not statically known|undetermined|does not line up|ambiguous|refus|log names|listed/i.test(String(why || "")) && !/found nothing|no object|not found|does not exist|listed nowhere/i.test(String(why || ""))) return "It is still live and out of the state only. Put it back and match it, or import it by hand.";
   return ASIDE_TODO;
@@ -529,41 +532,49 @@ export function deckView(facts) {
   const ignored = edits.filter((e) => e.kind === "ignore_changes").reduce((a, e) => a + Math.max(1, e.attributes.length), 0);
 
   // What changed in the account that this recovery does not explain: one row per resource.
+  // Every object an apply of an update or a tag write of this recovery touched is its own; a time that moved alone is no change.
   const outside = [];
+  let uncompared = 0;
+  let copied = 0;
   if (hasDiff) {
-    const d = f.diff.diff.nodes || {};
-    const tagsOf = new Map(list(f.diff.tagChanges).map((c) => [c.key, c]));
-    // What the platform reports of itself, and the records an applied resource writes, are not someone else's.
     const ownNames = appliedNames(units.flatMap((u) => u.accepted.map((a) => a.address)), graph && graph.pairing);
-    const mine = (n) => !!ownChange(n, ownNames);
-    const explains = (key, attr) => readerWrites.some((r) => r.node === key) || settings.some((s) => (s.node ? s.node === key : s.ids.some((id) => key.endsWith(`/${id}`))) && flat(s.attribute) === flat(attr.split(/[.[]/)[0]));
-    for (const n of list(d.added)) if (!mine(n) && !readerWrites.some((r) => r.node === str(n.key))) outside.push({ key: str(n.key), name: resourceWords(n.key), what: ["Created"] });
-    for (const n of list(d.removed)) if (!mine(n) && !readerWrites.some((r) => r.node === str(n.key))) outside.push({ key: str(n.key), name: resourceWords(n.key), what: ["Deleted"] });
-    for (const n of list(d.changed)) {
-      if (mine(n)) continue;
-      const key = str(n.key);
-      const t = tagsOf.get(key);
+    // A tag write is the new backend's: in the state ending a marker tag is no write of this recovery.
+    // Stamped: an address marker gained (a label copied alone is a controller's, counted apart).
+    const touchedKeys = new Set([...(stateless ? stampedKeys(markerChanges(f.diff).gainedKeys) : []), ...readerWrites.map((r) => r.node).filter(Boolean)]);
+    const touchedIds = [];
+    for (const u of units)
+      for (const a of u.accepted) {
+        const p = u.pairOf(a.address) || u.pairOf(String(a.address).replace(/\[[^\]]*\]$/, ""));
+        if (!p) continue;
+        if (p.node) touchedKeys.add(p.node);
+        touchedIds.push(...p.ids);
+      }
+    const touched = (key) => touchedKeys.has(str(key)) || touchedIds.some((id) => str(key) === id || str(key).endsWith(`/${id}`));
+    const d = someoneElses(f.diff, touched, ownNames, diffOwners(f.diff));
+    uncompared = d.uncompared;
+    copied = d.own.copied;
+    for (const n of d.added) outside.push({ key: str(n.key), name: resourceWords(n.key), what: ["Created"] });
+    for (const n of d.removed) outside.push({ key: str(n.key), name: resourceWords(n.key), what: ["Deleted"] });
+    for (const c of d.changed) {
+      const key = str(c.node.key);
+      const t = c.tags;
       const what = [];
-      // Tags an apply of this recovery set (an accepted change of tags) are its own change, not someone else's.
-      const ownTags = explains(key, "tags");
-      if (t && !ownTags) {
-        for (const x of list(t.added)) if (stateless ? !MARKER_TAGS.test(x.tag) : true) what.push(changeWords(x.tag, undefined, x.after, true));
-        for (const x of list(t.changed)) if (stateless ? !MARKER_TAGS.test(x.tag) : true) what.push(changeWords(x.tag, x.before, x.after, true));
+      if (t) {
+        for (const x of list(t.added)) what.push(changeWords(x.tag, undefined, x.after, true));
+        for (const x of list(t.changed)) what.push(changeWords(x.tag, x.before, x.after, true));
         for (const x of list(t.removed)) what.push(changeWords(x.tag, x.before, undefined, true));
       }
-      for (const p of list(n.properties)) {
+      for (const p of c.properties) {
         const path = str(p.path);
         if (TAG_PATH.test(path)) {
           // A tag path the tag reading did not name is still a change.
-          if (!t && !ownTags) what.push("Tags changed");
+          if (!t) what.push("Tags changed");
           continue;
         }
-        const attr = path.replace(/^attrs\./, "");
-        if (explains(key, attr)) continue;
-        what.push(changeWords(attr, p.before, p.after));
+        what.push(changeWords(path.replace(/^attrs\./, ""), p.before, p.after));
       }
-      if (!t && !list(n.properties).length) what.push("Changed");
-      if (what.length) outside.push({ key, name: resourceWords(key), what: [...new Set(what)] });
+      if (!what.length) what.push("Changed");
+      outside.push({ key, name: resourceWords(key), what: [...new Set(what)] });
     }
     outside.sort(byKey);
   }
@@ -680,6 +691,8 @@ export function deckView(facts) {
     how: units.some((u) => u.how) ? Object.fromEntries(Object.keys(HOW).map((k) => [k, units.reduce((a, u) => a + (u.how ? u.how[k] : 0), 0)])) : null,
     bucketGaps: bucketGaps(units),
     outside,
+    uncompared,
+    copied,
     notInCode,
     notInCodeScopes,
     scopeListings: list(run && run.scopeListings).filter((x) => obj(x) && typeof x.where === "string").map((x) => ({ where: str(x.where), first: listing(x.first), second: listing(x.second) })),
@@ -790,7 +803,7 @@ function accountSentence(v, complete) {
   const real = v.made.settings.filter((x) => x.kind === "real");
   const unread = v.made.settings.filter((x) => x.kind === "unread" || stateMark(x) || x.kind === "computed");
   const kept = v.made.settings.filter(keptValues);
-  const settingsSay = [real.length ? `${plural(real.length, "setting")} of ${resourcesNamed(real)} ${real.length === 1 ? "was" : "were"} written to the ${PN.scope}.` : "", unread.length ? `${plural(unread.length, "setting")} of ${resourcesNamed(unread)} ${unread.length === 1 ? "was" : "were"} recorded in state only.` : "", kept.length ? `${plural(kept.length, "setting")} of ${resourcesNamed(kept)} kept every value the live ${pageThings()} report; the provider still ran ${kept.length === 1 ? "its update" : "their updates"}, so the cloud may have recorded a new modification time.` : ""].filter(Boolean);
+  const settingsSay = [real.length ? `${plural(real.length, "setting")} of ${resourcesNamed(real)} ${real.length === 1 ? "was" : "were"} written to the ${PN.scope}.` : "", unread.length ? `${plural(unread.length, "setting")} of ${resourcesNamed(unread)} ${unread.length === 1 ? "was" : "were"} recorded in state only.` : "", kept.length ? `${plural(kept.length, "setting")} of ${resourcesNamed(kept)} kept every value the live ${pageThings()} report; the provider still ran ${kept.length === 1 ? "its update" : "their updates"}, so ${stampWords(true, PN.scope)}.` : ""].filter(Boolean);
   const madeSay = [made.length ? `This recovery ${andList(made)}.` : "", ...settingsSay].filter(Boolean).join(" ");
   if (v.outside.length) return { text: [madeSay, `${madeSay ? "It" : "This recovery"} did not make the other ${plural(v.outside.length, "change")}. Page 4 lists ${v.outside.length === 1 ? "it" : "them"}.`].filter(Boolean).join(" "), tone: "bad" };
   const when = L.bracketed ? "Scans before and after" : L.first && L.second ? `Scans at ${clockOf(L.first.at)} and ${clockOf(L.second.at)} UTC` : "Two scans";
@@ -910,7 +923,7 @@ export function followUps(facts, pageOf = () => 0) {
   const otherAt = at(pageOf("other") ? "other" : "next");
   if (v.asideCount && !has.has(C.setAside)) {
     const one = v.asideRows.length === 1 ? v.asideRows[0] : null;
-    out.push({ key: "set-aside", text: `${one ? `${one.address} is set aside${one.file ? ` in ${one.file}` : ""}.` : `${plural(v.asideCount, "resource")} are set aside. Their code is commented out.`} ${one ? asideTodo(one.why) : v.asideRows.every((x) => asideTodo(x.why) === ASIDE_TODO) ? "Delete each block once you are sure the resource is gone. Or put it back and match it." : v.asideRows.some((x) => asideTodo(x.why) === ASIDE_TODO) ? "Some may be gone and some are still live: the table says which." : "They are still live and out of the state only. Put each back and match it, or import it by hand."}${at("next")}` });
+    out.push({ key: "set-aside", text: `${one ? `${one.address} is set aside${one.file ? ` in ${one.file}` : ""}.` : `${plural(v.asideCount, "resource")} are set aside. Their code is commented out.`} ${one ? asideTodo(one.why, one.address) : v.asideRows.every((x) => asideTodo(x.why, x.address) === ASIDE_TODO) ? "Delete each block once you are sure the resource is gone. Or put it back and match it." : v.asideRows.some((x) => asideTodo(x.why, x.address) === ASIDE_TODO) ? "Some may be gone and some are still live: the table says which." : "They are still live and out of the state only. Put each back and match it, or import it by hand."}${at("next")}` });
   }
   if (v.openCount && !has.has(C.outsideOpen)) out.push({ key: "outside-open", text: `${plural(v.openCount, "resource")} of other providers ${v.openCount === 1 ? "is" : "are"} not matched.${otherAt}` });
   // A resource the way back could not read: it may carry tags no release line takes off.
@@ -947,6 +960,9 @@ export function reportView(facts) {
   // Counted on the table Done counts: the resources in state, the generated values apart.
   const owned = ownershipLine(v.units.flatMap((u) => u.ownership || []), { res: v.tracked, genIn: v.generated.filter((g) => g.course === "import" || g.course === "new").length });
   if (owned) notes.push(owned);
+  // The engine's own words for each one with no marker: quoted after the count, never inside its sentence.
+  const why = ownershipReasons(v.units.flatMap((u) => u.ownership || []));
+  if (why.length) notes.push(why.map((l) => l.trim()).join(" "));
   if (v.asideRows.length) notes.push(`${v.asideRows.length} set aside: ${v.asideRows.map((x) => `${x.address}${x.file ? ` (${x.file})` : ""}`).join(", ")}.`);
   if (v.unconfirmed) {
     if (stateless) notes.push(v.run ? `${v.unconfirmed} wait for their folder's release dry run and a clean plan.` : `${v.unconfirmed} wait for a second listing.`);
@@ -1277,6 +1293,8 @@ function pageAccount(v) {
     const quietOnly = (t) => t.settings.length > 0 && t.settings.every((x) => x.kind === "quiet");
     const wrote = M.touched.filter((t) => !quietOnly(t));
     const stillN = M.touched.length - wrote.length;
+    // Each resource of quiet updates only, by its kind: state's sensitivity marks only, or every value kept while the provider's update ran.
+    const stillState = M.touched.filter((t) => quietOnly(t) && t.settings.every((x) => x.quietKind === "state")).length;
     const madeN = M.tags + wrote.length + M.readers.length + M.unrecorded.reduce((a, x) => a + x.n, 0);
     const scanCell = (t) => (t === "same" ? "No difference" : t === "changed" ? "Changed" : "Not compared");
     const scanCol = M.touched.length > 0;
@@ -1298,7 +1316,7 @@ function pageAccount(v) {
       const q = t.settings.filter(stateMark);
       if (q.length) lines.push(`Recorded in state only, no provider called: ${esc(q[0].why || q.map((x) => x.attribute).join(", "))}.`);
       const kv = t.settings.filter(keptValues);
-      if (kv.length) lines.push(`Every value it reports kept; the provider still ran its update, so the cloud may have recorded a new modification time: ${esc(kv[0].why || kv.map((x) => x.attribute).join(", "))}.`);
+      if (kv.length) lines.push(`Every value it reports kept; the provider still ran its update, so ${stampWords(true, PN.scope)}: ${esc(kv[0].why || kv.map((x) => x.attribute).join(", "))}.`);
       const scan = up.length && t.scan === "same" ? "No difference: the scan does not read uploaded code" : scanCell(t.scan);
       madeRows.push(row(o.length ? ' class="bad" data-overwrite="1"' : "", `<code>${esc(t.address)}</code> <span class="sub">${esc(t.folder)}</span>`, lines.join("<br>"), scan));
     }
@@ -1312,15 +1330,17 @@ function pageAccount(v) {
     const created = v.units.reduce((a, u) => a + (u.applied ? u.applied.add : 0), 0) || M.readers.filter((r) => r.effect === "replace").length;
     const deleted = v.units.reduce((a, u) => a + (u.applied ? u.applied.destroy : 0), 0) || M.readers.filter((r) => r.effect === "replace").length;
     const cd = `${created ? `${created} created.` : "None created."} ${deleted ? `${deleted} deleted.` : "None deleted."}`;
-    const still = stillN ? `<p class="say" data-closing="wrote-nothing">${plural(stillN, "update")} wrote nothing to the ${PN.scope}.</p>` : "";
-    const made = `<h3 data-closing="made">Changed by this recovery's applies: <span class="c">${plural(madeN, "resource")}</span>. ${cd}</h3>${madeN ? table(["Resource", "What this recovery did", ...(scanCol ? ["Second scan"] : [])], madeRows) : `<p class="say">None.</p>`}${still}${why}${records}`;
+    const still = stillN ? `<p class="say" data-closing="quiet-updates">${esc(appliedQuietLine(stillState, stillN - stillState, pageThings(), PN.scope))}</p>` : "";
+    const copies = v.copied ? `<p class="say" data-closing="copied">${esc(copiedLine(v.copied))}</p>` : "";
+    const made = `<h3 data-closing="made">Changed by this recovery's applies: <span class="c">${plural(madeN, "resource")}</span>. ${cd}</h3>${madeN ? table(["Resource", "What this recovery did", ...(scanCol ? ["Second scan"] : [])], madeRows) : `<p class="say">None.</p>`}${copies}${still}${why}${records}`;
     const out = v.outside.length
       ? `<h3 class="bad" data-closing="outside">Not made by this recovery: <span class="c">${v.outside.length}</span></h3><p class="say bad strong">${esc(outsideSentence(v.outside.length))}</p>${table(
           ["Resource", "What changed"],
           v.outside.map((x) => `<tr><td data-h="Resource">${esc(x.name)}</td><td data-h="What changed">${x.what.map(esc).join("<br>")}</td></tr>`),
         )}`
       : `<h3 data-closing="outside">Not made by this recovery: <span class="c">0</span></h3>`;
-    body = `${made}\n${out}\n<p class="say strong" data-closing="diff">Nothing else changed.</p>`;
+    const unc = v.uncompared ? `<p class="say warn" data-closing="uncompared">${esc(uncomparedLine(v.uncompared))}</p>` : "";
+    body = `${made}\n${out}\n${unc}${v.uncompared ? "" : `<p class="say strong" data-closing="diff">Nothing else changed.</p>`}`;
   }
   return `<h2>${esc(capWord(PN.scope))} changes</h2>
 <p class="lede">${esc([scope, ev].filter(Boolean).join(" "))}</p>
@@ -1378,7 +1398,7 @@ function quietGroup(v) {
   const by = [...new Map(rows.map((s) => [s.address, s])).values()];
   const st = by.filter(stateMark).length;
   const nv = by.length - st;
-  const said = [st ? `${plural(st, "update")} ${st === 1 ? "changes" : "change"} how state marks a value's sensitivity; the apply records ${st === 1 ? "it" : "them"} in state and calls no provider.` : "", nv ? `${plural(nv, "update")} ${nv === 1 ? "keeps" : "keep"} every value your live ${pageThings()} report; the provider still runs its update, so the cloud may record a new modification time.` : ""].filter(Boolean).join(" ");
+  const said = [st ? `${plural(st, "update")} ${st === 1 ? "changes" : "change"} how state marks a value's sensitivity; the apply records ${st === 1 ? "it" : "them"} in state and calls no provider.` : "", nv ? `${plural(nv, "update")} ${nv === 1 ? "keeps" : "keep"} every value your live ${pageThings()} report; the provider still runs its update, so ${stampWords(false, PN.scope)}.` : ""].filter(Boolean).join(" ");
   const quiet = by.length ? `<p class="say" data-closing="quiet">${esc(said)}</p>${table(["Resource", "Folder", "Why"], by.map((s) => `<tr><td><code>${esc(s.address)}</code></td><td>${esc(s.folder)}</td><td>${esc(s.why)}</td></tr>`))}` : "";
   // The engine's computed-only updates: planned on every run, never quiet, never counted against a clean plan.
   const comp = [...new Map(v.made.settings.filter((s) => s.kind === "computed").map((s) => [s.address, s])).values()];
@@ -1529,7 +1549,7 @@ function otherBlock(v) {
 /** Resources set aside on purpose: where their code is, why, and what to do. */
 function asideBlock(v) {
   if (!v.asideRows.length) return "";
-  const rows = v.asideRows.map((x) => `<tr><td><code>${esc(x.address)}</code></td><td>${esc(x.folder)}</td><td>${x.file ? `<code>${esc(x.file)}</code>` : ""}</td><td>${esc(x.why)}</td><td>${esc(asideTodo(x.why))}</td></tr>`);
+  const rows = v.asideRows.map((x) => `<tr><td><code>${esc(x.address)}</code></td><td>${esc(x.folder)}</td><td>${x.file ? `<code>${esc(x.file)}</code>` : ""}</td><td>${esc(x.why)}</td><td>${esc(asideTodo(x.why, x.address))}</td></tr>`);
   return `<h3 data-closing="set-aside">Set aside: <span class="c">${rows.length}</span></h3>${table(["Resource", "Folder", "File", "Why", "To do"], rows)}`;
 }
 

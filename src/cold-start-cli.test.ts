@@ -12,11 +12,12 @@ import { describe, expect, it } from "vitest";
 import { createApp } from "./server.ts";
 import { beholdCacheDir, layoutKey, userCacheDir } from "./layout.ts";
 // @ts-expect-error plain browser ESM, shared with the page
-import { initialColdStartState, setNouns } from "../web/cold-start-steps.js";
+import { appliedQuietLine, initialColdStartState, noValueChangeLine, setNouns } from "../web/cold-start-steps.js";
 // @ts-expect-error plain browser ESM, shared with the page
 import { sharedForm, takeShared } from "../web/cold-start-handoff.js";
 // @ts-expect-error plain browser ESM, shared with the page
 import { copyLine, readStop } from "../web/cold-start-layers.js";
+import { coldStartPage } from "../web/cold-start-page.js";
 import { Live, asIs, doing, headerLine, keyRow, menu, realTerm, scriptedTerm, typed, wrapLine } from "./cold-start-wizard.ts";
 import { claim } from "./cold-start-lock.ts";
 import { hostname } from "node:os";
@@ -69,7 +70,7 @@ interface Opts {
   /** A folder's match report, worked out from the hand lines its pairs file has: the open matches go once a hand line names them. */
   /** app calls module queue from a registry, and a copy of it is in modules/queue; "two" calls it twice in one file. */
   module?: boolean | "two";
-  report?: Record<string, (hand: { address: string; id: string }[], env: NodeJS.ProcessEnv) => { ambiguous?: unknown[]; unmatched?: unknown[]; unclaimed?: unknown[]; estate?: string; cannot_tell?: unknown[]; unobserved_kinds?: unknown[]; pairs?: { address: string; id: string; from?: string }[]; unpaired?: { address: string; type: string; status: string }[] }>;
+  report?: Record<string, (hand: { address: string; id: string }[], env: NodeJS.ProcessEnv) => { ambiguous?: unknown[]; unmatched?: unknown[]; unclaimed?: unknown[]; estate?: string; cannot_tell?: unknown[]; unobserved_kinds?: unknown[]; pairs?: { address: string; id: string; from?: string }[]; unpaired?: { address: string; type: string; status: string; reason?: string }[]; outside_listing?: { address: string; type: string; provider: string; reason: string }[] }>;
   /** More folders beside net and app, each one resource. */
   more?: string[];
   /** live-check before the folder's init: the engine has no provider schema, refuses its types as unadmitted-type, and exits 1 with the document. */
@@ -103,6 +104,8 @@ interface Opts {
   dry?: (root: string, cwd: string) => object | undefined;
   /** The engine pairs other families' listings (-index-scope), and a kubernetes listing writes its index under the cluster of the context it names. */
   k8s?: boolean;
+  /** The imports run gives aws_vpc.main no ownership marker, with this reason in the engine's words. */
+  noMarker?: string;
 }
 
 
@@ -268,7 +271,7 @@ function harness(o: Opts = {}) {
           // A pair the configuration renders keeps its own source.
           writeFileSync(file, [JSON.stringify({ address: "aws_vpc.main", id: `vpc-${root}`, from: "index:v1" }), ...more.map((x) => JSON.stringify({ ...x, from: x.from ?? "index:v1" })), ...hand].map((l) => `${l}\n`).join(""));
           const unpaired = (rep.unpaired ?? []).filter((x) => !handPairs.some((h) => h.address === x.address));
-          const report = { estate: rep.estate ?? root, counts: { declared: 1 + more.length + handPairs.length + open.length + unpaired.length, paired: 1 + more.length, ambiguous: amb.length, unmatched: unm.length }, paired: [{ address: "aws_vpc.main", id: `vpc-${root}`, on: "tags Name", node: `aws/${ACCT}/us-east-1/AWS::EC2::VPC/vpc-${root}` }, ...more.map((x) => ({ ...x, on: "tags Name", node: `aws/${ACCT}/us-east-1/listed/${x.id}` }))], ambiguous: amb, unmatched: unm, unclaimed: rep.unclaimed ?? [], ...(rep.unpaired ? { unpaired } : {}), ...(rep.cannot_tell ? { cannot_tell: rep.cannot_tell, unobserved_kinds: rep.unobserved_kinds ?? [] } : {}) };
+          const report = { estate: rep.estate ?? root, counts: { declared: 1 + more.length + handPairs.length + open.length + unpaired.length, paired: 1 + more.length, ambiguous: amb.length, unmatched: unm.length }, paired: [{ address: "aws_vpc.main", id: `vpc-${root}`, on: "tags Name", node: `aws/${ACCT}/us-east-1/AWS::EC2::VPC/vpc-${root}` }, ...more.map((x) => ({ ...x, on: "tags Name", node: `aws/${ACCT}/us-east-1/listed/${x.id}` }))], ambiguous: amb, unmatched: unm, unclaimed: rep.unclaimed ?? [], ...(rep.unpaired ? { unpaired } : {}), ...(rep.outside_listing ? { outside_listing: rep.outside_listing } : {}), ...(rep.cannot_tell ? { cannot_tell: rep.cannot_tell, unobserved_kinds: rep.unobserved_kinds ?? [] } : {}) };
           writeFileSync(`${file}.report.json`, JSON.stringify(report));
           return out(c, JSON.stringify(report));
         }
@@ -308,7 +311,7 @@ function harness(o: Opts = {}) {
         writeFileSync(join(opts.cwd, importsOut), `${IMPORTS_HEADER}\nimport {\n  to = aws_vpc.main\n  id = "vpc-${root}"\n}\n${extra}`);
         const recovered = gen(root) && !o.lostSecret ? [{ address: "random_password.w", found_in: { address: "aws_ssm_parameter.p", attribute: "value" }, secret: true, import_id_variable: VAR }] : [];
         const refused = (o.refused?.(root, opts.env) ?? []).map((x) => ({ ...x, status: "REFUSED" }));
-        return out(c, JSON.stringify({ entries: [{ address: "aws_vpc.main", status: "IMPORT" }, ...refused], recovered }));
+        return out(c, JSON.stringify({ entries: [{ address: "aws_vpc.main", status: "IMPORT", ...(o.noMarker ? { ownership: "none", ownership_reason: o.noMarker } : {}) }, ...refused], recovered }));
       }
       if (args[0] === "init") return out(c, "Terraform has been successfully initialized!\n");
       if (args[0] === "plan" && a.includes("-generate-config-out=")) {
@@ -1580,6 +1583,14 @@ describe("behold cold-start: the engine's classification of the plan it offers",
       const u = { key: "app", dir: "app" } as never;
       const p = { counts: { import: 1, add: 0, change: 1, destroy: 0 }, allQuiet: kind === "state", quiet: [{ address: "aws_vpc.main", quietKind: kind }], quietLine: said, updates: [{ address: "aws_vpc.main" }] };
       expect(planOffer(p, "l", "p", 1, u)?.kind, kind).toBe(kind === "state" ? "imports" : "changes");
+      // Done says the applied kind in its own past-tense sentence, and nowhere that an update wrote nothing.
+      h.apply("app");
+      await h.run(["--answer", "backend.net=write"]);
+      h.apply("net");
+      const done = await h.run([]);
+      expect(done.code, done.out).toBe(EXIT.recovered);
+      expect(done.out.replace(/\s+/g, " ")).toContain(kind === "state" ? "1 update changed how state marks a value's sensitivity; the apply recorded it in state and called no provider." : "1 update kept every value your live resources report; the provider still ran its update, so the cloud may have recorded a new modification time.");
+      expect(done.out).not.toMatch(/(wrote|writes?) nothing|changed nothing/);
     }
   });
 
@@ -2295,7 +2306,7 @@ describe("behold cold-start: the audit's terminal defects", () => {
     // A resource set aside on purpose is not work left: it counts in no total, and is named with its file.
     expect(r.out).toMatch(/^Recovered\.$/m);
     expect(r.out).toMatch(/of 2 resources in state\. 1 set aside: aws_sqs_queue\.x \(app\/queue\.tf\)\./);
-    expect(r.out).toMatch(/put one back and match it/i);
+    expect(r.out).toMatch(/put it back and match it/i);
     expect(r.out).toContain(`grep -n aws_sqs_queue.x ${join(h.dir, "app", "queue.tf")}`);
   });
 
@@ -5194,7 +5205,7 @@ describe("behold cold-start: moving to a new backend, readers whose kubernetes p
     expect(unmarked, all).toBeGreaterThan(-1);
     expect(twoCourses).toBeGreaterThan(unmarked);
     expect(tagEdge).toBeGreaterThan(twoCourses);
-    expect(screens[unmarked]).toContain(`The engine says: ${HELM_REASON}`);
+    expect(screens[unmarked]!.replace(/\s+/g, " ")).toContain(`The engine says: ${HELM_REASON}`);
     expect(code("edge", "main.tf")).toMatch(/^# *resource "helm_release" "web"/m);
     expect(code("edge", "main.tf")).toMatch(/^# *resource "tls_private_key" "k"/m);
     expect(code("edge", "main.tf")).toMatch(/^# *resource "kubernetes_secret_v1" "tls"/m);
@@ -5508,7 +5519,7 @@ describe("behold cold-start: moving to a new backend, values and types the tool 
     await h.run(ARGS, { env: env(h), term: t as never, runLine, openUrl: () => undefined, copy: () => true }).catch(() => undefined);
     const screens = t.screens();
     const stop = screens.find((x) => /helm_release\.web is of a type the tool cannot mark/.test(x)) ?? "";
-    expect(stop, screens.join("\n=====\n")).toContain(`The engine says: ${reason}`);
+    expect(stop.replace(/\s+/g, " "), screens.join("\n=====\n")).toContain(`The engine says: ${reason}`);
     expect(stop).toContain("a folder of its own beside this one");
     expect(stop).toContain("rendered as manifests");
     expect(stop).toContain("Leave it out for now");
@@ -5516,6 +5527,44 @@ describe("behold cold-start: moving to a new backend, values and types the tool 
     expect(commented()).toBe(true);
     // The tag write came only after the block was left out.
     expect(tags).not.toContain("before");
+  });
+
+  it("leaves an unmarked type out for now while its readers stay: each reference to an argument its block sets becomes that expression, a reader of a computed value leaves with it and is listed, all in one diff before the yes", async () => {
+    let dir = "";
+    const file = (f: string) => readFileSync(join(dir, "net", f), "utf8");
+    const commented = () => /^#.*helm_release/m.test(file("helm.tf"));
+    const reason = 'There is no identity knowledge for resource type "helm_release", so this run cannot read or verify it.';
+    const h = harness({
+      dry: (root) => (root !== "net" || commented() ? undefined : { ...STOCK, entries: [{ address: "aws_vpc.main", status: "VERIFIED", carrier: "tags" }, { address: "helm_release.web", status: "UNADMITTED_TYPE", reason }] }),
+    });
+    dir = h.dir;
+    h.engine.bucketOk = true;
+    // The walk's edge folder: a release whose namespace an output and a resource read, and a resource that reads a value only the release's run gives.
+    writeFileSync(join(h.dir, "net", "helm.tf"), 'locals {\n  ns = "ingress-nginx"\n}\n\nresource "helm_release" "web" {\n  name      = "web"\n  namespace = local.ns\n  chart     = "web"\n  metadata {\n    name = "web"\n  }\n}\n\nresource "aws_ssm_parameter" "ns" {\n  name  = "ns"\n  value = helm_release.web.namespace\n}\n\nresource "aws_ssm_parameter" "rev" {\n  name  = "rev-${helm_release.web.name}"\n  value = helm_release.web.status\n}\n');
+    writeFileSync(join(h.dir, "net", "helm_outputs.tf"), 'output "namespace" {\n  value = helm_release.web.namespace\n}\n\noutput "release" {\n  value = "${helm_release.web.name}-x"\n}\n\noutput "rev_name" {\n  value = aws_ssm_parameter.rev.name\n}\n');
+    const tags: string[] = [];
+    const runLine = stamping(h, (root) => void (root === "net" && tags.push(commented() ? "after" : "before")));
+    let typed = false;
+    const t = autoTerm(30, (x) => noOldBackend(x) ?? (/helm_release\.web is of provider helm/.test(x) && !typed ? ((typed = x.includes("› 2")), x.includes("› 2") ? "enter" : "down") : /import id for helm_release/i.test(x) ? "default/web" : undefined));
+    await h.run(ARGS, { env: env(h), term: t as never, runLine, openUrl: () => undefined, copy: () => true }).catch(() => undefined);
+    const screens = t.screens();
+    const stop = screens.find((x) => /helm_release\.web is of a type the tool cannot mark/.test(x)) ?? "";
+    const flat = stop.replace(/\s+/g, " ");
+    expect(stop, screens.join("\n=====\n")).toMatch(/› 1 +leave it out for now with its readers \(recommended\)/);
+    // Each kept reference with its file and line, and the expression put in its place.
+    expect(flat).toContain("net/helm.tf:16 (aws_ssm_parameter.ns): helm_release.web.namespace becomes local.ns");
+    expect(flat).toContain("net/helm_outputs.tf:2: helm_release.web.namespace becomes local.ns");
+    expect(flat).toContain('net/helm_outputs.tf:6: helm_release.web.name becomes "web"');
+    // A reader of a value only the live release gives leaves with it, named with its pair status, and its own output keeps its name.
+    expect(flat).toContain("1 block reads it and leaves with it: aws_ssm_parameter.rev (not paired).");
+    expect(flat).toContain('net/helm_outputs.tf:10: aws_ssm_parameter.rev.name becomes ("rev-${"web"}")');
+    // The written code: the blocks commented out, every reader that stays reads its own copy of the value.
+    expect(commented()).toBe(true);
+    expect(file("helm.tf")).toMatch(/^# *resource "aws_ssm_parameter" "rev"/m);
+    expect(file("helm.tf")).toMatch(/^resource "aws_ssm_parameter" "ns" \{\n  name  = "ns"\n  value = local\.ns\n/m);
+    expect(file("helm_outputs.tf")).toBe('output "namespace" {\n  value = local.ns\n}\n\noutput "release" {\n  value = "${"web"}-x"\n}\n\noutput "rev_name" {\n  value = ("rev-${"web"}")\n}\n');
+    expect(tags).not.toContain("before");
+    expect(tags).toContain("after");
   });
 
   it("answers the engine's '-estate needs a live block' with the estate-file step", async () => {
@@ -5702,7 +5751,7 @@ describe("behold cold-start: a resource the plan would make", () => {
     await h.run(FIRST);
     let r = await h.run(["--answer", "match.app.aws_sqs_queue.x=out", "--answer", "backend.app=write", ...OLD]);
     for (let i = 0; i < 3 && !r.out.includes("add.app.aws_sqs_queue.x"); i++) r = await h.run(["--answer", "backend.app=write", ...OLD]);
-    expect(r.out).toContain("so its block stays. Match it by hand instead.");
+    expect(r.out).toContain("q.tf:10 reads aws_sns_topic_subscription.s.arn: a value the live object gives, which no argument in aws_sns_topic_subscription.s's block sets. That reader stays, so aws_sns_topic_subscription.s stays in the code.");
     let q = await statusHold(h, "add.app.aws_sqs_queue.x");
     expect(q.choices.map((c: Any) => c.value)).toEqual(["match", "leave"]);
     expect(q.choices.filter((c: Any) => /recommended/.test(c.text)).map((c: Any) => c.value)).toEqual(["leave"]);
@@ -5719,7 +5768,7 @@ describe("behold cold-start: a resource the plan would make", () => {
     const screens = t.screens();
     const asked = screens.filter((x) => x.includes("The plan would make aws_sqs_queue.x"));
     expect(asked.length, screens.join("\n=====\n")).toBeGreaterThan(0);
-    expect(asked.some((x) => x.includes("so its block stays. Match it by hand instead."))).toBe(true);
+    expect(asked.some((x) => x.replace(/\s+/g, " ").includes("so aws_sns_topic_subscription.s stays in the code."))).toBe(true);
     // ? opens the help: the question's own words in full.
     expect(asked.some((x) => x.replace(/\s+/g, " ").includes("If it exists, match it. If it is new, take it out and set its block aside."))).toBe(true);
     const after = screens.slice(screens.lastIndexOf(asked[asked.length - 1]!) + 1);
@@ -5927,5 +5976,388 @@ describe("behold cold-start: the family's noun in every sentence about the estat
       setNouns(estateNouns(["aws"]));
     }
     expect(engineWords("aws_vpc.a", "No listed aws_vpc has name a.").text).toBe("aws_vpc.a: nothing in your account has name a.");
+  });
+
+  it("says a cluster's nouns in the sentences of an update that keeps every value: its objects and a new resource version, never the cloud's modification time", () => {
+    setNouns(estateNouns(["kubernetes"]));
+    try {
+      expect(noValueChangeLine(1)).toBe("1 update keeps every value your live cluster objects report; the provider still runs its update, so the cluster may record a new resource version.");
+      expect(appliedQuietLine(0, 2)).toBe("2 updates kept every value your live cluster objects report; the provider still ran its update, so the cluster may have recorded a new resource version.");
+    } finally {
+      setNouns(estateNouns(["aws"]));
+    }
+    expect(noValueChangeLine(1)).toBe("1 update keeps every value your live resources report; the provider still runs its update, so the cloud may record a new modification time.");
+  });
+});
+
+/** Walk a harness to its end: every pasted line taken, every apply stood in for. The outputs, in order. */
+async function walkToEnd(h: ReturnType<typeof harness>, argv: string[] = FIRST): Promise<string[]> {
+  const outs: string[] = [];
+  for (let i = 0; i < 30; i++) {
+    const r = await h.run(argv);
+    outs.push(r.out);
+    if (r.code === EXIT.recovered) return outs;
+    if (r.code === EXIT.apply) {
+      const m = /cd (\w+) && \S*terraform apply(?: -var-file=(\w+)\.tfvars)?$/m.exec(r.out)!;
+      expect(m, r.out).toBeTruthy();
+      h.apply(m[1]!, m[2] ?? "");
+      argv = [];
+      continue;
+    }
+    argv = pasted(r.out);
+  }
+  throw new Error(`no end: ${outs.at(-1)}`);
+}
+
+describe("behold cold-start: Done and --status after a real walk", () => {
+  it("--status in a later process after Done: a recovered folder whose plan is older than a file Done wrote is in state, and its reader is never told to get that state back", async () => {
+    const h = harness({ reads: true });
+    await walkToEnd(h);
+    // Done's offer wrote a variables file into net after its last plan.
+    writeFileSync(join(h.dir, "net", "terraform.tfvars"), 'zone = "a"\n');
+    forgetPlanAnswers();
+    const j = await h.json(["--status"]);
+    const net = j.doc.folders.find((f: { unit: string }) => f.unit === "net");
+    const app = j.doc.folders.find((f: { unit: string }) => f.unit === "app");
+    expect(net.state).toBe("in state");
+    expect(net.done).toBe(true);
+    expect(app.state).toBe("in state");
+    expect(app.hold).toBeUndefined();
+    const t = await h.run(["--status"]);
+    expect(t.out).not.toContain("not planned yet");
+    expect(t.out).not.toMatch(/Get th(at|ose) states? back first/);
+  });
+});
+
+describe("behold cold-start: Done's put-back lines", () => {
+  const READ = 'The provider\'s read of aws_sqs_queue by id "x" found no object. Pair it from a log or by hand.';
+  it("each left-out resource's put-back line names that resource, never another block set aside before it", async () => {
+    const h = harness({ report: { app: () => ({ unmatched: [{ address: "aws_sqs_queue.x", type: "aws_sqs_queue", reason: READ, candidates: [] }] }) }, planAdds: { app: ["aws_sqs_queue.x", "aws_sqs_queue.a"] } });
+    // A block the plan would create, set aside first, in a file before the left-out one's.
+    writeFileSync(join(h.dir, "app", "a.tf"), 'resource "aws_sqs_queue" "a" {}\n');
+    writeFileSync(join(h.dir, "app", "queue.tf"), 'resource "aws_sqs_queue" "x" {\n  name = "x"\n}\n');
+    await h.run(FIRST);
+    await h.run(["--answer", "set-aside.app.aws_sqs_queue.a=write"]);
+    const outs = await walkToEnd(h, ["--answer", "match.app.aws_sqs_queue.x=out"]);
+    const done = outs.at(-1)!;
+    expect(done).toContain("Left out of the state: app aws_sqs_queue.x (set aside in app/queue.tf).");
+    const backs = done.split("\n").filter((l) => l.includes("put-back."));
+    expect(backs.length, done).toBeGreaterThan(0);
+    // The resource Done names is put back by its own line, and it comes first.
+    expect(backs[0]).toContain("put-back.app.aws_sqs_queue.x=write");
+    for (const l of backs) expect(l).toMatch(/aws_sqs_queue\.(\w+): .*put-back\.app\.aws_sqs_queue\.\1=write|^To put it back and match it: .*put-back\.app\.aws_sqs_queue\.x=write/);
+  });
+});
+
+describe("behold cold-start: Done's list of changes someone else made", () => {
+  const node = (type: string, id: string) => `aws/${ACCT}/us-east-1/${type}/${id}`;
+  const diff = {
+    diff: {
+      unchanged: false,
+      nodes: {
+        added: [],
+        removed: [],
+        changed: [
+          // The apply's own update, of the kind that keeps every value: its time moved, and a value moved too.
+          { key: node("AWS::EC2::VPC", "vpc-app"), properties: [{ path: "attrs.UpdateTime", before: "2026-01-01T00:00:00Z", after: "2026-01-01T01:00:00Z" }, { path: "attrs.EnableDnsSupport", before: false, after: true }] },
+          // Nobody touched it: only its times read differently.
+          { key: node("AWS::Logs::MetricFilter", "rejected-ssh"), properties: [{ path: "attrs.createTime", before: "2026-01-01T01:10:46Z", after: "2026-01-01T00:21:04Z" }, { path: "attrs.updateTime", before: "2026-01-01T01:10:46Z", after: "2026-01-01T00:21:04Z" }] },
+          // Someone else's.
+          { key: node("AWS::SQS::Queue", "hand-q"), properties: [{ path: "attrs.VisibilityTimeout", before: 30, after: 300 }] },
+          // The diff gives no values for it.
+          { key: node("AWS::SNS::Topic", "unread-t") },
+        ],
+        notObserved: [],
+      },
+    },
+    tagChanges: [{ key: node("AWS::EC2::VPC", "vpc-app"), added: [], removed: [], changed: [{ tag: "team", before: "a", after: "b" }] }],
+  };
+
+  it("lists only objects whose values differ and that no apply of this recovery touched; a time alone is no change; an object it cannot compare is counted in one sentence", async () => {
+    const WHY = 'There is no identity knowledge for resource type "aws_vpc", so this run cannot read or verify it.';
+    const h = harness({ classify: "quiet", noMarker: WHY });
+    const base = h.io().intercept!;
+    const intercept: ColdStartCliIO["intercept"] = (path, init) => (path.split("?")[0] === "/api/graphdb/index-diff" ? Response.json(diff) : base(path, init));
+    let argv = FIRST;
+    let out = "";
+    for (let i = 0; i < 30; i++) {
+      const r = await h.run(argv, { intercept });
+      out = r.out;
+      if (r.code === EXIT.recovered || (r.code !== EXIT.apply && !/^(Then run:|Answer them all|Once each line)/m.test(r.out))) break;
+      if (r.code === EXIT.apply) {
+        h.apply(/cd (\w+) && \S*terraform apply/m.exec(r.out)![1]!);
+        argv = [];
+        continue;
+      }
+      argv = pasted(r.out);
+    }
+    const flat = out.replace(/\s+/g, " ");
+    expect(flat).toContain("1 change in the account was not made by this recovery.");
+    expect(flat).toContain("1 resource changed by someone else: hand-q.");
+    expect(flat).not.toContain("rejected-ssh");
+    expect(flat).not.toMatch(/someone else: [^.]*vpc-app/);
+    expect(flat).toContain("The two listings give no comparison for 1 resource, counted here apart from the list.");
+    expect(flat).not.toMatch(/(wrote|writes?) nothing|changed nothing/);
+    // The engine's words are quoted on a line of their own, never run into the ownership sentence.
+    expect(out).toMatch(/^Ownership of the 2 resources: 2 with no marker\.$/m);
+    expect(out).toContain(`aws_vpc.main: "${WHY}"`);
+    expect(out).not.toMatch(/with no marker: There is/);
+    // The rendered report page, from the facts Done read: the same count, and no update said to write nothing.
+    const io = h.io();
+    const app = createApp({ projectDir: h.dir, port: 0, coldStartRun: { env: io.env, ...io.coldStartRun } });
+    const get = async (p: string) => ((await intercept(p)) ?? (await app.request(`http://127.0.0.1${p}`))).json();
+    const html: string = coldStartPage({ files: await get("/api/cold-start"), graph: await get("/api/graphdb"), diff: await get("/api/graphdb/index-diff"), run: await get("/api/cold-start/facts"), ending: "state" }, "2026-01-02T00:00:00Z");
+    const page = html.replace(/<[^>]+>/g, " ").replace(/&#39;/g, "'").replace(/\s+/g, " ");
+    expect(page).toContain("1 change in the account was not made by this recovery.");
+    expect(page).toContain("1 update kept every value your live resources report; the provider still ran its update, so the cloud may have recorded a new modification time.");
+    expect(page).toContain("The two listings give no comparison for 1 resource, counted here apart from the list.");
+    expect(page).not.toMatch(/(wrote|writes?) nothing|changed nothing/);
+  });
+});
+
+describe("behold cold-start: Done's offer to write answered values, per deployment", () => {
+  it("offers each deployment's answered non-secret values for its own variables file, marked, as a diff; after it the plan line needs no other value", async () => {
+    const h = harness({ deploy: true, needs: { app: [{ name: "project" }] } });
+    writeFileSync(join(h.dir, "app", "main.tf"), `${readFileSync(join(h.dir, "app", "main.tf"), "utf8")}variable "project" {\n  type = string\n}\n`);
+    const outs = await walkToEnd(h, [...FIRST, "--var", "project=example-project"]);
+    const asked = outs.join("\n");
+    // Each deployment is offered its own file, marked, with the diff shown first.
+    for (const d of ["prod", "stage"]) {
+      expect(asked).toContain(`app (${d}): a plain terraform plan -var-file=${d}.tfvars needs project.`);
+      expect(asked).toMatch(new RegExp(`Write app/${d}\\.tfvars \\(recommended\\)`));
+      expect(readFileSync(join(h.dir, "app", `${d}.tfvars`), "utf8")).toBe(`env = "${d}"\nproject = "example-project"\n`);
+    }
+    expect(asked).toMatch(/\+ project = "example-project"/);
+    // The folder's shared file is untouched, and net (no variable) is offered nothing.
+    expect(existsSync(join(h.dir, "app", "terraform.tfvars"))).toBe(false);
+    expect(asked).not.toContain("tfvars.net");
+    // Each deployment's plan line, as the report gives it, now has every value it needs from its own file.
+    const io = h.io();
+    const app = createApp({ projectDir: h.dir, port: 0, coldStartRun: { env: io.env, ...io.coldStartRun } });
+    const facts = (await (await app.request("http://127.0.0.1/api/cold-start/facts")).json()) as { units: { root: string; deployment?: string; commands?: { plan: string } }[] };
+    for (const d of ["prod", "stage"]) expect(facts.units.find((u) => u.root === "app" && u.deployment === d)?.commands?.plan).toBe(`cd app && terraform plan -var-file=${d}.tfvars`);
+  });
+
+  it("counts a deployment's values against its own variables file and the folder's shared ones, never another deployment's, and never offers a secret", () => {
+    const dir = mkdtempSync(join(tmpdir(), "tfvars-dep-"));
+    writeFileSync(join(dir, "variables.tf"), 'variable "project" {}\nvariable "env" {}\nvariable "token" {\n  sensitive = true\n}\n');
+    writeFileSync(join(dir, "prod.tfvars"), 'env = "prod"\n');
+    // Counted against the deployment's own file and the shared ones only: another deployment's file sets nothing for it.
+    expect(tfvarsValues(dir, { project: "example-project", env: "prod", token: "x" }, ["token"], ["stage.tfvars"])).toEqual({ env: "prod", project: "example-project" });
+    expect(tfvarsValues(dir, { project: "example-project", env: "prod", token: "x" }, ["token"], ["prod.tfvars"])).toEqual({ project: "example-project" });
+  });
+});
+
+describe("behold cold-start: a reader that waits for its upstream's outputs, moving to a new backend", () => {
+  it("says it waits for that folder's outputs, never a count of matches or that its provider is outside the listing", async () => {
+    // The engine paired the reader before its upstream published: a resource came back outside the listing, 1 of 2 matched.
+    const why = "provider kubernetes is outside this listing";
+    const h = harness({ reads: true, report: { app: () => ({ unmatched: [{ address: "kubernetes_namespace_v1.t", type: "kubernetes_namespace_v1", reason: why, candidates: [] }] }) } });
+    const bin = join(h.base, "choudoufu");
+    writeFileSync(bin, "");
+    const env = { PATH: "", XDG_DATA_HOME: join(h.base, "data"), CHOUDOUFU_BIN: bin };
+    h.engine.bucketOk = true;
+    const MOVE = ["--account", ACCT, "--regions", "us-east-1", "--ending", "stateless", "--bucket", "recs", "--bucket-region", "us-east-1", "--answer", "estate-file.app=write", "--answer", "estate-file.net=write", "--answer", "old-backend=off"];
+    const r = await h.run(MOVE, { env });
+    const s = await h.run(["--status", ...MOVE], { env });
+    const st = await h.json(["--status", ...MOVE], { env });
+    expect(r.err).toContain("app waits for net's outputs. It is matched again once that folder publishes them.");
+    expect(r.err).not.toContain("matched app:");
+    const app = st.doc.folders.find((f: { unit: string }) => f.unit === "app");
+    expect(app.hold).toBe("app reads the outputs of net. Move net first.");
+    for (const t of [r.out, r.err, s.out, JSON.stringify(st.doc)]) {
+      expect(t).not.toContain("outside this listing");
+      expect(t).not.toContain("does not cover");
+    }
+  });
+});
+
+// A question as --status --json gives it.
+type Hq = { code: string; text: string; detail: string[]; choices: { value: string; text: string }[] };
+
+describe("behold cold-start: moving to a new backend, a dry run that refuses a pair and would create and replace", () => {
+  const REFUSAL = "aws_subnet.a's identity argument cidr_block cannot be evaluated from configuration: its cidr_block argument refers to aws_vpc, which is not known until the run is under way, so there is no configuration value to compare against. Nothing is written for it.";
+  const BAR = "with every pair that would be written marked, the root's plan has 2 to create, 3 to replace. The bar is no create, destroy or replace.";
+  const setup = () => {
+    const h = harness({
+      rootOnly: true,
+      dry: () => ({
+        live_import_ids: "v1",
+        estate: "acme-small",
+        approve: false,
+        bar_holds: false,
+        bar_reason: BAR,
+        wrote: false,
+        counts: { pairs: 2, refused: 1, missing: 0, would_write: 1, found_by_configuration: 0, record_carried: 0, would_record: 0, not_written: 0 },
+        entries: [
+          { address: "aws_vpc.main", status: "VERIFIED", carrier: "tags" },
+          { address: "aws_subnet.a", status: "REFUSED", reason: REFUSAL, ownership: "none" },
+        ],
+        plan: { ran: true, error: "", creates: ["aws_subnet.a", "aws_s3_bucket.new"], updates: [], deletes: [], replaces: ["aws_route_table_association.x", "aws_eks_cluster.c", "aws_sqs_queue.lone"] },
+        imports: null,
+      }),
+    });
+    writeFileSync(join(h.dir, "net.tf"), 'resource "aws_subnet" "a" {\n  vpc_id = aws_vpc.main.id\n}\n\nresource "aws_route_table_association" "x" {\n  subnet_id = aws_subnet.a.id\n}\n\nresource "aws_eks_cluster" "c" {\n  vpc_config {\n    subnet_ids = [aws_subnet.a.id]\n  }\n}\n\nresource "aws_sqs_queue" "lone" {}\n\nresource "aws_s3_bucket" "new" {}\n');
+    const bin = join(h.base, "choudoufu");
+    writeFileSync(bin, "");
+    const env = { PATH: "", XDG_DATA_HOME: join(h.base, "data"), CHOUDOUFU_BIN: bin };
+    h.engine.bucketOk = true;
+    return { h, env };
+  };
+  const MOVE = ["--account", ACCT, "--regions", "us-east-1", "--ending", "stateless", "--bucket", "recs", "--bucket-region", "us-east-1", "--answer", "old-backend=off"];
+
+  it("asks each create, refusal and replace with its courses; replaces that read a refused resource are said under it; never change the code with no course", async () => {
+    const { h, env } = setup();
+    let r = await h.run(MOVE, { env });
+    for (let i = 0; i < 6 && !/--answer '?(dry|add)\./.test(r.out); i++) r = await h.run([...MOVE, ...pasted(r.out)], { env });
+    const j = await h.json([...MOVE, "--status"], { env });
+    expect(r.code, r.out).toBe(EXIT.hold);
+    const flat = r.out.replace(/\s+/g, " ");
+    expect(r.out).not.toContain("Change the code");
+    expect(r.out).not.toContain("offers to set its block aside");
+    const holds = j.doc.holds as Hq[];
+    const byCode = (re: RegExp): Hq => holds.find((x) => re.test(x.code)) as Hq;
+    // The refusal: quoted once, with its address, set-aside marked, and the two replaces that read it said under it.
+    const refused = byCode(/^dry\..*\.aws_subnet\.a$/);
+    expect(refused, JSON.stringify(holds.map((x) => x.code))).toBeDefined();
+    expect(refused.text).toBe("The engine refuses the pair of aws_subnet.a, so the dry run would create it.");
+    const said = [refused.text, ...refused.detail].join("\n");
+    expect(said.split(REFUSAL).length - 1).toBe(1);
+    expect(refused.detail).toContain(`  "${REFUSAL}"`);
+    expect(said).toMatch(/2 more follow from this: the dry run would replace (aws_eks_cluster\.c and aws_route_table_association\.x|aws_route_table_association\.x and aws_eks_cluster\.c), which read it\./);
+    // Its readers with their pair status, and the leave-out diff.
+    expect(said).toContain("2 blocks read it and leave with it: aws_eks_cluster.c (not paired), aws_route_table_association.x (not paired).");
+    expect(said).toContain("+ # resource \"aws_subnet\" \"a\" {");
+    expect(r.out.split(REFUSAL).length - 1).toBe(1);
+    expect(refused.choices.map((c: { value: string; text: string }) => c.value)).toEqual(["out", "later", "leave"]);
+    expect(refused.choices.find((c: { value: string; text: string }) => c.value === "later")?.text).toMatch(/\(recommended\)/);
+    // The plain create: the state ending's would-create question.
+    const made = byCode(/^add\..*\.aws_s3_bucket\.new$/);
+    expect(made.text).toContain("The plan would make aws_s3_bucket.new. If it exists, match it. If it is new, take it out and set its block aside.");
+    expect(made.choices.map((c: { value: string; text: string }) => c.value)).toEqual(["match", "out", "later", "leave"]);
+    // A replace nothing here explains: named with the engine's reason, set-aside marked.
+    const lone = byCode(/^dry\..*\.aws_sqs_queue\.lone$/);
+    expect(lone.text).toBe("The dry run would replace aws_sqs_queue.lone.");
+    expect(lone.detail).toContain(`  "${BAR}"`);
+    expect(lone.choices.find((c: { value: string; text: string }) => c.value === "later")?.text).toMatch(/\(recommended\)/);
+    // The replaces that follow are not questions of their own.
+    expect(holds.some((x) => /aws_eks_cluster\.c$|aws_route_table_association\.x$/.test(x.code))).toBe(false);
+    expect(flat).not.toContain("check again");
+  });
+});
+
+describe("behold cold-start: moving to a new backend on a cluster, in the wizard", () => {
+  const NOIMP = 'kubernetes_config_map_v1_data takes no import: its provider answered "resource kubernetes_config_map_v1_data doesn\'t support import:" when asked to import it, so no pair can adopt it. Its block is applied as written, or set aside.';
+  /** A kube folder beside net and app, walked to Done in the wizard: its namespace matched, and a ConfigMap patch whose kind takes no import. */
+  const walk = async (mk?: (h: ReturnType<typeof harness>) => ColdStartCliIO["intercept"]) => {
+    const h = harness({
+      k8s: true,
+      more: ["kube"],
+      report: { kube: () => ({ pairs: [{ address: "kubernetes_namespace_v1.apps", id: "apps" }], unmatched: [{ address: "kubernetes_config_map_v1_data.info", type: "kubernetes_config_map_v1_data", reason: NOIMP, candidates: [] }] }) },
+    });
+    const kc = join(h.base, "kubeconfig");
+    writeFileSync(kc, KUBECONFIG);
+    writeFileSync(join(h.dir, "kube", "main.tf"), `terraform {\n  cloud {\n    organization = "acme"\n    workspaces {\n      name = "kube"\n    }\n  }\n}\n\nprovider "kubernetes" {\n  config_context = "kind-kind-qfl"\n}\n\nresource "kubernetes_namespace_v1" "apps" {\n  metadata {\n    name = "apps"\n  }\n}\n\nresource "kubernetes_config_map_v1_data" "info" {\n  metadata {\n    name      = "cluster-info"\n    namespace = "kube-public"\n  }\n  data = {\n    team = "apps"\n  }\n}\n`);
+    h.engine.bucketOk = true;
+    const bin = join(h.base, "choudoufu");
+    writeFileSync(bin, "");
+    const env = { PATH: "", XDG_DATA_HOME: join(h.base, "data"), CHOUDOUFU_BIN: bin, KUBE_CONFIG_PATH: kc };
+    const runLine = async (line: string, _c: string, _e: NodeJS.ProcessEnv, on: (l: string) => void) => {
+      const root = /^cd (\w+) /.exec(line)?.[1] ?? "";
+      if (line.includes("-approve")) {
+        h.engine.stamped.add(root);
+        on("1 resource(s) stamped, 0 refused");
+      } else if (/ apply /.test(line)) {
+        for (const n of h.engine.outputs[root] ?? ["vpc_id"]) h.engine.published.add(n);
+        on("Apply complete! Resources: 0 added, 0 changed, 0 destroyed.");
+      }
+      return 0;
+    };
+    const t = autoTerm(60, (x) => (/still run terraform/.test(x) ? "1" : undefined));
+    const intercept = mk ? mk(h) : undefined;
+    await h.run(["--account", ACCT, "--regions", "us-east-1", "--ending", "stateless", "--bucket", "recs", "--bucket-region", "us-east-1"], { env, term: t as never, runLine, openUrl: () => undefined, copy: () => true, ...(intercept ? { intercept } : {}) }).catch(() => undefined);
+    return { h, screens: t.screens(), env };
+  };
+
+  it("leaves a kind that takes no import out on the marked course and says what its apply does, on the Match screen, on the leave-out edit and in Done's left-out list, never that the plan would create it", async () => {
+    const WORDS = "Its block has no import: an apply of it writes the values in the code onto the existing object.";
+    const { h, screens } = await walk();
+    const all = screens.join("\n=====\n");
+    const flat = (x: string) => x.replace(/\s+/g, " ");
+    const match = screens.find((x) => /kubernetes_config_map_v1_data\.info/.test(x) && /Leave it out: it stays out of the state \(recommended\)/.test(x)) ?? "";
+    expect(flat(match), all).toContain(WORDS);
+    const edit = screens.find((x) => /left kubernetes_config_map_v1_data\.info out at Match/.test(x)) ?? "";
+    expect(flat(edit), all).toContain("so the plan does not apply it");
+    expect(flat(edit)).toContain(WORDS);
+    expect(readFileSync(join(h.dir, "kube", "main.tf"), "utf8")).toMatch(/^# *resource "kubernetes_config_map_v1_data" "info"/m);
+    const done = screens.findIndex((x) => /● Done/.test(x) && /Left out, a kind that takes no import:/.test(x));
+    expect(done, all).toBeGreaterThan(-1);
+    expect(flat(screens[done]!)).toContain("kube kubernetes_config_map_v1_data.info (set aside in kube/main.tf): its block has no import: an apply of it writes the values in the code onto the existing object.");
+    expect(all).not.toMatch(/would (make|create) kubernetes_config_map_v1_data|plan does not make kubernetes_config_map_v1_data/);
+  });
+  it("Done counts the tag write's own objects and their controllers' copies as this recovery's, lists only someone else's change, and reads the address from a cluster object's annotation", async () => {
+    const k = (path: string) => `kubernetes/kind-qfl/${path}`;
+    const ADDR = "attrs.metadata.annotations.choudoufu.intentius.io/tofu-address";
+    const stamped = (key: string, estate: string) => ({ key, properties: [{ path: "attrs.metadata.labels.tofu-estate", after: estate }, { path: ADDR, after: "aws_vpc.main" }] });
+    const SVC = k("apps/v1%2FService/apps/web");
+    const DEP = k("apps/apps%2Fv1%2FDeployment/apps/web");
+    const NET = k("cluster/v1%2FNamespace/net");
+    const RS = k("apps/apps%2Fv1%2FReplicaSet/apps/web-5d8f");
+    const EP = k("apps/v1%2FEndpoints/apps/web");
+    const CM = k("apps/v1%2FConfigMap/apps/hand-edited");
+    // Each folder's estate as its estate file names it, read when the diff is asked for.
+    let est: (root: string) => string = (r) => r;
+    const diff = () => ({
+      diff: {
+        unchanged: false,
+        nodes: {
+          added: [],
+          removed: [],
+          changed: [
+            // The tag write's own: each gained the estate label and the address annotation.
+            stamped(SVC, est("kube")),
+            stamped(DEP, est("app")),
+            stamped(NET, est("net")),
+            // Its controller copied the Deployment's annotation onto the ReplicaSet it owns.
+            { key: RS, properties: [{ path: ADDR, after: "aws_vpc.main" }] },
+            // The endpoints controller copied the Service's label and rewrote the object, dropping its trigger time and moving its version.
+            { key: EP, properties: [{ path: "attrs.metadata.labels.tofu-estate", after: est("kube") }, { path: "attrs.metadata.annotations.endpoints.kubernetes.io/last-change-trigger-time", before: "2026-01-01T00:00:00Z" }, { path: "attrs.metadata.resourceVersion", before: "817", after: "2281" }] },
+            // Someone else's.
+            { key: CM, properties: [{ path: "attrs.data.team", before: "a", after: "b" }] },
+          ],
+          notObserved: [],
+        },
+      },
+      tagChanges: [
+        ...[[SVC, est("kube")], [DEP, est("app")], [NET, est("net")], [EP, est("kube")]].map(([key, v]) => ({ key, added: [{ tag: "tofu-estate", after: v }], removed: [], changed: [] })),
+      ],
+      owners: { [RS]: [DEP] },
+    });
+    let intercept: ColdStartCliIO["intercept"] = () => undefined;
+    const { h, screens } = await walk((hh) => {
+      const base = hh.io().intercept!;
+      est = (r) => /estate = "([^"]+)"/.exec(existsSync(join(hh.dir, r, "estate.chdf.hcl")) ? readFileSync(join(hh.dir, r, "estate.chdf.hcl"), "utf8") : "")?.[1] ?? r;
+      // Once every folder is tagged, the cluster's two listings differ; the account's are the same.
+      intercept = (path, init) => (path.split("?")[0] !== "/api/graphdb/index-diff" ? base(path, init) :  (/scope=cloud\/kubernetes\//.test(decodeURIComponent(path)) || !path.includes("scope=")) && hh.engine.stamped.size === 3 ? Response.json(diff()) : Response.json({ diff: { unchanged: true, nodes: { added: [], removed: [], changed: [], notObserved: [] } }, tagChanges: [] }));
+      return intercept;
+    });
+    const all = screens.join("\n=====\n");
+    const done = screens.filter((x) => /● Done/.test(x)).at(-1) ?? "";
+    const flat = done.replace(/\s+/g, " ");
+    expect(flat, all).toMatch(/1 change in the \w+ was not made by this recovery\./);
+    expect(flat).not.toMatch(/\d+ changes in the \w+ were not made/);
+    // Every object the tag write stamped is read with its address, from the annotation where the cluster keeps it.
+    expect(flat).toContain("The second listing shows the tags on 3 of them.");
+    expect(flat).not.toContain("It shows none on the other");
+    // The rendered report: the copies said as this recovery's, the one change someone else made listed.
+    const io = h.io();
+    const app = createApp({ projectDir: h.dir, port: 0, coldStartRun: { env: io.env, ...io.coldStartRun } });
+    const get = async (p: string) => ((await intercept!(p)) ?? (await app.request(`http://127.0.0.1${p}`))).json();
+    const html: string = coldStartPage({ files: await get("/api/cold-start"), graph: await get("/api/graphdb"), diff: await get("/api/graphdb/index-diff"), run: await get("/api/cold-start/facts"), ending: "stateless" }, "2026-01-02T00:00:00Z");
+    const page = html.replace(/<[^>]+>/g, " ").replace(/&#39;/g, "'").replace(/\s+/g, " ");
+    expect(page).toContain("2 more carry the marker by their controller: their owners were stamped, and they changed in nothing else.");
+    expect(page).toMatch(/Not made by this recovery: 1 /);
+    expect(page).toContain("hand-edited");
+    expect(page).not.toMatch(/Not made by this recovery:[^]*web-5d8f/);
   });
 });

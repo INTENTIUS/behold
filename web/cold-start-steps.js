@@ -1257,7 +1257,7 @@ export function pairFacts(state, facts) {
     const rematch = hasReport && !waiting.length ? up.rematch : "";
     const ready = ((hasReport && !rematch && outsideOpen === 0 && (open === 0 || leftOut)) || (hasReport && waiting.length > 0)) && !cannotTell.length;
     const account = u.dep && ACCOUNT.test(u.dep.account || "") ? u.dep.account : "";
-    return { key: u.key, dir: u.dir, deployment: u.deployment, label: u.label, unit: u, pairs: u.data.pairs, hasPairs, stale, section, counts, groups, unproven: section && section.report ? unprovenLogged(section.report) : [], open, unpaired, cannotTell, outside: outsideView(outside), outsideOpen, leftOut, ready, waiting, rematch, account, accountListed: !account || listed.includes(account) };
+    return { key: u.key, dir: u.dir, deployment: u.deployment, label: u.label, unit: u, pairs: u.data.pairs, hasPairs, stale, section, counts, groups, unproven: section && section.report ? unprovenLogged(section.report) : [], open, unpaired, cannotTell, outside: outsideView(outside), outsideOpen, leftOut, ready, waiting, waitsOn: up.on || "state", rematch, account, accountListed: !account || listed.includes(account) };
   });
   const out = [];
   for (const r of rows) {
@@ -1267,7 +1267,7 @@ export function pairFacts(state, facts) {
     else if (r.stale) out.push(`${r.label}: its pairs file has fewer matches than when it was matched. Match it again.`);
     for (const x of r.cannotTell || []) out.push(x.text);
     if (r.waiting.length) {
-      out.push(`${r.label}: waiting on ${joinAnd(r.waiting)}. Its open matches are matched again once ${r.waiting.length === 1 ? "that state is" : "those states are"} back.`);
+      out.push(r.waitsOn === "outputs" ? waitsForLine(r.label, r.waiting, true) : `${r.label}: waiting on ${joinAnd(r.waiting)}. Its open matches are matched again once ${r.waiting.length === 1 ? "that state is" : "those states are"} back.`);
       continue;
     }
     if (r.rematch) out.push(`${r.label}: the state of ${r.rematch} is back. Match it again.`);
@@ -1293,7 +1293,7 @@ function upstreamWaits(state, facts) {
     const h = holds[u.key];
     // Moving to a new backend, a reader's Match waits until each folder it reads is tagged, its plan handled, its outputs
     // published, and the read moved onto them (the "outputs" hold): only then do its import ids render.
-    if (h && (h.kind === "upstream" || h.kind === "repoint" || h.kind === "outputs")) return { waiting: h.on.length ? h.on : ups, rematch: "" };
+    if (h && (h.kind === "upstream" || h.kind === "repoint" || h.kind === "outputs")) return { waiting: h.on.length ? h.on : ups, rematch: "", on: state.choice === "stateless" ? "outputs" : "state" };
     const matched = Date.parse((runs[`pair@${u.key}`] || {}).endedAt || "") || 0;
     // Its upstream came back since: its state planned, or (moving to a new backend) its outputs published and read back.
     const published = (x) => !!(x.data && x.data.outputs && (x.data.outputs.names || []).length && Date.parse(x.data.outputs.at) > matched);
@@ -1516,9 +1516,20 @@ export function stateOnlyLine(n) {
   return n ? `${n} update${n === 1 ? " changes" : "s change"} how state marks a value's sensitivity; the apply records ${n === 1 ? "it" : "them"} in state and calls no provider.` : "";
 }
 
+/** What a provider's update that keeps every value may still leave behind, in the family's nouns: a cluster's new resource version, a cloud's new modification time. */
+export function stampWords(past, scope = NOUNS.scope) {
+  const may = past ? "may have recorded" : "may record";
+  return scope === "cluster" ? `the cluster ${may} a new resource version` : `the cloud ${may} a new modification time`;
+}
+
 /** The sentence for the updates that keep every value the live resources report while the provider's update still runs. */
 export function noValueChangeLine(n) {
-  return n ? `${n} update${n === 1 ? " keeps" : "s keep"} every value your live ${liveThings()} report; the provider still runs its update, so the cloud may record a new modification time.` : "";
+  return n ? `${n} update${n === 1 ? " keeps" : "s keep"} every value your live ${liveThings()} report; the provider still runs its update, so ${stampWords(false)}.` : "";
+}
+
+/** The two kinds' sentences once the apply ran: `st` updates of state's sensitivity marks only, `nv` updates that kept every value. */
+export function appliedQuietLine(st, nv, things = liveThings(), scope = NOUNS.scope) {
+  return [st ? `${st} update${st === 1 ? " changed" : "s changed"} how state marks a value's sensitivity; the apply recorded ${st === 1 ? "it" : "them"} in state and called no provider.` : "", nv ? `${nv} update${nv === 1 ? " kept" : "s kept"} every value your live ${things} report; the provider still ran its update, so ${stampWords(true, scope)}.` : ""].filter(Boolean).join(" ");
 }
 
 /** The kind of one update said apart from the writing ones: state, or novalue (behold's own reading included: the provider's update runs). */
@@ -2122,7 +2133,8 @@ export function stateFacts(state, facts) {
     const d = u.data;
     const plan = planView(d.plan, { read: d.planRead, updates: d.planUpdates, readChanges: !!(d.planAt && state.readChanges && state.readChanges[u.key] === d.planAt), ticked: new Set(d.planAt && state.ticks && state.ticks[u.key] && state.ticks[u.key].at === d.planAt ? state.ticks[u.key].keys : []), choices: (state.generated && state.generated[u.key]) || {}, engine: engineGenerated(d.importsRun), quiet: planQuiet({ ...d, planClass: classOf(state, u) }), applied: appliedClass({ ...d, planClass: classOf(state, u) }), notRun: notRunOf(appliedClass({ ...d, planClass: classOf(state, u) })), overwrite: overwritesChosen(state, u.key, d.planAt), readBack: readBackOf(d.importsRun, (state.generated && state.generated[u.key]) || {}) });
     const edit = (facts.edits || {})[u.dir] || null;
-    const done = !!(plan && plan.applied);
+    // A folder with no plan of its present files is done when its state is back: a file Done wrote after the last plan changes nothing recovered.
+    const done = plan ? !!plan.applied : !!d.recovered;
     return {
       key: u.key,
       dir: u.dir,
@@ -2197,8 +2209,8 @@ export function dryRunView(doc, reads = [], stateless = true, choices = {}) {
   const unadmitted = (doc.entries || []).filter((e) => e && e.status === "UNADMITTED_TYPE" && typeof e.address === "string").map((e) => ({ address: e.address, reason: String(e.reason || "") }));
   // A generated value's add is said once, as the lost value below.
   const lostAddr = new Set(engineGenerated(doc).map((g) => g.address));
-  for (const a of creates) if (!lostAddr.has(a)) todo.push(`${a}: the plan would create it. behold cold-start offers to set its block aside when it is new.`);
-  for (const a of replaces) todo.push(`${a}: the plan would replace it. Change the code to match the live resource.`);
+  for (const a of creates) if (!lostAddr.has(a)) todo.push(`${a}: the plan would create it.`);
+  for (const a of replaces) todo.push(`${a}: the plan would replace it.`);
   for (const a of deletes) todo.push(`${a}: the plan would destroy it. Find out why before going on.`);
   const waits = blocked.map((b) => blockedText(b, reads, stateless));
   if (plan.error && !blocked.length) todo.push(`The folder could not be planned: ${plan.error}`);
@@ -2519,9 +2531,49 @@ export function closingCount(nodes, pairing) {
   return { declared, owned, leftOut, line: `${owned} of ${declared} declared resource${declared === 1 ? "" : "s"} tagged${leftOut.length ? `, ${leftOut.length} left out` : ""}` };
 }
 
+/**
+ * A changed path that is one of the engine's markers: a tag or label named
+ * like MARKER_TAGS, or an annotation whose key ends in one (a cluster object
+ * carries its address as `choudoufu.intentius.io/tofu-address`).
+ */
+export function markerPath(path) {
+  const p = String(path || "").replace(/^attrs\./, "");
+  const m = /^(?:metadata\.)?(?:tags|Tags|labels|annotations)\.(.+)$/.exec(p);
+  return !!m && MARKER_TAGS.test(String(m[1]).split("/").pop() || "");
+}
+
+/** A path the server keeps on every object and moves when any controller writes it: never a change someone made. */
+const SERVER_KEYS = /(^|\.)(resourceVersion|generation|managedFields|uid)(\.|\[|$)|last-change-trigger-time$/;
+
+/** The address markers a changed node gained as annotations, as `tofu-address=<value>` (a label cannot hold an address). */
+function annotationMarkers(node) {
+  const out = [];
+  for (const p of (node && Array.isArray(node.properties) && node.properties) || []) {
+    const m = /^(?:attrs\.)?(?:metadata\.)?annotations\.(.+)$/.exec(String((p && p.path) || ""));
+    const tag = m ? String(m[1]).split("/").pop() || "" : "";
+    if (m && MARKER_TAGS.test(tag) && typeof p.after === "string" && p.after !== p.before) out.push(`${tag}=${p.after}`);
+  }
+  return out;
+}
+
+/**
+ * The kinds whose block patches an object something else made (a ConfigMap's
+ * keys, a label, an annotation, an environment variable): they take no
+ * import, and an apply of one writes the code's values onto the object that
+ * is there.
+ */
+export const PATCH_TYPES = /^kubernetes_(config_map_v1_data|labels|annotations|env|node_taint)$/;
+
+/** What applying a block of a kind that takes no import does, when behold knows it; "" otherwise. */
+export function noImportWords(address) {
+  const type = String(address || "").replace(/^(module\.[^.]+\.)*/, "").split(".")[0] || "";
+  return PATCH_TYPES.test(type) ? "Its block has no import: an apply of it writes the values in the code onto the existing object." : "";
+}
+
 /** What the diff between the two listings shows of the marker tags, and whether anything changed at all. */
 export function markerChanges(diff) {
   const changes = (diff && diff.tagChanges) || [];
+  const changedNodes = new Map((((diff && diff.diff && diff.diff.nodes) || {}).changed || []).map((n) => [n && n.key, n]));
   const marked = changes.filter((c) => (c.added || []).some((t) => MARKER_TAGS.test(t.tag)) || (c.changed || []).some((t) => MARKER_TAGS.test(t.tag)));
   const removed = changes.filter((c) => (c.removed || []).some((t) => MARKER_TAGS.test(t.tag)));
   const nodes = (diff && diff.diff && diff.diff.nodes) || {};
@@ -2529,7 +2581,12 @@ export function markerChanges(diff) {
   const unchanged = !!(diff && diff.diff && (diff.diff.unchanged || (n("added") + n("removed") + n("changed") === 0 && changes.length === 0)));
   return {
     gained: marked.length,
-    gainedKeys: marked.map((c) => ({ key: c.key, tags: [...(c.added || []), ...(c.changed || [])].filter((t) => MARKER_TAGS.test(t.tag)).map((t) => `${t.tag}=${t.after}`) })),
+    // On a cluster the address rides in an annotation the tag reading leaves out: it is read from the node's changed paths.
+    gainedKeys: marked.map((c) => {
+      const tags = [...(c.added || []), ...(c.changed || [])].filter((t) => MARKER_TAGS.test(t.tag)).map((t) => `${t.tag}=${t.after}`);
+      const more = annotationMarkers(changedNodes.get(c.key)).filter((t) => !tags.some((x) => x.split("=")[0] === t.split("=")[0]));
+      return { key: c.key, tags: [...tags, ...more] };
+    }),
     lost: removed.length,
     added: n("added"),
     removed: n("removed"),
@@ -2578,7 +2635,7 @@ export function mergeDiffs(diffs) {
   if (!ds.length) return null;
   if (ds.length === 1) return ds[0];
   const nodes = (k) => ds.flatMap((d) => (d.diff.nodes && d.diff.nodes[k]) || []);
-  return { ...ds[0], diff: { ...ds[0].diff, unchanged: ds.every((d) => d.diff.unchanged), nodes: { added: nodes("added"), removed: nodes("removed"), changed: nodes("changed") } }, tagChanges: ds.flatMap((d) => d.tagChanges || []), scopes: ds.length };
+  return { ...ds[0], diff: { ...ds[0].diff, unchanged: ds.every((d) => d.diff.unchanged), nodes: { added: nodes("added"), removed: nodes("removed"), changed: nodes("changed"), notObserved: nodes("notObserved") } }, tagChanges: ds.flatMap((d) => d.tagChanges || []), owners: Object.assign({}, ...ds.map((d) => d.owners || {})), scopes: ds.length };
 }
 
 /** Step 6. */
@@ -2617,7 +2674,7 @@ export function appliedChanges(state, facts, rows) {
   const n = over.length + other.length;
   const st = quiet.filter((c) => c.quietKind === "state").length;
   const nv = quiet.length - st;
-  const still = [st ? `${st} update${st === 1 ? " changed" : "s changed"} how state marks a value's sensitivity; the apply recorded ${st === 1 ? "it" : "them"} in state and called no provider.` : "", nv ? `${nv} update${nv === 1 ? " kept" : "s kept"} every value your live ${liveThings()} report; the provider still ran its update, so the cloud may have recorded a new modification time.` : ""].filter(Boolean).join(" ");
+  const still = appliedQuietLine(st, nv);
   return { over, other, quiet, lines, still, changed: n ? `The applies changed ${n} resource${n === 1 ? "" : "s"}. ${lines.join(" ")}` : "", line: [n ? `The applies changed ${n} resource${n === 1 ? "" : "s"}. ${lines.join(" ")}` : "", still].filter(Boolean).join(" ") };
 }
 
@@ -2652,6 +2709,106 @@ export const OWN_CHANGES = {
   records: [{ name: /^sh\.helm\.release\.v1\.(.+)\.v\d+$/, what: "release revision records" }],
 };
 
+/**
+ * A listed path that is a creation or modification time. A time that moved
+ * alone is never a change: an update that keeps every value still moves it,
+ * and a listing may read it again at another value.
+ */
+const TIME_NAMES = new Set(["createtime", "creationtime", "creationtimestamp", "createdat", "createdtime", "createdon", "created", "creationdate", "createddate", "timecreated", "updatetime", "updatedat", "updatedtime", "updatedon", "updated", "timeupdated", "lastupdated", "lastupdatetime", "lastupdatedtime", "lastupdateddate", "lastmodified", "lastmodifiedtime", "lastmodifieddate", "lastmodifiedat", "modifiedtime", "modifiedat", "modificationtime", "modifytime", "timemodified", "lastchangedtime", "changetime"]);
+export function timePath(path) {
+  const last = String(path || "").split(".").pop() || "";
+  return TIME_NAMES.has(last.replace(/\[.*$/, "").toLowerCase().replace(/[^a-z0-9]/g, ""));
+}
+
+/**
+ * The listed objects this recovery touched: each one an apply of an update
+ * changed (every address of an accepted plan, of every kind, by its matched
+ * listing node or id), and each one a tag write marked. `accepted` is
+ * [{ unit, address }]; `pairing` the graph's sections; `gained` the keys that
+ * gained marker tags. Returns a test on a listing key.
+ */
+export function recoveryTouched(accepted, pairing, gained = []) {
+  const keys = new Set(gained);
+  const ids = new Set();
+  const block = (a) => String(a).replace(/\[[^\]]*\]$/, "");
+  for (const { unit, address } of accepted || []) {
+    for (const sec of pairing || []) {
+      if (!sec || !sec.report) continue;
+      // A unit's section: its folder's pairs file, or its deployment's.
+      if (unit && unit.dir !== undefined && sec.root !== unit.dir) continue;
+      if (unit && unit.deployment && String(sec.file || "").split("/").pop() !== pairsFileOf(unit.deployment)) continue;
+      for (const p of sec.report.paired || []) {
+        if (!p || (p.address !== address && block(p.address) !== address)) continue;
+        if (p.node) keys.add(String(p.node));
+        for (const id of [p.nativeId, p.native_id]) if (id) ids.add(String(id));
+      }
+    }
+  }
+  return (key) => {
+    const k = String(key || "");
+    return keys.has(k) || [...ids].some((id) => k === id || k.endsWith(`/${id}`));
+  };
+}
+
+/**
+ * The changes between the first listing and the last that nobody here
+ * explains: an object created or deleted, or one whose listed values differ
+ * (a time that moved alone is none), that no apply or tag write of this
+ * recovery touched. What the platform reports of itself is counted in `own`.
+ * An object the two listings cannot compare (one read did not observe it, or
+ * the diff gives no values for it) is counted in `uncompared`, never listed.
+ */
+export function someoneElses(diff, touched = () => false, appliedSet = new Set(), owners = new Map()) {
+  const all = (diff && diff.diff && diff.diff.nodes) || {};
+  const own = { reading: 0, status: 0, record: 0, copied: 0 };
+  const tagsOf = new Map(((diff && diff.tagChanges) || []).map((c) => [c.key, c]));
+  const list = (xs) => (Array.isArray(xs) ? xs : []);
+  // Owned, at any depth, by an object this recovery touched: a ReplicaSet of a stamped Deployment.
+  const ownedByTouched = (key, seen = new Set()) => list(owners.get(key)).some((o) => !seen.has(o) && (seen.add(o), touched(o) || ownedByTouched(o, seen)));
+  const kept = (n) => {
+    const k = ownChange(n, appliedSet);
+    if (k) own[k]++;
+    return !k && !touched(n && n.key);
+  };
+  const changed = [];
+  let uncompared = list(all.notObserved).length;
+  for (const n of list(all.changed)) {
+    if (!kept(n)) continue;
+    const t = tagsOf.get(n.key);
+    const tagMoves = !!t && list(t.added).length + list(t.changed).length + list(t.removed).length > 0;
+    if (ownedByTouched(n.key)) {
+      own.copied++;
+      continue;
+    }
+    if (!Array.isArray(n.properties)) {
+      if (tagMoves) changed.push({ node: n, properties: [], tags: t });
+      else uncompared++;
+      continue;
+    }
+    const properties = n.properties.filter((p) => !timePath(p && p.path) && !OWN_CHANGES.statusPaths.test(String((p && p.path) || "")) && !SERVER_KEYS.test(String((p && p.path) || "")));
+    // Only the engine's markers moved (a controller copied its owner's label or annotation): this recovery's, counted apart.
+    const tagRest = t ? [...list(t.added), ...list(t.changed), ...list(t.removed)].filter((x) => !MARKER_TAGS.test(String(x.tag))) : [];
+    const markersOnly = properties.length > 0 && properties.every((p) => markerPath(p.path)) && !tagRest.length;
+    const tagMarkersOnly = !properties.length && tagMoves && !tagRest.length;
+    if (markersOnly || tagMarkersOnly) {
+      own.copied++;
+      continue;
+    }
+    if (properties.length || tagMoves) changed.push({ node: n, properties, tags: t || null });
+  }
+  return { added: list(all.added).filter(kept), removed: list(all.removed).filter(kept), changed, uncompared, own };
+}
+
+/** The sentence for objects that carry the engine's marker because their controller copied it, or "". */
+export function copiedLine(n) {
+  return n ? `${n} more carry the marker by their controller: ${n === 1 ? "its owner was" : "their owners were"} stamped, and ${n === 1 ? "it changed" : "they changed"} in nothing else.` : "";
+}
+
+/** The sentence for the objects the two listings cannot compare, or "". */
+export function uncomparedLine(n) {
+  return n ? `The two listings give no comparison for ${n} resource${n === 1 ? "" : "s"}, counted here apart from the list.` : "";
+}
+
 /** The names an applied resource goes by: its address's name and its matched object's id, each with - and _ alike. */
 export function appliedNames(addresses, pairing) {
   const norm = (x) => String(x).toLowerCase().replace(/_/g, "-");
@@ -2676,33 +2833,27 @@ export function ownChange(node, names) {
   return "";
 }
 
-export function listingDifferences(diff, applied, appliedSet = new Set()) {
-  const all = (diff && diff.diff && diff.diff.nodes) || {};
+export function listingDifferences(diff, applied, appliedSet = new Set(), touched = () => false, owners = new Map()) {
   // What the platform and the applies made of themselves is said apart, never as someone else's.
-  const own = { reading: 0, status: 0, record: 0 };
-  const keep = (xs) => (Array.isArray(xs) ? xs : []).filter((n) => {
-    const k = ownChange(n, appliedSet);
-    if (k) own[k]++;
-    return !k;
-  });
-  const nodes = { added: keep(all.added), removed: keep(all.removed), changed: keep(all.changed) };
-  const of = (k) => nodes[k];
+  const d = someoneElses(diff, touched, appliedSet, owners);
+  const own = d.own;
   const names = (xs) => {
     const ns = xs.map(listedName);
     return `${ns.slice(0, DIFF_NAMES_SHOWN).join(", ")}${ns.length > DIFF_NAMES_SHOWN ? ` and ${ns.length - DIFF_NAMES_SHOWN} more` : ""}`;
   };
-  const added = of("added");
-  const removed = of("removed");
-  const changed = of("changed");
+  const added = d.added;
+  const removed = d.removed;
+  const changed = d.changed.map((c) => c.node);
   const res = (n) => `${n} resource${n === 1 ? "" : "s"}`;
-  const ownSay = [own.record ? `The applies wrote ${own.record} of their own ${OWN_CHANGES.records[0].what}.` : "", own.reading + own.status ? `${res(own.reading + own.status)} changed only in what the platform reports: readings and status.` : ""].filter(Boolean);
+  const ownSay = [own.record ? `The applies wrote ${own.record} of their own ${OWN_CHANGES.records[0].what}.` : "", own.reading + own.status ? `${res(own.reading + own.status)} changed only in what the platform reports: readings and status.` : "", copiedLine(own.copied), uncomparedLine(d.uncompared)].filter(Boolean);
   if (!added.length && !removed.length && !changed.length) return ownSay;
   const out = [];
   const made = [added.length ? `created ${res(added.length)}: ${names(added)}` : "", removed.length ? `deleted ${res(removed.length)}: ${names(removed)}` : ""].filter(Boolean);
   if (made.length) out.push(`Between the two listings someone else ${made.join("; and ")}. The applies did not make ${added.length + removed.length === 1 ? "it" : "them"}.`);
   if (!added.length) out.push("None were created.");
   if (!removed.length) out.push("None were deleted.");
-  if (changed.length) out.push(`${res(changed.length)} changed: ${names(changed)}.${applied && applied.lines.length ? " The applies' own changes follow. Any other change is someone else's." : " The applies changed nothing, so these are someone else's."}`);
+  // Every object an apply or a tag write of this recovery touched is out of this list already: what is left is someone else's.
+  if (changed.length) out.push(`${res(changed.length)} changed by someone else: ${names(changed)}.${applied && applied.lines.length ? " The applies' own changes follow." : ""}`);
   else out.push("None changed.");
   return [...out, ...ownSay];
 }
@@ -2732,14 +2883,21 @@ export function ownershipLine(rows, counts) {
   const n = (r) => res.filter((x) => x.rung === r).length;
   const parts = [];
   for (const r of ["tag", "label", "record", "configuration"]) if (n(r)) parts.push(`${n(r)} by ${r}`);
-  if (n("none")) {
-    const why = [...new Set(res.filter((x) => x.rung === "none").map((x) => x.reason).filter(Boolean))];
-    parts.push(`${n("none")} with no marker${why.length ? `: ${why.join("; ")}` : ""}`);
-  }
+  // The engine's reasons are its own text: quoted on lines of their own (ownershipReasons), never run into this sentence.
+  if (n("none")) parts.push(`${n("none")} with no marker`);
   if (total > res.length) parts.push(`${total - res.length} no import run named`);
   const plural = (k, one) => `${k} ${one}${k === 1 ? "" : "s"}`;
   const genLine = genN ? ` ${genN === 1 ? "The generated value holds" : `The ${genN} generated values hold`} no cloud marker.` : "";
   return `${parts.length ? `Ownership of the ${plural(total, "resource")}: ${parts.join(", ")}.` : ""}${genLine}`.trim();
+}
+
+/** The engine's reason for each resource with no marker, quoted on a line of its own under one lead line: one line per reason, with the resources it names. [] when it gave none. */
+export function ownershipReasons(rows) {
+  const by = new Map();
+  for (const x of rows || []) if (x && x.rung === "none" && x.reason && !GENERATED_TYPE.test(String(x.address).replace(/^(module\.[^.]+\.)*/, ""))) by.set(x.reason, [...(by.get(x.reason) || []), x.address]);
+  if (!by.size) return [];
+  const named = (as) => `${as.slice(0, 3).join(", ")}${as.length > 3 ? ` and ${as.length - 3} more` : ""}`;
+  return ["The engine's reason for each one with no marker:", ...[...by].map(([why, as]) => `  ${named(as)}: "${String(why).replace(/\s+/g, " ").trim()}"`)];
 }
 
 /** The ownership rows of every unit, from its newest imports run, else its dry run. */
@@ -2749,6 +2907,25 @@ export function unitsOwnership(state, facts) {
     const a = ownershipOf(d.importsRun);
     return a.length ? a : ownershipOf(d.dryRun);
   });
+}
+
+/** The test for an object this recovery touched, from the facts Done reads: every accepted plan's addresses, by unit, and the keys that gained marker tags. */
+export function touchedOf(state, facts) {
+  const units = unitsOf(state, facts);
+  const accepted = Object.entries((facts.guide && facts.guide.accepted) || {}).flatMap(([key, a]) => ((a && a.changes) || []).map((c) => ({ unit: units.find((u) => u.key === key) || null, address: c.address })));
+  // A tag write is the new backend's: in the state ending a marker tag is no write of this recovery.
+  return recoveryTouched(accepted, facts.graph && facts.graph.pairing, state.choice === "stateless" ? stampedKeys(markerChanges(facts.diff).gainedKeys) : []);
+}
+
+/** The objects the tag write stamped: those that gained an address marker. A controller's copy of the estate label alone is its own count. */
+export function stampedKeys(gainedKeys) {
+  return (gainedKeys || []).filter((g) => (g.tags || []).some((t) => /^tofu-address(-[234])?=/.test(t))).map((g) => g.key);
+}
+
+/** The owners the diff names for each changed object (a cluster's ownerReferences), as a map. */
+export function diffOwners(diff) {
+  const o = (diff && diff.owners) || {};
+  return new Map(Object.entries(o).filter(([, v]) => Array.isArray(v)));
 }
 
 export function doneFacts(state, facts) {
@@ -2769,13 +2946,13 @@ export function doneFacts(state, facts) {
       from: (facts.runs && facts.runs.engine && facts.runs.engine.path) || "",
       draw: facts.diff && facts.diff.draw,
       open: tagged.open,
-      notes: [...(tagged.listing ? [tagged.listing] : []), ...tagged.notes, ...[ownershipLine(unitsOwnership(state, facts), stateCounts(facts.run))].filter(Boolean)],
+      notes: [...(tagged.listing ? [tagged.listing] : []), ...tagged.notes, ...[ownershipLine(unitsOwnership(state, facts), stateCounts(facts.run))].filter(Boolean), ...ownershipReasons(unitsOwnership(state, facts))],
     };
   }
   const s = stateFacts(state, facts);
   const applied = appliedChanges(state, facts, s.rows);
   const names = appliedNames(Object.values((facts.guide && facts.guide.accepted) || {}).flatMap((a) => ((a && a.changes) || []).map((c) => c.address)), facts.graph && facts.graph.pairing);
-  const differs = facts.diff && facts.diff.diff && !markers.unchanged ? listingDifferences(facts.diff, applied, names) : [];
+  const differs = facts.diff && facts.diff.diff && !markers.unchanged ? listingDifferences(facts.diff, applied, names, touchedOf(state, facts), diffOwners(facts.diff)) : [];
   return {
     choice: "state",
     listed,
@@ -2789,12 +2966,14 @@ export function doneFacts(state, facts) {
       : applied.lines.length
         ? `${markers.unchanged ? "The second listing shows no change beyond the applies. " : "The two listings differ. Look at the drawing below before going on. "}${applied.line}`
         : markers.unchanged
-          ? `Nothing in your ${NOUNS.scope} changed.`
+          ? applied.still
+            ? `The second listing shows no change. ${applied.still}`
+            : `Nothing in your ${NOUNS.scope} changed.`
           : `The two listings differ. Look at the drawing below before going on.`,
     rows: s.rows,
     draw: facts.diff && facts.diff.draw,
     open: s.rows.filter((r) => !r.done).map((r) => `${r.label}: run terraform plan again after the apply; it should say no changes.`),
-    notes: [ownershipLine(unitsOwnership(state, facts), stateCounts(facts.run))].filter(Boolean),
+    notes: [ownershipLine(unitsOwnership(state, facts), stateCounts(facts.run)), ...ownershipReasons(unitsOwnership(state, facts))].filter(Boolean),
   };
 }
 
@@ -2988,7 +3167,17 @@ export function chainLabel(hold) {
 export const checkWord = (rows, open = false) => (rows.every((r) => r.ready) && !open ? "checked" : rows.some((r) => r.checked) ? "needs an answer" : "not checked");
 /** Step 4: a pairFacts row. */
 /** One folder's place in Match, in a few plain words. */
-export const pairWord = (r) => (r.ready ? (r.open ? `matched, ${r.open} left out` : "matched") : r.hasPairs && r.open ? `${r.open} to answer` : "not matched");
+export const pairWord = (r) => (r.waiting && r.waiting.length ? waitsForWords(r.waiting, r.waitsOn === "outputs") : r.ready ? (r.open ? `matched, ${r.open} left out` : "matched") : r.hasPairs && r.open ? `${r.open} to answer` : "not matched");
+
+/** What a reader waits for, in a few words: "waits for cluster's outputs", or "waits for net's state". */
+export function waitsForWords(on, outputs) {
+  return `waits for ${joinAnd(on.map((x) => `${x}'s`))} ${outputs ? "outputs" : on.length === 1 ? "state" : "states"}`;
+}
+
+/** The same as a sentence about the folder: "tracker waits for cluster's outputs. It is matched again once that folder publishes them." */
+export function waitsForLine(label, on, outputs) {
+  return `${label} ${waitsForWords(on, outputs)}. It is matched again once ${outputs ? (on.length === 1 ? "that folder publishes them" : "those folders publish them") : on.length === 1 ? "that state is back" : "those states are back"}.`;
+}
 /** Get my state back: a stateFacts row. */
 export const stateWord = (r) =>
   r.done ? "in state" : r.plan ? (r.plan.status === "ready" ? "ready to apply" : r.plan.status === "accepted" ? "ready with new values you accepted" : r.plan.status === "read-changes" ? "read the changes" : r.plan.status === "secret" ? "a live secret would be overwritten" : r.plan.status === "hold" ? "values to decide" : "plan needs attention") : "not planned yet";
