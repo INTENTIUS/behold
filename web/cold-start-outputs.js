@@ -150,6 +150,8 @@ const MOVABLE = ["terraform_remote_state", "terraform_estate_outputs"];
 export function afterTag(row, rows, state, runs) {
   const wanted = [...new Set(rows.filter((o) => o.dir !== row.dir && !row.deployment).flatMap((o) => (o.reads || []).filter((x) => MOVABLE.includes(x.kind) && x.upstream === row.dir).flatMap((x) => x.outputs)))].sort();
   const data = (row.unit && row.unit.data) || {};
+  // A folder with nothing to tag whose outputs no folder reads has nothing left to do.
+  if (row.empty && !wanted.length) return null;
   if (wanted.length && !data.outputs) return { status: "read", text: `${row.label || row.dir} is tagged. behold reads the outputs it has published.` };
   const need = data.outputs ? wanted.filter((n) => !data.outputs.names.includes(n)) : [];
   return taggedPlan(row, state, runs, need, need.length ? data.outputs.at : "");
@@ -238,18 +240,25 @@ export function statelessDone(rows, markers = null) {
       open.push(`${r.label}: not tagged yet. ${r.dry ? r.dry.line : "Dry run it first."}`);
       continue;
     }
-    if (!r.found || !doc) {
+    // Nothing to tag: no write and no release reading. Done says what the folder holds.
+    if (r.empty) {
+      const by = Number(r.dry && r.dry.carriers && r.dry.carriers.configuration) || 0;
+      notes.push(`${r.label}: ${by} recovered${by ? " by configuration" : ""}, ${r.leftOut ? r.leftOut.length : 0} left out.`);
+    } else if (!r.found || !doc) {
       open.push(`${r.label}: behold reads its tags with the release dry run. Run behold cold-start again.`);
       continue;
     }
     const wrote = r.tagWrite && Number.isInteger(r.tagWrite.tagged) ? r.tagWrite : null;
-    tagged += wrote ? Math.max(wrote.tagged, r.found.resources) : r.found.resources;
-    read += r.found.resources;
-    records += r.found.records;
-    for (const x of doc.resources || []) if (!gained.has(`${r.name}|${tagAddress(x.address)}`)) unlisted.set(x.type, (unlisted.get(x.type) || 0) + 1);
+    if (!r.empty) {
+      tagged += wrote ? Math.max(wrote.tagged, r.found.resources) : r.found.resources;
+      read += r.found.resources;
+      records += r.found.records;
+      for (const x of doc.resources || []) if (!gained.has(`${r.name}|${tagAddress(x.address)}`)) unlisted.set(x.type, (unlisted.get(x.type) || 0) + 1);
+    }
     // An object the tag write stamped is said as stamped: the release dry run reads tags by identity, and settles none for it.
-    for (const u of doc.unread || []) notes.push(wrote && (wrote.addresses || []).includes(u.address) ? `${r.label}: the tag write stamped ${u.address}, and the release dry run settles no identity for it.${u.reason ? ` The tool says: ${u.reason}` : ""} Before any release, take its tofu-* tags off with the cloud's own tools.` : `${r.label}: ${u.address}: the way back could not read its tags.${u.reason ? ` The tool says: ${u.reason}` : ""}`);
+    for (const u of (doc && doc.unread) || []) notes.push(wrote && (wrote.addresses || []).includes(u.address) ? `${r.label}: the tag write stamped ${u.address}, and the release dry run settles no identity for it.${u.reason ? ` The tool says: ${u.reason}` : ""} Before any release, take its tofu-* tags off with the cloud's own tools.` : `${r.label}: ${u.address}: the way back could not read its tags.${u.reason ? ` The tool says: ${u.reason}` : ""}`);
     const t = r.afterTag;
+    if (r.empty && !t) continue;
     if (!plan || !t || t.status === "plan" || t.status === "read") {
       open.push(`${r.label}: behold plans it once more after its apply. Run behold cold-start again.`);
       continue;

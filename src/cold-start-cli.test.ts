@@ -5279,6 +5279,38 @@ describe("behold cold-start: moving to a new backend, every folder counted to th
     expect(done, all).toBeGreaterThan(-1);
   });
 
+  // A dry run with every resource left out: nothing to tag, nothing to record, nothing refused or created.
+  const NOTHING = { live_import_ids: "v1", estate: "acme-net", approve: false, bar_holds: true, bar_reason: "", wrote: false, counts: { pairs: 0, refused: 0, missing: 0, would_write: 0, found_by_configuration: 0, record_carried: 0, would_record: 0, not_written: 0 }, entries: [], plan: { ran: true, error: "", creates: [], updates: [], deletes: [], replaces: [] }, imports: null };
+
+  it("a folder with nothing to tag has no tag write: it publishes the outputs another folder reads at a typed yes, and the folder that reads them goes on", async () => {
+    const h = harness({ reads: true, dry: (root) => (root === "net" ? NOTHING : undefined) });
+    h.engine.bucketOk = true;
+    h.engine.outputs = { net: ["vpc_id"] };
+    const order: string[] = [];
+    const t = autoTerm(80, (x) => (/still run terraform/.test(x) ? "1" : undefined));
+    await h.run(ARGS, { env: env(h), term: t as never, runLine: lines(h, order), openUrl: () => undefined, copy: () => true }).catch(() => undefined);
+    const all = t.screens().join("\n=====\n");
+    expect(all).not.toContain("when the apply has finished");
+    expect(all).not.toMatch(/net: ready with 0 to add and 0 to destroy: 0 to tag/);
+    expect(order, all).not.toContain("tag net");
+    expect(order, all).toContain("apply net");
+    expect(order, all).toContain("tag app");
+    expect(order.indexOf("tag app")).toBeGreaterThan(order.indexOf("apply net"));
+  });
+
+  it("a folder with nothing to tag that no folder reads is done at once, and Done says 0 recovered with what was left out", async () => {
+    const h = harness({ dry: (root) => (root === "net" ? NOTHING : undefined) });
+    h.engine.bucketOk = true;
+    const order: string[] = [];
+    const t = autoTerm(80, (x) => (/still run terraform/.test(x) ? "1" : undefined));
+    await h.run(ARGS, { env: env(h), term: t as never, runLine: lines(h, order), openUrl: () => undefined, copy: () => true }).catch(() => undefined);
+    const all = t.screens().join("\n=====\n");
+    expect(all).not.toContain("when the apply has finished");
+    expect(order, all).not.toContain("tag net");
+    expect(order, all).not.toContain("apply net");
+    expect(all.replace(/\s+/g, " ")).toContain("net: 0 recovered, 0 left out.");
+  });
+
   /** The engine's apply of a deployment's saved plan, as the engine does it under live markers: a fresh plan with the variables a plain apply collects, refused when it differs from the approved one. */
   const replanning = (h: ReturnType<typeof harness>, order: string[], seen: { line: string; env: NodeJS.ProcessEnv }[], refuse: (dep: string) => boolean = () => false) => {
     const base = lines(h, order);
@@ -6629,6 +6661,19 @@ describe("behold cold-start: moving to a new backend, a folder some of whose blo
     expect(pairs(), b.err).toContain("aws_sqs_queue.gone");
   });
 
+  it("in the wizard, the pair line taken out with its block and put back with it are each a line on the terminal", async () => {
+    const { h, env } = setup({ rootOnly: true, report: { small: () => ({ pairs: [{ address: "aws_vpc.main", id: "vpc-1" }, { address: "aws_sqs_queue.gone", id: "q-1" }] }) } });
+    writeFileSync(join(h.dir, "q.tf"), GONE);
+    const opts = { env, runLine: async () => 0, openUrl: () => undefined, copy: () => true };
+    const t = autoTerm(12, (x) => (/still run terraform/.test(x) ? "1" : undefined));
+    await h.run(MOVE.filter((a) => a !== "--answer" && a !== "old-backend=off"), { ...opts, term: t as never }).catch(() => undefined);
+    expect(t.screens().join("\n")).toContain("pairs.jsonl no longer pairs aws_sqs_queue.gone: its block is out of the code. It goes back with it.");
+    writeFileSync(join(h.dir, "q.tf"), 'resource "aws_sqs_queue" "gone" {\n  name = "gone"\n}\n');
+    const again = autoTerm(12, (x) => (/still run terraform/.test(x) ? "1" : undefined));
+    await h.run([], { ...opts, term: again as never }).catch(() => undefined);
+    expect(again.screens().join("\n")).toContain("pairs.jsonl pairs aws_sqs_queue.gone again: its block is back in the code.");
+  });
+
   it("asks a value only the lost state had beside a refused pair: the lost value's question marks leaving it out, with no reader left, and the old-value sentence never stands alone", async () => {
     const { h, env } = setup({ rootOnly: true, report: { small: () => ({ pairs: [{ address: "aws_vpc.main", id: "vpc-1" }], unpaired: [{ address: "tls_private_key.k", type: "tls_private_key", status: "not_listed", reason: "tls_private_key.k is a value terraform generated; no listing holds it." }] }) }, dry: () => dryDoc([{ address: "aws_sqs_queue.gone", status: "REFUSED", reason: STALE, ownership: "none" }], { creates: ["tls_private_key.k"], generated: [LOST] }) });
     // Its one reader was left out earlier: the key's block stays, nothing reads it.
@@ -6674,6 +6719,33 @@ describe("behold cold-start: moving to a new backend, a folder some of whose blo
     expect(stop).toContain("check again");
     // Set aside, the walk goes on to the other folder and ends naming net as waiting.
     expect(screens.join("\n")).toMatch(/Set aside by you, 1 waits: net\./);
+  });
+
+  it("in the wizard, a folder stuck on a stop holds back no folder that does not read it: the other folder's work comes first, untouched by the person", async () => {
+    // app comes first in the order, and its dry run would destroy: a stop no question covers. net reads nothing of app.
+    const { h, env } = setup({ dry: (root: string) => (root === "app" ? dryDoc([], { deletes: ["aws_vpc.old"] }) : undefined) });
+    const tagged: string[] = [];
+    const term = autoTerm(30, (x) => (/still run terraform/.test(x) ? "1" : /not ready yet/.test(x) ? "q" : undefined));
+    const runLine = async (line: string, _c: string, _e: NodeJS.ProcessEnv, on: (l: string) => void) => {
+      const root = /^cd (\w+) /.exec(line)?.[1] ?? "";
+      if (line.includes("-approve")) {
+        tagged.push(root);
+        h.engine.stamped.add(root);
+        on("1 resource(s) stamped, 0 refused");
+      } else if (/ apply /.test(line)) {
+        for (const n of h.engine.outputs[root] ?? ["vpc_id"]) h.engine.published.add(n);
+        on("Apply complete! Resources: 0 added, 0 changed, 0 destroyed.");
+      }
+      return 0;
+    };
+    await h.run(MOVE.slice(0, -2), { env, term: term as never, runLine, openUrl: () => undefined, copy: () => true }).catch(() => undefined);
+    const all = term.screens().join("\n=====\n");
+    // net was tagged before the walk showed app's stop: no s was pressed.
+    expect(tagged, all).toEqual(["net"]);
+    const first = term.screens().findIndex((x) => /not ready yet/.test(x));
+    const tag = term.screens().findIndex((x) => /This writes ownership tags/.test(x) && /net: ready/.test(x));
+    expect(tag, all).toBeGreaterThan(-1);
+    expect(first, all).toBeGreaterThan(tag);
   });
 });
 

@@ -442,6 +442,17 @@ export class Live {
     this.draw();
   }
 
+  /**
+   * A one-line note the person keeps: in the detail log, under the work
+   * while it runs, and written to the terminal between screens, where it
+   * stays in the scrollback.
+   */
+  say(text: string): void {
+    this.feed(text);
+    if (this.ended || (this.t.live && this.timer)) return;
+    for (const l of text.split("\n").map((x) => x.trimEnd()).filter(Boolean)) this.t.write(`${dim(this.t, l)}\n`);
+  }
+
   /** The detail lines so far, for a screen that wants them. */
   lines(): string[] {
     return [...this.log];

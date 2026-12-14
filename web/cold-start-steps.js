@@ -2261,6 +2261,14 @@ export function dryRunView(doc, reads = [], stateless = true, choices = {}) {
   return { creates, ready: ready && !lost.length && !unadmitted.length, unadmitted, recovered, waiting: blocked.length > 0, reason: doc.bar_reason || "", wouldWrite: would, carriers, counts: dryRunCounts(doc), todo, waits, generated: lost, line: ready && !lost.length ? `ready with 0 to add and 0 to destroy: ${dryRunCounts(doc)}` : blocked.length ? "waiting for another folder" : "not ready yet" };
 }
 
+/** What a dry run's approve would write: the tags plus the records, by the engine's counts, else by its carriers. */
+export function dryWrites(doc) {
+  const c = doc && doc.counts;
+  if (c) return (Number(c.would_write) || 0) + (Number(c.would_record) || 0);
+  const k = carriersOf(doc);
+  return k.tags + k.records;
+}
+
 /** What carries each resource's ownership in a dry run, in the engine's carriers: tags, the configuration, or a record. */
 export function carriersOf(doc) {
   const out = { tags: 0, configuration: 0, records: 0 };
@@ -2481,7 +2489,9 @@ export function statelessFacts(state, facts) {
     const taggedNow = last ? last.stamped + last.already : 0;
     // The release dry run finding every object marked since (the person ran the write again themselves) settles it.
     const partial = last && (last.failed > 0 || taggedNow < last.total) && !(found && found.resources >= last.total) ? { tagged: taggedNow, total: last.total, failed: last.failed, failedAddresses: last.failedAddresses || [], line: `${taggedNow} of ${last.total} tagged${last.failed ? `, ${last.failed} failed` : ""}` } : null;
-    const done = !partial && !!(listed || (found && found.resources + found.records > 0));
+    // A ready dry run with nothing to tag and no record to write: the folder has no tag write, and goes on to its outputs and its plan.
+    const empty = !!(dry && dry.ready && !last && dryWrites(d.dryRun) === 0);
+    const done = !partial && !!(listed || (found && found.resources + found.records > 0) || empty);
     const ownsFile = !firstOfFolder.has(u.dir);
     firstOfFolder.add(u.dir);
     return {
@@ -2505,6 +2515,9 @@ export function statelessFacts(state, facts) {
       partial,
       // The engine's last tagging write in its own counts: what it stamped (now or before), and the addresses it named so.
       tagWrite: last ? { tagged: taggedNow, addresses: last.stampedAddresses || [] } : null,
+      empty,
+      // What the person left out of this folder's code, as the wizard kept it.
+      leftOut: (facts.matchOut && Array.isArray(facts.matchOut[u.key]) && facts.matchOut[u.key]) || [],
       marked: done ? Math.max(listed, found ? found.resources : 0) : 0,
       found,
       approveLine: approveLine(u.dir, runs, u, name),
@@ -2534,7 +2547,7 @@ export function statelessFacts(state, facts) {
     order: reads.order,
     orderLine: reads.line,
     terms: STATELESS_TERMS,
-    statement: "The line below is the one cloud write. You run it yourself. It checks the matches again and writes the tags at 0 to add and 0 to destroy.",
+    statement: `The line below is the one write to your ${NOUNS.scope}. You run it yourself. It checks the matches again and writes the tags at 0 to add and 0 to destroy.`,
   };
 }
 

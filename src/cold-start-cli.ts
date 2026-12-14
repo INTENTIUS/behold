@@ -1452,8 +1452,9 @@ class Session {
       this.kept.pairsOut = { ...(this.kept.pairsOut ?? {}), [rel]: [...kept.filter((l) => !back.includes(l)), ...drop] };
       moved = true;
       this.pairsMovedAt.set(String(u.key), new Date(this.now()).toISOString());
-      if (drop.length) this.io.stderr(`${rel} no longer pairs ${listWords(drop.map(addr))}: ${drop.length === 1 ? "its block is" : "their blocks are"} out of the code. ${drop.length === 1 ? "It goes" : "They go"} back with ${drop.length === 1 ? "it" : "them"}.\n`);
-      if (back.length) this.io.stderr(`${rel} pairs ${listWords(back.map(addr))} again: ${back.length === 1 ? "its block is" : "their blocks are"} back in the code.\n`);
+      const say = (t: string) => (this.live ? this.live.say(t) : this.io.stderr(t));
+      if (drop.length) say(`${rel} no longer pairs ${listWords(drop.map(addr))}: ${drop.length === 1 ? "its block is" : "their blocks are"} out of the code. ${drop.length === 1 ? "It goes" : "They go"} back with ${drop.length === 1 ? "it" : "them"}.\n`);
+      if (back.length) say(`${rel} pairs ${listWords(back.map(addr))} again: ${back.length === 1 ? "its block is" : "their blocks are"} back in the code.\n`);
     }
     if (moved) this.save();
   }
@@ -1780,7 +1781,7 @@ class Session {
       if (r.pairsFile && typeof r.pairsFile.lines === "number") r.pairsFile = { ...r.pairsFile, lines: r.pairsFile.lines + held("pairs.jsonl") };
       for (const [d, u] of Object.entries((r.units ?? {}) as Record<string, Any>)) if (u && u.pairsFile && typeof u.pairsFile.lines === "number") u.pairsFile = { ...u.pairsFile, lines: u.pairsFile.lines + held(`${d}.pairs.jsonl`) };
     }
-    Object.assign(this.F, { files, graph, runs, roots, git, written: (roots && roots.written) || [], edits: {}, remoteEdits: {}, targets: {}, outputsEdits: {}, approved: this.kept.approved ?? {} });
+    Object.assign(this.F, { files, graph, runs, roots, git, written: (roots && roots.written) || [], edits: {}, remoteEdits: {}, targets: {}, outputsEdits: {}, approved: this.kept.approved ?? {}, matchOut: this.kept.matchOut ?? {} });
     // The nouns sentences use come from the estate's provider family: account and region, subscription and location, and so on.
     G.setNouns(estateNouns(estateFamilies(((files && files.roots) || []).map((r: Any) => join(this.project, String(r.dir))))));
     // A copy of each code file as behold first saw it: --undo puts an edited file back from it where git cannot.
@@ -6421,7 +6422,10 @@ async function decideStateless(s: Session): Promise<Action | undefined> {
       s.save();
     }
     const tags = Number(r.dry.carriers && r.dry.carriers.tags) || 0;
-    const offer: Offer | undefined = s.wizard && tags ? { kind: "tags", line: r.approveLine, effect: `This writes ownership tags on ${tags} resource${tags === 1 ? "" : "s"} in your ${G.nouns().scope}.`, unit: u } : undefined;
+    // The wizard runs every write it offers: a write of records alone is offered the same way, at the typed yes.
+    const recs = Number(r.dry.carriers && r.dry.carriers.records) || 0;
+    const effect = tags ? `This writes ownership tags on ${tags} resource${tags === 1 ? "" : "s"} in your ${G.nouns().scope}.` : `This writes the records of ${recs} resource${recs === 1 ? "" : "s"} to the records bucket.`;
+    const offer: Offer | undefined = s.wizard ? { kind: "tags", line: r.approveLine, effect, unit: u } : undefined;
     // Before the first write of tags: whether the old backend can still run terraform here.
     const ob = oldBackendHold(s);
     if (ob) return { kind: "hold", holds: [ob] };
@@ -6479,7 +6483,8 @@ async function decideTagged(s: Session, f: Any, r: Any): Promise<Action | undefi
   // In the wizard the saved plan runs at a typed yes, with the folder's answers and sign-in; the line stays for another terminal.
   const offer = s.wizard ? taggedOffer(s, u, t) : undefined;
   if (offer) return { kind: "apply", unit: u, command: offer.line, offer, aside: true, text: [t.text.replace(/ You run it yourself\.$/, "")] };
-  return { kind: "apply", unit: u, command: t.line, text: [t.text, ...needsText(s, u), ...(s.wizard ? [] : signInText(s, r.dir)), t.note] };
+  // A line handed over in the wizard: the folder may wait, set aside, while the others go on.
+  return { kind: "apply", unit: u, command: t.line, ...(s.wizard ? { aside: true } : {}), text: [t.text, ...needsText(s, u), ...(s.wizard ? [] : signInText(s, r.dir)), t.note] };
 }
 
 /**
@@ -7127,6 +7132,7 @@ export function withRecommend(h: Hold): Hold {
 
 async function decide(s: Session): Promise<Action> {
   let a = await decideInner(s);
+  a = await otherFolderFirst(s, a);
   // The folders set aside by a skip of their questions come back once the rest has nothing more to do: their questions are asked again.
   const skipped = [...s.aside].filter((k) => !s.asideHeld(k));
   if (skipped.length && (a.kind === "recovered" || a.kind === "fix")) {
@@ -7146,6 +7152,37 @@ async function decide(s: Session): Promise<Action> {
   if (a.kind === "hold") a = loneLeaveStop(s, a);
   if (a.kind === "hold") for (const h of a.holds) withRecommend(h);
   return a;
+}
+
+/**
+ * A folder stuck on something the person does outside the wizard (a stop,
+ * a line handed over) holds back no folder that does not read it: the walk
+ * looks past it, as if it were set aside for this step, and takes the next
+ * folder's work when there is some. The stuck folder comes back once the rest
+ * has nothing to do.
+ */
+async function otherFolderFirst(s: Session, a: Action): Promise<Action> {
+  // In the wizard: the plain output hands each line over in order, and the state ending's own apply is the person's step there.
+  const stuck = (x: Action): Unit | undefined => (x.kind === "fix" && !x.end && !x.chosen ? x.unit : x.kind === "apply" && !x.offer && s.state.choice === "stateless" ? x.unit : undefined);
+  const u = s.wizard && !s.o.status ? stuck(a) : undefined;
+  if (!u || asideHas(s, u)) return a;
+  const key = String(u.key);
+  // A folder that reads the stuck one, at any depth, waits with it.
+  const readers = readersOf(s, new Set([String(u.dir)]));
+  const unitOf = (k: string | undefined) => (s.units() as Any[]).find((x) => x.key === k);
+  s.aside.add(key);
+  let b: Action | undefined;
+  try {
+    b = await decideInner(s);
+  } finally {
+    s.aside.delete(key);
+  }
+  if (!b) return a;
+  // A question or a run of no folder (the old backend, the second listing) is the walk's own, and goes on as well.
+  const units: Any[] = b.kind === "hold" ? b.holds.filter((h) => h.unit).map((h) => unitOf(h.unit)) : b.kind === "pairs" ? b.units : (b as Any).unit ? [(b as Any).unit] : [];
+  const free = (b.kind === "hold" || b.kind === "run" || units.length > 0) && units.every((x) => x && String(x.dir) !== String(u.dir) && !readers.has(String(x.dir)));
+  const other = free && (b.kind === "hold" || b.kind === "run" || b.kind === "pairs" || (b.kind === "apply" && !!b.offer));
+  return other ? b : a;
 }
 
 /** A question whose one choice is to leave it for the person: nothing to choose, so never a question. */
