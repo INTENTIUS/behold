@@ -144,6 +144,8 @@ export interface RunInputs {
   secrets: Record<string, string>;
   /** Of `secrets`, the names whose values are masked in output: absent, every one is. */
   masked?: string[];
+  /** Variables given an empty value on purpose: every reader of them is left out of the recovery. Each goes to the run as TF_VAR_<name>="". */
+  blank?: string[];
   /**
    * A listing of another family than AWS (src/cold-start-providers.ts): the
    * family, and its scope as behold settled it from the code. Absent for AWS,
@@ -313,6 +315,7 @@ export function parseInputs(raw: unknown, projectDir = "."): { inputs: RunInputs
       }
   }
   const masked = Array.isArray(r.masked) ? (r.masked as unknown[]).filter((x): x is string => typeof x === "string" && VAR_NAME.test(x)) : undefined;
+  const blank = Array.isArray(r.blank) ? (r.blank as unknown[]).filter((x): x is string => typeof x === "string" && VAR_NAME.test(x)) : undefined;
   // Another family's listing: its family and scope, each of its shape.
   const familyRaw = str("family");
   const family = isFamily(familyRaw) && familyRaw !== "aws" ? familyRaw : undefined;
@@ -351,6 +354,7 @@ export function parseInputs(raw: unknown, projectDir = "."): { inputs: RunInputs
       stateLayout: bad.has("stateLayout") ? "" : stateLayout,
       secrets: bad.has("secrets") ? {} : secrets,
       ...(masked ? { masked } : {}),
+      ...(blank && blank.length ? { blank } : {}),
     },
     problems,
   };
@@ -1691,6 +1695,8 @@ export function unitEnv(tool: Tool, base: NodeJS.ProcessEnv, unitDir: string, v:
   if (tool === "terraform" && v.deployment && v.stateLayout === "workspaces") env.TF_WORKSPACE = v.deployment;
   // Secret values reach terraform and the engine as the variables they are, and nothing else sees them.
   if (tool === "terraform" || tool === "engine") for (const [k, val] of Object.entries(v.secrets ?? {})) env[`TF_VAR_${k}`] = val;
+  // An empty value given on purpose, for a variable whose every reader is left out: set, and empty.
+  if (tool === "terraform" || tool === "engine") for (const k of v.blank ?? []) if (env[`TF_VAR_${k}`] === undefined) env[`TF_VAR_${k}`] = "";
   // A value a variables file of the folder gives is the file's: never also in the environment, where another deployment's answer would collide with it.
   if ((tool === "terraform" || tool === "engine") && rootDir !== undefined) for (const n of fileGivenNames(rootDir, v)) delete env[`TF_VAR_${n}`];
   return env;

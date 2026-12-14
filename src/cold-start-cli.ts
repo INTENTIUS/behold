@@ -1807,7 +1807,9 @@ class Session {
     // Every value goes to the run; only a sensitive one, or one typed with echo off, is masked in its output.
     const secret = this.secretNames();
     const given = this.secrets(unit);
-    return { ...G.runInputs(this.state, this.F.files, this.F.graph, unit), secrets: given, masked: Object.keys(given).filter((n) => secret.has(n)) };
+    // A secret every reader of which is left out goes as an empty value, on purpose.
+    const blank = Object.entries(given).filter(([, v]) => v === "").map(([n]) => n);
+    return { ...G.runInputs(this.state, this.F.files, this.F.graph, unit), secrets: given, masked: Object.keys(given).filter((n) => secret.has(n)), ...(blank.length ? { blank } : {}) };
   }
 
   /**
@@ -2036,12 +2038,12 @@ function stuckAction(s: Session, u: Unit, kind: "tags" | "apply", st: { text: st
   const readers = order.filter((x) => !failed.includes(x));
   const aside = asideFolder(s, u.key, true);
   const waits = aside ? [...readersOf(s, aside.includes("#") ? [] : [aside]).keys()].map((x) => G.folderLabel(x, s.F)) : [];
-  const head = `${u.label}: ${what} failed, and behold does not offer it again unchanged.`;
+  const head = `${u.label}: ${what} failed. behold offers it again once the code or a value it ran on changes.`;
   const leaveNote = writable ? [`Leaving ${listWords(failed)} out comments ${failed.length === 1 ? "its block" : "their blocks"} out of ${u.label}. ${readers.length ? (failed.length > 1 ? readerWords(readers, paired).replace(/^(\d+ blocks?) (reads?) it and (leaves?) with it/, "$1 $2 them and $3 with them") : readerWords(readers, paired)) : `Nothing else in ${u.label} reads ${failed.length === 1 ? "it" : "them"}.`}${kind === "tags" ? " The objects it tagged stay tagged." : ""}`] : [];
   const choices: Hold["choices"] = [
     {
       value: "aside",
-      text: aside ? `Set ${asideLabel(s, aside)} aside: ${waits.length ? `${listWords(waits)} ${waits.length === 1 ? "waits" : "wait"} with it, ` : ""}the other folders go on, and Done names it (recommended)` : `Set ${u.label} aside: nothing else goes on without it, so behold stops here and Done names it (recommended)`,
+      text: aside ? `Set ${asideLabel(s, aside)} aside: ${waits.length ? `${listWords(waits)} ${waits.length === 1 ? "waits" : "wait"} with it, ` : ""}the other folders go on, and Done names it (recommended)` : `Set ${u.label} aside: it is the last folder with work, so behold stops here and Done names it (recommended)`,
       label: `set ${aside ? asideLabel(s, aside) : u.label} aside (recommended)`,
     },
     ...(writable ? [{ value: "out", text: `Leave ${listWords(failed)} out: behold comments out ${listWords(order)}, then checks ${u.label} again`, label: `leave the failed object${failed.length === 1 ? "" : "s"} out${readers.length ? " with its readers" : ""}` }] : []),
@@ -2803,7 +2805,7 @@ export function unneededSecrets(s: Session): void {
       s.emptyGiven.add(k);
       s.valuesAt = s.now();
       const label = s.units().find((u: Any) => String(u.key) === key)?.label ?? key;
-      s.io.stderr(`${label}: ${name} is left out with ${listWords(holders)}, which ${holders.length === 1 ? "holds" : "hold"} it. Nothing else in ${label} reads it, so it is not asked. Its runs give terraform an empty value for it.\n`);
+      s.io.stderr(`${label}: ${name} is read only by ${listWords(holders)}, left out. behold gives ${label}'s runs an empty value for ${name} and goes on without asking it.\n`);
     }
   }
   s.unneeded = now;
@@ -3157,6 +3159,8 @@ async function decidePair(s: Session): Promise<Action | undefined> {
       apply: async (choice) => {
         if (choice !== "yes") return `${choice} is not a choice here: yes.`;
         leaveOut(s, r);
+        unneededSecrets(s);
+        s.F.later = laterVars(s);
         return undefined;
       },
     });
@@ -3315,7 +3319,7 @@ async function leaveForMe(s: Session, r: Any, code: string, stop: string[]): Pro
     return undefined;
   }
   // Nothing else goes on without it: the walk stops here, on the person's word, and the next run asks it again.
-  s.halt = { kind: "fix", unit: r.unit, text: [...stop, `Left for you: nothing else goes on without ${r.label}, so behold stops here. Run ${againLine(s)} once it is done.`], chosen: true };
+  s.halt = { kind: "fix", unit: r.unit, text: [...stop, `Left for you: ${r.label} is the last folder with work, so behold stops here. Run ${againLine(s)} once it is done.`], chosen: true };
   return "Left for you.";
 }
 
@@ -3532,7 +3536,7 @@ async function addHold(s: Session, r: Any, address: string, report: Any, stop: s
   const notes = [
     ...(inModule ? [`${address} is made by ${target}. Leaving it out takes ${takes.length === 1 ? "this resource" : `all ${takes.length} of its resources`} with it: ${listWords(takes)}.${takenMatched.length ? ` ${listWords(takenMatched)} ${takenMatched.length === 1 ? "is" : "are"} matched and leave${takenMatched.length === 1 ? "s" : ""} the match too.` : ""}`] : []),
     ...(readers.length ? [readerWords(readers, paired)] : []),
-    ...(depsOnly ? [`${depsOnly.length === 1 ? `${depsOnly[0]} only orders` : `${listWords(depsOnly)} only order`} after it (depends_on) and ${depsOnly.length === 1 ? "reads" : "read"} no value of it. Dropping that entry keeps ${depsOnly.length === 1 ? "it" : "them"} in ${r.label}.`] : []),
+    ...(depsOnly ? [`${depsOnly.length === 1 ? `${depsOnly[0]} only orders` : `${listWords(depsOnly)} only order`} after it, through depends_on. Dropping that entry keeps ${depsOnly.length === 1 ? "it" : "them"} in ${r.label}.`] : []),
     ...(whole ? [`${target} is one instance of ${block}, whose for_each is ${own.wide}. The edit that takes it out covers the whole block${siblings.length ? `, with ${listWords(siblings)}` : ""}.`] : []),
     ...(plan.error ? [plan.error] : []),
     // A secret only this resource holds was left out with it: the plan read an empty value for it.
@@ -3994,6 +3998,9 @@ function matchHold(s: Session, r: Any, report: Any, engineRaw: Any): Hold {
         s.kept.matchOut[r.key] = [...new Set([...(s.kept.matchOut[r.key] || []), raw.address])];
         if ((s.kept.matchNow?.[r.key] || []).includes(raw.address)) s.kept.matchDeclined = { ...(s.kept.matchDeclined ?? {}), [r.key]: [...new Set([...((s.kept.matchDeclined ?? {})[r.key] || []), raw.address])] };
         s.save();
+        // A secret only this resource held is not asked now.
+        unneededSecrets(s);
+        s.F.later = laterVars(s);
         return undefined;
       }
       let line: string | undefined;

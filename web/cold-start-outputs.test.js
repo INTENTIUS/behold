@@ -141,4 +141,10 @@ describe("statelessDone: the end of moving to a new backend, from the tool's rea
     expect(d.open).toEqual(["net: behold reads its tags with the release dry run. Run behold cold-start again."]);
     expect(d.notes).toEqual(["app: aws_s3_bucket.u: the way back could not read its tags. The tool says: not settled"]);
   });
+  it("names a folder whose tagging write left objects untagged as N of M tagged, K failed, never done", () => {
+    const partial = { tagged: 5, total: 6, failed: 1, failedAddresses: ["kubernetes_secret_v1.ci_token"], line: "5 of 6 tagged, 1 failed" };
+    const d = statelessDone([row("net"), row("access", { done: false, partial })]);
+    expect(d.ready).toBe(false);
+    expect(d.open).toEqual(["access: 5 of 6 tagged, 1 failed. Untagged: kubernetes_secret_v1.ci_token."]);
+  });
 });
