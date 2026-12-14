@@ -18,7 +18,7 @@
  */
 import { createHash } from "node:crypto";
 import { readdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join, relative } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
 import { tfFiles } from "./index-defaults.ts";
 
 export interface CloudBlock {
@@ -1297,6 +1297,31 @@ export function moduleCalls(dir: string): Array<{ address: string; file: string;
     ];
     return { address, file: c.file, line: c.line, referencedBy };
   });
+}
+
+/**
+ * Every local module a folder calls, transitively, as absolute folders: a
+ * module block whose `source` starts with `./` or `../`, resolved from the
+ * calling file's folder. A module outside the repository is listed too; the
+ * caller only reads it. The folder itself is never in the list.
+ */
+export function localModuleDirs(dir: string): string[] {
+  const top = resolve(dir);
+  const seen = new Set<string>([top]);
+  const out: string[] = [];
+  const walk = (d: string): void => {
+    for (const b of blocksOf(d, "module")) {
+      const m = /^[ \t]*source\s*=\s*"(\.\.?\/[^"]*)"/m.exec(b.body);
+      if (!m) continue;
+      const to = resolve(d, dirname(b.file), m[1]!);
+      if (seen.has(to)) continue;
+      seen.add(to);
+      out.push(to);
+      walk(to);
+    }
+  };
+  walk(top);
+  return out;
 }
 
 /**

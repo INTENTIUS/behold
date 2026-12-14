@@ -6929,6 +6929,27 @@ describe("behold cold-start: a finished recovery read back by --status in a late
   });
 });
 
+describe("behold cold-start: an edit inside a local module a folder calls", () => {
+  it("a finished recovery stands until a file of a module the folder calls, transitively, changes; then the folder is planned again", async () => {
+    const h = harness();
+    // net calls ../modules/svc, which calls ./inner: both local, the second from the first's folder.
+    mkdirSync(join(h.dir, "modules", "svc", "inner"), { recursive: true });
+    writeFileSync(join(h.dir, "modules", "svc", "main.tf"), 'variable "wait" {\n  default = true\n}\nmodule "inner" {\n  source = "./inner"\n}\n');
+    writeFileSync(join(h.dir, "modules", "svc", "inner", "main.tf"), 'variable "n" {\n  default = 1\n}\n');
+    writeFileSync(join(h.dir, "net", "svc.tf"), 'module "svc" {\n  source = "../modules/svc"\n}\n');
+    const outs = await walkToEnd(h);
+    expect(outs.at(-1)).toContain("Recovered");
+    forgetPlanAnswers();
+    expect((await h.json(["--status"])).doc.status).toBe("recovered");
+    // An edit two modules down, none in net's own files.
+    writeFileSync(join(h.dir, "modules", "svc", "inner", "main.tf"), 'variable "n" {\n  default = 2\n}\n');
+    expect((await h.json(["--status"])).doc.status).toBe("pending");
+    const before = h.calls.filter((c) => c.args[0] === "plan" && c.cwd.endsWith("/net")).length;
+    await h.run([]);
+    expect(h.calls.filter((c) => c.args[0] === "plan" && c.cwd.endsWith("/net")).length).toBeGreaterThan(before);
+  });
+});
+
 /** The wizard's apply, stood in for: each line it runs leaves its folder's state, and its environment is kept. */
 const applyRunner = (h: ReturnType<typeof harness>, ran: { line: string; env: NodeJS.ProcessEnv }[] = []) => ({
   runLine: async (line: string, _cwd: string, env: NodeJS.ProcessEnv, on: (l: string) => void) => {

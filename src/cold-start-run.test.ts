@@ -105,6 +105,7 @@ import {
   answersHandedTo,
   planAnswers,
   planStale,
+  planInputFiles,
   resourceName,
   objectName,
   generatedImportsEdit,
@@ -2986,6 +2987,24 @@ describe("whether a plan is of the inputs its folder holds now", () => {
     expect(planStale(d, "", one)).toBe(true);
     // A record without the hash falls back to the person's edits.
     expect(planStale(d, "prod", { codeSha: codePrint(d) })).toBe(false);
+  });
+
+  it("reads every local module the folder calls, transitively, the one outside the repository too; never a registry module", () => {
+    const base = mkdtempSync(join(tmpdir(), "behold-inputs-mod-"));
+    const repo = join(base, "repo");
+    const d = join(repo, "orders");
+    for (const x of [d, join(repo, "modules", "service"), join(base, "shared")]) mkdirSync(x, { recursive: true });
+    writeFileSync(join(d, "main.tf"), 'module "api" {\n  source = "../modules/service"\n}\nmodule "reg" {\n  source  = "example/thing/aws"\n  version = "1.0.0"\n}\n# module "old" { source = "./gone" }\n');
+    writeFileSync(join(repo, "modules", "service", "main.tf"), 'module "common" {\n  source = "../../../shared"\n}\n');
+    writeFileSync(join(base, "shared", "main.tf"), "locals {}\n");
+    expect(planInputFiles(d)).toEqual(["main.tf", join("..", "modules", "service", "main.tf"), join("..", "..", "shared", "main.tf")]);
+    const plan = { inputSha: planInputPrint(d), codeSha: codePrint(d) };
+    writeFileSync(join(repo, "modules", "service", "main.tf"), 'module "common" {\n  source = "../../../shared"\n}\n# wait_for_rollout = false\n');
+    expect(planStale(d, "", plan)).toBe(true);
+    expect(codePrint(d)).not.toBe(plan.codeSha);
+    const again = { inputSha: planInputPrint(d) };
+    writeFileSync(join(base, "shared", "main.tf"), "locals {\n  x = 1\n}\n");
+    expect(planStale(d, "", again)).toBe(true);
   });
 });
 
