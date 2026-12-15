@@ -8593,7 +8593,7 @@ function printPerson(s: Session, out: Outcome): void {
       }
     }
   }
-  if (out.report) w(`The report: ${pathToFileURL(out.report).href}`);
+  if (out.report) w(inImage(s) ? imageReportLine(s, out.report) : `The report: ${pathToFileURL(out.report).href}`);
   const unused = [...s.answers.keys()].filter((k) => !s.used.has(k));
   if (unused.length) w(`These answers matched no question on this run: ${unused.join(", ")}.`);
 }

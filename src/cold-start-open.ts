@@ -82,6 +82,9 @@ export function serveHint(projectDir: string, cwd = process.cwd(), invoked = "np
   return `See it in behold: ${invoked} serve ${rel === "" ? "." : rel.startsWith("..") ? projectDir : rel}`;
 }
 
+/** The same line for behold's image, where a command of the host is no help: serve goes after the image name. */
+export const IMAGE_SERVE_HINT = "See it in behold: put serve . after the image name in the docker run line, then open http://127.0.0.1:4600 while the container runs.";
+
 /** The system's opener, as `POST /api/project/reveal` picks it. */
 export function opener(platform: NodeJS.Platform = process.platform): string {
   return platform === "darwin" ? "open" : platform === "win32" ? "explorer" : "xdg-open";
@@ -171,11 +174,12 @@ export async function offerPage(projectDir: string, stop: Stop, face: Face, io: 
   if (!d.show || opened.has(d.hash)) return;
   opened.add(d.hash);
   const say = face.json ? io.stderr : io.stdout;
-  if (!d.open) return say(`${serveHint(projectDir, process.cwd(), io.invoked)}\n`);
+  const hint = (io.env ?? process.env).BEHOLD_IMAGE ? IMAGE_SERVE_HINT : serveHint(projectDir, process.cwd(), io.invoked);
+  if (!d.open) return say(`${hint}\n`);
   // No display here (SSH, a container): behold serves the page and prints its address; nothing is opened.
   const browser = canOpenBrowser(io.env ?? process.env, io.platform ?? process.platform);
   const r = await (io.openPage ?? openPage)(projectDir, d.hash, { open: browser });
-  if ("error" in r) return say(`${r.error} ${serveHint(projectDir, process.cwd(), io.invoked)}\n`);
+  if ("error" in r) return say(`${r.error} ${hint}\n`);
   const url = outsideUrl(r.url);
   say(browser ? `Opened behold at ${url}: it shows this step.\n` : `behold shows this step at ${url}. No browser here, so it was not opened.\n`);
   if (r.started && (io.alive ?? pidAlive)(r.pid)) say(`behold keeps serving after this command. To stop it: kill ${r.pid}\n`);
