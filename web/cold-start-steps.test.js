@@ -143,6 +143,10 @@ import {
   GENERATED_FIX,
   everyRunOnly,
   everyRunLine,
+  everyRunRanLine,
+  plansShowWords,
+  pairedAddressOf,
+  chdirLine,
   planSettled,
   keptLiveArgs,
   keptLiveLine,
@@ -2009,7 +2013,8 @@ describe("a Cloudflare recovery's own writes and every-run updates", () => {
     const held = appliedChanges({}, { ...facts([{ address: TOKEN, attributes: ["client_secret"], kind: "overwrite", unknown: true }]), run: { units: [{ keptLive: [`${TOKEN}.client_secret`] }] } }, [{ key: ".", done: true }]);
     expect(held.line).toContain(`The provider's update ran on ${TOKEN}; the plan did not show the value of client_secret, and state does not hold it.`);
     expect(held.line).not.toMatch(/Secret updated|new value/);
-    expect(a.line).toContain(`Updated by the provider, as on every run: ${D1} (read_replication).`);
+    expect(a.line).toContain(`The provider's update ran on ${D1} (read_replication); terraform plan shows it again on every run, and your code asks for no change.`);
+    expect(a.line).not.toContain("recorded in state");
     expect(a.line).not.toContain("lost");
   });
 
@@ -2024,6 +2029,35 @@ describe("a Cloudflare recovery's own writes and every-run updates", () => {
     expect(everyRunLine([D1])).toBe(`1 resource plans an update on every run that your code does not ask for: ${D1}.`);
     expect(everyRunLine([D1, TOKEN])).toBe(`2 resources plan an update on every run that your code does not ask for: ${D1}, ${TOKEN}.`);
     expect(everyRunLine([])).toBe("");
+  });
+
+  it("says an every-run update the applies ran once, with its attributes, and plans of only such updates apart from plans with no changes", () => {
+    expect(everyRunRanLine([{ address: D1, attributes: ["file_size"] }, { address: D1, attributes: ["version"] }])).toBe(`The provider's update ran on ${D1} (file_size, version); terraform plan shows it again on every run, and your code asks for no change.`);
+    expect(everyRunRanLine([])).toBe("");
+    expect(plansShowWords([{ noChanges: false, everyRun: [D1] }])).toBe("1 of 1 plan shows only the provider's every-run update");
+    expect(plansShowWords([{ noChanges: true }, { noChanges: true }])).toBe("2 of 2 plans show no changes");
+    expect(plansShowWords([{ noChanges: true }, { noChanges: false, everyRun: [D1, TOKEN] }, {}])).toBe("1 of 3 plans show no changes and 1 shows only the provider's every-run updates");
+  });
+
+  it("names a resource whose listing changed only in what the platform reports by its address, its name after it", () => {
+    const Z = "00000000000000000000000000000000";
+    const key = `cloudflare/${Z}/account/r2%2Fbuckets%2Fdomains%2Fcustom/cs1-data/cs1-files.example.com`;
+    const diff = { diff: { nodes: { added: [], removed: [], changed: [{ key, properties: [{ path: "attrs.status.ownership" }] }] } } };
+    const pairing = [{ report: { paired: [{ address: "cloudflare_r2_custom_domain.data", node: key }] } }];
+    const said = listingDifferences(diff, { lines: [] }, new Set(), () => false, new Map(), () => false, new Set(), pairedAddressOf(pairing)).join(" ");
+    expect(said).toContain("1 resource changed only in what the platform reports, readings and status: cloudflare_r2_custom_domain.data (cs1-files.example.com).");
+  });
+
+  it("knows a secret's empty read from the import's read in hand, so no read back is offered for it", () => {
+    const row = { key: ".", findings: [{ kind: "sensitive_variable", address: "var.tunnel_secret" }] };
+    const v = valuesFacts(row, {}, [{ variable: "tunnel_secret", address: "cloudflare_zero_trust_tunnel_cloudflared.t", attribute: "tunnel_secret", read: "empty" }]);
+    expect(v.vars[0]).toMatchObject({ name: "tunnel_secret", secret: true, readable: false, emptyRead: "cloudflare_zero_trust_tunnel_cloudflared.t.tunnel_secret" });
+    expect(valuesFacts(row, {}, []).vars[0].emptyRead).toBeUndefined();
+  });
+
+  it("says a line in behold's image as terraform's own -chdir", () => {
+    expect(chdirLine("cd app && terraform plan")).toBe("terraform -chdir=app plan");
+    expect(chdirLine("terraform plan")).toBe("terraform plan");
   });
 
   it("names each secret argument kept live once, and drops one whose ignore was taken out", () => {

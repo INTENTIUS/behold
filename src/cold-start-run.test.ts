@@ -124,6 +124,7 @@ import {
   dropHeldPlans,
   dropHeldPlan,
   dropCachedPlans,
+  keptLiveNotHeld,
 } from "./cold-start-run.ts";
 import { layoutKey } from "./layout.ts";
 import { findSecrets } from "./secret-scan.ts";
@@ -3308,5 +3309,19 @@ describe("saved plans are held outside the cache", () => {
     writeFileSync(join(left, "plan.tfplan"), "plan");
     heldPlansDir();
     expect(existsSync(left)).toBe(false);
+  });
+});
+
+// The Cloudflare walk: keep marked on a writing update ignores a plain argument the state holds a value for. It is kept by the ignore, never listed as kept live, not in state.
+describe("keptLiveNotHeld: arguments kept live that the state holds no value for", () => {
+  const APP = "cloudflare_zero_trust_access_application.portal";
+  const TUNNEL = "cloudflare_zero_trust_tunnel_cloudflared.origin";
+  it("lists a secret ignore and a null the state read gave, never a plain ignore the state holds", () => {
+    const edits = [
+      { kind: "ignore_changes", address: APP, attributes: ["policies"] },
+      { kind: "ignore_changes", address: TUNNEL, attributes: ["tunnel_secret"], secret: true },
+    ];
+    expect(keptLiveNotHeld(edits, [], new Set())).toEqual([`${TUNNEL}.tunnel_secret`]);
+    expect(keptLiveNotHeld(edits, [], new Set([`${APP}.policies`]))).toEqual([`${APP}.policies`, `${TUNNEL}.tunnel_secret`]);
   });
 });

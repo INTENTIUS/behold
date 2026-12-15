@@ -638,7 +638,7 @@ describe("the cold-start report deck", () => {
     expect(text(pageOf(html, "next"))).toContain("aws_thing.app_0 app No match is on record.");
     expect(accountLine(html)).toBe("Two scans show nothing created, changed or deleted in us-east-1.");
     expect(html).toContain('<p class="line none" data-closing="account-line">');
-    expect(pageOf(html, "account")).toContain('<span class="n">12</span><span class="k">resources in the latest scan');
+    expect(pageOf(html, "account")).toContain('<span class="n">12</span><span class="k">resources of every kind in the latest scan');
   });
   // The expert's review: what a Terraform-core reader and a corporate audience need.
   /** The state fixture with every optional fact the run record can carry. */
@@ -1594,7 +1594,8 @@ describe("a plan of only every-run updates, a secret updated at apply and one ke
     const lines = planYourselfLines(deckView(every()));
     const app = lines.find((x) => x.label === "app");
     expect(app).toMatchObject({ init: "terraform -chdir=app init", plan: "terraform -chdir=app plan", everyRun: [D1] });
-    expect(planShowsWords(lines)).toBe(`terraform plan shows 1 to change: ${D1}, on every run`);
+    // The address is said once, in the line of the provider's update: the plan line says only what the plan shows.
+    expect(planShowsWords(lines)).toBe("terraform plan shows only the provider's every-run update");
     expect(planShowsWords([{ init: "a", plan: "b" }])).toBe("terraform plan says No changes");
   });
 
@@ -1646,6 +1647,74 @@ describe("a plan of only every-run updates, a secret updated at apply and one ke
     const bare = stateFacts();
     bare.run.units[1] = unit("app", 2, { acceptedChanges: [{ address: D1, kind: "computed" }, { address: TOKEN, kind: "overwrite", unknown: true }], codeEdits: [{ kind: "ignore_changes", file: "main.tf" }], plan: plan({ everyRun: undefined }) });
     expect(() => coldStartPage(bare, WHEN)).not.toThrow();
+  });
+
+  // The third Cloudflare recovery's report, trimmed, with placeholder ids: every sentence about the applies says the plan's own facts.
+  const walk = () => {
+    const f = stateFacts();
+    const TOKEN = "cloudflare_zero_trust_access_service_token.ci";
+    const APP = "cloudflare_zero_trust_access_application.portal";
+    f.run.units = [unit("net", 3, { plan: plan({ noChanges: false, change: 1, everyRun: [D1] }) }), unit("app", 2, { plan: plan({ noChanges: false, change: 1, everyRun: [D1] }), acceptedChanges: [
+      { address: D1, attributes: ["file_size", "num_tables", "version"], kind: "computed", why: "the provider plans this on every run; your code asks for no change" },
+      { address: APP, attributes: ["policies"], kind: "real" },
+      { address: TOKEN, attributes: ["client_secret"], kind: "overwrite", unknown: true },
+    ], keptLive: [`${TOKEN}.client_secret`] })];
+    f.run.units[0].plan = plan({ noChanges: true });
+    return { f, TOKEN, APP };
+  };
+
+  it("never counts a secret whose value the plan did not show as overwritten: page 1 says the provider's update ran, as Done does", () => {
+    const { f, TOKEN } = walk();
+    const line = reportView(f).line.text;
+    expect(line).not.toMatch(/overwrote/);
+    expect(line).toContain(`The provider's update ran on ${TOKEN}; the plan did not show the value of client_secret, and state does not hold it.`);
+  });
+
+  it("says the every-run update once on page 1, as the provider's update that ran, never as recorded in state only", () => {
+    const { f } = walk();
+    const r = reportView(f);
+    const page1 = `${r.rows.map((x) => x.note || "").join(" ")} ${r.line.text}`;
+    expect(page1.split(D1).length - 1).toBe(1);
+    expect(page1).toContain(`The provider's update ran on ${D1} (file_size, num_tables, version); terraform plan shows it again on every run, and your code asks for no change.`);
+    expect(page1).not.toContain("recorded in state only");
+  });
+
+  it("says a plan of only every-run updates as such: no changes only for a plan with zero changes, the summary row and the folder table alike", () => {
+    const { f } = walk();
+    const r = reportView(f);
+    expect(r.rows[2].after).toEqual({ big: "1 of 2", small: "plans show no changes and 1 shows only the provider's every-run update" });
+    const html = coldStartPage(f, WHEN);
+    expect(text(html)).toContain("1 of 2 plans show no changes and 1 shows only the provider's every-run update");
+    expect(text(html)).not.toMatch(/2 of 2 plans show no changes/);
+    const one = stateFacts();
+    one.run.units = [unit("app", 2, { plan: plan({ noChanges: false, change: 1, everyRun: [D1] }) })];
+    expect(reportView(one).rows[2].after).toEqual({ big: "1 of 1", small: "plan shows only the provider's every-run update" });
+  });
+
+  it("counts the settings written to the account from one list: page 2 and the Undo page name the same write", () => {
+    const { f, APP } = walk();
+    f.written = [{ file: "app/main.tf", how: "edited" }];
+    f.git = { repo: true, tracked: ["app/main.tf"], changes: [] };
+    const html = coldStartPage(f, WHEN);
+    const up = followUps(deckView(f)).find((x) => x.key === "updated");
+    expect(up && up.text).toMatch(/^1 setting from the code was written to the account\./);
+    expect(text(pageOf(html, "undo"))).toContain(`The setting written to the account: ${APP} (policies). Account changes lists it.`);
+  });
+
+  it("says a scan of every place as Done says the scope: the family's account, and the zone the matched resources sit in, never *", () => {
+    const f = stateFacts();
+    const Z = "00000000000000000000000000000000";
+    f.run.nouns = { scope: "account", place: "zone", name: "Cloudflare" };
+    f.run.account = "";
+    f.run.regions = [];
+    f.graph = { ...f.graph, sources: [{ source: "index", scopeKey: `cloud/cloudflare/${Z}/ab12cd`, indexVersion: "20261212T101500Z-ab12cd34ef56.json", nodes: 62, coverage: { declaredUnlisted: [] } }], pairing: [{ root: "app", report: { index: { regions: ["*"] }, paired: [
+      { address: "cloudflare_dns_record.api", node: `cloudflare/${Z}/example.com/zones%2Fdns_records/1` },
+      { address: "cloudflare_queue.jobs", node: `cloudflare/${Z}/account/queues/2` },
+    ], owned: [] } }] };
+    const html = coldStartPage(f, WHEN);
+    const acct = text(pageOf(html, "account"));
+    expect(acct).toContain(`Cloudflare account ${Z}, zone example.com.`);
+    expect(text(html)).not.toMatch(/, \*\.| \* /);
   });
 
   it("lists a secret argument kept live once", () => {

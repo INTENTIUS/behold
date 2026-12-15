@@ -570,7 +570,7 @@ describe("a listing's sign-in from the family's own tool", () => {
 
 describe("the words an estate's clouds are said with", () => {
   it("are one family's own, and neutral for several", () => {
-    expect(reportNouns(["azure"])).toEqual({ scope: "subscription", place: "location" });
+    expect(reportNouns(["azure"])).toEqual({ scope: "subscription", place: "location", name: "Azure" });
     expect(reportNouns(["aws", "kubernetes"])).toEqual({ scope: "cloud", place: "location" });
     expect(estateNouns(["aws", "kubernetes"])).toEqual({ scope: "cloud", place: "location", family: "aws" });
   });
