@@ -233,6 +233,79 @@ function usesIn(dir: string, depth: number): Map<string, VarUse[]> {
   return out;
 }
 
+/** Arguments of a resource that shape it rather than set its object: a variable there is needed to plan at all. */
+const META_ARGS = new Set(["count", "for_each", "depends_on", "provider"]);
+
+/**
+ * Every place a folder's code reads a variable, by kind: a resource argument
+ * (its top-level argument, wherever the variable sits inside it: a list or map
+ * element, a nested block, an interpolation), an output, or any other place
+ * (a provider block, the terraform block, a data source, a local, a module
+ * call, a count or for_each, a dynamic block), said in words.
+ */
+export function varPlaces(dir: string, name: string): { args: { address: string; arg: string }[]; outputs: string[]; others: string[] } {
+  const args: { address: string; arg: string }[] = [];
+  const outputs: string[] = [];
+  const others: string[] = [];
+  const re = new RegExp(`\\bvar\\.${name.replace(/[-]/g, "\\-")}\\b`);
+  const addOther = (w: string) => {
+    if (!others.includes(w)) others.push(w);
+  };
+  for (const file of tfFilesIn(dir)) {
+    let level = 0;
+    let top: { kind: string; label: string } | undefined;
+    let arg = "";
+    // The open blocks inside a resource, outermost first.
+    const open: string[] = [];
+    for (const { code, raw } of lines(read(file))) {
+      if (level === 0) {
+        const m = /^\s*([a-z_]+)((?:\s+"[^"]*")*)\s*\{/.exec(raw);
+        const labels = m ? [...m[2]!.matchAll(/"([^"]*)"/g)].map((x) => x[1]!) : [];
+        top = m ? { kind: m[1]!, label: labels.join(".") } : undefined;
+        arg = "";
+      } else if (level === 1 && top && top.kind === "resource") {
+        const a = /^\s*([A-Za-z_][A-Za-z0-9_-]*)\s*=/.exec(code);
+        const b = /^\s*([A-Za-z_][A-Za-z0-9_-]*)\s*(""\s*)*\{/.exec(code);
+        if (a) arg = a[1]!;
+        else if (b) arg = b[1]!;
+      }
+      if (code.trim() && re.test(raw) && top) {
+        const inMeta = open.some((x) => x === "dynamic" || x === "lifecycle" || x === "provisioner" || x === "connection");
+        if (top.kind === "resource" && level >= 1 && arg && !META_ARGS.has(arg) && !inMeta && arg !== "lifecycle") {
+          if (!args.some((x) => x.address === top!.label && x.arg === arg)) args.push({ address: top.label, arg });
+        } else if (top.kind === "resource") addOther(`the ${arg && META_ARGS.has(arg) ? arg : inMeta ? open.find((x) => x === "dynamic" || x === "lifecycle" || x === "provisioner" || x === "connection") : arg || "header"} of ${top.label}`);
+        else if (top.kind === "output") {
+          if (!outputs.includes(top.label)) outputs.push(top.label);
+        } else if (top.kind === "variable") {
+          // a validation of the variable itself
+        } else if (top.kind === "provider") addOther(`the provider block ${top.label}`);
+        else if (top.kind === "terraform") addOther("the terraform block");
+        else if (top.kind === "data") addOther(`the data source ${top.label}`);
+        else if (top.kind === "locals") addOther("a local value");
+        else if (top.kind === "module") addOther(`the module call ${top.label}`);
+        else addOther(`a ${top.kind} block`);
+      }
+      let first = true;
+      for (const ch of code) {
+        if (ch === "{") {
+          if (level >= 1) open[level - 1] = first ? (/^\s*([A-Za-z_][A-Za-z0-9_-]*)\s*(""\s*)*\{/.exec(code)?.[1] ?? "") : "";
+          first = false;
+          level++;
+        } else if (ch === "}") {
+          level--;
+          if (level >= 1) open.length = level - 1;
+          if (level === 0) {
+            open.length = 0;
+            top = undefined;
+            arg = "";
+          }
+        }
+      }
+    }
+  }
+  return { args, outputs, others };
+}
+
 /** The quoted strings of a folder that are literal text around one ${var.<name>}. */
 export function templates(dir: string, name: string): { prefix: string; suffix: string; where: string }[] {
   const out: { prefix: string; suffix: string; where: string }[] = [];

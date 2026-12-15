@@ -1428,6 +1428,7 @@ describe("a live secret the apply overwrites in place", () => {
         from: ["random_password.webhook_signing"],
         chosen: false,
         text: "The apply overwrites the secret value of aws_ssm_parameter.webhook_signing_secret. The live one is lost.",
+        refs: { value: ["random_password.webhook_signing", "random_password.webhook_signing.result"] },
         others: ["version"],
         keepRemoves: true,
         detail: ["The secret attribute: value.", "Its value comes from random_password.webhook_signing, which this plan imports. The import does not carry the live value. Leave random_password.webhook_signing out of state to keep it.", "It also changes version."],
@@ -1714,7 +1715,7 @@ describe("changes at Done that are not someone else's", () => {
     expect(ownChange(diff.diff.nodes.changed[1], names)).toBe("status");
     expect(ownChange(diff.diff.nodes.changed[3], names)).toBe("");
     const lines = listingDifferences(diff, { lines: [] }, names);
-    expect(lines.join(" ")).toBe("Between the two listings someone else created 1 resource: stray. The applies did not make it. None were deleted. 1 resource changed by someone else: hand-edited. The applies wrote 2 of their own release revision records. 2 resources changed only in what the platform reports: readings and status.");
+    expect(lines.join(" ")).toBe("Between the two listings someone else created 1 resource: stray. The applies did not make it. None were deleted. 1 resource changed by someone else: hand-edited. The applies wrote 2 of their own release revision records. 2 resources changed only in what the platform reports, readings and status: node-1, web.");
   });
 });
 
@@ -2002,7 +2003,12 @@ describe("a Cloudflare recovery's own writes and every-run updates", () => {
 
   it("lists them under the recovery's changes, the secret as the provider's update with no value shown", () => {
     const a = appliedChanges({}, facts([{ address: TOKEN, attributes: ["client_secret"], kind: "overwrite", unknown: true }, { address: D1, attributes: ["read_replication"], kind: "computed" }]), [{ key: ".", done: true }]);
-    expect(a.line).toContain(`${SECRET_UPDATED}: ${TOKEN} (client_secret). The plan did not show the new value.`);
+    expect(a.line).toContain(`${SECRET_UPDATED} on ${TOKEN}; the plan did not show the value of client_secret.`);
+    expect(a.line).not.toContain("state does not hold");
+    // The state read holds no value for it: the line says so, and claims nothing more of the secret.
+    const held = appliedChanges({}, { ...facts([{ address: TOKEN, attributes: ["client_secret"], kind: "overwrite", unknown: true }]), run: { units: [{ keptLive: [`${TOKEN}.client_secret`] }] } }, [{ key: ".", done: true }]);
+    expect(held.line).toContain(`The provider's update ran on ${TOKEN}; the plan did not show the value of client_secret, and state does not hold it.`);
+    expect(held.line).not.toMatch(/Secret updated|new value/);
     expect(a.line).toContain(`Updated by the provider, as on every run: ${D1} (read_replication).`);
     expect(a.line).not.toContain("lost");
   });

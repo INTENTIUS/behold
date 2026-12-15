@@ -1512,8 +1512,8 @@ describe("behold cold-start: move to a new backend", () => {
       expect(plain.code).toBe(EXIT.hold);
       expect(plain.out).toContain("changes.app.aws_vpc.main=accept|keep");
       const ran: { line: string; env: NodeJS.ProcessEnv }[] = [];
-      // Neither course is marked: accept is picked by its number.
-      const t = scriptedTerm(["1", { line: "yes" }, "q"]);
+      // Keep is the marked course; accept is picked by its number.
+      const t = scriptedTerm(["2", { line: "yes" }, "q"]);
       await h.run(["--var", "token=s3cret"], { env, term: t, ...applies(h, ran) });
       const flat = text(t).replace(/\s+/g, " ");
       expect(flat).toContain("app: terraform apply changes aws_vpc.main: example_flag.");
@@ -1524,7 +1524,7 @@ describe("behold cold-start: move to a new backend", () => {
     it("a plan with a writing update and one that keeps every value: the apply screen says both kinds, each with its count and sentence", async () => {
       const { h, env } = await tagged("mixed");
       const ran: { line: string; env: NodeJS.ProcessEnv }[] = [];
-      const t = scriptedTerm(["1", { line: "yes" }, "q"]);
+      const t = scriptedTerm(["2", { line: "yes" }, "q"]);
       await h.run(["--var", "token=s3cret"], { env, term: t, ...applies(h, ran) });
       const flat = text(t).replace(/\s+/g, " ");
       expect(flat).toContain("app: terraform apply changes aws_vpc.main: example_flag.");
@@ -2675,7 +2675,7 @@ describe("behold cold-start: the wizard", () => {
     // Done: the head, the count, what the account saw and the report; the undo line only behind ?.
     const first = out.indexOf("Recovered.\n");
     const firstDone = out.slice(first, out.indexOf("[q] stop", first));
-    expect(firstDone).toMatch(/^Recovered\.\n2 of 2 resources in state\.\nNothing in your account changed\.\nTo plan each one yourself, run its two lines\. terraform plan says No changes:\ncd app && terraform init -reconfigure\ncd app && terraform plan\ncd net && terraform init -reconfigure\ncd net && terraform plan\n\nThe report: file:\/\/\S+\n\n\[o\] open the report   \[v\] view in behold   \[Enter\] finish   \[\?\] more   $/);
+    expect(firstDone).toMatch(/^Recovered\.\n2 of 2 resources in state\.\nNothing in your account changed\.\nTo plan each one yourself, run its lines below\. terraform plan says No changes:\ncd app && terraform init -reconfigure\ncd app && terraform plan\ncd net && terraform init -reconfigure\ncd net && terraform plan\n\nThe report: file:\/\/\S+\n\n\[o\] open the report   \[v\] view in behold   \[Enter\] finish   \[\?\] more   $/);
     expect(out.slice(first + firstDone.length)).toContain("To see what undoes the guide's edits: behold cold-start");
     // No screen asks what behold read: the account and region are a fact line above the first question.
     expect(out).not.toContain("Recover these?");
@@ -3583,6 +3583,25 @@ describe("behold cold-start: values it finds before asking", () => {
     expect(h.runEnvs.some((x) => x.cwd.endsWith("/net") && x.env.TF_VAR_account_id === ID)).toBe(true);
     const s = await h.json(["--status"], { env: { PATH: "", XDG_DATA_HOME: join(h.base, "data"), CLOUDFLARE_ACCOUNT_ID: ID } });
     expect(s.doc.values).toEqual(expect.arrayContaining([{ name: "account_id", value: ID, source: "CLOUDFLARE_ACCOUNT_ID in this shell" }]));
+  });
+
+  // The Cloudflare walk: the account id from the shell stays out of terraform.tfvars; Done's plan line names the setting, not the value.
+  it("in the wizard: a scope value from the shell's setting is not written to terraform.tfvars, and Done exports it from that setting", async () => {
+    const ID = "0000000000000000000000000000000a";
+    const h = harness({ needs: { net: [{ name: "account_id" }, { name: "zone" }] } });
+    writeFileSync(join(h.dir, "net", "vars.tf"), 'variable "account_id" {\n  type = string\n}\nvariable "zone" {\n  type = string\n}\nresource "cloudflare_record" "r" {\n  account_id = var.account_id\n  name       = var.zone\n}\n');
+    const t = autoTerm(120);
+    const env = { PATH: "", XDG_DATA_HOME: join(h.base, "data"), CLOUDFLARE_ACCOUNT_ID: ID };
+    const r = await h.run([...FIRST, "--var", "zone=example.com"], { env, term: t as never, ...applyRunner(h) });
+    const screens = t.screens();
+    expect(r.code, screens.slice(-3).join("\n=====\n")).toBe(EXIT.recovered);
+    const vars = readFileSync(join(h.dir, "net", "terraform.tfvars"), "utf8");
+    expect(vars).toContain('zone = "example.com"');
+    expect(vars).not.toContain("account_id");
+    expect(vars).not.toContain(ID);
+    const done = (screens.filter((x) => /resources? in (the )?state/.test(x)).at(-1) ?? "").replace(/\s+/g, " ");
+    expect(done).toContain("Set TF_VAR_account_id from CLOUDFLARE_ACCOUNT_ID first. This recovery took var.account_id from CLOUDFLARE_ACCOUNT_ID in this shell: export TF_VAR_account_id=$CLOUDFLARE_ACCOUNT_ID");
+    expect(done).not.toContain(ID);
   });
 
   it("the wizard's env picker: each candidate with where, prod preselected, type another value last; the report keeps the source", async () => {
@@ -6397,7 +6416,7 @@ describe("behold cold-start: Done and --status after a real walk", () => {
     const h = harness();
     const outs = await walkToEnd(h);
     const done = outs.at(-1)!;
-    expect(done).toContain("To plan each one yourself, run its two lines. terraform plan says No changes:");
+    expect(done).toContain("To plan each one yourself, run its lines below. terraform plan says No changes:");
     for (const d of ["net", "app"]) {
       expect(done).toMatch(new RegExp(`^ {2}cd ${d} && \\S*terraform init`, "m"));
       expect(done).toMatch(new RegExp(`^ {2}cd ${d} && \\S*terraform plan`, "m"));
@@ -7645,30 +7664,59 @@ describe("behold cold-start: plan-it-yourself lines for a folder with a secret v
   });
 });
 
-describe("behold cold-start: a writing update's two courses, with neither marked", () => {
-  it("in the wizard: the classify output names a setting beyond tags and no reason, so neither accept nor keep is marked, Enter alone picks nothing, and the screen says what each course does", async () => {
+describe("behold cold-start: a writing update's two courses, exactly one marked", () => {
+  it("in the wizard: the classify output names a setting beyond tags, so keep is marked, Enter takes it, and the screen says what each course does", async () => {
     const h = harness({ classify: "writing", writing: { attributes: ["cidr_block"] } });
-    const numberOf = (x: string, re: RegExp) => /(\d+)\s+(.*)/.exec(x.split("\n").find((l) => re.test(l)) ?? "")?.[1];
     const seen: string[] = [];
     const t = autoTerm(80, (x) => {
       if (!/terraform apply changes aws_vpc\.main/.test(x)) return undefined;
       seen.push(x);
-      return seen.length === 1 ? "enter" : numberOf(x, /^\W*\d+\s+keep/i);
+      return "enter";
     });
     await h.run(FIRST, { term: t as never, ...applyRunner(h) }).catch(() => undefined);
-    expect(seen.length, t.screens().slice(-2).join("\n=====\n")).toBeGreaterThan(1);
+    expect(seen.length, t.screens().slice(-2).join("\n=====\n")).toBe(1);
     const screen = seen[0]!;
-    expect(screen).not.toContain("(recommended)");
-    expect(screen).not.toMatch(/^›/m);
+    expect(screen).toMatch(/^›.*keep the live value \(recommended\)/im);
+    expect(screen.match(/\(recommended\)/g)).toHaveLength(1);
     const flat = screen.replace(/\s+/g, " ");
     expect(flat).toContain("Whether the code's value or the live one is the wanted one is yours to say.");
     expect(flat).toContain("accept: The apply sends the code's value. The provider runs its update, so a resource built or deployed from this setting is built or deployed again.");
     expect(flat).toContain("keep: The code ignores the setting");
-    // Enter alone took nothing: the same question came back, and keep then wrote its edit.
-    expect(seen[1]).toContain("terraform apply changes aws_vpc.main");
+    // Enter took keep: its edit is in the code.
     expect(t.screens().join("\n")).toMatch(/ignore_changes/);
   });
 
+  // The Cloudflare walk: an access application's policies refer to a group the same plan imports; the import's read reports them in another shape.
+  it("in the wizard: a setting whose code refers only to resources the plan imports, known and not secret, has accept marked; Enter takes it", async () => {
+    const show = (root: string, cwd: string) => {
+      if (root !== "app" || existsSync(join(cwd, "terraform.tfstate"))) return undefined;
+      const code = readdirSync(cwd).filter((f) => f.endsWith(".tf")).map((f) => readFileSync(join(cwd, f), "utf8")).join("\n");
+      if (/ignore_changes/.test(code)) return { resource_changes: [] };
+      return {
+        resource_changes: [
+          { address: "aws_route.r", mode: "managed", type: "aws_route", provider_name: "registry.terraform.io/hashicorp/aws", change: { actions: ["no-op"], importing: { id: "r-app" }, before: { id: "r-app" }, after: { id: "r-app" }, after_unknown: {} } },
+          { address: "aws_vpc.main", mode: "managed", type: "aws_vpc", provider_name: "registry.terraform.io/hashicorp/aws", change: { actions: ["update"], importing: { id: "vpc-app" }, before: { policies: [{ id: "p-1", name: null, include: null }] }, after: { policies: [{ name: "staff", include: [{ group: { id: "r-app" } }] }] }, after_unknown: {}, before_sensitive: {}, after_sensitive: {} } },
+        ],
+        configuration: { root_module: { resources: [{ address: "aws_route.r", expressions: {} }, { address: "aws_vpc.main", expressions: { policies: { references: ["aws_route.r.id", "aws_route.r"] } } }] } },
+      };
+    };
+    const h = harness({ show, report: { app: () => ({ pairs: [{ address: "aws_route.r", id: "r-app" }] }) }, classifyPlan: (text) => ({ ran: true, update: text.includes('"aws_vpc.main"') ? 1 : 0, quiet_updates: [], writing_updates: text.includes('"aws_vpc.main"') ? [{ address: "aws_vpc.main", attributes: ["policies"] }] : [] }) });
+    const seen: string[] = [];
+    const t = autoTerm(80, (x) => {
+      if (!/terraform apply changes aws_vpc\.main/.test(x)) return undefined;
+      seen.push(x);
+      return "enter";
+    });
+    await h.run(FIRST, { term: t as never, ...applyRunner(h) }).catch(() => undefined);
+    expect(seen.length, t.screens().slice(-2).join("\n=====\n")).toBe(1);
+    expect(seen[0]).toMatch(/^›.*accept \(recommended\)/im);
+    expect(seen[0]!.replace(/\s+/g, " ")).toContain("The code's value refers only to resources this plan imports");
+    const code = readdirSync(join(h.dir, "app")).filter((f) => f.endsWith(".tf")).map((f) => readFileSync(join(h.dir, "app", f), "utf8")).join("\n");
+    expect(code).not.toMatch(/ignore_changes/);
+  });
+});
+
+describe("behold cold-start: a writing update of tags", () => {
   it("in the wizard: the classify output names only tags, so accept is marked, Enter takes it, and the screen says the apply changes metadata only", async () => {
     const h = harness({ classify: "writing" });
     const seen: string[] = [];
@@ -7929,6 +7977,71 @@ describe("behold cold-start: a secret no read returns", () => {
   });
 });
 
+// The Cloudflare walk, its secrets: a Worker secret binding whose variable nobody has (used only inside a list element of a resource
+// argument), and a service token secret the provider decides at apply. The person types no secret, every menu has one marked
+// choice, and Done lists both secrets once as kept live, not in state.
+describe("behold cold-start: the Cloudflare-shaped walk of secrets nobody has", () => {
+  const API = "aws_ssm_parameter.api";
+  const KEY = "aws_ssm_parameter.k";
+  const WORKER = 'variable "partner_token" {\n  type      = string\n  sensitive = true\n}\n\nresource "aws_ssm_parameter" "api" {\n  name = "/api"\n\n  bindings = [\n    { name = "ENV", type = "plain_text", text = "prod" },\n    { name = "PARTNER", type = "secret_text", text = var.partner_token },\n  ]\n}\n\nresource "aws_ssm_parameter" "k" {\n  name = "/k"\n}\n';
+  const tfIn = (cwd: string) => readdirSync(cwd).filter((f) => f.endsWith(".tf")).map((f) => readFileSync(join(cwd, f), "utf8")).join("\n");
+  const show = (root: string, cwd: string) => {
+    if (root !== "app") return undefined;
+    const prior = { values: { root_module: { resources: [{ address: KEY, mode: "managed", type: "aws_ssm_parameter", name: "k", values: { name: "/k", value: null }, sensitive_values: { value: true } }, { address: API, mode: "managed", type: "aws_ssm_parameter", name: "api", values: { name: "/api", bindings: [{ name: "ENV", text: "prod" }] }, sensitive_values: { bindings: [{ text: true }] } }] } } };
+    if (existsSync(join(cwd, "terraform.tfstate"))) return { resource_changes: [], prior_state: prior };
+    const kept = /ignore_changes = \[bindings\]/.test(tfIn(cwd));
+    const api = { address: API, mode: "managed", type: "aws_ssm_parameter", provider_name: "registry.terraform.io/hashicorp/aws", change: { actions: ["update"], importing: { id: "/api" }, before: { name: "/api", bindings: [{ name: "ENV", text: "prod" }] }, after: { name: "/api", bindings: [{ name: "ENV", text: "prod" }, { name: "PARTNER", text: "" }] }, after_unknown: {}, before_sensitive: { bindings: [{ text: true }] }, after_sensitive: { bindings: [{ text: true }, { text: true }] } } };
+    const key = { address: KEY, mode: "managed", type: "aws_ssm_parameter", provider_name: "registry.terraform.io/hashicorp/aws", change: { actions: ["update"], importing: { id: "/k" }, before: { name: "/k", value: null }, after: { name: "/k" }, after_unknown: { value: true }, before_sensitive: { value: true }, after_sensitive: { value: true } } };
+    return { resource_changes: [...(kept ? [] : [api]), key], configuration: { root_module: { resources: [{ address: API, expressions: { bindings: { references: ["var.partner_token"] } } }, { address: KEY, expressions: {} }], variables: { partner_token: { sensitive: true } } } } };
+  };
+  const walk = () =>
+    harness({
+      needs: { app: [{ name: "partner_token", secret: true }] },
+      report: { app: () => ({ pairs: [{ address: API, id: "/api" }, { address: KEY, id: "/k" }] }) },
+      show,
+      classifyPlan: (text) => ({ ran: true, update: 2, quiet_updates: [], writing_updates: [{ address: KEY, attributes: ["value"], class: "default_fills_null" }, ...(text.includes(`"${API}"`) ? [{ address: API, attributes: ["bindings"] }] : [])] }),
+    });
+
+  it("in the wizard: go on without the binding's secret is marked at Check, keep is marked at Choose, every menu has one marked choice, and Done says both are kept live with the empty export", async () => {
+    const h = walk();
+    writeFileSync(join(h.dir, "app", "worker.tf"), WORKER);
+    const typedSecret: string[] = [];
+    const t = autoTerm(120, (x) => {
+      if (/It is read with echo off/.test(x) && /partner_token/.test(x)) typedSecret.push(x);
+      return undefined;
+    });
+    const r = await h.run(FIRST, { term: t as never, ...applyRunner(h) });
+    const screens = t.screens();
+    expect(r.code, screens.slice(-3).join("\n=====\n")).toBe(EXIT.recovered);
+    // The person typed no secret.
+    expect(typedSecret).toEqual([]);
+    const ask = screens.find((x) => /needs the secret value of partner_token/.test(x)) ?? "";
+    expect(ask, screens.join("\n=====\n")).toMatch(/^› 1 {2}go on without it: the plan asks to keep the live value where it is used \(recommended\)/m);
+    expect(ask).toMatch(/Type it \(echo off\)/);
+    expect(ask.replace(/\s+/g, " ")).toContain(`app uses partner_token only in ${API}.bindings.`);
+    // At Choose, keeping the binding's live value is the marked course, and its ignore is written.
+    const keep = screens.find((x) => x.includes(API) && /secret attribute: bindings/.test(x)) ?? "";
+    expect(keep, screens.join("\n=====\n")).toMatch(/^› 1 {2}Keep the live value \(recommended\)/m);
+    expect(tfIn(join(h.dir, "app"))).toMatch(/ignore_changes = \[bindings\]/);
+    // Every menu the walk printed has exactly one marked choice.
+    for (const x of screens) {
+      const options = x.split("\n").filter((l) => /^[› ] \d+ {2}\S/.test(l));
+      if (!options.length) continue;
+      expect(options.filter((l) => l.startsWith("›")), x).toHaveLength(1);
+    }
+    const done = screens.filter((x) => /resources? in (the )?state/.test(x)).at(-1) ?? "";
+    const flat = done.replace(/\s+/g, " ");
+    // Listed once each, whichever question led to them; the wizard sets a list of two one per line.
+    expect(flat, done).toMatch(new RegExp(`Kept live, not in state: (- )?${API.replace(".", "\\.")}\\.bindings,? (- )?${KEY.replace(".", "\\.")}\\.value`));
+    expect(done.split(`${API}.bindings`).length - 1).toBe(2);
+    expect(done.split(`${KEY}.value`).length - 1).toBe(1);
+    expect(flat).toContain(`Set TF_VAR_partner_token empty first. The code ignores ${API}.bindings, so the plan keeps its live value: export TF_VAR_partner_token=""`);
+    expect(flat).not.toContain("the value you typed");
+    expect(flat).toContain(`The provider's update ran on ${KEY}; the plan did not show the value of value, and state does not hold it.`);
+    expect(flat).not.toMatch(/run its two lines|Secret updated/);
+  });
+});
+
 // The Cloudflare walk: the service token's secret, planned unknown, updated on typed yes; another update kept in between, so the folder planned again.
 describe("behold cold-start: a secret the provider decides at apply, and the recovery's own writes at Done", () => {
   const KEY = "aws_ssm_parameter.k";
@@ -7974,7 +8087,9 @@ describe("behold cold-start: a secret the provider decides at apply, and the rec
     expect((accepted.body.accepted as { changes: unknown[] }).changes).toEqual(expect.arrayContaining([{ address: KEY, attributes: ["value"], kind: "overwrite", unknown: true }]));
     const done = screens.filter((x) => /resources? in (the )?state/.test(x)).at(-1) ?? "";
     expect(done).not.toMatch(/not made by this recovery|someone else/);
-    expect(done.replace(/\s+/g, " ")).toContain(`Secret updated by the provider at apply: ${KEY} (value). The plan did not show the new value.`);
+    expect(done.replace(/\s+/g, " ")).toContain(`The provider's update ran on ${KEY}; the plan did not show the value of value.`);
+    // The import read held the live value, so the line claims nothing about state.
+    expect(done).not.toContain("state does not hold");
   });
 });
 
