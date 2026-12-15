@@ -822,7 +822,7 @@ const placesText = (regions) => andList(regions.map((r) => (r === "global" ? "gl
 /**
  * The scope's places for the page's account line, as Done names them: the
  * scanned regions; for a scan of every place ("*"), the places the matched
- * resources sit in, with the family's noun ("zone gameprinter.net"); "" when
+ * resources sit in, with the family's noun ("zone example.com"); "" when
  * neither names one.
  */
 function scopePlaces(v) {
