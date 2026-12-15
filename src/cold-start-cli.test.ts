@@ -4781,6 +4781,8 @@ describe("behold cold-start: the listing line", () => {
     writeFileSync(join(dir, "20261213T000000Z-ab.json"), JSON.stringify({ graph: { nodes: [{ listedType: "v1/ConfigMap" }, { listedType: "v1/ConfigMap" }, { listedType: "v1/Secret" }, { listedType: "metrics.k8s.io/v1beta1/PodMetrics" }] } }));
     const kinds = matchedListedTypes([{ report: { paired: [{ listed_type: "v1/ConfigMap" }], needs_confirmation: [{ candidate: { listed_type: "v1/Secret" } }] } }]);
     expect([...kinds].sort()).toEqual(["v1/configmap", "v1/secret"]);
+    // An unclaimed object's kind is one the code uses: the count of those kinds holds it, as the no-code sentence counts it.
+    expect([...matchedListedTypes([{ report: { paired: [{ listed_type: "v1/ConfigMap" }], unclaimed: [{ listed_type: "v1/Service" }] } }])].sort()).toEqual(["v1/configmap", "v1/service"]);
     expect(kindsCount([{ scopeKey: "cloud/kubernetes/kind-x/d", indexVersion: "20261213T000000Z-ab" }], kinds, store)).toEqual({ count: 3, kinds: 2, scopes: [{ family: "kubernetes", scope: "kind-x", count: 3 }] });
     // An account and a cluster: one number for each scope.
     const aws = join(store, "index", "cloud", "aws", "123456789012", "d");

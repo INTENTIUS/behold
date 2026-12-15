@@ -7460,6 +7460,22 @@ function secretSetLines(s: Session, label: string): string[] {
     .map((n) => [n, /^from ([A-Z][A-Z0-9_]*) in this shell$/.exec((s.kept.valueSources ?? {})[n] ?? "")?.[1] ?? ""] as const)
     .filter(([, env]) => env)
     .sort((a, b) => a[0].localeCompare(b[0]));
+  // In the image an export cannot follow the image name: each variable is a docker flag, said in one line, never its value.
+  if (inImage(s)) {
+    const flag = (n: string, how: string) => `Add -e TF_VAR_${n} to the docker run line, set in your shell ${how}.`;
+    return [
+      ...fromShell.map(([n, env]) => flag(n, `from ${env}: this recovery took var.${n} from ${env}`)),
+      ...names.map((n) => {
+        const w = (s.kept.without ?? {})[n];
+        const live = (s.kept.keptLive ?? []).includes(n) ? (s.kept.noRead ?? {})[n] : undefined;
+        if (w || live) return `Add -e TF_VAR_${n}= to the docker run line, empty: ${live ? `the code ignores ${live}, so the plan keeps its live value` : "as this recovery passed it"}.`;
+        const holder = (s.kept.holders ?? {})[n] || ((s.kept.siteRead ?? {})[n] || {}).address;
+        if (holder) return flag(n, `to the value in ${holder}`);
+        if ((s.kept.valueSources ?? {})[n] === "typed") return flag(n, `to the value you typed for var.${n}`);
+        return flag(n, "to its value");
+      }),
+    ];
+  }
   const shellLines = fromShell.flatMap(([n, env]) => [`Set TF_VAR_${n} from ${env} first. This recovery took var.${n} from ${env} in this shell:`, `  export TF_VAR_${n}=$${env}`]);
   return [...shellLines, ...names.flatMap((n) => {
     // Gone on without: runs passed it empty, and the plan keeps the live value where the code ignores its use.
@@ -8412,7 +8428,7 @@ export function staleMatches(sources: Any[], pairing: Any[], store: string): str
   return `${missing} of ${mine.length} matched resources are gone from the latest listing: the estate was rebuilt since these matches were made. Match again before going on: delete each folder's pairs file, then run behold cold-start again.`;
 }
 
-/** The listed types the matches name: paired, picked by tags alone, and each candidate of an open match. */
+/** The listed types the matches name: paired, picked by tags alone, each candidate of an open match, and each unclaimed object's. */
 export function matchedListedTypes(pairing: Any[]): Set<string> {
   const out = new Set<string>();
   const add = (t: unknown) => typeof t === "string" && t && out.add(t.toLowerCase());
@@ -8421,6 +8437,8 @@ export function matchedListedTypes(pairing: Any[]): Set<string> {
     for (const p of r.paired || []) add(p.listed_type ?? p.listedType);
     for (const c of r.needs_confirmation || r.needsConfirmation || []) add(c.candidate && (c.candidate.listed_type ?? c.candidate.listedType));
     for (const x of r.ambiguous || []) for (const c of x.candidates || []) add(c.listed_type ?? c.listedType);
+    // An object no code claims is of a kind the code uses: the count of those kinds holds it (listedBases counts the same kinds).
+    for (const u of r.unclaimed || []) add(u && (u.listed_type ?? u.listedType));
   }
   return out;
 }

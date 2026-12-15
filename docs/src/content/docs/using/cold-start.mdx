@@ -294,6 +294,8 @@ docker run --rm -it --user "$(id -u):$(id -g)" \
   ghcr.io/intentius/behold:latest terraform -chdir=cluster plan
 ```
 
+A sensitive variable reaches the container as a flag: set `TF_VAR_<name>` in your shell and add `-e TF_VAR_<name>` to the `docker run` line. The Done screen names each one.
+
 Behind a proxy, pass `-e HTTPS_PROXY -e HTTP_PROXY -e NO_PROXY` on `docker run`. The terraform and engine downloads go through the proxy, and hosts listed in `NO_PROXY` go direct.
 
 ## OpenTofu repositories

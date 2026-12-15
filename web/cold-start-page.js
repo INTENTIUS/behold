@@ -744,6 +744,8 @@ export function deckView(facts) {
     // A scan of every place ("*"): the places the matched resources sit in, by the listing's own key (provider/scope/place/...), less the scope itself.
     matchedPlaces: [...new Set(list(graph && graph.pairing).flatMap((sec) => list(sec && sec.report && sec.report.paired).map((p) => String((p && p.node) || "").split("/")[2] || "")).map((x) => { try { return decodeURIComponent(x); } catch { return x; } }).filter((x) => x && x !== "*" && x !== PN.scope && x !== "global"))].sort(),
     unmanaged,
+    // Read in behold's image: each line goes after the image name in the docker run line.
+    image: !!(run && run.image === true),
     oldService: old,
     readersOf,
     edits,
@@ -1688,7 +1690,7 @@ function pageWhere(v) {
   return `<h2>State file locations</h2>
 ${some}
 ${table(["Folder", "Location", "Proven by"], placeRows)}
-${recRows.length ? `<h3 data-closing="record">Each state file</h3><p class="say">These are new state files with a new lineage. Do not push an old state file over them. To re-check a folder, run its lines there. ${esc(exitCodeLine(rec.map((u) => u.planRaw)))}</p>${table(["Folder", "State", rec.every((u) => u.state && u.state.backend === "local") ? "Kind" : rec.some((u) => u.state && u.state.backend === "local") ? "Storage" : "Bucket", "Versions", "Re-check"], recRows)}` : ""}
+${recRows.length ? `<h3 data-closing="record">Each state file</h3><p class="say">These are new state files with a new lineage. Do not push an old state file over them. ${v.image ? "To re-check a folder, put each of its terraform lines after the image name in the docker run line." : "To re-check a folder, run its lines there."} ${esc(exitCodeLine(rec.map((u) => u.planRaw)))}</p>${table(["Folder", "State", rec.every((u) => u.state && u.state.backend === "local") ? "Kind" : rec.some((u) => u.state && u.state.backend === "local") ? "Storage" : "Bucket", "Versions", "Re-check"], recRows)}` : ""}
 ${secrets.length ? `<h3 data-closing="secrets">Secrets in the state</h3><p class="say">These state files hold secret values in clear text. ${limit}</p><ul class="steps">${secrets.map((x) => `<li>${esc(x.u.label)}: ${esc(andList(x.a))}</li>`).join("")}</ul>` : ""}`;
 }
 

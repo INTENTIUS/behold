@@ -8,7 +8,7 @@ import { Hono } from "hono";
 import { describe, expect, it } from "vitest";
 import { diffIndexVersionRefs, diffIndexVersions, IndexScopeMismatch, readIndexVersionRef } from "@intentius/chant/lifecycle/index-diff";
 import type { IndexDocument } from "@intentius/chant/lifecycle/index-document";
-import { chantIndexStore, diffFromStores, listIndexVersions, mountIndexDiff, overlayFor, platformMadeOf, tagChangesOf, type ChantIndexStore, type ChantIndexStoreApi, type DiffDocument } from "./index-diff-routes.ts";
+import { chantIndexStore, diffFromStores, listIndexVersions, mountIndexDiff, overlayFor, platformMadeIn, platformMadeOf, tagChangesOf, type ChantIndexStore, type ChantIndexStoreApi, type DiffDocument } from "./index-diff-routes.ts";
 import { LOCAL_INDEX_DIR } from "./sources.ts";
 
 const DIR = join(import.meta.dirname, "__fixtures__", "index-diff");
@@ -140,6 +140,32 @@ describe("loading two versions from the stores", () => {
     expect(a.draw.edges.find((e) => e.to === QUEUE)?.change).toBe("not-observed");
     // Neither read marks an object as the platform's own.
     expect(a.platformMade).toEqual({});
+  });
+
+  it("marks a cluster object whose content only the control plane's managers write, owned by nothing outside the platform; any other writer or owner leaves it someone else's", () => {
+    const K = (kind: string, name: string) => `kubernetes/example-cluster/kube-system/${encodeURIComponent(kind)}/kube-system/${name}`;
+    const fm = (...ms: [string, boolean][]) => ({ fieldManagers: ms.map(([manager, writesContent]) => ({ manager, operation: "Update", writesContent })) });
+    const node = (id: string, listedFacts: object, metadata: object = {}) => ({ id, kind: "K", attrs: { metadata }, listedType: "v1/ConfigMap", location: "kube-system", listedFacts });
+    const doc = {
+      ...load(V1),
+      graph: {
+        nodes: [
+          node(K("v1/ConfigMap", "kept-by-plane"), fm(["kube-apiserver", true], ["kubelet", false])),
+          node(K("v1/ConfigMap", "patched"), fm(["kube-apiserver", true], ["kubectl-patch", true])),
+          node(K("v1/ConfigMap", "status-only"), fm(["kubectl-client-side-apply", false])),
+          node(K("apps/v1/Deployment", "plane-app"), fm(["kube-controller-manager", true]), { uid: "u-1" }),
+          node(K("apps/v1/ReplicaSet", "plane-app-1"), fm(["kube-controller-manager", true]), { ownerReferences: [{ uid: "u-1" }] }),
+          node(K("apps/v1/ReplicaSet", "user-app-1"), fm(["kube-controller-manager", true]), { ownerReferences: [{ uid: "u-2" }] }),
+        ],
+        edges: [],
+      },
+    } as unknown as DiffDocument;
+    const m = platformMadeIn(doc);
+    expect([...m.keys()].sort()).toEqual([K("apps/v1/Deployment", "plane-app"), K("apps/v1/ReplicaSet", "plane-app-1"), K("v1/ConfigMap", "kept-by-plane")].sort());
+    expect(m.get(K("v1/ConfigMap", "kept-by-plane"))).toBe("only the platform's control plane writes it (kube-apiserver)");
+    // A family with no control-plane table: the listing's own word alone.
+    const aws = { ...doc, graph: { nodes: doc.graph.nodes.map((n) => ({ ...n, id: n.id.replace(/^kubernetes/, "aws") })), edges: [] } } as unknown as DiffDocument;
+    expect(platformMadeIn(aws).size).toBe(0);
   });
 
   it("names the objects either read marks as the platform's own: a removed one from the earlier read, an added one from the later", () => {

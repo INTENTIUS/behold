@@ -2638,8 +2638,9 @@ export function notInCodeByScope(all: readonly UnclaimedObject[], bases: Readonl
       const [family, scope] = key.split("/") as [string, string];
       const w = isFamily(family) ? FAMILY_WORDS[family] : undefined;
       const b = bases.get(key);
-      // The bases only where they add up: every listed object of the kinds is the code's, the platform's, or one of these.
-      return { where: w ? `${w.name} ${w.scope}${scope ? ` ${scope}` : ""}` : "the listing", count, ...(b && b.listed >= b.platform + count ? { listed: b.listed, platform: b.platform } : {}) };
+      // The bases only where they add up: every listed object of the kinds is the code's, the platform's, or one of these, and the code's own holds every listed object a match names.
+      const adds = !!b && b.listed >= b.platform + count && b.listed - b.platform - count >= (b.matched ?? 0);
+      return { where: w ? `${w.name} ${w.scope}${scope ? ` ${scope}` : ""}` : "the listing", count, ...(adds ? { listed: b!.listed, platform: b!.platform } : {}) };
     });
 }
 
@@ -2657,46 +2658,76 @@ export interface NotInCode {
 export interface ListedBase {
   listed: number;
   platform: number;
+  /** The listed objects the matches name: the code's own is never fewer. */
+  matched?: number;
 }
 
 /**
  * Per listed scope (family/scope), the bases of the count of resources with no
- * code: the objects of the listing each pairs report matched against whose
- * listed kind a match names, and those of them the listing says the platform
- * made itself. A scope whose listing cannot be read has none.
+ * code: the objects of the scope's listing whose listed kind a match or an
+ * unclaimed object of the pairs reports names, those of them the listing says
+ * the platform made itself, and the listed objects the matches name. Each
+ * entry counts toward the scope its own listing key names: a folder matched
+ * against several families' listings carries them all in one report. A scope
+ * whose listing cannot be read has none.
  */
 export function listedBases(project: string, projectCache: string, store: string): Map<string, ListedBase> {
   const abs = resolve(project);
   const lower = (t: unknown) => (typeof t === "string" ? t.toLowerCase() : "");
-  // The kinds by listing file: every pairs report that read it.
+  const scopeOf = (node: unknown) => (typeof node === "string" ? node.split("/").slice(0, 2).join("/") : "");
+  // Per scope: its listing file (from each report's index, the main one's and each family's), the kinds and the matched objects.
+  const files = new Map<string, string>();
   const kinds = new Map<string, Set<string>>();
+  const matched = new Map<string, Set<string>>();
+  const addKind = (node: unknown, t: unknown) => {
+    const k = scopeOf(node);
+    if (!k || !lower(t)) return;
+    kinds.set(k, (kinds.get(k) ?? new Set<string>()).add(lower(t)));
+  };
   for (const r of rootsOf(abs)) {
     const dir = join(abs, r.dir);
     for (const d of unitsIn(dir)) {
-      const doc = jsonOf(readPairsReport(projectCache, dir, r.dir, d)) as Record<string, any> | undefined;
-      const idx = doc && doc.index && typeof doc.index === "object" ? doc.index : undefined;
-      if (!idx || typeof idx.scope !== "string" || typeof idx.version !== "string" || /(^|\/)\.\.(\/|$)/.test(`${idx.scope}/${idx.version}`)) continue;
-      const file = join(store, "index", idx.scope, idx.version);
-      const set = kinds.get(file) ?? new Set<string>();
-      for (const p of Array.isArray(doc!.paired) ? doc!.paired : []) if (lower(p && (p.listed_type ?? p.listedType))) set.add(lower(p.listed_type ?? p.listedType));
-      for (const c of Array.isArray(doc!.needs_confirmation) ? doc!.needs_confirmation : []) if (c && c.candidate && lower(c.candidate.listed_type ?? c.candidate.listedType)) set.add(lower(c.candidate.listed_type ?? c.candidate.listedType));
-      for (const x of Array.isArray(doc!.ambiguous) ? doc!.ambiguous : []) for (const c of (x && Array.isArray(x.candidates) ? x.candidates : [])) if (lower(c && (c.listed_type ?? c.listedType))) set.add(lower(c.listed_type ?? c.listedType));
-      if (set.size) kinds.set(file, set);
+      const main = readPairsReport(projectCache, dir, r.dir, d);
+      const at = dirname(pairsReportAt(projectCache, r.dir, d));
+      let sides: string[] = [];
+      try {
+        sides = readdirSync(at).filter((n) => n.endsWith(".report.json") && join(at, n) !== pairsReportAt(projectCache, r.dir, d)).map((n) => readFileSafe(join(at, n)));
+      } catch {
+        // no cache folder
+      }
+      for (const text of [main, ...sides]) {
+        const doc = jsonOf(text) as Record<string, any> | undefined;
+        if (!doc) continue;
+        const idx = doc.index && typeof doc.index === "object" ? doc.index : undefined;
+        if (idx && typeof idx.scope === "string" && typeof idx.version === "string" && !/(^|\/)\.\.(\/|$)/.test(`${idx.scope}/${idx.version}`)) {
+          const k = idx.scope.split("/").slice(1, 3).join("/");
+          if (!files.has(k)) files.set(k, join(store, "index", idx.scope, idx.version));
+        }
+        for (const p of Array.isArray(doc.paired) ? doc.paired : []) {
+          if (!p) continue;
+          addKind(p.node, p.listed_type ?? p.listedType);
+          if (typeof p.node === "string" && p.node) matched.set(scopeOf(p.node), (matched.get(scopeOf(p.node)) ?? new Set<string>()).add(p.node));
+        }
+        for (const c of Array.isArray(doc.needs_confirmation) ? doc.needs_confirmation : []) if (c && c.candidate) addKind(c.candidate.node, c.candidate.listed_type ?? c.candidate.listedType);
+        for (const x of Array.isArray(doc.ambiguous) ? doc.ambiguous : []) for (const c of (x && Array.isArray(x.candidates) ? x.candidates : [])) if (c) addKind(c.node, c.listed_type ?? c.listedType);
+        // The objects no code claims are of the kinds the code uses too: the count of them is said against the same kinds.
+        for (const u of Array.isArray(doc.unclaimed) ? doc.unclaimed : []) if (u) addKind(u.node, u.listed_type ?? u.listedType);
+      }
     }
   }
   const out = new Map<string, ListedBase>();
-  for (const [file, set] of kinds) {
-    const doc = jsonOf(readFileSafe(file)) as { graph?: { nodes?: any[] } } | undefined;
+  for (const [k, set] of kinds) {
+    const file = files.get(k);
+    const doc = file ? (jsonOf(readFileSafe(file)) as { graph?: { nodes?: any[] } } | undefined) : undefined;
     const nodes = doc && doc.graph && Array.isArray(doc.graph.nodes) ? doc.graph.nodes : undefined;
     if (!nodes) continue;
+    const b: ListedBase = { listed: 0, platform: 0, matched: (matched.get(k) ?? new Set()).size };
     for (const n of nodes) {
-      if (!n || !set.has(lower(n.listedType))) continue;
-      const [family = "", scope = ""] = String(n.id || "").split("/");
-      const b = out.get(`${family}/${scope}`) ?? { listed: 0, platform: 0 };
+      if (!n || scopeOf(n.id) !== k || !set.has(lower(n.listedType))) continue;
       b.listed++;
       if (n.listedFacts && typeof n.listedFacts === "object" && n.listedFacts.platformMade) b.platform++;
-      out.set(`${family}/${scope}`, b);
     }
+    out.set(k, b);
   }
   return out;
 }
@@ -6099,6 +6130,8 @@ export interface ColdStartRunFacts {
   secondListing?: { at: string; resources: number };
   /** Per listed scope, the live resources of the code's kinds that no code claims: the one number the terminal and the report say. */
   notInCode?: NotInCode[];
+  /** Read in behold's image: the report's lines go after the image name. */
+  image?: boolean;
   /** With several scopes listed: each scope's first and second listing, named. */
   scopeListings?: { where: string; first?: { at: string; resources: number }; second?: { at: string; resources: number } }[];
   /** The words the report says the estate's clouds with (reportNouns). */
@@ -7231,6 +7264,8 @@ export async function readColdStartFacts(dir: string, env: NodeJS.ProcessEnv = p
     scopeListings.push({ where: w ? `${w.name} ${w.scope} ${c.scope}` : `${c.family} ${c.scope}`, ...(a1 ? { first: { at: a1.at, resources: a1.c.count } } : {}), ...(a2 ? { second: { at: a2.at, resources: a2.c.count } } : {}) });
   }
   if (scopeListings.length > 1) facts.scopeListings = scopeListings;
+  // In behold's image each line goes after the image name in the docker run line: the report says so where it lists them.
+  if (env.BEHOLD_IMAGE) facts.image = true;
   // The live resources no code claims, per scope: the count Done says too.
   const held = (root: string, deployment: string) => (rec("tfshow", root, deployment)?.state === "succeeded" ? stateIds(jsonOf(out("tfshow", root, deployment))) : []);
   const scopes = notInCodeByScope(unclaimedObjects(project, held, cache).all, listedBases(project, cache, dataDir(env)));

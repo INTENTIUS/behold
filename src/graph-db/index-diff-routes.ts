@@ -369,18 +369,88 @@ export function madeByOf(diff: IndexDiff, toDoc: DiffDocument): Record<string, s
 }
 
 /**
- * The listed objects either read marks as made by the platform itself (the
- * listing's `listedFacts.platformMade`, with its reason), by node key. A
- * created object is in the later read only and a deleted one in the earlier
- * only, so both reads are asked; the later read's reason wins.
+ * Per family (a listing key's first segment), the field managers that are the
+ * platform's own control plane: an object whose content only they write, with
+ * no owner outside the platform, is one the platform keeps itself. Data:
+ * control flow names no manager and no object.
+ */
+export const PLATFORM_MANAGERS: Readonly<Record<string, ReadonlySet<string>>> = {
+  kubernetes: new Set([
+    "kube-apiserver",
+    "kube-controller-manager",
+    "kube-scheduler",
+    "api-priority-and-fairness-config-producer-v1",
+    "clusterrole-aggregation-controller",
+    "service-cidr-controller",
+    "kubernetes-service-cidr-controller",
+    "eks",
+    "eks-internal",
+    "eks-certificates-controller",
+  ]),
+};
+
+type ListedNode = { id?: string; attrs?: { metadata?: { ownerReferences?: unknown } }; listedFacts?: { platformMade?: unknown; fieldManagers?: unknown } };
+
+/**
+ * One read's objects the platform made or keeps itself, with the reason: the
+ * listing's own `listedFacts.platformMade`, else (for a family with
+ * {@link PLATFORM_MANAGERS}) an object whose content only the control plane's
+ * managers write (`listedFacts.fieldManagers`) and whose owners, if any, are
+ * such objects too.
+ */
+export function platformMadeIn(doc: DiffDocument): Map<string, string> {
+  const out = new Map<string, string>();
+  const nodes = (doc.graph.nodes ?? []) as ReadonlyArray<ListedNode>;
+  const byUid = new Map<string, string>();
+  for (const n of nodes) {
+    const uid = n && n.attrs && n.attrs.metadata && (n.attrs.metadata as { uid?: unknown }).uid;
+    if (n && typeof n.id === "string" && typeof uid === "string") byUid.set(uid, n.id);
+  }
+  const managedOnly = new Map<string, string[]>();
+  const owners = new Map<string, unknown[]>();
+  for (const n of nodes) {
+    if (!n || typeof n.id !== "string") continue;
+    const facts = n.listedFacts && typeof n.listedFacts === "object" ? n.listedFacts : {};
+    if (typeof facts.platformMade === "string" && facts.platformMade) {
+      out.set(n.id, facts.platformMade);
+      continue;
+    }
+    const plane = PLATFORM_MANAGERS[n.id.split("/")[0] ?? ""];
+    const writers = (Array.isArray(facts.fieldManagers) ? facts.fieldManagers : []).filter((m: unknown) => m && typeof m === "object" && (m as { writesContent?: unknown }).writesContent === true).map((m: unknown) => String((m as { manager?: unknown }).manager ?? ""));
+    if (!plane || !writers.length || !writers.every((w) => plane.has(w))) continue;
+    managedOnly.set(n.id, [...new Set(writers)]);
+    const refs = n.attrs && n.attrs.metadata ? n.attrs.metadata.ownerReferences : undefined;
+    owners.set(n.id, Array.isArray(refs) ? refs : []);
+  }
+  // An owner outside the platform takes the object out: settled until nothing more drops.
+  let left = new Set(managedOnly.keys());
+  for (let moved = true; moved; ) {
+    moved = false;
+    for (const id of [...left]) {
+      const ok = (owners.get(id) ?? []).every((r) => {
+        const uid = r && typeof r === "object" ? (r as { uid?: unknown }).uid : undefined;
+        const to = typeof uid === "string" ? byUid.get(uid) : undefined;
+        return !!to && (out.has(to) || left.has(to));
+      });
+      if (!ok) {
+        left.delete(id);
+        moved = true;
+      }
+    }
+  }
+  for (const id of left) out.set(id, `only the platform's control plane writes it (${managedOnly.get(id)!.join(", ")})`);
+  return out;
+}
+
+/**
+ * The listed objects either read marks as made or kept by the platform itself
+ * ({@link platformMadeIn}), with the reason, by node key. A created object is
+ * in the later read only and a deleted one in the earlier only, so both reads
+ * are asked; the later read's reason wins.
  */
 export function platformMadeOf(fromDoc: DiffDocument, toDoc: DiffDocument): Record<string, string> {
   const out: Record<string, string> = {};
-  for (const doc of [fromDoc, toDoc])
-    for (const n of (doc.graph.nodes ?? []) as ReadonlyArray<{ id?: string; listedFacts?: { platformMade?: unknown } }>) {
-      const why = n && n.listedFacts && typeof n.listedFacts === "object" ? n.listedFacts.platformMade : undefined;
-      if (n && typeof n.id === "string" && typeof why === "string" && why) out[n.id] = why;
-    }
+  for (const doc of [fromDoc, toDoc]) for (const [id, why] of platformMadeIn(doc)) out[id] = why;
   return out;
 }
 
