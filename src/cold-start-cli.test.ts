@@ -4803,7 +4803,7 @@ describe("behold cold-start: --help names the families public text names", () =>
     expect(USAGE).toContain("azblob://account/container[/prefix]?resource_group=<group>");
     expect(USAGE).toContain("gs://bucket[/prefix]");
     expect(USAGE).toMatch(/It lists the account, cluster,\ssubscription or project the code uses/);
-    expect(USAGE).toMatch(/the regions,\snamespaces or locations from the code/);
+    expect(USAGE).toMatch(/the regions,\snamespaces, locations or zones from the code/);
     expect(USAGE).toMatch(/a sign-in for another account, cluster, subscription or\s+project/);
     expect(USAGE.replace(/\n +/g, " ")).toContain("Cloudflare: an API token in CLOUDFLARE_API_TOKEN. CLOUDFLARE_ACCOUNT_ID names the account when the code takes it from a variable.");
   });
