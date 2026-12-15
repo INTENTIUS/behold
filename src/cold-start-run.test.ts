@@ -5,7 +5,7 @@ import { EventEmitter } from "node:events";
 import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { PassThrough } from "node:stream";
 import { Hono } from "hono";
 import { describe, expect, it, vi } from "vitest";
@@ -101,6 +101,7 @@ import {
   unclaimedObjects,
   notInCodeByScope,
   listedBases,
+  pairsReportAt,
   codePrint,
   noteValueSources,
   planInputPrint,
@@ -3090,17 +3091,51 @@ describe("the bases of the count of resources with no code", () => {
     writeFileSync(join(d, "main.tf"), 'terraform {}\nprovider "cloudflare" {}\nresource "cloudflare_dns_record" "a" {}\n');
     const n = (kind: string, id: string, made = "") => ({ id: `cloudflare/${Z}/zone/${encodeURIComponent(kind)}/${id}`, listedType: kind, ...(made ? { listedFacts: { platformMade: made } } : {}) });
     const nodes = [n("zones/dns_records", "r1"), n("zones/dns_records", "r2"), n("zones/dns_records", "r3", "the host of a custom domain"), n("zones/rulesets", "s1", "its kind is managed"), n("zones/rulesets", "s2"), n("zones", "z1")];
-    mkdirSync(join(store, "index", "cloud/cloudflare/x"), { recursive: true });
-    writeFileSync(join(store, "index", "cloud/cloudflare/x", "v1.json"), JSON.stringify({ graph: { nodes } }));
-    writeFileSync(join(d, "pairs.jsonl.report.json"), JSON.stringify({ index: { scope: "cloud/cloudflare/x", version: "v1.json" }, paired: [{ address: "cloudflare_dns_record.a", listed_type: "zones/dns_records", node: nodes[0]!.id }, { address: "cloudflare_ruleset.s", listed_type: "zones/rulesets", node: nodes[4]!.id }], unclaimed: [] }));
+    mkdirSync(join(store, "index", `cloud/cloudflare/${Z}/x`), { recursive: true });
+    writeFileSync(join(store, "index", `cloud/cloudflare/${Z}/x`, "v1.json"), JSON.stringify({ graph: { nodes } }));
+    writeFileSync(join(d, "pairs.jsonl.report.json"), JSON.stringify({ index: { scope: `cloud/cloudflare/${Z}/x`, version: "v1.json" }, paired: [{ address: "cloudflare_dns_record.a", listed_type: "zones/dns_records", node: nodes[0]!.id }, { address: "cloudflare_ruleset.s", listed_type: "zones/rulesets", node: nodes[4]!.id }], unclaimed: [] }));
     const bases = listedBases(d, "", store);
-    expect(bases.get(`cloudflare/${Z}`)).toEqual({ listed: 5, platform: 2 });
+    expect(bases.get(`cloudflare/${Z}`)).toEqual({ listed: 5, platform: 2, matched: 2 });
     const o = (id: string) => ({ type: "t", id, name: "", tags: {}, node: `cloudflare/${Z}/zone/zones%2Fdns_records/${id}` });
     expect(notInCodeByScope([o("r2")], bases)).toEqual([{ where: `Cloudflare account ${Z}`, count: 1, listed: 5, platform: 2 }]);
     // Bases that do not add up are left out: the count stands alone.
     expect(notInCodeByScope([o("r2")], new Map([[`cloudflare/${Z}`, { listed: 2, platform: 2 }]]))).toEqual([{ where: `Cloudflare account ${Z}`, count: 1 }]);
     // A listing that is not there gives no bases.
     expect(listedBases(d, "", mkdtempSync(join(tmpdir(), "behold-store-"))).size).toBe(0);
+  });
+
+  // The EKS walk: one folder's report is indexed to the account but carries the cluster's matches; the unclaimed objects hold kinds no match names.
+  it("counts each scope against its own listing, over the kinds of the matches and of the unclaimed objects, and says no bases where the code's own would fall below its matches", () => {
+    const A = "aws/123456789012";
+    const C = "kubernetes/example-cluster";
+    const d = mkdtempSync(join(tmpdir(), "behold-bases-"));
+    const cache = mkdtempSync(join(tmpdir(), "behold-cache-"));
+    const store = mkdtempSync(join(tmpdir(), "behold-store-"));
+    writeFileSync(join(d, "main.tf"), 'terraform {}\nprovider "aws" {}\nresource "aws_iam_role" "r" {}\n');
+    const node = (scope: string, kind: string, id: string) => ({ id: `${scope}/x/${encodeURIComponent(kind)}/${id}`, listedType: kind });
+    const aws = [node(A, "AWS::IAM::Role", "mine"), node(A, "AWS::IAM::Role", "other"), node(A, "AWS::EC2::RouteTable", "rt-mine"), node(A, "AWS::EC2::RouteTable", "rt-other"), node(A, "AWS::SQS::Queue", "q")];
+    const k8s = [node(C, "v1/ConfigMap", "app"), node(C, "v1/ConfigMap", "other"), node(C, "v1/Secret", "s")];
+    for (const [scope, nodes] of [["cloud/aws/123456789012/a", aws], ["cloud/kubernetes/example-cluster/k", k8s]] as const) {
+      mkdirSync(join(store, "index", scope), { recursive: true });
+      writeFileSync(join(store, "index", scope, "v1.json"), JSON.stringify({ graph: { nodes } }));
+    }
+    const at = dirname(pairsReportAt(cache, "."));
+    mkdirSync(at, { recursive: true });
+    const paired = (n: { id: string; listedType: string }) => ({ address: "a.b", listed_type: n.listedType, node: n.id });
+    const unclaimed = (n: { id: string; listedType: string }) => ({ node: n.id, listed_type: n.listedType, id: n.id, type: "t" });
+    // The route table is matched by configuration: no listed object, so its kind comes from the unclaimed one.
+    writeFileSync(pairsReportAt(cache, "."), JSON.stringify({ index: { scope: "cloud/aws/123456789012/a", version: "v1.json" }, paired: [paired(aws[0]!), { address: "aws_route_table.r" }, paired(k8s[0]!)], unclaimed: [unclaimed(aws[1]!), unclaimed(aws[3]!), unclaimed(k8s[1]!)] }));
+    writeFileSync(join(at, "pairs.kubernetes-example-cluster.jsonl.report.json"), JSON.stringify({ index: { scope: "cloud/kubernetes/example-cluster/k", version: "v1.json" }, paired: [paired(k8s[0]!)], unclaimed: [unclaimed(k8s[1]!)] }));
+    const bases = listedBases(d, cache, store);
+    expect(bases.get(A)).toEqual({ listed: 4, platform: 0, matched: 1 });
+    expect(bases.get(C)).toEqual({ listed: 2, platform: 0, matched: 1 });
+    const o = (n: { id: string }) => ({ type: "t", id: n.id, name: "", tags: {}, node: n.id });
+    expect(notInCodeByScope([o(aws[1]!), o(aws[3]!), o(k8s[1]!)], bases)).toEqual([
+      { where: "AWS account 123456789012", count: 2, listed: 4, platform: 0 },
+      { where: "Kubernetes cluster example-cluster", count: 1, listed: 2, platform: 0 },
+    ]);
+    // Bases whose code's own would hold fewer than its matches are left out.
+    expect(notInCodeByScope([o(aws[1]!), o(aws[3]!)], new Map([[A, { listed: 3, platform: 0, matched: 2 }]]))).toEqual([{ where: "AWS account 123456789012", count: 2 }]);
   });
 });
 

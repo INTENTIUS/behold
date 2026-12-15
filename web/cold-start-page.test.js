@@ -343,7 +343,7 @@ describe("the cold-start report deck", () => {
       tagChanges: [],
     };
     const html = coldStartPage(f, WHEN);
-    expect(status(html)).toEqual(["bad", "State rebuilt. 2 changes in the account were not made by this recovery."]);
+    expect(status(html)).toEqual(["bad", "Recovered. 2 changes in the account were not made by this recovery."]);
     expect(accountLine(html)).toBe("1 setting of aws_thing.net_1 was recorded in state only. It did not make the other 2 changes. Page 4 lists them.");
     const acct = text(pageOf(html, "account"));
     expect(acct).toContain("Changed by this recovery's applies: 1 resource");
@@ -356,6 +356,31 @@ describe("the cold-start report deck", () => {
     expect(acct).not.toContain("alias/");
     expect(acct).toContain("Nothing else changed.");
     expect(text(pageOf(html, "accepted"))).toContain("terraform apply set 1 setting on 1 resource from the code.");
+  });
+
+  it("an object the listing marks as the platform's own, made and removed between the scans, is said once on pages 1 and 4 and counts as no change this recovery did not make", () => {
+    const f = stateFacts();
+    const made = `cloud/aws/${ACCT}/us-east-1/AWS::WAFv2::RuleGroup/managed-new`;
+    const gone = `cloud/aws/${ACCT}/us-east-1/AWS::WAFv2::RuleGroup/managed-old`;
+    const why = "its kind is managed: the platform made it and keeps it";
+    f.diff = { diff: { nodes: { added: [{ key: made }], removed: [{ key: gone }], changed: [] } }, tagChanges: [], platformMade: { [made]: why, [gone]: why } };
+    const html = coldStartPage(f, WHEN);
+    const LINE = "The platform itself made 1 resource and removed 1 between the two listings: managed-new, managed-old.";
+    expect(status(html)).toEqual(["ok", "Recovered."]);
+    expect(accountLine(html)).toContain(LINE);
+    expect(accountLine(html)).toMatch(/show nothing else created, changed or deleted/);
+    const acct = text(pageOf(html, "account"));
+    expect(acct).toContain("Not made by this recovery: 0");
+    expect(acct).toContain(LINE);
+    expect(acct).not.toContain("Nothing else changed.");
+    expect(text(pageOf(html, "next"))).not.toMatch(/Find out who made/);
+    expect(text(html).split(LINE).length - 1).toBe(2);
+    // Unmarked, the same two are changes this recovery did not make.
+    const g = stateFacts();
+    g.diff = { diff: f.diff.diff, tagChanges: [] };
+    const other = coldStartPage(g, WHEN);
+    expect(status(other)).toEqual(["bad", "Recovered. 2 changes in the account were not made by this recovery."]);
+    expect(text(pageOf(other, "next"))).toContain("Find out who made the 2 changes listed under Account changes.");
   });
 
   it("one denominator: the resource total, the plans and the state files count deployments on every page", () => {
@@ -621,7 +646,7 @@ describe("the cold-start report deck", () => {
   it("a tag of the guide's own in the state ending is a change the recovery did not make", () => {
     const f = stateFacts({ diff: { diff: { nodes: { added: [], removed: [], changed: [{ key: key("k"), properties: [{ path: "attrs.Tags[0]" }] }] } }, tagChanges: [{ key: key("k"), added: [{ tag: "tofu-estate", after: "x" }], removed: [], changed: [] }] } });
     const r = reportView(f);
-    expect(r.status).toMatchObject({ word: "State rebuilt. 1 change in the account was not made by this recovery.", tone: "bad" });
+    expect(r.status).toMatchObject({ word: "Recovered. 1 change in the account was not made by this recovery.", tone: "bad" });
     expect(text(pageOf(coldStartPage(f, WHEN), "account"))).toContain("Thing k Tag tofu-estate added: x");
   });
 

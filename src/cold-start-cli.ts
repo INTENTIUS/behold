@@ -563,6 +563,8 @@ export interface Listings {
   deleted: string[];
   changed: string[];
   platform: string[];
+  /** The objects a listing marks as made by the platform itself, created, deleted or changed between the two listings: never someone else's. */
+  platformMade: string[];
 }
 
 /**
@@ -1437,7 +1439,7 @@ class Session {
                 finished: (() => {
                   const f = k.finished as Any;
                   const strs = (x: unknown): string[] => (Array.isArray(x) ? x.filter((l): l is string => typeof l === "string") : []);
-                  return { prints: Object.fromEntries(Object.entries(f.prints as Record<string, unknown>).filter(([, x]) => typeof x === "string")) as Record<string, string>, exit: f.exit, text: strs(f.text), ...(typeof f.head === "string" ? { head: f.head } : {}), ...(Array.isArray(f.after) ? { after: strs(f.after) } : {}), ...(typeof f.report === "string" ? { report: f.report } : {}), ...(obj(f.listings) ? { listings: { differ: f.listings.differ === true, created: strs(f.listings.created), deleted: strs(f.listings.deleted), changed: strs(f.listings.changed), platform: strs(f.listings.platform) } } : {}) };
+                  return { prints: Object.fromEntries(Object.entries(f.prints as Record<string, unknown>).filter(([, x]) => typeof x === "string")) as Record<string, string>, exit: f.exit, text: strs(f.text), ...(typeof f.head === "string" ? { head: f.head } : {}), ...(Array.isArray(f.after) ? { after: strs(f.after) } : {}), ...(typeof f.report === "string" ? { report: f.report } : {}), ...(obj(f.listings) ? { listings: { differ: f.listings.differ === true, created: strs(f.listings.created), deleted: strs(f.listings.deleted), changed: strs(f.listings.changed), platform: strs(f.listings.platform), platformMade: strs(f.listings.platformMade) } } : {}) };
                 })(),
               }
             : {}),
@@ -7350,7 +7352,7 @@ export async function decideDone(s: Session): Promise<Action | undefined> {
 
 /** The two listings' lists for the JSON, as listingsReading names them. */
 function listingsJson(l: Any): Listings {
-  return { differ: !!l.differ, created: [...l.created], deleted: [...l.deleted], changed: [...l.changed], platform: [...l.platform] };
+  return { differ: !!l.differ, created: [...l.created], deleted: [...l.deleted], changed: [...l.changed], platform: [...l.platform], platformMade: [...(l.platformMade || [])] };
 }
 
 /** Done's line for each secret argument an ignore keeps live: no read returns it, so the state holds none. */
@@ -7458,6 +7460,22 @@ function secretSetLines(s: Session, label: string): string[] {
     .map((n) => [n, /^from ([A-Z][A-Z0-9_]*) in this shell$/.exec((s.kept.valueSources ?? {})[n] ?? "")?.[1] ?? ""] as const)
     .filter(([, env]) => env)
     .sort((a, b) => a[0].localeCompare(b[0]));
+  // In the image an export cannot follow the image name: each variable is a docker flag, said in one line, never its value.
+  if (inImage(s)) {
+    const flag = (n: string, how: string) => `Add -e TF_VAR_${n} to the docker run line, set in your shell ${how}.`;
+    return [
+      ...fromShell.map(([n, env]) => flag(n, `from ${env}: this recovery took var.${n} from ${env}`)),
+      ...names.map((n) => {
+        const w = (s.kept.without ?? {})[n];
+        const live = (s.kept.keptLive ?? []).includes(n) ? (s.kept.noRead ?? {})[n] : undefined;
+        if (w || live) return `Add -e TF_VAR_${n}= to the docker run line, empty: ${live ? `the code ignores ${live}, so the plan keeps its live value` : "as this recovery passed it"}.`;
+        const holder = (s.kept.holders ?? {})[n] || ((s.kept.siteRead ?? {})[n] || {}).address;
+        if (holder) return flag(n, `to the value in ${holder}`);
+        if ((s.kept.valueSources ?? {})[n] === "typed") return flag(n, `to the value you typed for var.${n}`);
+        return flag(n, "to its value");
+      }),
+    ];
+  }
   const shellLines = fromShell.flatMap(([n, env]) => [`Set TF_VAR_${n} from ${env} first. This recovery took var.${n} from ${env} in this shell:`, `  export TF_VAR_${n}=$${env}`]);
   return [...shellLines, ...names.flatMap((n) => {
     // Gone on without: runs passed it empty, and the plan keeps the live value where the code ignores its use.
@@ -8355,7 +8373,7 @@ function nextJson(s: Session, out: Outcome) {
     case "pending":
       return { kind: "run", by: "behold", text: out.text, command: again };
     default:
-      return { kind: "done", by: "nobody", text: out.text, ...(out.listings ? { listings: out.listings } : {}), ...(out.report ? { report: out.report } : {}) };
+      return { kind: "done", by: "nobody", ...(out.head ? { head: out.head } : {}), text: out.text, ...(out.listings ? { listings: out.listings } : {}), ...(out.report ? { report: out.report } : {}) };
   }
 }
 
@@ -8410,7 +8428,7 @@ export function staleMatches(sources: Any[], pairing: Any[], store: string): str
   return `${missing} of ${mine.length} matched resources are gone from the latest listing: the estate was rebuilt since these matches were made. Match again before going on: delete each folder's pairs file, then run behold cold-start again.`;
 }
 
-/** The listed types the matches name: paired, picked by tags alone, and each candidate of an open match. */
+/** The listed types the matches name: paired, picked by tags alone, each candidate of an open match, and each unclaimed object's. */
 export function matchedListedTypes(pairing: Any[]): Set<string> {
   const out = new Set<string>();
   const add = (t: unknown) => typeof t === "string" && t && out.add(t.toLowerCase());
@@ -8419,6 +8437,8 @@ export function matchedListedTypes(pairing: Any[]): Set<string> {
     for (const p of r.paired || []) add(p.listed_type ?? p.listedType);
     for (const c of r.needs_confirmation || r.needsConfirmation || []) add(c.candidate && (c.candidate.listed_type ?? c.candidate.listedType));
     for (const x of r.ambiguous || []) for (const c of x.candidates || []) add(c.listed_type ?? c.listedType);
+    // An object no code claims is of a kind the code uses: the count of those kinds holds it (listedBases counts the same kinds).
+    for (const u of r.unclaimed || []) add(u && (u.listed_type ?? u.listedType));
   }
   return out;
 }
@@ -8937,8 +8957,14 @@ async function runBody(s: Session, o: Options, io: ColdStartCliIO, wiz: boolean)
     out ??= { exit: EXIT.failed, kind: "failed", text: ["The guide went round without moving on. Run behold cold-start again."] };
     if (out.kind === "recovered") {
       const c = await stateCounts(s);
-      out.text.unshift(...c.lines);
-      if (c.word && c.word !== "Recovered.") out.head = c.word;
+      // One rule for the headline, the exit status and --status --json: a recovery that exits 0 is "Recovered." first,
+      // with the count and any change it did not make after it in the same line; "Not finished." and "Not proven." exit 5.
+      const more = c.word.startsWith("Recovered. ") ? c.word.slice("Recovered. ".length) : "";
+      if (more) out.head = ["Recovered.", ...c.lines, more].join(" ");
+      else {
+        out.text.unshift(...c.lines);
+        if (c.word && c.word !== "Recovered.") out.head = c.word;
+      }
       // A report that says the recovery is not finished never ends with exit 0.
       if (/^Not (finished|proven)\b/.test(c.word)) out.exit = EXIT.fix;
     }
