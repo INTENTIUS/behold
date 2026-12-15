@@ -110,5 +110,8 @@ release-image.yml releases the container image of that behold version
 release-plan` prints what the next train would cut. Files that pin a published
 release (the plugin and action pins, krew/behold.yaml, artifacthub-pkg.yml)
 move in a pull request of their own after it is out. Never push a release tag
-by hand. Pull requests that touch a surface run its checks in
+by hand. The train cuts every changed product in one run, and a cut that
+fails stops the run with the earlier cuts recorded at that commit. A recorded
+cut is published only from its own commit, so after the fix lands on main the
+product needs a change under its `sources` to be cut again at the next label. Pull requests that touch a surface run its checks in
 .github/workflows/surfaces.yml.
