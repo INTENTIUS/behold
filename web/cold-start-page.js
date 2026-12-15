@@ -573,6 +573,8 @@ export function deckView(facts) {
   let followed = 0;
   // The objects whose listing changed only in what the platform reports: Done's line, said the same here (listingsReading).
   let platform = "";
+  // The objects a listing marks as made by the platform itself: Done's line, said the same here, never counted as not made by this recovery.
+  let platformMade = "";
   // Whether a change nobody here explains is left: Done's and --status's answer, from the same reading.
   let differ = false;
   if (hasDiff) {
@@ -603,6 +605,7 @@ export function deckView(facts) {
     followed = d.own.followed;
     const reading = listingsReading(d, pairedAddressOf(graph && graph.pairing));
     platform = reading.platformLine;
+    platformMade = reading.platformMadeLine;
     differ = reading.differ;
     for (const n of d.added) outside.push({ key: str(n.key), name: resourceWords(n.key), what: ["Created"] });
     for (const n of d.removed) outside.push({ key: str(n.key), name: resourceWords(n.key), what: ["Deleted"] });
@@ -715,6 +718,7 @@ export function deckView(facts) {
     planBefore: units.length && units.every((u) => u.planBefore) ? sum((u) => u.planBefore.add) : null,
     stateFiles,
     platform,
+    platformMade,
     differ,
     stateWord: (() => {
       const words = [...new Set(stateFiles.map((s) => placeWord(s.where)))];
@@ -964,7 +968,10 @@ function accountSentence(v, complete) {
   const same = unchangedInScan(v);
   const sameSay = same.length ? `The second scan shows no difference on ${same.length === v.made.touched.length ? (same.length === 1 ? "that resource" : "those resources") : resourcesNamed(same)} either. Page 4 says why.` : "";
   // A resource changed only in what the platform reports is said as Done says it; "nothing else changed" only with none.
-  const scans = v.platform ? `${when} show nothing ${madeSay ? "else " : ""}created or deleted${where}. ${v.platform}` : `${when} show nothing ${madeSay ? "else " : ""}created, changed or deleted${where}.`;
+  // What the platform made of itself comes first, so "nothing else" covers it.
+  const pm = v.platformMade ? `${v.platformMade} ` : "";
+  const other = madeSay || pm ? "else " : "";
+  const scans = v.platform ? `${pm}${when} show nothing ${other}created or deleted${where}. ${v.platform}` : `${pm}${when} show nothing ${other}created, changed or deleted${where}.`;
   return { text: [madeSay, scans, sameSay].filter(Boolean).join(" "), tone: complete && L.secondListed ? "ok" : "none" };
 }
 
@@ -1108,7 +1115,8 @@ export function reportView(facts) {
   const done = complete && L.secondListed;
 
   let status;
-  if (v.outside.length) status = { word: `${!v.run && !stateless ? "Not proven." : done ? (stateless ? "Recovered." : "State rebuilt.") : "Not finished."} ${outsideSentence(v.outside.length)}`, tone: "bad" };
+  // A done recovery is "Recovered." in either ending, as the exit status (0) and --status --json ("recovered") say it; a change it did not make follows.
+  if (v.outside.length) status = { word: `${!v.run && !stateless ? "Not proven." : done ? "Recovered." : "Not finished."} ${outsideSentence(v.outside.length)}`, tone: "bad" };
   else if (!v.run && !stateless) status = { word: "Not proven. No import is on record.", tone: "warn" };
   else if (done) status = { word: "Recovered.", tone: "ok" };
   else if (complete) status = { word: `Not finished. The ${PN.scope} was not listed a second time.`, tone: "warn" };
@@ -1533,9 +1541,9 @@ function pageAccount(v) {
         )}`
       : `<h3 data-closing="outside">Not made by this recovery: <span class="c">0</span></h3>`;
     const unc = v.uncompared ? `<p class="say warn" data-closing="uncompared">${esc(uncomparedLine(v.uncompared))}</p>` : "";
-    const plat = v.platform ? `<p class="say" data-closing="platform">${esc(v.platform)}</p>` : "";
-    // "Nothing else changed" only when every change is accounted for above: none uncompared, none in what the platform reports.
-    body = `${made}\n${out}\n${unc}${plat}${v.uncompared || v.platform ? "" : `<p class="say strong" data-closing="diff">Nothing else changed.</p>`}`;
+    const plat = `${v.platformMade ? `<p class="say" data-closing="platform-made">${esc(v.platformMade)}</p>` : ""}${v.platform ? `<p class="say" data-closing="platform">${esc(v.platform)}</p>` : ""}`;
+    // "Nothing else changed" only when every change is accounted for above: none uncompared, none the platform made or reports.
+    body = `${made}\n${out}\n${unc}${plat}${v.uncompared || v.platform || v.platformMade ? "" : `<p class="say strong" data-closing="diff">Nothing else changed.</p>`}`;
   }
   return `<h2>${esc(capWord(PN.scope))} changes</h2>
 <p class="lede">${esc([scope, ev].filter(Boolean).join(" "))}</p>

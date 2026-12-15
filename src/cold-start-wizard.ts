@@ -118,6 +118,8 @@ export function wrapLine(line: string, cols: number): string[] {
   const out: string[] = [];
   let cur = "";
   let curW = 0;
+  // A space that did not fit ends the line: the next word starts the next one, never glued to the last.
+  let broke = false;
   for (const tok of line.split(/(\s+)/)) {
     if (!tok) continue;
     const w = visible(tok).length;
@@ -125,14 +127,15 @@ export function wrapLine(line: string, cols: number): string[] {
       if (curW && curW + w < width) {
         cur += tok;
         curW += w;
-      }
+      } else if (curW) broke = true;
       continue;
     }
-    if (curW && curW + w > width) {
+    if (curW && (broke || curW + w > width)) {
       out.push(cur.trimEnd());
       cur = hang;
       curW = hang.length;
     }
+    broke = false;
     cur += tok;
     curW += w;
   }

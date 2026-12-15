@@ -8,7 +8,7 @@ import { Hono } from "hono";
 import { describe, expect, it } from "vitest";
 import { diffIndexVersionRefs, diffIndexVersions, IndexScopeMismatch, readIndexVersionRef } from "@intentius/chant/lifecycle/index-diff";
 import type { IndexDocument } from "@intentius/chant/lifecycle/index-document";
-import { chantIndexStore, diffFromStores, listIndexVersions, mountIndexDiff, overlayFor, tagChangesOf, type ChantIndexStore, type ChantIndexStoreApi, type DiffDocument } from "./index-diff-routes.ts";
+import { chantIndexStore, diffFromStores, listIndexVersions, mountIndexDiff, overlayFor, platformMadeOf, tagChangesOf, type ChantIndexStore, type ChantIndexStoreApi, type DiffDocument } from "./index-diff-routes.ts";
 import { LOCAL_INDEX_DIR } from "./sources.ts";
 
 const DIR = join(import.meta.dirname, "__fixtures__", "index-diff");
@@ -138,6 +138,18 @@ describe("loading two versions from the stores", () => {
     const byKey = Object.fromEntries(a.draw.nodes.map((n) => [n.key, n.change]));
     expect(byKey).toMatchObject({ [B("web-logs")]: "changed", [B("old-bucket")]: "removed", [B("new-bucket")]: "added", [QUEUE]: "not-observed" });
     expect(a.draw.edges.find((e) => e.to === QUEUE)?.change).toBe("not-observed");
+    // Neither read marks an object as the platform's own.
+    expect(a.platformMade).toEqual({});
+  });
+
+  it("names the objects either read marks as the platform's own: a removed one from the earlier read, an added one from the later", () => {
+    const a = load(V1);
+    const b = load(V2);
+    const mark = (doc: DiffDocument, id: string, why: string) => ({ ...doc, graph: { ...doc.graph, nodes: doc.graph.nodes.map((n) => (n.id === id ? { ...n, listedFacts: { platformMade: why } } : n)) } }) as DiffDocument;
+    const from = mark(a, B("old-bucket"), "made by the platform");
+    const to = mark(b, B("new-bucket"), "kept by the platform");
+    expect(platformMadeOf(from, to)).toEqual({ [B("old-bucket")]: "made by the platform", [B("new-bucket")]: "kept by the platform" });
+    expect(platformMadeOf(a, b)).toEqual({});
   });
 
   it("refuses two versions under different scope paths before reading either", async () => {

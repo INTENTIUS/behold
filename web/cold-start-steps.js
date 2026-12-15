@@ -1836,6 +1836,13 @@ const confAddr = (a) => a.replace(/\[[^\]]*\]/g, "");
  * or sets it again with the same value, when every reference its code makes
  * is a variable read back from this same resource in this run.
  */
+/** An attribute the plan sets to a known value, with that value ("client_secret_version to 1"); a secret's value or one the plan does not show is the name alone. */
+function plannedTo(u, a) {
+  const v = u && u.values && u.values[a];
+  const after = v && typeof v.after === "string" ? v.after : "";
+  return after && after !== "(secret)" && !(u.sensitive || []).includes(a) ? `${a} to ${after}` : a;
+}
+
 export function secretUpdates(updates, { readBack = {}, importedValues = [], chosen = new Set(), unasked = new Map() } = {}) {
   const overwrites = [];
   const same = [];
@@ -1878,7 +1885,7 @@ export function secretUpdates(updates, { readBack = {}, importedValues = [], cho
       detail: [
         `The secret attribute${sens.length === 1 ? "" : "s"}: ${sens.join(", ")}.`,
         ...from.map((g) => `Its value comes from ${g}, which this plan imports. The import does not carry the live value. Leave ${g} out of state to keep it.`),
-        ...(drives.length ? [`It also changes ${drives.join(", ")}.`] : []),
+        ...(drives.length ? [`It also changes ${drives.map((a) => plannedTo(u, a)).join(", ")}.`] : []),
         ...(decided.length ? [providerDecidesLine(decided)] : []),
         ...(noEdit ? [noEditClears(u.attrs)] : []),
       ],
@@ -3088,7 +3095,7 @@ export function mergeDiffs(diffs) {
   if (!ds.length) return null;
   if (ds.length === 1) return ds[0];
   const nodes = (k) => ds.flatMap((d) => (d.diff.nodes && d.diff.nodes[k]) || []);
-  return { ...ds[0], diff: { ...ds[0].diff, unchanged: ds.every((d) => d.diff.unchanged), nodes: { added: nodes("added"), removed: nodes("removed"), changed: nodes("changed"), notObserved: nodes("notObserved") } }, tagChanges: ds.flatMap((d) => d.tagChanges || []), owners: Object.assign({}, ...ds.map((d) => d.owners || {})), madeBy: Object.assign({}, ...ds.map((d) => d.madeBy || {})), scopes: ds.length };
+  return { ...ds[0], diff: { ...ds[0].diff, unchanged: ds.every((d) => d.diff.unchanged), nodes: { added: nodes("added"), removed: nodes("removed"), changed: nodes("changed"), notObserved: nodes("notObserved") } }, tagChanges: ds.flatMap((d) => d.tagChanges || []), owners: Object.assign({}, ...ds.map((d) => d.owners || {})), madeBy: Object.assign({}, ...ds.map((d) => d.madeBy || {})), platformMade: Object.assign({}, ...ds.map((d) => d.platformMade || {})), scopes: ds.length };
 }
 
 /** Step 6. */
@@ -3329,7 +3336,15 @@ export function goneAtFirstRead(graph) {
 export function someoneElses(diff, touched = () => false, appliedSet = new Set(), owners = new Map(), wrote = () => false, goneBefore = new Set()) {
   const all = sameObjectSpelledTwice((diff && diff.diff && diff.diff.nodes) || {});
   // platform: the objects counted under reading and status, so the sentence names them.
-  const own = { reading: 0, status: 0, record: 0, copied: 0, settled: 0, followed: 0, platform: [] };
+  // platformMade: the objects either listing marks as the platform's own, each with its change; never someone else's.
+  const own = { reading: 0, status: 0, record: 0, copied: 0, settled: 0, followed: 0, platform: [], platformMade: [] };
+  const marked = (diff && diff.platformMade && typeof diff.platformMade === "object" && diff.platformMade) || {};
+  const byPlatform = (n, change) => {
+    const key = String((n && n.key) || "");
+    if (!key || typeof marked[key] !== "string" || !marked[key] || touched(key)) return false;
+    own.platformMade.push({ node: n, change });
+    return true;
+  };
   // Made, at any depth, by a resource an apply of this recovery wrote to: a new revision of a rebuilt function, read off the later listing.
   const madeBy = (diff && diff.madeBy) || {};
   const madeByWritten = (key, seen = new Set()) => (Array.isArray(madeBy[key]) ? madeBy[key] : []).some((o) => !seen.has(o) && (seen.add(o), wrote(o) || madeByWritten(o, seen)));
@@ -3358,7 +3373,7 @@ export function someoneElses(diff, touched = () => false, appliedSet = new Set()
       continue;
     }
     if (!Array.isArray(n.properties)) {
-      if (tagMoves) changed.push({ node: n, properties: [], tags: t });
+      if (tagMoves && !byPlatform(n, "changed")) changed.push({ node: n, properties: [], tags: t });
       else uncompared++;
       continue;
     }
@@ -3376,13 +3391,14 @@ export function someoneElses(diff, touched = () => false, appliedSet = new Set()
       own.settled++;
       continue;
     }
-    if (properties.length || tagMoves) changed.push({ node: n, properties, tags: t || null });
+    if ((properties.length || tagMoves) && !byPlatform(n, "changed")) changed.push({ node: n, properties, tags: t || null });
   }
   const added = list(all.added).filter(kept).filter((n) => {
     if (madeByWritten(n && n.key)) {
       own.followed++;
       return false;
     }
+    if (byPlatform(n, "created")) return false;
     if (!platformMade(n && n.key)) return true;
     own.settled++;
     return false;
@@ -3399,7 +3415,11 @@ export function someoneElses(diff, touched = () => false, appliedSet = new Set()
     }
     return [...goneBefore].some((id) => id.startsWith("//") && (key.endsWith(id) || plain.endsWith(id)));
   };
-  return { added, removed: list(all.removed).filter((n) => !wasGone(n)).filter(kept), changed, uncompared, own };
+  const removed = list(all.removed)
+    .filter((n) => !wasGone(n))
+    .filter(kept)
+    .filter((n) => !byPlatform(n, "deleted"));
+  return { added, removed, changed, uncompared, own };
 }
 
 /** A listed object as a sentence names it: its resource address where it is matched, its listed name after it where that says more. */
@@ -3424,6 +3444,26 @@ export function platformLine(platform, addressOf = new Map()) {
   const xs = Array.isArray(platform) ? platform : [];
   if (!xs.length) return "";
   return `${xs.length} resource${xs.length === 1 ? "" : "s"} changed only in what the platform reports, readings and status: ${shownNames(xs.map((n) => addressedName(n, addressOf)))}.`;
+}
+
+/**
+ * The one sentence for the objects a listing marks as made by the platform
+ * itself that were created, deleted or changed between the two listings
+ * (someoneElses' own.platformMade), on Done, --status and the report. ""
+ * for none. They are never a change someone else made.
+ */
+export function platformMadeLine(made, addressOf = new Map()) {
+  const xs = (Array.isArray(made) ? made : []).filter((x) => x && x.node);
+  if (!xs.length) return "";
+  const n = (c) => xs.filter((x) => x.change === c).length;
+  const counts = [
+    ["made", n("created")],
+    ["removed", n("deleted")],
+    ["changed", n("changed")],
+  ].filter(([, k]) => k > 0);
+  const clauses = counts.map(([verb, k], i) => (i === 0 ? `${verb} ${k} resource${k === 1 ? "" : "s"}` : `${verb} ${k}`));
+  const said = clauses.length > 1 ? `${clauses.slice(0, -1).join(", ")} and ${clauses[clauses.length - 1]}` : clauses[0];
+  return `The platform itself ${said} between the two listings: ${shownNames(xs.map((x) => addressedName(x.node, addressOf)))}.`;
 }
 
 /** The sentence for objects that carry the engine's marker because their controller copied it, or "". */
@@ -3478,11 +3518,13 @@ export const LISTINGS_SEE = "Page 4 of the report lists each one.";
 /**
  * The two listings, read once for Done, --status, --status --json and the
  * report, from someoneElses: the objects someone else created, deleted or
- * changed and the ones changed only in what the platform reports, each by its
+ * changed, the ones changed only in what the platform reports, and the ones
+ * a listing marks as made by the platform itself (platformMade), each by its
  * address or name, and the sentences that say them. `differ` holds only for a
  * change nobody here explains: one an apply of this recovery made (an object
  * in an apply's change list, a provider-decided update with it) is the
- * recovery's, and raises no "listings differ" line.
+ * recovery's, and one the platform made of itself is the platform's; neither
+ * raises a "listings differ" line.
  */
 export function listingsReading(d, addressOf = new Map(), applied = null) {
   const list = (xs) => (Array.isArray(xs) ? xs : []);
@@ -3492,10 +3534,13 @@ export function listingsReading(d, addressOf = new Map(), applied = null) {
   const deleted = list(d && d.removed).map(name);
   const changed = list(d && d.changed).map((c) => name(c && c.node));
   const platform = list(own.platform).map(name);
+  const platformMade = list(own.platformMade).map((x) => name(x && x.node));
+  // An object the listing marks as the platform's own is in none of created, deleted or changed: it raises no "listings differ" line.
   const differ = created.length + deleted.length + changed.length > 0;
   const res = (n) => `${n} resource${n === 1 ? "" : "s"}`;
   const platformSay = platformLine(own.platform, addressOf);
-  const ownSay = [own.record ? `The applies wrote ${own.record} of their own ${OWN_CHANGES.records[0].what}.` : "", platformSay, copiedLine(own.copied), followedLine(own.followed), settledLine(own.settled), uncomparedLine((d && d.uncompared) || 0)].filter(Boolean);
+  const platformMadeSay = platformMadeLine(own.platformMade, addressOf);
+  const ownSay = [own.record ? `The applies wrote ${own.record} of their own ${OWN_CHANGES.records[0].what}.` : "", platformMadeSay, platformSay, copiedLine(own.copied), followedLine(own.followed), settledLine(own.settled), uncomparedLine((d && d.uncompared) || 0)].filter(Boolean);
   const out = [];
   if (differ) {
     const made = [created.length ? `created ${res(created.length)}: ${shownNames(created)}` : "", deleted.length ? `deleted ${res(deleted.length)}: ${shownNames(deleted)}` : ""].filter(Boolean);
@@ -3505,10 +3550,11 @@ export function listingsReading(d, addressOf = new Map(), applied = null) {
     if (!deleted.length) out.push("None were deleted.");
     // Every object an apply or a tag write of this recovery touched is out of this list already: what is left is someone else's.
     if (changed.length) out.push(`${res(changed.length)} changed by someone else: ${shownNames(changed)}.${applied && applied.lines && applied.lines.length ? " The applies' own changes follow." : ""}`);
-    else out.push("None changed.");
+    // A change in what the platform reports follows: "none changed" is said of what the code sets.
+    else out.push(platform.length ? "None changed in what your code sets." : "None changed.");
     out.push(LISTINGS_SEE);
   }
-  return { differ, created, deleted, changed, platform, platformLine: platformSay, lines: [...out, ...ownSay] };
+  return { differ, created, deleted, changed, platform, platformMade, platformLine: platformSay, platformMadeLine: platformMadeSay, differLines: out, ownLines: ownSay, lines: [...out, ...ownSay] };
 }
 
 export function listingDifferences(diff, applied, appliedSet = new Set(), touched = () => false, owners = new Map(), wrote = () => false, goneBefore = new Set(), addressOf = new Map()) {
@@ -3637,7 +3683,8 @@ export function doneFacts(state, facts) {
     listings,
     // The terminal has no drawing: it names what differs instead.
     // The updates that changed no value are their own line: a list sentence before it ends where the list ends.
-    terminalLine: differs.length ? [[...differs, ...(applied.changed ? [applied.changed] : [])].join(" "), applied.still].filter(Boolean).join("\n") : "",
+    // Each on a line of its own: the differences someone else made, the applies' own changes, then what the platform made and reports of itself.
+    terminalLine: differs.length ? [listings.differLines.join(" "), applied.changed, listings.ownLines.join(" "), applied.still].filter(Boolean).join("\n") : "",
     line: !(facts.diff && facts.diff.diff)
       ? `List the ${NOUNS.scope} again to compare.`
       : applied.lines.length

@@ -368,6 +368,22 @@ export function madeByOf(diff: IndexDiff, toDoc: DiffDocument): Record<string, s
   return out;
 }
 
+/**
+ * The listed objects either read marks as made by the platform itself (the
+ * listing's `listedFacts.platformMade`, with its reason), by node key. A
+ * created object is in the later read only and a deleted one in the earlier
+ * only, so both reads are asked; the later read's reason wins.
+ */
+export function platformMadeOf(fromDoc: DiffDocument, toDoc: DiffDocument): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const doc of [fromDoc, toDoc])
+    for (const n of (doc.graph.nodes ?? []) as ReadonlyArray<{ id?: string; listedFacts?: { platformMade?: unknown } }>) {
+      const why = n && n.listedFacts && typeof n.listedFacts === "object" ? n.listedFacts.platformMade : undefined;
+      if (n && typeof n.id === "string" && typeof why === "string" && why) out[n.id] = why;
+    }
+  return out;
+}
+
 /** A changed property path that is the tags themselves: `tags.<key>`, or an `attrs` path through a `Tags`/`tags` segment. */
 const TAG_PATH = /(^|\.)(tags|Tags)(\.|\[|$)/;
 
@@ -452,6 +468,8 @@ export interface DiffAnswer {
   owners?: Record<string, string[]>;
   /** Each added or changed node's makers in the later read, and theirs in turn ({@link madeByOf}), by node key. */
   madeBy?: Record<string, string[]>;
+  /** The objects either read marks as the platform's own ({@link platformMadeOf}): never someone else's change. */
+  platformMade?: Record<string, string>;
   stores: { from: IndexStoreName; to: IndexStoreName };
   /** behold#1034: set when a version was read through chant's store: its kind (`s3`, `local`, `git-ref`, ...) and where it is. */
   chantStore?: { kind: string; where: string };
@@ -518,6 +536,7 @@ export async function diffFromStores(q: { scope?: string; from?: string; to?: st
       tagChanges,
       owners: ownersOf(diff, toDoc),
       madeBy: madeByOf(diff, toDoc),
+      platformMade: platformMadeOf(fromDoc, toDoc),
       stores: { from: "chant-store", to: "chant-store" },
       chantStore: { kind: chant.store.kind, where: storeWhere(chant) },
     };
@@ -540,7 +559,7 @@ export async function diffFromStores(q: { scope?: string; from?: string; to?: st
     throw diffRefusal(e) ?? e;
   }
   const tagChanges = tagChangesOf(diff, fromDoc, toDoc);
-  return { diff, draw: overlayFor(diff, fromDoc, toDoc, tagChanges), tagChanges, owners: ownersOf(diff, toDoc), madeBy: madeByOf(diff, toDoc), stores: { from: fromRef.store, to: toRef.store }, ...mixed };
+  return { diff, draw: overlayFor(diff, fromDoc, toDoc, tagChanges), tagChanges, owners: ownersOf(diff, toDoc), madeBy: madeByOf(diff, toDoc), platformMade: platformMadeOf(fromDoc, toDoc), stores: { from: fromRef.store, to: toRef.store }, ...mixed };
 }
 
 export const INDEX_DIFF_ROUTES = [

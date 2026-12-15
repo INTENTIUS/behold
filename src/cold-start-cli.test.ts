@@ -3420,6 +3420,9 @@ describe("behold cold-start: the wizard", () => {
     expect(lines.every((l) => l.length <= 50)).toBe(true);
     expect(lines[1]).toMatch(/^ {4}\S/);
     expect(wrapLine(asIs(`  cd app && terraform apply ${"x".repeat(120)}`), 50)).toHaveLength(1);
+    // A sentence that ends one short of the width: its space does not fit, and the next word starts the next line, never glued on.
+    const at = `${"a".repeat(38)} side by side.`;
+    expect(wrapLine(`${at} 1 resource changed`, at.length + 1)).toEqual([at, "1 resource changed"]);
     expect(doneLines(['The second listing shows no change beyond the applies. The applies changed 2 resources. Changed in place: aws_lambda_function.h (filename, publish), aws_sns_topic_subscription.to_queue["a, b"] (endpoint_auto_confirms).'])).toEqual([
       "The second listing shows no change beyond the applies. The applies changed 2 resources.",
       "Changed in place:",
@@ -8408,6 +8411,53 @@ describe("behold cold-start: a folder whose plan shows only an every-run update"
     expect(s).not.toContain("[v]");
     expect(json).not.toContain("[v]");
     expect(doc.next.listings).toMatchObject({ differ: true, created: ["someone-elses"] });
+  });
+
+  it("objects the listing marks as the platform's own, made and removed between the listings: Done is Recovered. with exit 0, said once, and never someone else's", async () => {
+    const made = `aws/${ACCT}/us-east-1/AWS::WAFv2::RuleGroup/managed-new`;
+    const gone = `aws/${ACCT}/us-east-1/AWS::WAFv2::RuleGroup/managed-old`;
+    const why = "its kind is managed: the platform made it and keeps it";
+    const h = every({ indexDiff: { diff: { unchanged: false, nodes: { added: [{ key: made }], removed: [{ key: gone }], changed: [] } }, tagChanges: [], platformMade: { [made]: why, [gone]: why } } });
+    writeFileSync(join(h.dir, "app", "key.tf"), 'variable "api_key" {\n  type      = string\n  sensitive = true\n}\n');
+    const t = autoTerm(80);
+    const r = await h.run(FIRST, { term: t as never, ...applyRunner(h) });
+    expect(r.code).toBe(EXIT.recovered);
+    const screen = t.screens().filter((x) => /resources? in (the )?state/.test(x)).at(-1) ?? "";
+    const done = screen.replace(/\s+/g, " ");
+    forgetPlanAnswers();
+    const st = await h.run(["--status"]);
+    const j = await h.run(["--status", "--json"]);
+    const doc = JSON.parse(j.out) as { status: string; exit: number; next: { head?: string; text: string[]; listings?: Record<string, unknown> } };
+    const LINE = "The platform itself made 1 resource and removed 1 between the two listings: managed-new, managed-old.";
+    for (const said of [done, st.out.replace(/\s+/g, " "), doc.next.text.join(" ")]) {
+      expect(said).toContain(LINE);
+      expect(said.split(LINE).length - 1).toBe(1);
+      expect(said).not.toMatch(/not made by this recovery|someone else|listings differ|Find out who made|State rebuilt/);
+    }
+    expect(screen.split("\n").find((l) => /Recovered|rebuilt/.test(l))?.trim()).toBe("Recovered.");
+    expect(st.code).toBe(EXIT.recovered);
+    expect(st.out).toMatch(/^Recovered\.$/m);
+    expect([doc.status, doc.exit, doc.next.head]).toEqual(["recovered", 0, undefined]);
+    expect(doc.next.listings).toEqual({ differ: false, created: [], deleted: [], changed: [], platform: [], platformMade: ["managed-new", "managed-old"] });
+  });
+
+  it("a change nobody here made: the headline, the exit status and the JSON agree by one rule, Recovered. first with the change after it", async () => {
+    const h = every({ indexDiff: { diff: { unchanged: false, nodes: { added: [{ key: `aws/${ACCT}/us-east-1/AWS::SQS::Queue/someone-elses` }], removed: [], changed: [] } }, tagChanges: [] } });
+    writeFileSync(join(h.dir, "app", "key.tf"), 'variable "api_key" {\n  type      = string\n  sensitive = true\n}\n');
+    const t = autoTerm(200);
+    expect((await h.run(FIRST, { term: t as never, ...applyRunner(h) })).code).toBe(EXIT.recovered);
+    const HEAD = /^Recovered\. \d+ of \d+ resources in state\. 1 change in the account was not made by this recovery\.$/;
+    const screen = t.screens().filter((x) => /resources? in (the )?state/.test(x)).at(-1) ?? "";
+    expect(screen.split("\n").find((l) => l.startsWith("Recovered"))?.trim()).toMatch(HEAD);
+    forgetPlanAnswers();
+    const st = await h.run(["--status"]);
+    expect(st.code).toBe(EXIT.recovered);
+    expect(st.out.split("\n").find((l) => l.startsWith("Recovered"))).toMatch(HEAD);
+    expect(st.out).not.toMatch(/State rebuilt/);
+    const doc = JSON.parse((await h.run(["--status", "--json"])).out) as { status: string; exit: number; next: { head?: string; listings?: { differ: boolean; created: string[]; platformMade: string[] } } };
+    expect([doc.status, doc.exit]).toEqual(["recovered", 0]);
+    expect(doc.next.head).toMatch(HEAD);
+    expect(doc.next.listings).toMatchObject({ differ: true, created: ["someone-elses"], platformMade: [] });
   });
 
   it("in the wizard: the plan file is the one place a secret lives between the plan and its apply, and the check after the apply, which holds the every-run update, leaves no plan file on any later screen", async () => {

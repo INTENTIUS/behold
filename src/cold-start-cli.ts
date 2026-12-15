@@ -563,6 +563,8 @@ export interface Listings {
   deleted: string[];
   changed: string[];
   platform: string[];
+  /** The objects a listing marks as made by the platform itself, created, deleted or changed between the two listings: never someone else's. */
+  platformMade: string[];
 }
 
 /**
@@ -1437,7 +1439,7 @@ class Session {
                 finished: (() => {
                   const f = k.finished as Any;
                   const strs = (x: unknown): string[] => (Array.isArray(x) ? x.filter((l): l is string => typeof l === "string") : []);
-                  return { prints: Object.fromEntries(Object.entries(f.prints as Record<string, unknown>).filter(([, x]) => typeof x === "string")) as Record<string, string>, exit: f.exit, text: strs(f.text), ...(typeof f.head === "string" ? { head: f.head } : {}), ...(Array.isArray(f.after) ? { after: strs(f.after) } : {}), ...(typeof f.report === "string" ? { report: f.report } : {}), ...(obj(f.listings) ? { listings: { differ: f.listings.differ === true, created: strs(f.listings.created), deleted: strs(f.listings.deleted), changed: strs(f.listings.changed), platform: strs(f.listings.platform) } } : {}) };
+                  return { prints: Object.fromEntries(Object.entries(f.prints as Record<string, unknown>).filter(([, x]) => typeof x === "string")) as Record<string, string>, exit: f.exit, text: strs(f.text), ...(typeof f.head === "string" ? { head: f.head } : {}), ...(Array.isArray(f.after) ? { after: strs(f.after) } : {}), ...(typeof f.report === "string" ? { report: f.report } : {}), ...(obj(f.listings) ? { listings: { differ: f.listings.differ === true, created: strs(f.listings.created), deleted: strs(f.listings.deleted), changed: strs(f.listings.changed), platform: strs(f.listings.platform), platformMade: strs(f.listings.platformMade) } } : {}) };
                 })(),
               }
             : {}),
@@ -7350,7 +7352,7 @@ export async function decideDone(s: Session): Promise<Action | undefined> {
 
 /** The two listings' lists for the JSON, as listingsReading names them. */
 function listingsJson(l: Any): Listings {
-  return { differ: !!l.differ, created: [...l.created], deleted: [...l.deleted], changed: [...l.changed], platform: [...l.platform] };
+  return { differ: !!l.differ, created: [...l.created], deleted: [...l.deleted], changed: [...l.changed], platform: [...l.platform], platformMade: [...(l.platformMade || [])] };
 }
 
 /** Done's line for each secret argument an ignore keeps live: no read returns it, so the state holds none. */
@@ -8355,7 +8357,7 @@ function nextJson(s: Session, out: Outcome) {
     case "pending":
       return { kind: "run", by: "behold", text: out.text, command: again };
     default:
-      return { kind: "done", by: "nobody", text: out.text, ...(out.listings ? { listings: out.listings } : {}), ...(out.report ? { report: out.report } : {}) };
+      return { kind: "done", by: "nobody", ...(out.head ? { head: out.head } : {}), text: out.text, ...(out.listings ? { listings: out.listings } : {}), ...(out.report ? { report: out.report } : {}) };
   }
 }
 
@@ -8937,8 +8939,14 @@ async function runBody(s: Session, o: Options, io: ColdStartCliIO, wiz: boolean)
     out ??= { exit: EXIT.failed, kind: "failed", text: ["The guide went round without moving on. Run behold cold-start again."] };
     if (out.kind === "recovered") {
       const c = await stateCounts(s);
-      out.text.unshift(...c.lines);
-      if (c.word && c.word !== "Recovered.") out.head = c.word;
+      // One rule for the headline, the exit status and --status --json: a recovery that exits 0 is "Recovered." first,
+      // with the count and any change it did not make after it in the same line; "Not finished." and "Not proven." exit 5.
+      const more = c.word.startsWith("Recovered. ") ? c.word.slice("Recovered. ".length) : "";
+      if (more) out.head = ["Recovered.", ...c.lines, more].join(" ");
+      else {
+        out.text.unshift(...c.lines);
+        if (c.word && c.word !== "Recovered.") out.head = c.word;
+      }
       // A report that says the recovery is not finished never ends with exit 0.
       if (/^Not (finished|proven)\b/.test(c.word)) out.exit = EXIT.fix;
     }

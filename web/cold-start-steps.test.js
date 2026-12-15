@@ -158,6 +158,7 @@ import {
   touchedOf,
   SECRET_UPDATED,
   listingsReading,
+  platformMadeLine,
   LISTINGS_SEE,
   providerDecidesLine,
   secretRanLine,
@@ -2098,6 +2099,58 @@ describe("a Cloudflare recovery's own writes and every-run updates", () => {
     // One reading for Done and the report: the same lists from the same differences.
     const r = listingsReading(someoneElses(diff), pairedAddressOf(pairing));
     expect(r).toMatchObject({ differ: true, created: d.listings.created, changed: d.listings.changed });
+  });
+
+  it("never names an object a listing marks as the platform's own as someone else's: created, deleted or changed, it is said once in its own group", () => {
+    const Z = "00000000000000000000000000000000";
+    const rs = (id) => `cloudflare/${Z}/example.com/zones%2Frulesets/${id}`;
+    const made = rs("00000000000000000000000000000001");
+    const gone = rs("00000000000000000000000000000002");
+    const moved = rs("00000000000000000000000000000003");
+    const why = "its kind is managed: the platform made it and keeps it";
+    const diff = { diff: { nodes: { added: [{ key: made }], removed: [{ key: gone }], changed: [{ key: moved, properties: [{ path: "attrs.version", before: "1", after: "2" }] }] } }, platformMade: { [made]: why, [gone]: why, [moved]: why } };
+    const d = someoneElses(diff);
+    expect([d.added, d.removed, d.changed]).toEqual([[], [], []]);
+    expect(d.own.platformMade.map((x) => x.change)).toEqual(["changed", "created", "deleted"]);
+    const r = listingsReading(d);
+    expect(r).toMatchObject({ differ: false, created: [], deleted: [], changed: [] });
+    expect(r.platformMade).toHaveLength(3);
+    expect(r.lines).toEqual(["The platform itself made 1 resource, removed 1 and changed 1 between the two listings: 00000000000000000000000000000003, 00000000000000000000000000000001, 00000000000000000000000000000002."]);
+    expect(r.lines.join(" ")).not.toMatch(/someone else|listings differ/);
+    // Unmarked, the same differences are someone else's.
+    const plain = listingsReading(someoneElses({ diff: diff.diff }));
+    expect(plain).toMatchObject({ differ: true, created: ["00000000000000000000000000000001"], deleted: ["00000000000000000000000000000002"] });
+    // A marked object this recovery's apply touched stays the recovery's.
+    expect(someoneElses(diff, (k) => k === made).own.platformMade.map((x) => x.change)).toEqual(["changed", "deleted"]);
+    expect(platformMadeLine([{ node: { key: made }, change: "created" }, { node: { key: gone }, change: "deleted" }])).toBe("The platform itself made 1 resource and removed 1 between the two listings: 00000000000000000000000000000001, 00000000000000000000000000000002.");
+    expect(platformMadeLine([{ node: { key: moved }, change: "changed" }, { node: { key: made }, change: "changed" }])).toBe("The platform itself changed 2 resources between the two listings: 00000000000000000000000000000003, 00000000000000000000000000000001.");
+    expect(platformMadeLine([])).toBe("");
+  });
+
+  it("on Done: the platform's own group on a line of its own after the differences, and none changed said of the code's settings beside a platform reading", () => {
+    const Z = "00000000000000000000000000000000";
+    const made = `cloudflare/${Z}/example.com/zones%2Frulesets/00000000000000000000000000000001`;
+    const stray = node("d1/database", "00000000-0000-0000-0000-000000000003");
+    const domain = `cloudflare/${Z}/account/r2%2Fbuckets%2Fdomains%2Fcustom/cs1-data/cs1-files.example.com`;
+    const diff = { diff: { nodes: { added: [{ key: made }, { key: stray, attrs: { name: "scratch" } }], removed: [], changed: [{ key: domain, properties: [{ path: "attrs.status.ownership" }] }] } }, platformMade: { [made]: "its kind is managed: the platform made it and keeps it" } };
+    const d = doneFacts({ ...initialColdStartState(), choice: "state" }, { ...facts([]), diff, runs: {} });
+    expect(d.listings).toMatchObject({ differ: true, created: ["scratch"], platformMade: ["00000000000000000000000000000001"] });
+    const [differs, own] = d.terminalLine.split("\n");
+    expect(differs).toContain("Between the two listings someone else created 1 resource: scratch.");
+    expect(differs).toContain("None changed in what your code sets.");
+    expect(differs).not.toMatch(/None changed\.|platform/);
+    expect(own).toBe("The platform itself made 1 resource between the two listings: 00000000000000000000000000000001. 1 resource changed only in what the platform reports, readings and status: cs1-files.example.com.");
+    // With no platform reading, "None changed." stays as it was.
+    const bare = doneFacts({ ...initialColdStartState(), choice: "state" }, { ...facts([]), diff: { diff: { nodes: { added: [{ key: stray, attrs: { name: "scratch" } }], removed: [], changed: [] } } }, runs: {} });
+    expect(bare.terminalLine).toContain("None changed. ");
+  });
+
+  it("names a value the plan sets for a known, non-secret attribute the secret update also changes", () => {
+    const u = { address: TOKEN, attrs: ["client_secret", "client_secret_version", "expires_at"], unknownOnly: ["expires_at"], sensitive: ["client_secret"], sensitiveUnknown: ["client_secret"], sensitiveRefs: {}, values: { client_secret: { before: "(secret)", after: "(secret)" }, client_secret_version: { after: "1" } } };
+    const o = secretUpdates([u]).overwrites[0];
+    expect(o.detail).toContain("It also changes client_secret_version to 1.");
+    expect(o.detail).toContain("The plan leaves this for the provider to decide at apply: expires_at.");
+    expect(secretUpdates([{ ...u, values: {} }]).overwrites[0].detail).toContain("It also changes client_secret_version.");
   });
 
   it("words the attributes a plan marks known after apply as the provider's to decide, in the question and in Done", () => {
