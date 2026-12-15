@@ -9,7 +9,7 @@ claude plugin marketplace add INTENTIUS/behold
 claude plugin install behold@behold
 ```
 
-The plugin registers the `behold` MCP server (`npx @intentius/behold@0.34.1 mcp`) and adds two skills: `open-in-behold`, which starts `npx @intentius/behold serve .` in the background and prints the URL, and `cold-start`, which runs `behold cold-start` to get a lost state back and hands the person each apply. Claude Code does not render MCP App views, so the graph opens in a browser tab.
+The plugin registers the `behold` MCP server (`npx @intentius/behold@0.34.11 mcp`) and adds two skills: `open-in-behold`, which starts `npx @intentius/behold serve .` in the background and prints the URL, and `cold-start`, which runs `behold cold-start` to get a lost state back and hands the person each apply. Claude Code does not render MCP App views, so the graph opens in a browser tab.
 
 ## Try it
 
