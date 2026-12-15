@@ -264,7 +264,7 @@ The terminal asks and behold shows. `v` opens behold at the screen's folder. A s
 
 ## With Docker
 
-The image `ghcr.io/intentius/behold` carries behold, its engine, git and the listers for AWS, Azure, Google Cloud and Kubernetes. `latest` is the newest release on Debian. `chainguard` is the newest on Chainguard images. Each release also carries its behold version as tags, such as `0.34.8` and `0.34.8-chainguard`. A version tag pins it.
+The image `ghcr.io/intentius/behold` carries behold, its engine, git and the listers for AWS, Azure, Google Cloud, Kubernetes and Cloudflare. `latest` is the newest release on Debian. `chainguard` is the newest on Chainguard images. Each release also carries its behold version as tags, such as `0.34.8` and `0.34.8-chainguard`. A version tag pins it.
 
 ```sh
 docker run --rm -it --user "$(id -u):$(id -g)" \
@@ -281,6 +281,7 @@ Your repository mounts at `/work`. The `behold-cache` volume keeps your answers 
 - Kubernetes: your kubeconfig mounted at `/tmp/.kube/config`, or at the path in `-e KUBE_CONFIG_PATH`. A kubeconfig or provider block that signs in to EKS with `aws eks get-token` or `aws-iam-authenticator token` uses the AWS credentials above: the image answers both commands with a fresh token from the AWS SDK on each sign-in, honouring their cluster, region, profile and role.
 - Azure: a service principal for the provider, `-e ARM_CLIENT_ID -e ARM_CLIENT_SECRET -e ARM_TENANT_ID -e ARM_SUBSCRIPTION_ID`, and `-e BEHOLD_AZURE_TOKEN` for the listing, set on your machine from `az account get-access-token --resource https://management.azure.com --query accessToken -o tsv`. The token lasts about an hour. For a longer recovery, run the container again with a fresh one.
 - Google Cloud: `-e BEHOLD_GCP_TOKEN`, set on your machine from `gcloud auth print-access-token`. behold hands it to the listing, and to the engine and terraform as `GOOGLE_OAUTH_ACCESS_TOKEN`. The token lasts about an hour. For a longer recovery, run the container again with a fresh one: the `behold-cache` volume keeps your answers.
+- Cloudflare: `-e CLOUDFLARE_API_TOKEN`, and `-e CLOUDFLARE_ACCOUNT_ID` when your code takes the account from a variable.
 
 The first run fetches the newest terraform your `required_version` allows. It checks the download against the published SHA256SUMS and keeps it on the volume. `-e TERRAFORM_VERSION=1.9.8` picks a version.
 
