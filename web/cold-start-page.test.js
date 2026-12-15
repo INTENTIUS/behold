@@ -443,6 +443,13 @@ describe("the cold-start report deck", () => {
     expect(warn).toMatch(/data-closing="safety"><svg[^>]*><path d="M12 2\.8L22\.2 20\.5H1\.8Z"/);
   });
 
+  it("undo names a provider lock file terraform's init rewrote, with the line that puts the committed one back", () => {
+    const f = stateFacts({ written: [{ file: "net/.terraform.lock.hcl", how: "edited", by: "terraform's init rewrote the provider lock file" }], git: { repo: true, changes: [{ status: " M", file: "net/.terraform.lock.hcl" }] } });
+    const t = text(pageOf(coldStartPage(f, WHEN), "undo"));
+    expect(t).toContain("net: terraform's init rewrote the provider lock file. git checkout -- net/.terraform.lock.hcl puts the committed one back.");
+    expect(t).toContain("net git checkout -- net/.terraform.lock.hcl");
+  });
+
   it("undo lists every folder's line and says what it leaves", () => {
     const f = stateFacts({ written: [{ file: "net/backend.tf", how: "edited" }, { file: "net/imports.tf", how: "created" }, { file: "notify/imports.stage.tf", how: "created" }, { file: "notify/imports.prod.tf", how: "created" }, { file: "app/backend.tf", how: "edited" }], git: { repo: true } });
     f.run.units[0] = unit("net", 3, { acceptedChanges: [{ address: "aws_thing.net_1", attributes: ["policy"], kind: "unread" }] });

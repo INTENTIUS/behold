@@ -697,6 +697,30 @@ export const RUN_LABELS = {
 
 const minutes = (ms) => Math.max(1, Math.round(ms / 60000));
 
+/** The ledger's words for a provider lock file terraform's init changed: Done and the report name the file by them. */
+export const LOCK_REWRITTEN_BY = "terraform's init rewrote the provider lock file";
+
+/** terraform's words for a provider, registry or module that could not be fetched: a download or network failure, never a configuration error. */
+const DOWNLOAD_FAILURE = /Failed to query available provider packages|Could not retrieve the list of available versions|Failed to install provider|Failed to download module|Failed to install module|Error downloading|could not download|Unreachable registry|registry\.(?:terraform|opentofu)\.io|could not connect|dial tcp|i\/o timeout|connection (?:refused|reset)|no such host|TLS handshake|network is unreachable|context deadline exceeded|request canceled/i;
+
+/**
+ * The first error of a `terraform init` output that names a file and a line
+ * in the folder's code (Unsupported block type, Unsupported argument,
+ * Invalid ..., Missing ..., Duplicate ...): its own line, and file:line.
+ * Undefined when terraform's output holds none.
+ */
+export function initCodeError(text) {
+  const lines = String(text || "").split("\n").map((l) => l.replace(/^[\s\u2502\u2577\u2575]+/, "").trimEnd());
+  for (let i = 0; i < lines.length; i++) {
+    if (!/^Error: (?:Unsupported |Invalid |Missing |Duplicate |Reference to undeclared |Argument or block definition required)/.test(lines[i])) continue;
+    for (let j = i + 1; j < Math.min(lines.length, i + 4); j++) {
+      const at = /^on (\S+) line (\d+)/.exec(lines[j]);
+      if (at) return { line: lines[i], at: `${at[1]}:${at[2]}` };
+    }
+  }
+  return undefined;
+}
+
 /** What a failed run means in plain words, and what fixes it, read from the tool's own last lines (always shown beside this). */
 export function failureHelp(run, record, inputs = {}) {
   const text = [record && record.startError, ...((record && record.tail) || [])].filter(Boolean).join("\n");
@@ -730,7 +754,11 @@ export function failureHelp(run, record, inputs = {}) {
   if (has(/listing of another account|another account/i)) {
     return { what: "The listing on this computer is of a different account from the one this folder deploys to.", fix: "List the account this folder deploys to in step 2. Then match again.", action: { kind: "go", step: 1, label: "Go to step 2" } };
   }
-  if ((run === "tfinit" || run === "init") && has(/provider|registry|could not connect|dial tcp|timeout|module/i)) {
+  if (run === "tfinit" || run === "init") {
+    const code = initCodeError(text);
+    if (code) return { what: `terraform init stopped on the code: ${code.line}${code.at ? ` (${code.at})` : ""}`, fix: "Fix the code terraform names below. Then run it again.", action: { kind: "retry", label: "Run it again" } };
+  }
+  if ((run === "tfinit" || run === "init") && has(DOWNLOAD_FAILURE)) {
     return { what: "The folder's providers or modules could not be downloaded.", fix: "Check this computer's internet connection and each module source. Then run it again.", action: { kind: "retry", label: "Run it again" } };
   }
   if ((run === "imports" || run === "pairimports") && has(/flag provided but not defined|imports-out/i)) {
