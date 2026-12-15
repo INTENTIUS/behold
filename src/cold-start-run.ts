@@ -91,7 +91,7 @@ import { KEPT_MARK, keptValueEdits, generatedBlocks, maskSecretImportIds, addVal
 import { valueProvider } from "./cold-start-backend.ts";
 import { applyBackendEdit, applyRemoteStateEdit, backendEdit, editSha, findBackendBlock, hostedJsonFile, lineDiff, ignoreChangesEdit, argumentValueEdit, ignoredNow, removeIgnoreEdit, unfinishedOps, commonStem, oldServiceHits, outputNames, outsideResources, moduleCalls, localModuleDirs, setAsideEdit, keepReadersPlan, instanceAsideEdit, instanceReaders, readsOnlyForOrder, dropDependsOnEdit, putBackEdit, SET_ASIDE_MARK, sensitiveVariables, tfvarsSetting, planSecrets, type OldServiceHit, moduleCopyTargets, moduleSubdir, moduleSourceEdit, registryName, remoteModules, valuesEdit, versionNotes, writeFileEdit, type FileEdit, cloudWorkspaceName, deploymentHint, findCloudBlock, localStatePath, planSummary, readPlanJson, remoteReads, sensitiveChanged, SENSITIVE_CHANGED, SENSITIVE_MASK, remoteStateEdit, stateKey, supportsLockfile, updatesFromText, upstreamCandidates, type StatePlace, type PlanValues } from "./cold-start-backend.ts";
 // @ts-expect-error plain browser ESM: the old backend's follow-ups, the same words the guide says
-import { bucketObjects, CASE_BLIND_IDS, LOCK_REWRITTEN_BY, everyRunOnly, oldBackendSteps, ownershipOf } from "../web/cold-start-steps.js";
+import { bucketObjects, CASE_BLIND_IDS, LOCK_REWRITTEN_BY, chdirLine, everyRunOnly, oldBackendSteps, ownershipOf } from "../web/cold-start-steps.js";
 import { applyEstateOutputsEdit, enginePlanRead, estateOutputsEdit, publishedOutputs, publishedValues } from "./cold-start-outputs.ts";
 import { userIndexDir } from "./graph-db/sources.ts";
 import { awsCredentialSource, tfFiles } from "./index-defaults.ts";
@@ -6892,7 +6892,9 @@ export async function readColdStartFacts(dir: string, env: NodeJS.ProcessEnv = p
       const person = (r: RunRecord | undefined) => (r?.line ?? "").replace(/\s+-(?:out=\S+|no-color|input=false|lock=false)/g, "").trim();
       const cd = root.dir === "." ? "" : `cd ${root.dir} && `;
       const initRec = rec("tfinit", root.dir, d);
-      const commands = initRec?.line && planRec?.line ? { init: `${cd}${person(initRec)}`, plan: `${cd}${person(planRec)}` } : undefined;
+      // In behold's image the lines are terraform's own -chdir, as Done prints them there (chdirLine).
+      const said = (l: string) => (env.BEHOLD_IMAGE ? (chdirLine(l) as string) : l);
+      const commands = initRec?.line && planRec?.line ? { init: said(`${cd}${person(initRec)}`), plan: said(`${cd}${person(planRec)}`) } : undefined;
       // Versions, and whether the lock file is committed.
       const lockFile = join(rootDir, LOCK_FILE);
       const lockProviders = [...readFileSafe(lockFile).matchAll(/provider\s+"([^"]+)"\s*\{[^}]*?\bversion\s*=\s*"([^"]+)"/gs)].map((m) => ({ source: m[1]!.replace(/^registry\.terraform\.io\//, ""), version: m[2]! }));

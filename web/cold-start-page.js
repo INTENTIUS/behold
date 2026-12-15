@@ -14,7 +14,7 @@
 // can disagree. The report names no product but its own maker, in the small
 // provenance line on page 1. The page has no script and loads nothing: its
 // style is inline and its pictures are inline SVG.
-import { MARKER_TAGS, pairedTypes, addressTable, appliedNames, closingCount, indexSources, ownershipLine, ownershipReasons, OWNERSHIP_RUNGS, shellWord, someoneElses, goneAtFirstRead, uncomparedLine, appliedQuietLine, stampWords, copiedLine, followedLine, settledLine, stampedKeys, diffOwners, markerChanges, noImportWords, bucketWords, putBackFlag, unitKeyOf, SECRET_UPDATED, secretRanLine, planSettled, everyRunLine, keptLiveArgs, LOCK_REWRITTEN_BY } from "./cold-start-steps.js";
+import { MARKER_TAGS, pairedTypes, addressTable, appliedNames, closingCount, indexSources, ownershipLine, ownershipReasons, OWNERSHIP_RUNGS, shellWord, someoneElses, goneAtFirstRead, uncomparedLine, appliedQuietLine, stampWords, copiedLine, followedLine, settledLine, stampedKeys, diffOwners, markerChanges, noImportWords, bucketWords, putBackFlag, unitKeyOf, SECRET_UPDATED, secretRanLine, planSettled, everyRunLine, everyRunRanLine, plansShowWords, EVERY_RUN_ONLY, keptLiveArgs, LOCK_REWRITTEN_BY } from "./cold-start-steps.js";
 
 /**
  * The nouns the page says the estate's cloud with: the run's own (one
@@ -33,7 +33,7 @@ const stateMark = (x) => x.kind === "quiet" && x.quietKind === "state";
 const capWord = (w) => w.charAt(0).toUpperCase() + w.slice(1);
 function setPageNouns(run) {
   const n = run && run.nouns;
-  PN = n && typeof n.scope === "string" && typeof n.place === "string" ? { scope: n.scope, place: n.place } : { scope: "account", place: "region" };
+  PN = n && typeof n.scope === "string" && typeof n.place === "string" ? { scope: n.scope, place: n.place, ...(typeof n.name === "string" && n.name ? { name: n.name } : {}) } : { scope: "account", place: "region" };
 }
 
 /** Escaped text whose dates and region names never break at their hyphens. */
@@ -155,7 +155,8 @@ const flat = (s) => String(s).toLowerCase().replace(/[^a-z0-9]/g, "");
 function accountOf(src) {
   const parts = String((src && src.scopeKey) || "").split("/");
   // AWS's account keeps its cloud's name; another family's scope is said with its own noun.
-  return parts[0] === "cloud" && parts[2] ? `${parts[1] === "aws" ? "AWS" : capWord(PN.scope)} ${parts[2]}` : "";
+  // As Done names it: the family's name and its scope noun ("Cloudflare account <id>").
+  return parts[0] === "cloud" && parts[2] ? `${parts[1] === "aws" ? "AWS" : PN.name ? `${PN.name} ${PN.scope}` : capWord(PN.scope)} ${parts[2]}` : "";
 }
 
 /** The run's account id, named with its cloud as the listing's scope names it; else the listing's own. */
@@ -727,6 +728,8 @@ export function deckView(facts) {
       : null,
     coverage: cov,
     scope: cov && cov.regions.length ? cov.regions : regions,
+    // A scan of every place ("*"): the places the matched resources sit in, by the listing's own key (provider/scope/place/...), less the scope itself.
+    matchedPlaces: [...new Set(list(graph && graph.pairing).flatMap((sec) => list(sec && sec.report && sec.report.paired).map((p) => String((p && p.node) || "").split("/")[2] || "")).map((x) => { try { return decodeURIComponent(x); } catch { return x; } }).filter((x) => x && x !== "*" && x !== PN.scope && x !== "global"))].sort(),
     unmanaged,
     oldService: old,
     readersOf,
@@ -805,6 +808,19 @@ function undoView(written, git, units, folderName) {
 /** The scanned places in words: `us-east-1 and global services`. */
 const placesText = (regions) => andList(regions.map((r) => (r === "global" ? "global services" : r)));
 
+/**
+ * The scope's places for the page's account line, as Done names them: the
+ * scanned regions; for a scan of every place ("*"), the places the matched
+ * resources sit in, with the family's noun ("zone gameprinter.net"); "" when
+ * neither names one.
+ */
+function scopePlaces(v) {
+  const named = (v.scope || []).filter((r) => r && r !== "*");
+  if (named.length) return placesText(named);
+  const at = v.matchedPlaces || [];
+  return at.length ? `${PN.place}${at.length === 1 ? "" : "s"} ${andList(at)}` : "";
+}
+
 /** A setting that holds a content hash or a local file path: by its name, never by the resource's type. */
 const UPLOAD_SETTING = /(_hash|^filename|^source_code_\w+)$/;
 
@@ -841,10 +857,41 @@ const unchangedInScan = (v) => v.made.touched.filter((t) => t.scan === "same");
 /** One setting the apply set: `publish: false to true` when the plan kept both values, else its name. */
 const settingWords = (s) => (s.before && s.after ? `${s.attribute}: ${s.before} to ${s.after}` : s.attribute);
 
+/** The secrets the provider's update ran on, the plan showing no value: one secretRanLine per resource, as Done says them. */
+function ranSay(v) {
+  const ran = v.made.settings.filter((s) => s.kind === "overwrite" && s.unknown);
+  if (!ran.length) return "";
+  const notHeld = new Set(v.units.flatMap((u) => u.keptLive || []));
+  const by = new Map();
+  for (const s of ran) by.set(s.address, [...new Set([...(by.get(s.address) || []), s.attribute])]);
+  return [...by].map(([a, attrs]) => secretRanLine(a, attrs, attrs.every((x) => notHeld.has(`${a}.${x}`)))).join(" ");
+}
+
+/**
+ * Each setting an apply of this recovery wrote to the account, once, by
+ * address and argument: a code value the plan showed (real, an upload) or a
+ * known new secret value. A provider-decided update and a secret whose value
+ * the plan did not show are not in it. Page 2's follow-up and the Undo page
+ * count this one list.
+ */
+export function writtenSettings(v) {
+  const seen = new Set();
+  const out = [];
+  for (const s of (v && v.made && v.made.settings) || []) {
+    if (!(s.kind === "real" || s.kind === "upload" || (s.kind === "overwrite" && !s.unknown))) continue;
+    const k = `${s.folder}\0${s.address}\0${s.attribute}`;
+    if (seen.has(k)) continue;
+    seen.add(k);
+    out.push(s);
+  }
+  return out;
+}
+
 /** What this recovery wrote to the account, as a clause list: "added tags to 68 resources", "updated 1 setting in place". */
 function madeClauses(v) {
   const out = [];
-  const over = new Set(v.made.settings.filter((x) => x.kind === "overwrite").map((x) => x.address)).size;
+  // Overwrote: only where the plan showed a known new value over a sensitive argument. A secret whose value the plan did not show is said by secretRanLine.
+  const over = new Set(v.made.settings.filter((x) => x.kind === "overwrite" && !x.unknown).map((x) => x.address)).size;
   if (over) out.push(`overwrote ${plural(over, "live secret value")}`);
   if (v.made.tags) out.push(`added tags to ${plural(v.made.tags, "resource")}`);
   const up = [...new Set(v.made.settings.filter((x) => x.kind === "upload").map((x) => x.address))];
@@ -864,9 +911,10 @@ function accountSentence(v, complete) {
   if (!L.hasDiff) return { text: `The ${PN.scope} was not scanned a second time.`, tone: "none" };
   const made = madeClauses(v);
   const real = v.made.settings.filter((x) => x.kind === "real");
-  const unread = v.made.settings.filter((x) => x.kind === "unread" || stateMark(x) || x.kind === "computed");
+  // The provider's every-run updates are said once, in the Resources row (everyRunRanLine), never as recorded in state only.
+  const unread = v.made.settings.filter((x) => x.kind === "unread" || stateMark(x));
   const kept = v.made.settings.filter(keptValues);
-  const settingsSay = [real.length ? `${plural(real.length, "setting")} of ${resourcesNamed(real)} ${real.length === 1 ? "was" : "were"} written to the ${PN.scope}.` : "", unread.length ? `${plural(unread.length, "setting")} of ${resourcesNamed(unread)} ${unread.length === 1 ? "was" : "were"} recorded in state only.` : "", kept.length ? `${plural(kept.length, "setting")} of ${resourcesNamed(kept)} kept every value the live ${pageThings()} report; the provider still ran ${kept.length === 1 ? "its update" : "their updates"}, so ${stampWords(true, PN.scope)}.` : ""].filter(Boolean);
+  const settingsSay = [ranSay(v), real.length ? `${plural(real.length, "setting")} of ${resourcesNamed(real)} ${real.length === 1 ? "was" : "were"} written to the ${PN.scope}.` : "", unread.length ? `${plural(unread.length, "setting")} of ${resourcesNamed(unread)} ${unread.length === 1 ? "was" : "were"} recorded in state only.` : "", kept.length ? `${plural(kept.length, "setting")} of ${resourcesNamed(kept)} kept every value the live ${pageThings()} report; the provider still ran ${kept.length === 1 ? "its update" : "their updates"}, so ${stampWords(true, PN.scope)}.` : ""].filter(Boolean);
   const madeSay = [made.length ? `This recovery ${andList(made)}.` : "", ...settingsSay].filter(Boolean).join(" ");
   if (v.outside.length) return { text: [madeSay, `${madeSay ? "It" : "This recovery"} did not make the other ${plural(v.outside.length, "change")}. Page 4 lists ${v.outside.length === 1 ? "it" : "them"}.`].filter(Boolean).join(" "), tone: "bad" };
   const when = L.bracketed ? "Scans before and after" : L.first && L.second ? `Scans at ${clockOf(L.first.at)} and ${clockOf(L.second.at)} UTC` : "Two scans";
@@ -975,9 +1023,10 @@ export function followUps(facts, pageOf = () => 0) {
       out.push({ key: "ignored", text: `${e.file} sets ${e.address} to ignore ${andList(e.attributes)}. Changes to ${e.attributes.length === 1 ? "it" : "them"} in the code have no effect. Remove ${e.attributes.length === 1 ? "it" : "them"} from ignore_changes once the code holds the value the ${PN.scope} holds; terraform plan then shows no changes.${at("accepted")}` });
   const up = [...new Set(v.made.settings.filter((s) => s.kind === "upload").map((s) => s.address))];
   if (up.length) out.push({ key: "upload", text: `${v.engine ? "The applies" : "terraform apply"} ${uploadSay(up)}${at("accepted")}` });
-  const set = v.made.settings.filter((s) => s.kind === "real" || s.kind === "unread" || stateMark(s));
+  // The settings written come from one list (writtenSettings), the one the Undo page names; an upload and a known secret overwrite have their own follow-up above.
+  const real = writtenSettings(v).filter((s) => s.kind === "real");
+  const set = [...real, ...v.made.settings.filter((s) => s.kind === "unread" || stateMark(s))];
   if (set.length && !has.has(C.updated)) {
-    const real = set.filter((s) => s.kind === "real");
     const unkept = real.filter((s) => !s.before).length;
     const parts = [real.length ? `${real.length} written to the ${PN.scope}` : "", set.length - real.length ? `${set.length - real.length} recorded in state only` : ""].filter(Boolean);
     const lead = parts.length === 1 ? `${plural(set.length, "setting")} from the code ${set.length === 1 ? "was" : "were"} ${real.length ? `written to the ${PN.scope}` : "recorded in state only"}.` : `${v.engine ? "The applies" : "terraform apply"} set ${plural(set.length, "setting")} from the code: ${andList(parts)}.`;
@@ -1030,7 +1079,10 @@ export function reportView(facts) {
 
   const notes = [];
   // A folder whose plan shows only the provider's every-run updates is recovered: the updates said in one line, as Done and --status say them.
-  const everyRun = everyRunLine(v.units.flatMap((u) => u.everyRun || []));
+  // The applies ran them: said as Done says it, with the attributes; else as the plan shows them.
+  const ranEvery = v.made.settings.filter((x) => x.kind === "computed").map((x) => ({ address: x.address, attributes: [x.attribute] }));
+  const planEvery = v.units.flatMap((u) => u.everyRun || []);
+  const everyRun = ranEvery.length ? [everyRunRanLine(ranEvery), everyRunLine(planEvery.filter((a) => !ranEvery.some((x) => x.address === a)))].filter(Boolean).join(" ") : everyRunLine(planEvery);
   if (everyRun) notes.push(everyRun);
   const kept = [...new Set(v.units.flatMap((u) => u.keptLive || []))];
   if (kept.length) notes.push(`Kept live, not in state: ${kept.join(", ")}.`);
@@ -1077,10 +1129,21 @@ export function reportView(facts) {
   let planTone = "warn";
   if (!v.run) planAfter = { big: "No record", small: "of a plan" };
   else if (v.plansClean === v.units.length && v.units.length > 0 && v.units.every((u) => u.proven)) {
-    planAfter = { big: "No changes", small: v.ignored ? `after ${plural(v.ignored, "setting")} ${v.ignored === 1 ? "was" : "were"} set to be ignored` : "" };
+    const ignoredSay = v.ignored ? `after ${plural(v.ignored, "setting")} ${v.ignored === 1 ? "was" : "were"} set to be ignored` : "";
+    // "No changes" only where every plan has zero changes; a plan of the provider's every-run updates is said so (plansShowWords).
+    if (v.units.every((u) => u.planRaw && u.planRaw.noChanges === true)) planAfter = { big: "No changes", small: ignoredSay };
+    else {
+      const w = plansShowWords(v.units.map((u) => u.planRaw));
+      const m = /^(\d+ of \d+) (.*)$/.exec(w);
+      planAfter = { big: m ? m[1] : w, small: [m ? m[2] : "", ignoredSay].filter(Boolean).join(", ") };
+    }
     planTone = "ok";
   } else if (!v.plansRun) planAfter = { big: "Not run", small: "" };
-  else planAfter = { big: `${v.plansClean} of ${v.units.length}`, small: "plans show no changes" };
+  else {
+    const w = plansShowWords(v.units.map((u) => (u.planRaw && u.planRaw.afterImport ? u.planRaw : {})));
+    const m = /^(\d+ of \d+) (.*)$/.exec(w);
+    planAfter = { big: m ? m[1] : w, small: m ? m[2] : "" };
+  }
   const planBefore = v.planBefore !== null ? { big: `Would create ${v.planBefore}`, small: "if applied" } : { big: "No state", small: "nothing to compare with" };
   rows.push({ key: "plan", label: v.engine ? "Plan" : "terraform plan", before: planBefore, after: planAfter, tone: planTone });
 
@@ -1240,7 +1303,7 @@ function page(cls, data, body, n, of, name) {
 }
 
 function pageOne(r, v, day, stamp) {
-  const meta = [r.name ? `Repository ${r.name}` : "", day, r.account, v.scope.length ? placesText(v.scope) : ""].filter(Boolean).map((x) => `<span>${esc(x)}</span>`).join("");
+  const meta = [r.name ? `Repository ${r.name}` : "", day, r.account, scopePlaces(v)].filter(Boolean).map((x) => `<span>${esc(x)}</span>`).join("");
   const cell = (c, side, tone) => `<div class="${side}${side === "a" ? ` ${tone}` : ""}"><span class="big">${esc(c.big)}</span>${c.small ? `<span class="small">${esc(c.small)}</span>` : ""}`;
   const rows = r.rows
     .map((row) => `<div class="row"><div class="l" data-row="${row.key}">${esc(row.label)}</div>${cell(row.before, "b")}</div>${cell(row.after, "a", row.tone)}${row.note ? `<span class="note warn" data-note="${row.key}">${esc(row.note)}</span>` : ""}${(row.quotes || []).map((q) => `<span class="note quote" data-quote="${row.key}">${esc(q)}</span>`).join("")}</div></div>`)
@@ -1320,7 +1383,7 @@ function pageFolders(v) {
 <tbody>
 ${rows}
 </tbody>
-<tfoot><tr><td data-h="">All</td><td class="n" data-h="Resources">${v.total + (v.ending === "stateless" ? v.asideCount : 0)}</td><td class="n" data-h="${word} before">0</td><td class="n" data-h="${word} after">${v.tracked}</td><td class="gap" data-h="">${v.planBefore !== null ? `Would create ${v.planBefore}` : ""}</td><td data-h="Plan after">${v.plansClean} of ${v.units.length} ${v.units.length === 1 ? "plan shows" : "plans show"} no changes${v.ignored ? `, with ${plural(v.ignored, "setting")} ignored` : ""}</td></tr></tfoot>
+<tfoot><tr><td data-h="">All</td><td class="n" data-h="Resources">${v.total + (v.ending === "stateless" ? v.asideCount : 0)}</td><td class="n" data-h="${word} before">0</td><td class="n" data-h="${word} after">${v.tracked}</td><td class="gap" data-h="">${v.planBefore !== null ? `Would create ${v.planBefore}` : ""}</td><td data-h="Plan after">${esc(plansShowWords(v.units.map((u) => (u.planRaw && u.planRaw.afterImport ? u.planRaw : {}))))}${v.ignored ? `, with ${plural(v.ignored, "setting")} ignored` : ""}</td></tr></tfoot>
 </table></div>
 ${applies}
 ${how}`;
@@ -1341,9 +1404,9 @@ function evidence(v) {
 function pageAccount(v) {
   const L = v.listings;
   const C = v.coverage;
-  const accounts = C && C.accounts.length ? `${capWord(PN.scope)}${C.accounts.length === 1 ? "" : "s"} ${andList(C.accounts)}` : v.account;
+  const accounts = C && C.accounts.length ? `${PN.name ? `${PN.name} ${PN.scope}` : capWord(PN.scope)}${C.accounts.length === 1 ? "" : "s"} ${andList(C.accounts)}` : v.account;
   const scope = [
-    `${accounts ? `${accounts}` : `The ${PN.scope}`}${v.scope.length ? `, ${placesText(v.scope)}` : ""}.`,
+    `${accounts ? `${accounts}` : `The ${PN.scope}`}${scopePlaces(v) ? `, ${scopePlaces(v)}` : ""}.`,
     v.partial ? `The code also uses ${andList(v.unlistedRegions)}. ${v.unlistedRegions.length === 1 ? "It was" : "They were"} not scanned.` : "",
   ]
     .filter(Boolean)
@@ -1354,7 +1417,7 @@ function pageAccount(v) {
     for (const l of [x.first, x.second].filter(Boolean)) pair.push(`<div><span class="n">${l.resources}</span><span class="k">resources in ${esc(x.where)} at ${esc(clockOf(l.at))} UTC</span></div>`);
   if (!v.scopeListings.length && L.first) pair.push(`<div><span class="n">${L.first.resources}</span><span class="k">resources at ${esc(clockOf(L.first.at))} UTC</span></div>`);
   if (!v.scopeListings.length && L.second) pair.push(`<div><span class="n">${L.second.resources}</span><span class="k">resources at ${esc(clockOf(L.second.at))} UTC</span></div>`);
-  if (!L.first && !L.second && L.latest !== null) pair.push(`<div><span class="n">${L.latest}</span><span class="k">resources in the latest scan</span></div>`);
+  if (!L.first && !L.second && L.latest !== null) pair.push(`<div><span class="n">${L.latest}</span><span class="k">resources of every kind in the latest scan</span></div>`);
   const ev = evidence(v);
   const types = C && C.typesNotListed.length ? `<p class="say" data-closing="types">${plural(C.typesNotListed.length, "resource type")} ${C.typesNotListed.length === 1 ? "is" : "are"} outside the scan: ${esc(andList(C.typesNotListed))}. Changes to ${C.typesNotListed.length === 1 ? "it are" : "them are"} not seen here.</p>` : "";
   const unmanaged = v.unmanaged.length
@@ -1495,7 +1558,7 @@ function quietGroup(v) {
   const compRows = v.made.settings.filter((s) => s.kind === "computed");
   const comp = settingResources(compRows);
   const attrsOf = (s) => [...new Set(compRows.filter((x) => x.folder === s.folder && x.address === s.address).map((x) => x.attribute).filter(Boolean))];
-  const computed = comp.length ? `<p class="say" data-closing="computed">${plural(comp.length, "update")}: the provider plans ${comp.length === 1 ? "this" : "these"} on every run; your code asks for no change.</p>${table(["Resource", "Folder", "Attributes"], comp.map((s) => `<tr><td><code>${esc(s.address)}</code></td><td>${esc(s.folder)}</td><td>${esc(attrsOf(s).join(", "))}</td></tr>`))}` : "";
+  const computed = comp.length ? `<p class="say" data-closing="computed">${plural(comp.length, "update")} the provider ran, as it does on every run; your code asks for no change.</p>${table(["Resource", "Folder", "Attributes"], comp.map((s) => `<tr><td><code>${esc(s.address)}</code></td><td>${esc(s.folder)}</td><td>${esc(attrsOf(s).join(", "))}</td></tr>`))}` : "";
   return quiet + computed;
 }
 
@@ -1605,8 +1668,12 @@ function pageUndo(v) {
     const which = n === v.stateFiles.length ? (n === 1 ? "The state file" : `The ${n} state files`) : "The state files written";
     keeps.push(`${which}${where}. ${n === 1 && which === "The state file" ? "It stays" : "They stay"} where ${n === 1 && which === "The state file" ? "it is" : "they are"}.`);
   }
-  const wrote = v.made.settings.filter((s) => s.kind !== "unread" && s.kind !== "quiet" && s.kind !== "computed").length;
-  if (wrote) keeps.push(`The ${plural(wrote, "setting")} written to the ${PN.scope}. ${capWord(PN.scope)} changes lists them.`);
+  const wrote = writtenSettings(v);
+  if (wrote.length) {
+    const by = new Map();
+    for (const w of wrote) by.set(w.address, [...new Set([...(by.get(w.address) || []), w.attribute])]);
+    keeps.push(`The ${wrote.length === 1 ? "setting" : "settings"} written to the ${PN.scope}: ${andList([...by].map(([a, attrs]) => `${a} (${attrs.join(", ")})`))}. ${capWord(PN.scope)} changes lists ${wrote.length === 1 ? "it" : "them"}.`);
+  }
   if (v.made.tags) keeps.push(`The tags on ${plural(v.made.tags, "resource")}.`);
   const byHand = v.undo.filter((u) => u.byHand.length);
   const rows = v.undo.filter((u) => u.line || u.created.length).map((u) => `<tr><td class="name">${esc(u.folder)}</td><td class="cmd" data-closing="undo">${u.line ? esc(u.line) : ""}</td><td data-closing="undo-new">${u.created.map((x) => `<code>${esc(x)}</code>`).join("<br>")}</td></tr>`);
@@ -1750,7 +1817,8 @@ export function planYourselfLines(v) {
 /** What those plans show, for the line before them: No changes, or the provider's every-run updates by address. */
 export function planShowsWords(lines) {
   const er = [...new Set(list(lines).flatMap((x) => x.everyRun || []))];
-  return er.length ? `terraform plan shows ${er.length} to change: ${er.join(", ")}, on every run` : "terraform plan says No changes";
+  // The addresses are said once, in the line about the provider's update; here only what the plan shows.
+  return er.length ? `terraform plan shows ${EVERY_RUN_ONLY}${er.length === 1 ? "" : "s"}` : "terraform plan says No changes";
 }
 
 export function coldStartPage(facts, when) {

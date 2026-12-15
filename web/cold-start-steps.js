@@ -1006,7 +1006,9 @@ export function valuesFacts(row, state, live = [], secrets = {}, recovered = [])
       const secret = f.kind === "sensitive_variable";
       const at = (live || []).find((x) => x && x.variable === name);
       const where = at ? (at.read === "returned" ? `The value is still in your ${NOUNS.scope}, in ${at.address}.` : `The value is in ${at.address}. Reading it back gave nothing. Type it.`) : secret ? "Type it. The guide keeps it in this page only." : "";
-      return { name, secret, filled: !!(secrets && secrets[name]), readable: !!(at && at.read === "returned"), where };
+      // The import's read already gave the argument no value: "<address>.<argument>", so no read back is offered for it.
+      const emptyRead = at && at.read === "empty" && at.attribute ? `${at.address}.${at.attribute}` : "";
+      return { name, secret, filled: !!(secrets && secrets[name]), readable: !!(at && at.read === "returned"), where, ...(emptyRead ? { emptyRead } : {}) };
     })
     .filter((v) => v.name && !skip.has(v.name));
   return { file, vars, plain: vars.filter((v) => !v.secret), secret: vars.filter((v) => v.secret), canSaveSecret: !u.deployment };
@@ -1897,7 +1899,7 @@ export function planView(plan, opts = {}) {
       // The engine names the changed attributes the code leaves unset: the provider plans those.
       const unasked = (unaskedOf.get(u.address) || []).filter((a) => shown.includes(a));
       if (unasked.length) return { address: u.address, attrs: shown, onlyUnread: false, effect: "", unasked, unaskedAll: unasked.length === shown.length, text: unaskedText(u.address, shown, unasked), ...(u.values ? { values: u.values } : {}) };
-      return { address: u.address, attrs: shown, onlyUnread: false, effect: "", ...(shown.length ? {} : { unnamed: true }), text: `${u.address}: ${named}`, ...(u.values ? { values: u.values } : {}), ...(u.refsImported ? { refsImported: u.refsImported } : {}) };
+      return { address: u.address, attrs: shown, onlyUnread: false, effect: "", ...(shown.length ? {} : { unnamed: true }), text: `${u.address}: ${named}`, ...(u.values ? { values: u.values } : {}) };
     }
     const unread = (u.unread || []).filter((a) => attrs.includes(a));
     const named = attrs.length ? attrs.join(", ") : "attributes left unnamed in the plan text";
@@ -1905,7 +1907,7 @@ export function planView(plan, opts = {}) {
     const onlyUnread = attrs.length > 0 && unread.length === attrs.length;
     const same = sameValue.get(u.address);
     if (same) return { address: u.address, attrs, onlyUnread: false, effect: "", sameValue: true, text: same.text };
-    return { address: u.address, attrs, onlyUnread, effect: onlyUnread ? unreadEffect(attrs) : "", ...(attrs.length ? {} : { unnamed: true }), text: onlyUnread ? `${u.address}: ${unreadEffect(attrs)}.` : `${u.address}: ${named}`, ...(u.values ? { values: u.values } : {}), ...(u.refsImported ? { refsImported: u.refsImported } : {}) };
+    return { address: u.address, attrs, onlyUnread, effect: onlyUnread ? unreadEffect(attrs) : "", ...(attrs.length ? {} : { unnamed: true }), text: onlyUnread ? `${u.address}: ${unreadEffect(attrs)}.` : `${u.address}: ${named}`, ...(u.values ? { values: u.values } : {}) };
   });
   // terraform sets what it could not read back: one tick for the group. Each real difference: a tick each.
   const unread = changeList.filter((c) => c.onlyUnread);
@@ -1976,11 +1978,54 @@ export function planSettled(plan) {
   return !!plan && (plan.noChanges === true || (Array.isArray(plan.everyRun) && plan.everyRun.length > 0));
 }
 
-/** The one line for those updates on Done, --status and the report: "1 resource plans an update on every run that your code does not ask for: <address>." "" for none. */
+/** The one line for those updates on Done, --status and the report, when no apply of this recovery ran them: "1 resource plans an update on every run that your code does not ask for: <address>." "" for none. */
 export function everyRunLine(addresses) {
   const a = [...new Set(addresses || [])];
   if (!a.length) return "";
   return `${a.length} resource${a.length === 1 ? " plans" : "s plan"} an update on every run that your code does not ask for: ${a.join(", ")}.`;
+}
+
+/**
+ * The one line for those updates once an apply of this recovery ran them, on
+ * Done, --status and the report: each address with its attributes, and that
+ * terraform plan shows it on every run. `items` are { address, attributes }.
+ * "" for none.
+ */
+export function everyRunRanLine(items) {
+  const by = new Map();
+  for (const x of items || []) if (x && x.address) by.set(x.address, [...new Set([...(by.get(x.address) || []), ...(x.attributes || [])])]);
+  if (!by.size) return "";
+  const named = [...by].map(([a, attrs]) => (attrs.length ? `${a} (${attrs.join(", ")})` : a));
+  const one = named.length === 1;
+  return `The provider's update ran on ${named.join(", ")}; terraform plan shows ${one ? "it" : "them"} again on every run, and your code asks for no change.`;
+}
+
+/** The words for a plan that holds only the provider's every-run updates. */
+export const EVERY_RUN_ONLY = "only the provider's every-run update";
+
+/**
+ * Plans after the import in one phrase, the same on Done, --status and the
+ * report: "1 of 1 plan shows only the provider's every-run update", "2 of 2
+ * plans show no changes", or both counts. "No changes" counts only plans with
+ * zero changes. `plans` are each folder's { noChanges, everyRun }.
+ */
+export function plansShowWords(plans) {
+  const ps = (plans || []).filter(Boolean);
+  const n = ps.length;
+  const clean = ps.filter((p) => p.noChanges === true).length;
+  const every = ps.filter((p) => p.noChanges !== true && Array.isArray(p.everyRun) && p.everyRun.length > 0);
+  const updates = every.reduce((a, p) => a + p.everyRun.length, 0);
+  const only = `${EVERY_RUN_ONLY}${updates === 1 ? "" : "s"}`;
+  const verb = (k) => (k === 1 ? "shows" : "show");
+  const lead = n === 1 ? "plan shows" : "plans show";
+  if (!every.length) return `${clean} of ${n} ${lead} no changes`;
+  if (!clean) return `${every.length} of ${n} ${lead} ${only}`;
+  return `${clean} of ${n} ${lead} no changes and ${every.length} ${verb(every.length)} ${only}`;
+}
+
+/** A line run from the repository root as terraform's own -chdir: `cd app && terraform plan` is `terraform -chdir=app plan`. In behold's image every terraform line is said so. */
+export function chdirLine(line) {
+  return String(line).replace(/^cd (\S+) && terraform /, "terraform -chdir=$1 ");
 }
 
 /**
@@ -2984,7 +3029,7 @@ export function appliedChanges(state, facts, rows) {
     for (const c of (accepted[r.key] && accepted[r.key].changes) || []) {
       if (c.kind === "quiet") quiet.push({ address: c.address, quietKind: c.quietKind });
       // The provider's own update on every run, applied with the rest: the apply's change, said as the provider's.
-      else if (c.kind === "computed") everyRun.push((c.attributes || []).length ? `${c.address} (${c.attributes.join(", ")})` : c.address);
+      else if (c.kind === "computed") everyRun.push({ address: c.address, attributes: c.attributes || [] });
       // A secret the plan showed no new value for: the provider's update ran, and the plan said no more.
       else if (c.kind === "overwrite" && c.unknown) {
         const attrs = c.attributes || [];
@@ -2995,8 +3040,8 @@ export function appliedChanges(state, facts, rows) {
     }
     for (const [address, choice] of Object.entries((state.generated && state.generated[r.key]) || {})) if (choice === "accept") other.push(`${address} (a new value)`);
   }
-  const lines = [...over.map((x) => `Secret value overwritten: ${x}.`), ...ranLines, ...(other.length ? [`Changed in place: ${other.join(", ")}.`] : []), ...(everyRun.length ? [`Updated by the provider, as on every run: ${everyRun.join(", ")}.`] : [])];
-  const n = over.length + secretRun.length + other.length + everyRun.length;
+  const lines = [...over.map((x) => `Secret value overwritten: ${x}.`), ...ranLines, ...(other.length ? [`Changed in place: ${other.join(", ")}.`] : []), ...(everyRun.length ? [everyRunRanLine(everyRun)] : [])];
+  const n = over.length + secretRun.length + other.length + new Set(everyRun.map((x) => x.address)).size;
   const st = quiet.filter((c) => c.quietKind === "state").length;
   const nv = quiet.length - st;
   const still = appliedQuietLine(st, nv);
@@ -3285,7 +3330,14 @@ export function ownChange(node, names) {
   return "";
 }
 
-export function listingDifferences(diff, applied, appliedSet = new Set(), touched = () => false, owners = new Map(), wrote = () => false, goneBefore = new Set()) {
+/** Each matched listing object's resource address, by its node key: the address a sentence names it by. */
+export function pairedAddressOf(pairing) {
+  const out = new Map();
+  for (const sec of pairing || []) for (const p of (sec && sec.report && sec.report.paired) || []) if (p && p.node && p.address && !out.has(String(p.node))) out.set(String(p.node), String(p.address));
+  return out;
+}
+
+export function listingDifferences(diff, applied, appliedSet = new Set(), touched = () => false, owners = new Map(), wrote = () => false, goneBefore = new Set(), addressOf = new Map()) {
   // What the platform and the applies made of themselves is said apart, never as someone else's.
   const d = someoneElses(diff, touched, appliedSet, owners, wrote, goneBefore);
   const own = d.own;
@@ -3293,11 +3345,20 @@ export function listingDifferences(diff, applied, appliedSet = new Set(), touche
     const ns = xs.map(listedName);
     return `${ns.slice(0, DIFF_NAMES_SHOWN).join(", ")}${ns.length > DIFF_NAMES_SHOWN ? ` and ${ns.length - DIFF_NAMES_SHOWN} more` : ""}`;
   };
+  // A matched object is named by its resource address, its listed name after it where that says more.
+  const addressed = (xs) => {
+    const ns = xs.map((n) => {
+      const a = addressOf.get(String((n && n.key) || ""));
+      const name = listedName(n);
+      return a ? (name && !a.endsWith(`.${name}`) ? `${a} (${name})` : a) : name;
+    });
+    return `${ns.slice(0, DIFF_NAMES_SHOWN).join(", ")}${ns.length > DIFF_NAMES_SHOWN ? ` and ${ns.length - DIFF_NAMES_SHOWN} more` : ""}`;
+  };
   const added = d.added;
   const removed = d.removed;
   const changed = d.changed.map((c) => c.node);
   const res = (n) => `${n} resource${n === 1 ? "" : "s"}`;
-  const ownSay = [own.record ? `The applies wrote ${own.record} of their own ${OWN_CHANGES.records[0].what}.` : "", own.reading + own.status ? `${res(own.reading + own.status)} changed only in what the platform reports, readings and status: ${names(own.platform || [])}.` : "", copiedLine(own.copied), followedLine(own.followed), settledLine(own.settled), uncomparedLine(d.uncompared)].filter(Boolean);
+  const ownSay = [own.record ? `The applies wrote ${own.record} of their own ${OWN_CHANGES.records[0].what}.` : "", own.reading + own.status ? `${res(own.reading + own.status)} changed only in what the platform reports, readings and status: ${addressed(own.platform || [])}.` : "", copiedLine(own.copied), followedLine(own.followed), settledLine(own.settled), uncomparedLine(d.uncompared)].filter(Boolean);
   if (!added.length && !removed.length && !changed.length) return ownSay;
   const out = [];
   const made = [added.length ? `created ${res(added.length)}: ${names(added)}` : "", removed.length ? `deleted ${res(removed.length)}: ${names(removed)}` : ""].filter(Boolean);
@@ -3419,7 +3480,7 @@ export function doneFacts(state, facts) {
   const s = stateFacts(state, facts);
   const applied = appliedChanges(state, facts, s.rows);
   const names = appliedNames(Object.values((facts.guide && facts.guide.accepted) || {}).flatMap((a) => ((a && a.changes) || []).map((c) => c.address)), facts.graph && facts.graph.pairing);
-  const differs = facts.diff && facts.diff.diff && !markers.unchanged ? listingDifferences(facts.diff, applied, names, touchedOf(state, facts), diffOwners(facts.diff), wroteOf(state, facts), goneAtFirstRead(facts.graph)) : [];
+  const differs = facts.diff && facts.diff.diff && !markers.unchanged ? listingDifferences(facts.diff, applied, names, touchedOf(state, facts), diffOwners(facts.diff), wroteOf(state, facts), goneAtFirstRead(facts.graph), pairedAddressOf(facts.graph && facts.graph.pairing)) : [];
   return {
     choice: "state",
     listed,

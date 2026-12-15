@@ -82,8 +82,8 @@ export function estateNouns(families: readonly Family[]): { scope: string; place
 }
 
 /** The words a report says an estate's clouds with: one family's own, else neutral ones naming no cloud. */
-export function reportNouns(families: readonly Family[]): { scope: string; place: string } {
-  if (families.length === 1) return { scope: FAMILY_WORDS[families[0]!].scope, place: FAMILY_WORDS[families[0]!].place };
+export function reportNouns(families: readonly Family[]): { scope: string; place: string; name?: string } {
+  if (families.length === 1) return { scope: FAMILY_WORDS[families[0]!].scope, place: FAMILY_WORDS[families[0]!].place, name: FAMILY_WORDS[families[0]!].name };
   return { scope: "cloud", place: "location" };
 }
 

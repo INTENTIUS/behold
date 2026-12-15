@@ -21,7 +21,7 @@ import { coldStartPage } from "../web/cold-start-page.js";
 import { Live, asIs, doing, headerLine, keyRow, menu, realTerm, scriptedTerm, typed, wrapLine } from "./cold-start-wizard.ts";
 import { claim } from "./cold-start-lock.ts";
 import { hostname } from "node:os";
-import { IMPORT_READ_NOTE, IGNORE_UNREAD_NOTE, tfvarsValues, wizWords, valueDetail, keepValueHold, staleMatches, kindsCount, matchedListedTypes, importsStale, secretImportHold, stopLine, needsWhat, oldStateIds, defaultScopeValue, codeHolder, withRecommend, EXIT, JSON_VERSION, confirmHold, engineVersionWords, runOutcome, keepFirstCopies, logIds, logIdsAt, leftFilesLine, cannotTellWords, stateSummary, tagOnlyMatches, changeAsk, doneLines, planOffer, USAGE, answerFlag, engineWords, invokedAs, ownerWords, parseOptions, projectPrint, runColdStartCli, signInText, stepWords, varFlag, approveCounts, failedAddresses, failedApplies, partialWords, type ColdStartCliIO } from "./cold-start-cli.ts";
+import { IMPORT_READ_NOTE, IGNORE_UNREAD_NOTE, leaveVarsText, tfvarsValues, wizWords, valueDetail, keepValueHold, staleMatches, kindsCount, matchedListedTypes, importsStale, secretImportHold, stopLine, needsWhat, oldStateIds, defaultScopeValue, codeHolder, withRecommend, EXIT, JSON_VERSION, confirmHold, engineVersionWords, runOutcome, keepFirstCopies, logIds, logIdsAt, leftFilesLine, cannotTellWords, stateSummary, tagOnlyMatches, changeAsk, doneLines, planOffer, USAGE, answerFlag, engineWords, invokedAs, ownerWords, parseOptions, projectPrint, runColdStartCli, signInText, stepWords, varFlag, approveCounts, failedAddresses, failedApplies, partialWords, type ColdStartCliIO } from "./cold-start-cli.ts";
 import { findSecrets, zipOf } from "./secret-scan.ts";
 import { diffIndexVersions } from "@intentius/chant/lifecycle/index-diff";
 import { madeByOf } from "./graph-db/index-diff-routes.ts";
@@ -44,7 +44,7 @@ for (const m of src.matchAll(/variable\\s+"([^"]+)"\\s*\\{([^}]*)\\}/g)) if (!/d
 console.log("No changes. Your infrastructure matches the configuration.");
 `;
 import { estateNouns } from "./cold-start-providers.ts";
-import { forgetPlanAnswers, ENGINE_VERSION, engineInstallDir } from "./cold-start-run.ts";
+import { forgetPlanAnswers, ENGINE_VERSION, engineInstallDir, readColdStartFacts } from "./cold-start-run.ts";
 import { heldPlanFile, unitCacheDir, coldStartReportFor, COLD_START_RUN_TABLE, defaultGit, IMPORTS_HEADER, IMPORTS_NOTE, RUN_IDS, headerFirst, TERMINAL_DRIVES, type ReadIdentity, type ResolveTool, type SpawnRun } from "./cold-start-run.ts";
 
 const ACCT = "123456789012";
@@ -2676,10 +2676,18 @@ describe("behold cold-start: the wizard", () => {
     const env = { ...h.io().env, BEHOLD_IMAGE: "1", XDG_CACHE_HOME: join(h.base, "cache-home") };
     // The serve listens on the published port: Done says the address, and v is offered.
     const ran: string[] = [];
-    const t = scriptedTerm(["enter", "enter", "enter", "enter", "enter", "enter"]);
+    const t = scriptedTerm(["enter", "enter", "enter", "enter", "enter", "?", "enter"]);
     const r = await h.run([], { term: t, env, ...runner(h, ran), imageServe: async () => ({ listening: true, reachable: true }) });
     expect(r.code, text(t)).toBe(EXIT.recovered);
     const out = text(t);
+    // The undo hint behind ? is the docker run line too; the report's facts hold the same -chdir lines Done prints.
+    expect(out).toContain("To see what undoes the guide's edits: run the same docker run line with --undo at its end.");
+    expect(out).not.toMatch(/To see what undoes the guide's edits: behold cold-start/);
+    const facts = await readColdStartFacts(h.dir, { ...env, BEHOLD_CACHE_DIR: h.cache });
+    expect(facts.units.map((u) => u.commands)).toEqual([
+      { init: "terraform -chdir=app init -reconfigure", plan: "terraform -chdir=app plan" },
+      { init: "terraform -chdir=net init -reconfigure", plan: "terraform -chdir=net plan" },
+    ]);
     const done = out.slice(out.indexOf("Recovered.\n"), out.indexOf("[q] stop", out.indexOf("Recovered.\n")));
     expect(done.replace(/\s+/g, " ")).toContain("To plan each one yourself, run its lines below in the container. With docker run, put each after the image name. terraform plan says No changes: terraform -chdir=app init -reconfigure terraform -chdir=app plan terraform -chdir=net init -reconfigure terraform -chdir=net plan ");
     expect(done).toContain("\nterraform -chdir=app init -reconfigure\nterraform -chdir=app plan\n");
@@ -6716,6 +6724,10 @@ describe("behold cold-start: Done's offer to write answered values, per deployme
       expect(readFileSync(join(h.dir, "app", `${d}.tfvars`), "utf8")).toBe(`env = "${d}"\nproject = "example-project"\n`);
     }
     expect(asked).toMatch(/\+ project = "example-project"/);
+    // One variable: the leave course names it, in the singular.
+    expect(asked).toContain("Leave it: pass project with -var or TF_VAR_project");
+    expect(asked).not.toContain("pass them with");
+    expect(leaveVarsText(["a", "b"])).toBe("Leave it: pass each one with -var or TF_VAR_<name>");
     // The folder's shared file is untouched, and net (no variable) is offered nothing.
     expect(existsSync(join(h.dir, "app", "terraform.tfvars"))).toBe(false);
     expect(asked).not.toContain("tfvars.net");
@@ -7791,8 +7803,9 @@ describe("behold cold-start: a writing update's two courses, exactly one marked"
     expect(t.screens().join("\n")).toMatch(/ignore_changes/);
   });
 
-  // The Cloudflare walk: an access application's policies refer to a group the same plan imports; the import's read reports them in another shape.
-  it("in the wizard: a setting whose code refers only to resources the plan imports, known and not secret, has accept marked; Enter takes it", async () => {
+  // The Cloudflare walk: accepting an access application's policies (references to a group the same plan imports) re-created its inline
+  // policy with a new id. Only a tags-only update marks accept; this one marks keep, says what the plan writes, and keep writes nothing live.
+  it("in the wizard: a setting whose code refers only to resources the plan imports has keep marked; Enter writes the ignore, and Done lists nothing of it as kept live, not in state", async () => {
     const show = (root: string, cwd: string) => {
       if (root !== "app" || existsSync(join(cwd, "terraform.tfstate"))) return undefined;
       const code = readdirSync(cwd).filter((f) => f.endsWith(".tf")).map((f) => readFileSync(join(cwd, f), "utf8")).join("\n");
@@ -7814,10 +7827,17 @@ describe("behold cold-start: a writing update's two courses, exactly one marked"
     });
     await h.run(FIRST, { term: t as never, ...applyRunner(h) }).catch(() => undefined);
     expect(seen.length, t.screens().slice(-2).join("\n=====\n")).toBe(1);
-    expect(seen[0]).toMatch(/^›.*accept \(recommended\)/im);
-    expect(seen[0]!.replace(/\s+/g, " ")).toContain("The code's value refers only to resources this plan imports");
+    expect(seen[0]).toMatch(/^›.*keep the live value \(recommended\)/im);
+    expect(seen[0]!.match(/\(recommended\)/g)).toHaveLength(1);
+    const flat = seen[0]!.replace(/\s+/g, " ");
+    // The screen says the write as the plan names it, never as a difference of order or shape.
+    expect(flat).toContain("terraform apply changes aws_vpc.main: policies.");
+    expect(flat).not.toMatch(/order or shape|refers only to resources/);
+    expect(flat).toContain("Whether the code's value or the live one is the wanted one is yours to say.");
     const code = readdirSync(join(h.dir, "app")).filter((f) => f.endsWith(".tf")).map((f) => readFileSync(join(h.dir, "app", f), "utf8")).join("\n");
-    expect(code).not.toMatch(/ignore_changes/);
+    expect(code).toMatch(/ignore_changes = \[policies\]/);
+    const done = t.screens().filter((x) => /resources? in (the )?state/.test(x)).at(-1) ?? "";
+    expect(done).not.toContain("Kept live, not in state");
   });
 });
 
@@ -8067,11 +8087,11 @@ describe("behold cold-start: a secret no read returns", () => {
     const r = await h.run(FIRST, { term: t as never, ...applyRunner(h) });
     const screens = t.screens();
     expect(r.code, screens.slice(-3).join("\n=====\n")).toBe(EXIT.recovered);
-    // One question: read first, then the same question with keep marked and the reason.
-    const keep = asked.find((x) => /keep the live value \(recommended\)/.test(x)) ?? "";
-    expect(keep, asked.join("\n=====\n")).not.toBe("");
+    // One question, asked already knowing the read gives no value: keep is marked on its first screen, and no screen offers to read it back.
+    const keep = asked[0] ?? "";
+    expect(keep, asked.join("\n=====\n")).toMatch(/keep the live value \(recommended\)/);
+    expect(asked.join("\n")).not.toMatch(/read it back/i);
     const flat = keep.replace(/\s+/g, " ");
-    expect(flat).toContain(NO_VALUE);
     expect(flat).toContain("The provider's read gives aws_ssm_parameter.tunnel.value no value");
     expect(flat).toContain("Or type it");
     expect(readFileSync(join(h.dir, "app", "vars.tf"), "utf8")).toMatch(/ignore_changes = \[value\]/);
@@ -8079,6 +8099,55 @@ describe("behold cold-start: a secret no read returns", () => {
     expect(done.split("\n").filter((l) => l.includes("Kept live, not in state: aws_ssm_parameter.tunnel.value.")), done).toHaveLength(1);
     // The plan line passes it empty, saying why.
     expect(done.replace(/\s+/g, " ")).toContain('Set TF_VAR_tunnel_secret empty first. The code ignores aws_ssm_parameter.tunnel.value, so the plan keeps its live value: export TF_VAR_tunnel_secret=""');
+  });
+
+  const TUNNEL = 'variable "tunnel_secret" {\n  type      = string\n  sensitive = true\n}\n\nresource "aws_ssm_parameter" "tunnel" {\n  name  = "/tunnel"\n  type  = "SecureString"\n  value = var.tunnel_secret\n}\n';
+  const reads = (h: { posts: { path: string }[] }) => h.posts.filter((p) => p.path === "/api/cold-start/read-value").length;
+
+  it("in the wizard: with no read in hand, behold reads it back before asking; a read with no value asks once, keep marked, and the engine reads once", async () => {
+    const h = harness({
+      needs: { app: [{ name: "tunnel_secret", secret: true }] },
+      held: { app: { name: "tunnel_secret", address: "aws_ssm_parameter.tunnel", value: "", error: NO_VALUE } },
+      report: { app: () => ({ pairs: [{ address: "aws_ssm_parameter.tunnel", id: "/tunnel", from: "config" }] }) },
+      dry: (root) => (root === "app" ? { ...stockDry(root), live_values: [{ variable: "tunnel_secret", address: "aws_ssm_parameter.tunnel", attribute: "value", read: "empty" }] } : undefined),
+    });
+    writeFileSync(join(h.dir, "app", "vars.tf"), TUNNEL);
+    const asked: string[] = [];
+    let readsBefore = -1;
+    const t = autoTerm(80, (x) => {
+      if (/needs the secret value of tunnel_secret/.test(x)) {
+        if (readsBefore < 0) readsBefore = reads(h);
+        asked.push(x);
+      }
+      return undefined;
+    });
+    const r = await h.run(FIRST, { term: t as never, ...applyRunner(h) });
+    expect(r.code, t.screens().slice(-3).join("\n=====\n")).toBe(EXIT.recovered);
+    expect(readsBefore).toBe(1);
+    expect(reads(h)).toBe(1);
+    expect(new Set(asked.map((x) => x.replace(/\s+/g, " "))).size).toBe(1);
+    expect(asked[0]).toMatch(/^›.*keep the live value \(recommended\)/m);
+    expect(asked.join("\n")).not.toMatch(/read it back/i);
+  });
+
+  it("in the wizard: a read ahead that gives a value asks as before, read it back marked, and Enter uses that read without running the engine again", async () => {
+    const h = harness({
+      needs: { app: [{ name: "tunnel_secret", secret: true }] },
+      held: { app: { name: "tunnel_secret", address: "aws_ssm_parameter.tunnel", value: "planted-tunnel-0001" } },
+      report: { app: () => ({ pairs: [{ address: "aws_ssm_parameter.tunnel", id: "/tunnel", from: "config" }] }) },
+    });
+    writeFileSync(join(h.dir, "app", "vars.tf"), TUNNEL);
+    const asked: string[] = [];
+    const t = autoTerm(80, (x) => {
+      if (/needs the secret value of tunnel_secret/.test(x)) asked.push(x);
+      return undefined;
+    });
+    await h.run(FIRST, { term: t as never, ...applyRunner(h) }).catch(() => undefined);
+    expect(asked.length, t.screens().slice(-3).join("\n=====\n")).toBeGreaterThan(0);
+    expect(asked[0]).toMatch(/^›.*read it back/im);
+    expect(reads(h)).toBe(1);
+    expect(t.out.join("")).not.toContain("planted-tunnel-0001");
+    expect(h.runEnvs.some((x) => x.env.TF_VAR_tunnel_secret === "planted-tunnel-0001")).toBe(true);
   });
 });
 
@@ -8221,10 +8290,12 @@ describe("behold cold-start: a folder whose plan shows only an every-run update"
     const screens = t.screens();
     expect(r.code, screens.slice(-3).join("\n=====\n")).toBe(EXIT.recovered);
     const done = (screens.filter((x) => /resources? in (the )?state/.test(x)).at(-1) ?? "").replace(/\s+/g, " ");
-    const LINE = `1 resource plans an update on every run that your code does not ask for: ${D1}.`;
+    // Said once: the address with its attribute and that terraform plan shows it on every run; the plan line says only what the plan shows.
+    const LINE = `The provider's update ran on ${D1} (read_replication); terraform plan shows it again on every run, and your code asks for no change.`;
     expect(done).toContain(LINE);
-    expect(done).not.toMatch(/not made by this recovery|someone else/);
-    expect(done).toContain(`terraform plan shows 1 to change: ${D1}, on every run:`);
+    expect(done.split(D1).length - 1, done).toBe(1);
+    expect(done).not.toMatch(/not made by this recovery|someone else|Updated by the provider/);
+    expect(done).toContain("terraform plan shows only the provider's every-run update:");
     expect(done).toMatch(/cd app && \S*terraform plan/);
     expect(done).toContain("Set TF_VAR_api_key to the value you typed for var.api_key first, or pass it with -var:");
     forgetPlanAnswers();
