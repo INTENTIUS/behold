@@ -1705,7 +1705,15 @@ export const OVERWRITE_COURSES = {
   keep: { label: "Keep the live value", cost: "The code ignores the attribute, so terraform leaves the live secret as it is. terraform stops updating it from your code until the ignore comes out." },
   overwrite: { label: "Overwrite it", cost: "The apply writes the code's value. The live secret is gone. Whatever reads it must take the new one." },
   out: { label: "Leave it out of state", cost: "The generated value is not imported. The resource that holds the secret ignores it and keeps the live one." },
+  // The plan shows no new value for the secret: the provider decides it at apply. Said as the plan says it, and no more.
+  update: { label: "Run the update", cost: "The apply runs the provider's update. The provider decides this value at apply; the plan does not show it." },
 };
+
+/** An update of a secret whose planned value is unknown until the apply: what the plan says of it, and no more. */
+export const unknownSecretText = (address, attrs) => `The apply runs the provider's update of ${attrs.join(", ")} of ${address}, and the provider decides this value at apply; the plan does not show it.`;
+
+/** Why keep is not offered for a secret's update that a code edit cannot clear. */
+export const noEditClears = (attrs) => `No edit of the code clears this update: your code sets ${attrs.length === 1 ? "no" : "none of"} ${attrs.join(", ")}, so an ignore of ${attrs.length === 1 ? "it" : "them"} leaves the update as it is.`;
 
 /** The two courses for any other update the apply writes: the same keep edit as a secret's, so the next plan shows the update gone. */
 export const UPDATE_COURSES = {
@@ -1735,7 +1743,7 @@ const confAddr = (a) => a.replace(/\[[^\]]*\]/g, "");
  * or sets it again with the same value, when every reference its code makes
  * is a variable read back from this same resource in this run.
  */
-export function secretUpdates(updates, { readBack = {}, importedValues = [], chosen = new Set() } = {}) {
+export function secretUpdates(updates, { readBack = {}, importedValues = [], chosen = new Set(), unasked = new Map() } = {}) {
   const overwrites = [];
   const same = [];
   for (const u of updates || []) {
@@ -1751,20 +1759,28 @@ export function secretUpdates(updates, { readBack = {}, importedValues = [], cho
     const others = (u.attrs || []).filter((a) => !sens.includes(a));
     // What else the update writes: a computed attribute that only goes unknown follows the secret, and ignoring the secret takes it too.
     const drives = others.filter((a) => !(u.unknownOnly || []).includes(a));
+    // Every secret the update names is planned unknown, and no generated value replaces it: the plan shows no new value, only the provider's update.
+    const unknown = !from.length && sens.every((k) => (u.sensitiveUnknown || []).includes(k));
+    // The engine says the code sets none of what the update changes: an ignore_changes edit clears none of it.
+    const asked = unasked.get(u.address);
+    const noEdit = !!asked && (u.attrs || []).length > 0 && (u.attrs || []).every((a) => asked.includes(a));
     overwrites.push({
       address: u.address,
       attrs: sens,
       from,
       chosen: chosen.has(u.address),
       // The live secret is lost for certain only when a new generated value replaces it (a rotation).
-      text: from.length ? overwriteText(u.address) : writeText(u.address, sens),
+      text: from.length ? overwriteText(u.address) : unknown ? unknownSecretText(u.address, sens) : writeText(u.address, sens),
+      ...(unknown ? { unknown: true } : {}),
+      ...(noEdit ? { noEdit: true } : {}),
       others,
-      // Keep (ignoring the secret attributes) removes the whole update only when nothing else of it is written.
-      keepRemoves: drives.length === 0,
+      // Keep (ignoring the secret attributes) removes the whole update only when nothing else of it is written, and an edit of the code can clear it.
+      keepRemoves: drives.length === 0 && !noEdit,
       detail: [
         `The secret attribute${sens.length === 1 ? "" : "s"}: ${sens.join(", ")}.`,
         ...from.map((g) => `Its value comes from ${g}, which this plan imports. The import does not carry the live value. Leave ${g} out of state to keep it.`),
         ...(others.length ? [`It also changes ${others.join(", ")}.`] : []),
+        ...(noEdit ? [noEditClears(u.attrs)] : []),
       ],
     });
   }
@@ -1803,7 +1819,8 @@ export function planView(plan, opts = {}) {
     if (r.generated) todo.push(`${r.address} would be made again: its import cannot carry ${r.attrs.length ? r.attrs.join(", ") : "an argument"} the code sets. Ignore ${r.attrs.length === 1 ? "it" : "them"} in the code to keep the imported value. Then plan again.`);
     else todo.push(`${r.address} would be made again because ${r.attrs.length ? r.attrs.join(", ") : "an argument"} in the code differs from what the import read. Ignore ${r.attrs.length === 1 ? "it" : "them"} in the code, or set ${r.attrs.length === 1 ? "it" : "them"} to the value the import read. Then plan again.`);
   const line = `${counts.import} to import, ${counts.add} to add, ${counts.change} to change, ${counts.destroy} to destroy`;
-  const secrets = secretUpdates(updates, { readBack: opts.readBack || {}, importedValues: (read && read.importedValues) || [], chosen: opts.overwrite instanceof Set ? opts.overwrite : new Set() });
+  const classDoc = opts.applied && opts.applied.doc ? opts.applied.doc : null;
+  const secrets = secretUpdates(updates, { readBack: opts.readBack || {}, importedValues: (read && read.importedValues) || [], chosen: opts.overwrite instanceof Set ? opts.overwrite : new Set(), unasked: classDoc ? engineUnasked(classDoc) : new Map() });
   const overwritten = new Set(secrets.overwrites.map((o) => o.address));
   const sameValue = new Map(secrets.same.map((o) => [o.address, o]));
   // The engine's classification, when its plan carries one, over behold's own reading of what came back empty.
@@ -1870,7 +1887,7 @@ export function planView(plan, opts = {}) {
   // An update whose provider call still runs keeps the apply the person's: it runs on the typed yes.
   const allQuiet = !!applied && counts.change > 0 && quiet.length === counts.change && quiet.length === updates.length && quiet.every((c) => quietKindOf(c) === "state" && !c.quietClasses.includes("live_equal"));
   // Nothing left but what the provider plans every run: the state matches what is live.
-  if (applied && read && !counts.import && !counts.add && !counts.destroy && updates.length && computed.length === updates.length) {
+  if (applied && read && everyRunOnly(counts, applied) && updates.length && computed.length === updates.length) {
     return { status: "applied", ready: true, applied: true, line: `The state matches what is live. ${computedLine(computed)}`, todo: [], updates: changeList, unread: [], real: [], quiet: [], computed, overwrites: [], importReplaces: [], generated: [], ticked: {} };
   }
   const ticked = opts.readChanges === true ? null : opts.ticked instanceof Set ? opts.ticked : new Set();
@@ -1905,6 +1922,58 @@ function finish(base, { todo, generated, overwrites, open, counts, quiet, comput
   if (open.length) return { ...base, status: "read-changes", ready: false, headline: updatesOnly ? `${open.length} update${open.length === 1 ? "" : "s"} to accept or keep below.` : `${open.length} ${open.length === 1 ? "item needs" : "items need"} your tick below.` };
   if (generated.length) return { ...base, status: "accepted", ready: false, headline: `Ready with new values: the apply also makes the ${generated.length === 1 ? "value" : "values"} you accepted (${generated.map((g) => g.address).join(", ")}).` };
   return { ...base, status: "ready", ready: true, headline: `Ready: ${counts.import} to import, 0 to add, ${counts.change} to change, 0 to destroy.${quiet.length ? ` ${quietLine(quiet)}` : ""}${computed.length ? ` ${computedLine(computed)}` : ""}` };
+}
+
+/**
+ * The one test of a plan whose every change is an update the provider plans on
+ * every run: nothing to import, add or destroy, and each change one the
+ * engine's classification of this very plan lists under
+ * computed_unknown_updates. Their addresses, or null for any other plan. Such
+ * a folder is recovered: the plan Done, --status and the report read.
+ */
+export function everyRunOnly(counts, classDoc) {
+  const c = counts || {};
+  const n = Number(c.change) || 0;
+  if (!n || Number(c.import ?? c.imports) || Number(c.add) || Number(c.destroy)) return null;
+  const l = classDoc && classDoc.plan && Array.isArray(classDoc.plan.computed_unknown_updates) ? classDoc.plan.computed_unknown_updates : [];
+  const at = [...new Set(l.filter((x) => x && typeof x.address === "string").map((x) => x.address))];
+  return at.length === n ? at : null;
+}
+
+/** Whether a folder's plan shows its state recovered: no changes, or only updates the provider plans on every run (plan.everyRun, from everyRunOnly). */
+export function planSettled(plan) {
+  return !!plan && (plan.noChanges === true || (Array.isArray(plan.everyRun) && plan.everyRun.length > 0));
+}
+
+/** The one line for those updates on Done, --status and the report: "1 resource plans an update on every run that your code does not ask for: <address>." "" for none. */
+export function everyRunLine(addresses) {
+  const a = [...new Set(addresses || [])];
+  if (!a.length) return "";
+  return `${a.length} resource${a.length === 1 ? " plans" : "s plan"} an update on every run that your code does not ask for: ${a.join(", ")}.`;
+}
+
+/**
+ * The secret arguments an ignore keeps live, each once as <address>.<argument>:
+ * the code edits of kind ignore_changes marked secret, less those taken out
+ * again later. No read returns such a value, so the state holds none.
+ */
+export function keptLiveArgs(edits) {
+  const on = new Map();
+  for (const e of edits || []) {
+    if (!e || e.kind !== "ignore_changes" || !e.address) continue;
+    for (const a of e.attributes || []) {
+      const k = `${e.address}.${a}`;
+      if (e.removed) on.delete(k);
+      else if (e.secret) on.set(k, true);
+    }
+  }
+  return [...on.keys()];
+}
+
+/** The one line for them on Done and in the report, or "". */
+export function keptLiveLine(edits) {
+  const a = keptLiveArgs(edits);
+  return a.length ? `Kept live, not in state: ${a.join(", ")}.` : "";
 }
 
 /** What the engine says of an update that only marks computed values unknown. */
@@ -2854,26 +2923,35 @@ export function nextToolShown(state, facts, report = facts.report) {
  * for each applied plan and the values made anew: a live secret overwritten
  * first. `line` says it in one sentence; "" when the applies changed nothing.
  */
+/** The words for a secret whose update the provider ran at apply, its new value not shown by the plan. */
+export const SECRET_UPDATED = "Secret updated by the provider at apply";
+
 export function appliedChanges(state, facts, rows) {
   const accepted = (facts.guide && facts.guide.accepted) || {};
   const over = [];
   const other = [];
   const quiet = [];
+  const everyRun = [];
+  const secretRun = [];
   for (const r of rows || []) {
     if (!r.done) continue;
     // An update that changes no value is said apart, by its kind: no change asked of the account.
     for (const c of (accepted[r.key] && accepted[r.key].changes) || []) {
       if (c.kind === "quiet") quiet.push({ address: c.address, quietKind: c.quietKind });
+      // The provider's own update on every run, applied with the rest: the apply's change, said as the provider's.
+      else if (c.kind === "computed") everyRun.push((c.attributes || []).length ? `${c.address} (${c.attributes.join(", ")})` : c.address);
+      // A secret the plan showed no new value for: the provider's update ran, and the plan said no more.
+      else if (c.kind === "overwrite" && c.unknown) secretRun.push(`${c.address} (${(c.attributes || []).join(", ")})`);
       else (c.kind === "overwrite" ? over : other).push((c.attributes || []).length ? `${c.address} (${c.attributes.join(", ")})` : `${c.address} (an update that names no attribute)`);
     }
     for (const [address, choice] of Object.entries((state.generated && state.generated[r.key]) || {})) if (choice === "accept") other.push(`${address} (a new value)`);
   }
-  const lines = [...over.map((x) => `Secret value overwritten: ${x}.`), ...(other.length ? [`Changed in place: ${other.join(", ")}.`] : [])];
-  const n = over.length + other.length;
+  const lines = [...over.map((x) => `Secret value overwritten: ${x}.`), ...secretRun.map((x) => `${SECRET_UPDATED}: ${x}. The plan did not show the new value.`), ...(other.length ? [`Changed in place: ${other.join(", ")}.`] : []), ...(everyRun.length ? [`Updated by the provider, as on every run: ${everyRun.join(", ")}.`] : [])];
+  const n = over.length + secretRun.length + other.length + everyRun.length;
   const st = quiet.filter((c) => c.quietKind === "state").length;
   const nv = quiet.length - st;
   const still = appliedQuietLine(st, nv);
-  return { over, other, quiet, lines, still, changed: n ? `The applies changed ${n} resource${n === 1 ? "" : "s"}. ${lines.join(" ")}` : "", line: [n ? `The applies changed ${n} resource${n === 1 ? "" : "s"}. ${lines.join(" ")}` : "", still].filter(Boolean).join(" ") };
+  return { over, secretRun, other, everyRun, quiet, lines, still, changed: n ? `The applies changed ${n} resource${n === 1 ? "" : "s"}. ${lines.join(" ")}` : "", line: [n ? `The applies changed ${n} resource${n === 1 ? "" : "s"}. ${lines.join(" ")}` : "", still].filter(Boolean).join(" ") };
 }
 
 /** A listed resource's name for a sentence: its name attribute, else the last part of its id. */

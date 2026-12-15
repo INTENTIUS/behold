@@ -703,7 +703,10 @@ function accountScopes(family: Family, dir: string, label: string, providers: re
   for (const expr of resourceArgs(dir, providers, how.arg)) {
     const v = argValue(dir, expr, ctx.vars ?? {}, ctx.env, ctx.upstream);
     if (v && "variable" in v) return [stop("usage", [`${label}: its ${words.name} resources take their ${words.scope} from ${varWords(v)}, which has no value.`], [`--var ${v.variable}=<${words.scope} id>`])];
-    if (v && "value" in v) found.set(v.value, v.from);
+    // A variable the shell's own setting gave (src/cold-start-cli.ts takeScopeVar): said with where it came from.
+    const name = /^var\.([A-Za-z_][A-Za-z0-9_-]*)$/.exec(expr.trim())?.[1];
+    const viaEnv = v && "value" in v && name && v.from === `var.${name}` && fromEnv && ctx.env[fromEnv] === v.value && ctx.env[`TF_VAR_${name}`] === undefined;
+    if (v && "value" in v) found.set(v.value, viaEnv ? `var.${name}, from ${fromEnv} in this shell` : v.from);
     else if (v && !fromEnv) return [stop("fix", [`${label}: its ${words.name} resources take their ${words.scope} from ${v.expression}. behold cannot read that before the folder is planned.`, `Set ${how.env[0]}. Then run behold cold-start again.`])];
   }
   if (!found.size && fromEnv) found.set(ctx.env[fromEnv]!, fromEnv);

@@ -248,4 +248,12 @@ describe("a scope variable's value from the environment", () => {
     expect(fromScope([d], "project_id", probe as never)).toEqual([{ value: "quill-test-4821", source: "the active gcloud project", route: "env" }]);
     expect(fromScope([d], "sub", probe as never)).toEqual([]);
   });
+
+  it("reads the account of a family set on each resource from the family's table", () => {
+    const d = mkdtempSync(join(tmpdir(), "scope-"));
+    writeFileSync(join(d, "main.tf"), 'variable "account_id" {}\nvariable "zone" {}\n\nresource "cloudflare_d1_database" "app" {\n  account_id = var.account_id\n  name       = "app"\n}\n\nresource "x_thing" "y" {\n  account_id = var.zone\n}\n');
+    expect(scopeKindsOf([d], "account_id")).toEqual(["cloudflare account"]);
+    // The same argument on a family with no row: no scope.
+    expect(scopeKindsOf([d], "zone")).toEqual([]);
+  });
 });

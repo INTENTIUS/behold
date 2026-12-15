@@ -14,7 +14,7 @@
 // can disagree. The report names no product but its own maker, in the small
 // provenance line on page 1. The page has no script and loads nothing: its
 // style is inline and its pictures are inline SVG.
-import { MARKER_TAGS, pairedTypes, addressTable, appliedNames, closingCount, indexSources, ownershipLine, ownershipReasons, OWNERSHIP_RUNGS, shellWord, someoneElses, goneAtFirstRead, uncomparedLine, appliedQuietLine, stampWords, copiedLine, followedLine, settledLine, stampedKeys, diffOwners, markerChanges, noImportWords, bucketWords, putBackFlag, unitKeyOf } from "./cold-start-steps.js";
+import { MARKER_TAGS, pairedTypes, addressTable, appliedNames, closingCount, indexSources, ownershipLine, ownershipReasons, OWNERSHIP_RUNGS, shellWord, someoneElses, goneAtFirstRead, uncomparedLine, appliedQuietLine, stampWords, copiedLine, followedLine, settledLine, stampedKeys, diffOwners, markerChanges, noImportWords, bucketWords, putBackFlag, unitKeyOf, SECRET_UPDATED, planSettled, everyRunLine, keptLiveArgs } from "./cold-start-steps.js";
 
 /**
  * The nouns the page says the estate's cloud with: the run's own (one
@@ -210,6 +210,8 @@ export function placeWord(target) {
 function planText(p, proven) {
   if (!p) return "Not run";
   if (p.noChanges) return proven ? "No changes" : "No changes before the import";
+  // Only the provider's every-run updates: said with the addresses, as Done says them.
+  if (proven && Array.isArray(p.everyRun) && p.everyRun.length) return `${num(p.change)} to change: ${p.everyRun.join(", ")}, on every run`;
   const parts = [[p.imports, "to import"], [p.add, "to add"], [p.change, "to change"], [p.destroy, "to destroy"]].filter(([n]) => num(n) > 0).map(([n, w]) => `${num(n)} ${w}`);
   return parts.length ? parts.join(", ") : "Not run";
 }
@@ -404,7 +406,7 @@ export function deckView(facts) {
       const plan = ep ? { at: str(ep.at), imports: 0, add: num(ep.add), change: num(ep.change), destroy: num(ep.destroy), noChanges: ep.noChanges === true || ep.outputsOnly === true, afterImport: true } : u.plan && typeof u.plan === "object" ? u.plan : null;
       // Moving to a new backend, a unit is proven by its own reading: the release dry run finds its tags or records, and the tool's plan after the last apply changes nothing.
       // A folder with nothing left to manage (every resource left out) is proven by its clean plan alone.
-      const proven = stateless ? !!(engine && (num(engine.tagged) + num(engine.records) > 0 || declared === 0) && ep && (ep.noChanges === true || ep.outputsOnly === true)) : !!(plan && plan.afterImport && plan.noChanges);
+      const proven = stateless ? !!(engine && (num(engine.tagged) + num(engine.records) > 0 || declared === 0) && ep && (ep.noChanges === true || ep.outputsOnly === true)) : !!(plan && plan.afterImport && planSettled(plan));
       const folder = folderName(root);
       const pb = u.planBefore && typeof u.planBefore === "object" && typeof u.planBefore.add === "number" ? { add: num(u.planBefore.add) } : null;
       // Ids by deployment; a folder deployed once may read its folder-wide pairs file.
@@ -434,7 +436,9 @@ export function deckView(facts) {
         plan: u.unmatched === true && !plan ? "Not matched yet" : planText(plan, !!(plan && plan.afterImport)),
         planRaw: plan,
         planRun: !!plan,
-        planClean: !!(plan && plan.afterImport && plan.noChanges),
+        planClean: !!(plan && plan.afterImport && planSettled(plan)),
+        // The updates the provider plans on every run, all that the folder's plan still shows.
+        everyRun: plan && plan.afterImport && Array.isArray(plan.everyRun) ? plan.everyRun.map(str) : [],
         planBefore: pb,
         appliedAt: str(u.appliedAt),
         appliedBy: u.appliedBy === "behold" || u.appliedBy === "you" ? u.appliedBy : "",
@@ -443,10 +447,12 @@ export function deckView(facts) {
         applied: obj(u.applied) ? { add: num(u.applied.add), change: num(u.applied.change), destroy: num(u.applied.destroy) } : null,
         // The engine's ownership rung of each resource, when it gave one.
         ownership: list(u.ownership).filter((o) => obj(o) && OWNERSHIP_RUNGS.includes(o.rung)).map((o) => ({ address: str(o.address), rung: o.rung, reason: str(o.reason) })),
-        accepted: list(u.acceptedChanges).map((a) => ({ address: str(a.address), attributes: list(a.attributes).map(str).filter(Boolean), kind: a.kind === "real" || a.kind === "overwrite" || a.kind === "quiet" || a.kind === "computed" ? a.kind : "unread", ...(a.kind === "quiet" ? { quietKind: a.quietKind === "state" ? "state" : "novalue" } : {}), why: str(a.why), values: obj(a.values) ? a.values : {} })),
+        accepted: list(u.acceptedChanges).map((a) => ({ address: str(a.address), attributes: list(a.attributes).map(str).filter(Boolean), kind: a.kind === "real" || a.kind === "overwrite" || a.kind === "quiet" || a.kind === "computed" ? a.kind : "unread", ...(a.kind === "quiet" ? { quietKind: a.quietKind === "state" ? "state" : "novalue" } : {}), ...(a.kind === "overwrite" && a.unknown === true ? { unknown: true } : {}), why: str(a.why), values: obj(a.values) ? a.values : {} })),
         // How each cloud resource was matched; regenerated values are listed apart, so they have no row here.
         how: recorded.length ? Object.fromEntries(Object.keys(HOW).map((k) => [k, k === "generated" ? 0 : recorded.filter((r) => r.how === k).length])) : obj(u.how) ? Object.fromEntries(Object.keys(HOW).map((k) => [k, k === "generated" ? 0 : num(u.how[k])])) : null,
         byRecord,
+        // The secret arguments an ignore keeps live: no read returns them, so the state holds none.
+        keptLive: keptLiveArgs(list(u.codeEdits).filter(obj)),
         codeEdits: [
           ...list(u.codeEdits).filter(obj).map((e) => ({ kind: EDITS[e.kind] ? e.kind : "other", file: str(e.file), address: str(e.address), attributes: list(e.attributes).map(str).filter(Boolean), commit: str(e.commit) })),
           // A set-aside that arrives only as an outside resource is still an edit of the code.
@@ -536,7 +542,7 @@ export function deckView(facts) {
     const s = shownValue(attr, x[side]);
     return s === null ? "" : s;
   };
-  const settings = units.flatMap((u) => u.accepted.flatMap((a) => a.attributes.map((attr) => ({ address: a.address, folder: u.label, attribute: attr, kind: a.kind, ...(a.quietKind ? { quietKind: a.quietKind } : {}), why: a.why || "", before: valueOf(a, attr, "before"), after: valueOf(a, attr, "after"), node: (u.pairOf(a.address) || {}).node || "", ids: (u.pairOf(a.address) || {}).ids || [] }))));
+  const settings = units.flatMap((u) => u.accepted.flatMap((a) => a.attributes.map((attr) => ({ address: a.address, folder: u.label, attribute: attr, kind: a.kind, ...(a.quietKind ? { quietKind: a.quietKind } : {}), ...(a.unknown ? { unknown: true } : {}), why: a.why || "", before: valueOf(a, attr, "before"), after: valueOf(a, attr, "after"), node: (u.pairOf(a.address) || {}).node || "", ids: (u.pairOf(a.address) || {}).ids || [] }))));
   // A write whose settings include a content hash or a local file path is the code uploaded again from this repository.
   const uploads = new Set(settings.filter((s) => s.kind === "real" && UPLOAD_SETTING.test(s.attribute)).map((s) => `${s.folder}|${s.address}`));
   for (const s of settings) if (s.kind === "real" && uploads.has(`${s.folder}|${s.address}`)) s.kind = "upload";
@@ -945,8 +951,11 @@ export function followUps(facts, pageOf = () => 0) {
   const has = new Set((v.advice || []).map((a) => a.code));
   const C = FOLLOW_UP_CODES;
   // A live secret the apply overwrote comes first: whatever read the old value fails until it gets the new one.
-  const over = v.made.settings.filter((s) => s.kind === "overwrite");
+  const over = v.made.settings.filter((s) => s.kind === "overwrite" && !s.unknown);
   if (over.length) out.push({ key: "overwritten", text: `${SECRET_OVERWRITTEN}: ${andList([...new Set(over.map((s) => s.address))])}. The live ${over.length === 1 ? "one is" : "ones are"} lost. Give whatever read ${over.length === 1 ? "it" : "them"} the new value.${at("accepted")}` });
+  // A secret the plan showed no new value for: the provider's update ran. Said as the plan said it.
+  const ran = v.made.settings.filter((s) => s.kind === "overwrite" && s.unknown);
+  if (ran.length) out.push({ key: "overwritten", text: `${SECRET_UPDATED}: ${andList([...new Set(ran.map((s) => `${s.address}.${s.attribute}`))])}. The plan did not show the new value. Check whatever reads ${ran.length === 1 ? "it" : "them"} still works.${at("accepted")}` });
   for (const g of v.generated.filter((x) => x.course === "out")) out.push({ key: "out", text: `${g.address} is kept out of state.${g.foundIn ? ` Its value lives only in ${g.foundIn}. Change it there by hand when it needs to change.` : " Terraform no longer manages its value."}${at("generated")}` });
   if (v.ignored && !has.has(C.ignored))
     for (const e of v.edits.filter((x) => x.kind === "ignore_changes" && x.attributes.length))
@@ -1007,6 +1016,11 @@ export function reportView(facts) {
   if (done) status.note = v.engine ? "Each resource now carries its owner in its tags. The records bucket holds the rest." : stateless ? "Terraform's records were rebuilt from the live resources." : `Terraform's state was rebuilt from the live ${PN.scope}.`;
 
   const notes = [];
+  // A folder whose plan shows only the provider's every-run updates is recovered: the updates said in one line, as Done and --status say them.
+  const everyRun = everyRunLine(v.units.flatMap((u) => u.everyRun || []));
+  if (everyRun) notes.push(everyRun);
+  const kept = [...new Set(v.units.flatMap((u) => u.keptLive || []))];
+  if (kept.length) notes.push(`Kept live, not in state: ${kept.join(", ")}.`);
   if (v.leftCount) notes.push(`${v.leftCount} ${v.leftCount === 1 ? "is" : "are"} not linked to a ${liveThing()} yet.`);
   // Counted on the table Done counts: the resources in state, the generated values apart.
   const owned = ownershipLine(v.units.flatMap((u) => u.ownership || []), { res: v.tracked, genIn: v.generated.filter((g) => g.course === "import" || g.course === "new" || g.course === "record").length });
@@ -1365,8 +1379,10 @@ function pageAccount(v) {
     const over = (t) => t.settings.some((x) => x.kind === "overwrite");
     for (const t of [...wrote.filter(over), ...wrote.filter((x) => !over(x))]) {
       const lines = [];
-      const o = t.settings.filter((x) => x.kind === "overwrite");
+      const o = t.settings.filter((x) => x.kind === "overwrite" && !x.unknown);
       if (o.length) lines.push(`${SECRET_OVERWRITTEN}: ${esc(o.map((x) => x.attribute).join(", "))}. The live one is lost.`);
+      const ou = t.settings.filter((x) => x.kind === "overwrite" && x.unknown);
+      if (ou.length) lines.push(`${SECRET_UPDATED}: ${esc(ou.map((x) => x.attribute).join(", "))}. The plan did not show the new value.`);
       const up = t.settings.filter((x) => x.kind === "upload");
       if (up.length) lines.push(`Its code uploaded again from this repository, written to the ${PN.scope}: ${esc(up.map(settingWords).join(", "))}.${up.some((x) => !x.before) ? " Old value not kept." : ""}`);
       const r = t.settings.filter((x) => x.kind === "real");
@@ -1424,8 +1440,8 @@ function table(head, rows, cls = "") {
 export const SECRET_OVERWRITTEN = "Secret value overwritten";
 
 function pageAccepted(v) {
-  const group = (kind, say) => {
-    const rows = v.made.settings.filter((s) => s.kind === kind);
+  const group = (kind, say, unknown = false) => {
+    const rows = v.made.settings.filter((s) => s.kind === kind && (kind !== "overwrite" || !!s.unknown === unknown));
     const kept = (x) => (x ? esc(x) : "not kept");
     return rows.length ? `<p class="say">${say}</p>${table(["Resource", "Folder", "Setting", "Old value", "New value"], rows.map((s) => `<tr><td><code>${esc(s.address)}</code></td><td>${esc(s.folder)}</td><td><code>${esc(s.attribute)}</code></td><td>${kind === "unread" ? "not read" : kept(s.before)}</td><td>${kind === "overwrite" ? "secret, not shown" : kept(s.after)}</td></tr>`))}` : "";
   };
@@ -1443,6 +1459,7 @@ function pageAccepted(v) {
   return `<h2>Changes in this recovery</h2>
 ${n ? `<p class="lede">${v.engine ? "The applies" : "terraform apply"} set ${plural(n, "setting")} on ${plural(v.made.touched.length, "resource")} from the code. Each was written to the ${PN.scope} or recorded in state only. Old and new values show where the plan kept them and they are not secret.</p>` : ""}
 ${group("overwrite", `${SECRET_OVERWRITTEN}. The apply wrote the code's value over the live secret. The live one is lost.`).replace("<p class=\"say\">", "<h3 class=\"bad\" data-closing=\"overwritten\">" + SECRET_OVERWRITTEN + "</h3><p class=\"say bad\">")}
+${group("overwrite", `${SECRET_UPDATED}. The apply ran the provider's update. The provider decided the value at apply; the plan did not show it.`, true)}
 ${group("upload", `Written to the ${PN.scope}: code uploaded again from this repository. The code is the same if the repository has not changed since the last deploy: compare the hash.`)}
 ${group("real", `Written to the ${PN.scope}. The ${PN.scope} held a different value.`)}
 ${group("unread", "Recorded in state only. The import could not read these back, so their old values are unknown.")}
@@ -1689,7 +1706,7 @@ ${commitBlock(v)}
     else if (v.ending === "stateless") steps.push(`${u.label}: scan the ${PN.scope} a second time.`);
     else if (!p) steps.push(`${u.label}: run terraform plan.`);
     else if (!p.afterImport && num(p.imports) > 0) steps.push(`${u.label}: run terraform apply to import ${plural(num(p.imports), "resource")}. Then run terraform plan.`);
-    else if (!p.noChanges) steps.push(`${u.label}: terraform plan shows ${planText(p, true)}. Review it before you apply.`);
+    else if (!p.noChanges) steps.push(`${u.label}: terraform plan shows ${planText(p, true)}. Review it before you apply.${u.commands ? ` To plan it yourself: ${u.commands.init} then ${u.commands.plan}` : ""}`);
     else steps.push(`${u.label}: run terraform plan again after the import.`);
   }
   if (!L.hasDiff && !steps.some((s) => s.includes("second time"))) steps.push(`Scan the ${PN.scope} a second time, to see what changed.`);
@@ -1710,7 +1727,13 @@ const stateless = (v) => v.ending === "stateless";
 export function planYourselfLines(v) {
   return list(v && v.units)
     .filter((u) => u.proven && u.stateTarget && u.commands)
-    .map((u) => ({ label: u.label, init: u.commands.init, plan: u.commands.plan }));
+    .map((u) => ({ label: u.label, init: u.commands.init, plan: u.commands.plan, ...(u.everyRun && u.everyRun.length ? { everyRun: u.everyRun } : {}) }));
+}
+
+/** What those plans show, for the line before them: No changes, or the provider's every-run updates by address. */
+export function planShowsWords(lines) {
+  const er = [...new Set(list(lines).flatMap((x) => x.everyRun || []))];
+  return er.length ? `terraform plan shows ${er.length} to change: ${er.join(", ")}, on every run` : "terraform plan says No changes";
 }
 
 export function coldStartPage(facts, when) {

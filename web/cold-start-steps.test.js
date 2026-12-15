@@ -141,6 +141,14 @@ import {
   generationView,
   GENERATED_SAY,
   GENERATED_FIX,
+  everyRunOnly,
+  everyRunLine,
+  planSettled,
+  keptLiveArgs,
+  keptLiveLine,
+  wroteOf,
+  touchedOf,
+  SECRET_UPDATED,
 } from "./cold-start-steps.js";
 
 const raw = JSON.parse(readFileSync(new URL("../src/graph-db/__fixtures__/pairing/pairs.jsonl.report.json", import.meta.url), "utf8"));
@@ -1955,5 +1963,76 @@ describe("the blocks a folder's leave-outs set aside, and the old backend's foll
     expect(oldBackendSteps("h", ["kubernetes"]).join(" ")).not.toContain("cloud");
     expect(oldBackendSteps("h", ["aws", "kubernetes"])).toContain("Remove the cloud role or keys it used.");
     expect(oldBackendSteps("h", ["aws"])).toContain("Remove the cloud role or keys it used.");
+  });
+});
+
+// The Cloudflare walk: a recovery whose own apply updated a service token and planned a D1 update on every run.
+describe("a Cloudflare recovery's own writes and every-run updates", () => {
+  const TOKEN = "cloudflare_zero_trust_access_service_token.ci";
+  const D1 = "cloudflare_d1_database.app";
+  const tokenId = "00000000-0000-0000-0000-000000000001";
+  const dbId = "00000000-0000-0000-0000-000000000002";
+  const node = (kind, id) => `cloudflare/000000/account/${encodeURIComponent(kind)}/${id}`;
+  const pairing = [{ root: ".", file: "pairs.jsonl", report: { paired: [{ address: TOKEN, node: node("access/service_tokens", tokenId), native_id: tokenId }, { address: D1, node: node("d1/database", dbId), native_id: dbId }] } }];
+  const facts = (changes) => ({ files: { roots: [{ dir: "." }] }, graph: { pairing }, guide: { accepted: { ".": { changes } } } });
+  const state = {};
+
+  it("counts an accepted secret update and an every-run update as the recovery's own writes", () => {
+    const changes = [{ address: TOKEN, attributes: ["client_secret"], kind: "overwrite", unknown: true }, { address: D1, attributes: ["read_replication"], kind: "computed" }];
+    for (const of of [touchedOf, wroteOf]) {
+      const t = of(state, facts(changes));
+      expect(t(node("access/service_tokens", tokenId))).toBe(true);
+      expect(t(node("d1/database", dbId))).toBe(true);
+      expect(t(node("d1/database", "00000000-0000-0000-0000-000000000003"))).toBe(false);
+    }
+  });
+
+  it("lists them under the recovery's changes, the secret as the provider's update with no value shown", () => {
+    const a = appliedChanges({}, facts([{ address: TOKEN, attributes: ["client_secret"], kind: "overwrite", unknown: true }, { address: D1, attributes: ["read_replication"], kind: "computed" }]), [{ key: ".", done: true }]);
+    expect(a.line).toContain(`${SECRET_UPDATED}: ${TOKEN} (client_secret). The plan did not show the new value.`);
+    expect(a.line).toContain(`Updated by the provider, as on every run: ${D1} (read_replication).`);
+    expect(a.line).not.toContain("lost");
+  });
+
+  it("is one test of a plan of only every-run updates, said in one line", () => {
+    const doc = { plan: { computed_unknown_updates: [{ address: D1 }] } };
+    expect(everyRunOnly({ import: 0, add: 0, change: 1, destroy: 0 }, doc)).toEqual([D1]);
+    expect(everyRunOnly({ import: 0, add: 1, change: 1, destroy: 0 }, doc)).toBeNull();
+    expect(everyRunOnly({ import: 0, add: 0, change: 2, destroy: 0 }, doc)).toBeNull();
+    expect(everyRunOnly({ import: 0, add: 0, change: 1, destroy: 0 }, { plan: {} })).toBeNull();
+    expect(planSettled({ noChanges: false, everyRun: [D1] })).toBe(true);
+    expect(planSettled({ noChanges: false })).toBe(false);
+    expect(everyRunLine([D1])).toBe(`1 resource plans an update on every run that your code does not ask for: ${D1}.`);
+    expect(everyRunLine([D1, TOKEN])).toBe(`2 resources plan an update on every run that your code does not ask for: ${D1}, ${TOKEN}.`);
+    expect(everyRunLine([])).toBe("");
+  });
+
+  it("names each secret argument kept live once, and drops one whose ignore was taken out", () => {
+    const edits = [
+      { kind: "ignore_changes", address: "cloudflare_zero_trust_tunnel_cloudflared.t", attributes: ["tunnel_secret"], secret: true },
+      { kind: "ignore_changes", address: "cloudflare_zero_trust_tunnel_cloudflared.t", attributes: ["tunnel_secret"], secret: true },
+      { kind: "ignore_changes", address: "cloudflare_workers_script.w", attributes: ["bindings"] },
+      { kind: "ignore_changes", address: TOKEN, attributes: ["client_secret"], secret: true },
+      { kind: "ignore_changes", address: TOKEN, attributes: ["client_secret"], removed: true },
+    ];
+    expect(keptLiveArgs(edits)).toEqual(["cloudflare_zero_trust_tunnel_cloudflared.t.tunnel_secret"]);
+    expect(keptLiveLine(edits)).toBe("Kept live, not in state: cloudflare_zero_trust_tunnel_cloudflared.t.tunnel_secret.");
+    expect(keptLiveLine([])).toBe("");
+  });
+
+  it("words a secret the plan shows unknown from the plan, and says when no edit clears it", () => {
+    const u = { address: TOKEN, attrs: ["client_secret"], sensitive: ["client_secret"], sensitiveUnknown: ["client_secret"], sensitiveRefs: {} };
+    const o = secretUpdates([u], { unasked: new Map([[TOKEN, ["client_secret"]]]) }).overwrites[0];
+    expect(o.unknown).toBe(true);
+    expect(o.text).toContain("the provider decides this value at apply; the plan does not show it");
+    expect(o.text).not.toContain("gone");
+    expect(o.noEdit).toBe(true);
+    expect(o.keepRemoves).toBe(false);
+    expect(o.detail.join(" ")).toContain("No edit of the code clears this update");
+    expect(OVERWRITE_COURSES.update.cost).toContain("The provider decides this value at apply; the plan does not show it.");
+    // A known new value is still the write of a secret, never worded as unknown.
+    const known = secretUpdates([{ ...u, sensitiveUnknown: [] }]).overwrites[0];
+    expect(known.unknown).toBeUndefined();
+    expect(known.keepRemoves).toBe(true);
   });
 });

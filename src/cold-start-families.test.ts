@@ -219,7 +219,8 @@ describe("each family's scope", () => {
       'terraform {\n  required_providers {\n    cloudflare = {\n      source = "cloudflare/cloudflare"\n    }\n  }\n}\nprovider "cloudflare" {}\nvariable "account_id" {\n  type = string\n}\nresource "cloudflare_queue" "q" {\n  account_id = var.account_id\n  queue_name = "q"\n}\ndata "cloudflare_zone" "z" {\n  filter = { name = "example.com" }\n}\n',
     );
     expect(folderFamilies(dir).map((f) => f.family)).toEqual(["cloudflare"]);
-    // The environment's account does not stand in for the variable the code reads.
+    // Read alone, the environment's account does not stand in for the variable: the guide gives the variable from it (takeScopeVar), and the words say where it came from.
+    expect(folderScopes(dir, "cf", { env: { CLOUDFLARE_ACCOUNT_ID: "envacct", CLOUDFLARE_API_TOKEN: "t" }, vars: { account_id: "envacct" } }).scopes).toEqual([{ family: "cloudflare", scopeId: "envacct", words: "Cloudflare account envacct (var.account_id, from CLOUDFLARE_ACCOUNT_ID in this shell)." }]);
     const asked = folderScopes(dir, "cf", { env: { CLOUDFLARE_ACCOUNT_ID: "envacct", CLOUDFLARE_API_TOKEN: "t" }, vars: {} });
     expect(asked.scopes).toEqual([]);
     expect(asked.stops[0]).toMatchObject({ kind: "usage", lines: ["--var account_id=<account id>"] });

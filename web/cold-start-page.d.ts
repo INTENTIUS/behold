@@ -61,7 +61,7 @@ export interface ColdStartRunFacts {
     commands?: { init: string; plan: string };
     /** terraform's own counts for the plan the person applied, read once a later plan said no changes. */
     applied?: { import: number; add: number; change: number; destroy: number };
-    acceptedChanges: Array<{ address: string; attributes: string[]; kind: "unread" | "real" | "overwrite" | "quiet"; why?: string; values?: Record<string, { before?: unknown; after?: unknown }> }>;
+    acceptedChanges: Array<{ address: string; attributes: string[]; kind: "unread" | "real" | "overwrite" | "quiet" | "computed"; why?: string; unknown?: boolean; values?: Record<string, { before?: unknown; after?: unknown }> }>;
     stateTarget?: string;
     left: Array<{ address: string; why: string }>;
   }>;

@@ -1,6 +1,6 @@
 // behold#1273: the cold-start result as a deck of pages. Facts in, HTML out; no browser.
 import { describe, expect, it } from "vitest";
-import { COLD_START_PAGE_FILE, FOLLOW_UP_CODES, NEXT_TOOL, TERRAGUCCI_LINK, coldStartPage, deckView, followUps, gainedMarkers, nextToolBand, otherChanges, placeWord, reportView, resourceWords, whenText } from "./cold-start-page.js";
+import { COLD_START_PAGE_FILE, FOLLOW_UP_CODES, NEXT_TOOL, TERRAGUCCI_LINK, coldStartPage, deckView, followUps, gainedMarkers, nextToolBand, otherChanges, placeWord, reportView, resourceWords, whenText, planYourselfLines, planShowsWords } from "./cold-start-page.js";
 
 const ACCT = "123456789012";
 const WHEN = "2026-12-12T10:20:00Z";
@@ -1563,5 +1563,52 @@ describe("a set-aside resource's to-do says the true thing for its cause", async
     expect(asideTodo("for_each is not statically known")).toBe("It is still live and out of the state only. Put it back and match it, or import it by hand.");
     expect(asideTodo("the provider found nothing with the id x")).toBe("Delete its block once you are sure it is gone. Or put it back and match it.");
     expect(asideTodo("")).toBe("Delete its block once you are sure it is gone. Or put it back and match it.");
+  });
+});
+
+// The Cloudflare walk: a folder whose plan shows only the provider's every-run update is recovered, with one line for it.
+describe("a plan of only every-run updates, a secret updated at apply and one kept live", () => {
+  const D1 = "aws_thing.app_1";
+  const every = () => {
+    const f = stateFacts();
+    f.run.units[1] = unit("app", 2, { plan: plan({ noChanges: false, change: 1, everyRun: [D1] }), commands: { init: "terraform -chdir=app init", plan: "terraform -chdir=app plan" } });
+    return f;
+  };
+
+  it("is recovered on the report, as Done says it, with the update named once", () => {
+    const r = reportView(every());
+    expect(r.status).toMatchObject({ word: "Recovered.", tone: "ok" });
+    expect(r.rows[1].after.big).toBe("9 of 9");
+    expect(r.rows[1].note).toContain(`1 resource plans an update on every run that your code does not ask for: ${D1}.`);
+    expect(r.rows[1].note).not.toContain("wait for a clean terraform plan");
+  });
+
+  it("gives the plan line for it, saying what the plan shows", () => {
+    const lines = planYourselfLines(deckView(every()));
+    const app = lines.find((x) => x.label === "app");
+    expect(app).toMatchObject({ init: "terraform -chdir=app init", plan: "terraform -chdir=app plan", everyRun: [D1] });
+    expect(planShowsWords(lines)).toBe(`terraform plan shows 1 to change: ${D1}, on every run`);
+    expect(planShowsWords([{ init: "a", plan: "b" }])).toBe("terraform plan says No changes");
+  });
+
+  it("gives the plan's own command beside a plan that still shows a change", () => {
+    const f = stateFacts();
+    f.run.units[1] = unit("app", 2, { plan: plan({ noChanges: false, change: 1 }), commands: { init: "terraform -chdir=app init", plan: "terraform -chdir=app plan" } });
+    expect(text(coldStartPage(f, WHEN))).toContain("app: terraform plan shows 1 to change. Review it before you apply. To plan it yourself: terraform -chdir=app init then terraform -chdir=app plan");
+  });
+
+  it("names a secret the provider updated at apply from the plan, never as lost", () => {
+    const f = stateFacts();
+    f.run.units[1] = unit("app", 2, { acceptedChanges: [{ address: D1, attributes: ["client_secret"], kind: "overwrite", unknown: true }] });
+    const out = followUps(deckView(f)).map((x) => x.text).join(" ");
+    expect(out).toContain(`Secret updated by the provider at apply: ${D1}.client_secret. The plan did not show the new value.`);
+    expect(out).not.toContain("lost");
+  });
+
+  it("lists a secret argument kept live once", () => {
+    const f = stateFacts();
+    const edit = { kind: "ignore_changes", file: "app/main.tf", address: D1, attributes: ["tunnel_secret"], secret: true };
+    f.run.units[1] = unit("app", 2, { codeEdits: [edit, edit] });
+    expect(reportView(f).rows[1].note).toContain(`Kept live, not in state: ${D1}.tunnel_secret.`);
   });
 });

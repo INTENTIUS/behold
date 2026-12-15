@@ -864,6 +864,8 @@ export interface PlanChange {
   sensitive?: string[];
   /** Changed attributes that only go unknown: computed, set by the provider after the apply. */
   unknownOnly?: string[];
+  /** Of {@link sensitive}: those whose planned value is wholly unknown until the apply. The provider decides it; the plan shows no new value. */
+  sensitiveUnknown?: string[];
   /** For each of {@link sensitive}: what its expression in the code refers to (`var.x`, `random_password.p.result`). */
   sensitiveRefs?: Record<string, string[]>;
   /** For an update: each changed attribute's old and new value, as {@link planValues} reads them. */
@@ -909,7 +911,7 @@ export function planPathKey(steps: unknown): string {
 export interface PlanRead {
   changes: PlanChange[];
   creates: string[];
-  updates: { address: string; attrs: string[]; unknownOnly?: string[]; unread?: string[]; liveEqual?: Record<string, string>; sensitive?: string[]; sensitiveRefs?: Record<string, string[]>; values?: PlanValues; marksOnly?: string[] }[];
+  updates: { address: string; attrs: string[]; unknownOnly?: string[]; unread?: string[]; liveEqual?: Record<string, string>; sensitive?: string[]; sensitiveUnknown?: string[]; sensitiveRefs?: Record<string, string[]>; values?: PlanValues; marksOnly?: string[] }[];
   deletes: string[];
   replaces: string[];
   /** Replaces of an object the plan also imports: the import set these arguments otherwise than the code. */
@@ -1080,7 +1082,9 @@ export function readPlanJson(doc: unknown): PlanRead | undefined {
     // Attributes that change only by going unknown: computed, set by the provider after the apply, never by the code.
     const unknownOnly = action === "update" ? attrs.filter((k) => isRec(ch.after_unknown) && marked((ch.after_unknown as Record<string, unknown>)[k]) && !sensitive.includes(k)) : [];
     const marksOnly = action === "update" && !shown.length ? marksChanged(ch) : [];
-    changes.push({ address: rc.address, type: typeof rc.type === "string" ? rc.type : "", action, importing, attrs: shown, ...(marksOnly.length ? { marksOnly } : {}), ...(unknownOnly.length ? { unknownOnly } : {}), ...(unread.length ? { unread } : {}), ...(Object.keys(liveEqual).length ? { liveEqual } : {}), ...(typeof idv === "string" ? { id: idv } : {}), ...(sensitive.length ? { sensitive } : {}), ...(Object.keys(values).length ? { values } : {}) });
+    // A secret whose planned value is wholly unknown: the provider decides it at apply, and the plan shows no new value for it.
+    const sensitiveUnknown = sensitive.filter((k) => isRec(ch.after_unknown) && (ch.after_unknown as Record<string, unknown>)[k] === true);
+    changes.push({ address: rc.address, type: typeof rc.type === "string" ? rc.type : "", action, importing, attrs: shown, ...(marksOnly.length ? { marksOnly } : {}), ...(unknownOnly.length ? { unknownOnly } : {}), ...(sensitiveUnknown.length ? { sensitiveUnknown } : {}), ...(unread.length ? { unread } : {}), ...(Object.keys(liveEqual).length ? { liveEqual } : {}), ...(typeof idv === "string" ? { id: idv } : {}), ...(sensitive.length ? { sensitive } : {}), ...(Object.keys(values).length ? { values } : {}) });
   }
   // Configuration resources with their module path, to find who refers to whom.
   const configs: { address: string; expressions: unknown }[] = [];
@@ -1133,7 +1137,7 @@ export function readPlanJson(doc: unknown): PlanRead | undefined {
   return {
     changes,
     creates: changes.filter((c) => c.action === "create").map((c) => c.address),
-    updates: changes.filter((c) => c.action === "update").map((c) => ({ address: c.address, attrs: c.attrs, ...(c.marksOnly ? { marksOnly: c.marksOnly } : {}), ...(c.unknownOnly ? { unknownOnly: c.unknownOnly } : {}), ...(c.unread ? { unread: c.unread } : {}), ...(c.liveEqual ? { liveEqual: c.liveEqual } : {}), ...(c.sensitive ? { sensitive: c.sensitive, sensitiveRefs: c.sensitiveRefs ?? {} } : {}), ...(c.values ? { values: c.values } : {}) })),
+    updates: changes.filter((c) => c.action === "update").map((c) => ({ address: c.address, attrs: c.attrs, ...(c.marksOnly ? { marksOnly: c.marksOnly } : {}), ...(c.unknownOnly ? { unknownOnly: c.unknownOnly } : {}), ...(c.unread ? { unread: c.unread } : {}), ...(c.liveEqual ? { liveEqual: c.liveEqual } : {}), ...(c.sensitive ? { sensitive: c.sensitive, sensitiveRefs: c.sensitiveRefs ?? {} } : {}), ...(c.sensitiveUnknown ? { sensitiveUnknown: c.sensitiveUnknown } : {}), ...(c.values ? { values: c.values } : {}) })),
     deletes: changes.filter((c) => c.action === "delete").map((c) => c.address),
     replaces: changes.filter((c) => c.action === "replace" && !c.importing).map((c) => c.address),
     // The attributes that force the replace (the plan's replace_paths), not every attribute the plan shows changing.
