@@ -14,7 +14,7 @@
 // can disagree. The report names no product but its own maker, in the small
 // provenance line on page 1. The page has no script and loads nothing: its
 // style is inline and its pictures are inline SVG.
-import { MARKER_TAGS, pairedTypes, addressTable, appliedNames, closingCount, indexSources, ownershipLine, ownershipReasons, OWNERSHIP_RUNGS, shellWord, someoneElses, goneAtFirstRead, uncomparedLine, appliedQuietLine, stampWords, copiedLine, followedLine, settledLine, stampedKeys, diffOwners, markerChanges, noImportWords, bucketWords, putBackFlag, unitKeyOf, SECRET_UPDATED, planSettled, everyRunLine, keptLiveArgs, LOCK_REWRITTEN_BY } from "./cold-start-steps.js";
+import { MARKER_TAGS, pairedTypes, addressTable, appliedNames, closingCount, indexSources, ownershipLine, ownershipReasons, OWNERSHIP_RUNGS, shellWord, someoneElses, goneAtFirstRead, uncomparedLine, appliedQuietLine, stampWords, copiedLine, followedLine, settledLine, stampedKeys, diffOwners, markerChanges, noImportWords, bucketWords, putBackFlag, unitKeyOf, SECRET_UPDATED, secretRanLine, planSettled, everyRunLine, keptLiveArgs, LOCK_REWRITTEN_BY } from "./cold-start-steps.js";
 
 /**
  * The nouns the page says the estate's cloud with: the run's own (one
@@ -46,7 +46,11 @@ const str = (v) => (typeof v === "string" ? v : "");
 const byKey = (a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
 /** "a", "a or b", "a, b or c". */
 const orList = (xs) => (xs.length < 2 ? xs.join("") : `${xs.slice(0, -1).join(", ")} or ${xs[xs.length - 1]}`);
-const andList = (xs) => (xs.length < 2 ? xs.join("") : `${xs.slice(0, -1).join(", ")} and ${xs[xs.length - 1]}`);
+// A missing list is an empty list: the page is written from whatever facts a folder has.
+const andList = (xs) => {
+  const a = Array.isArray(xs) ? xs : [];
+  return a.length < 2 ? a.join("") : `${a.slice(0, -1).join(", ")} and ${a[a.length - 1]}`;
+};
 
 /** The file name an export writes this page under. */
 export const COLD_START_PAGE_FILE = "cold-start.html";
@@ -452,7 +456,8 @@ export function deckView(facts) {
         how: recorded.length ? Object.fromEntries(Object.keys(HOW).map((k) => [k, k === "generated" ? 0 : recorded.filter((r) => r.how === k).length])) : obj(u.how) ? Object.fromEntries(Object.keys(HOW).map((k) => [k, k === "generated" ? 0 : num(u.how[k])])) : null,
         byRecord,
         // The secret arguments an ignore keeps live: no read returns them, so the state holds none.
-        keptLive: keptLiveArgs(list(u.codeEdits).filter(obj)),
+        // The run's own reading (edits and the state read) when it gave one; else the secret ignores of the edits.
+        keptLive: Array.isArray(u.keptLive) ? list(u.keptLive).map(str).filter(Boolean) : keptLiveArgs(list(u.codeEdits).filter(obj)),
         codeEdits: [
           ...list(u.codeEdits).filter(obj).map((e) => ({ kind: EDITS[e.kind] ? e.kind : "other", file: str(e.file), address: str(e.address), attributes: list(e.attributes).map(str).filter(Boolean), commit: str(e.commit) })),
           // A set-aside that arrives only as an outside resource is still an edit of the code.
@@ -957,7 +962,13 @@ export function followUps(facts, pageOf = () => 0) {
   if (over.length) out.push({ key: "overwritten", text: `${SECRET_OVERWRITTEN}: ${andList([...new Set(over.map((s) => s.address))])}. The live ${over.length === 1 ? "one is" : "ones are"} lost. Give whatever read ${over.length === 1 ? "it" : "them"} the new value.${at("accepted")}` });
   // A secret the plan showed no new value for: the provider's update ran. Said as the plan said it.
   const ran = v.made.settings.filter((s) => s.kind === "overwrite" && s.unknown);
-  if (ran.length) out.push({ key: "overwritten", text: `${SECRET_UPDATED}: ${andList([...new Set(ran.map((s) => `${s.address}.${s.attribute}`))])}. The plan did not show the new value. Check whatever reads ${ran.length === 1 ? "it" : "them"} still works.${at("accepted")}` });
+  if (ran.length) {
+    const notHeld = new Set(v.units.flatMap((u) => u.keptLive || []));
+    const by = new Map();
+    for (const s of ran) by.set(s.address, [...(by.get(s.address) || []), s.attribute]);
+    const said = [...by].map(([a, attrs]) => secretRanLine(a, attrs, attrs.every((x) => notHeld.has(`${a}.${x}`))));
+    out.push({ key: "overwritten", text: `${said.join(" ")} Check whatever reads ${ran.length === 1 ? "it" : "them"} still works.${at("accepted")}` });
+  }
   for (const g of v.generated.filter((x) => x.course === "out")) out.push({ key: "out", text: `${g.address} is kept out of state.${g.foundIn ? ` Its value lives only in ${g.foundIn}. Change it there by hand when it needs to change.` : " Terraform no longer manages its value."}${at("generated")}` });
   if (v.ignored && !has.has(C.ignored))
     for (const e of v.edits.filter((x) => x.kind === "ignore_changes" && x.attributes.length))
@@ -1384,7 +1395,7 @@ function pageAccount(v) {
       const o = t.settings.filter((x) => x.kind === "overwrite" && !x.unknown);
       if (o.length) lines.push(`${SECRET_OVERWRITTEN}: ${esc(o.map((x) => x.attribute).join(", "))}. The live one is lost.`);
       const ou = t.settings.filter((x) => x.kind === "overwrite" && x.unknown);
-      if (ou.length) lines.push(`${SECRET_UPDATED}: ${esc(ou.map((x) => x.attribute).join(", "))}. The plan did not show the new value.`);
+      if (ou.length) lines.push(esc(secretRanLine(ou[0].address, ou.map((x) => x.attribute), ou.every((x) => (v.units.find((u) => u.label === x.folder) || {}).keptLive?.includes(`${x.address}.${x.attribute}`)))));
       const up = t.settings.filter((x) => x.kind === "upload");
       if (up.length) lines.push(`Its code uploaded again from this repository, written to the ${PN.scope}: ${esc(up.map(settingWords).join(", "))}.${up.some((x) => !x.before) ? " Old value not kept." : ""}`);
       const r = t.settings.filter((x) => x.kind === "real");
@@ -1461,7 +1472,7 @@ function pageAccepted(v) {
   return `<h2>Changes in this recovery</h2>
 ${n ? `<p class="lede">${v.engine ? "The applies" : "terraform apply"} set ${plural(n, "setting")} on ${plural(v.made.touched.length, "resource")} from the code. Each was written to the ${PN.scope} or recorded in state only. Old and new values show where the plan kept them and they are not secret.</p>` : ""}
 ${group("overwrite", `${SECRET_OVERWRITTEN}. The apply wrote the code's value over the live secret. The live one is lost.`).replace("<p class=\"say\">", "<h3 class=\"bad\" data-closing=\"overwritten\">" + SECRET_OVERWRITTEN + "</h3><p class=\"say bad\">")}
-${group("overwrite", `${SECRET_UPDATED}. The apply ran the provider's update. The provider decided the value at apply; the plan did not show it.`, true)}
+${group("overwrite", `${SECRET_UPDATED} on these secrets. The provider decided each value at apply; the plan did not show it.`, true)}
 ${group("upload", `Written to the ${PN.scope}: code uploaded again from this repository. The code is the same if the repository has not changed since the last deploy: compare the hash.`)}
 ${group("real", `Written to the ${PN.scope}. The ${PN.scope} held a different value.`)}
 ${group("unread", "Recorded in state only. The import could not read these back, so their old values are unknown.")}
@@ -1480,8 +1491,11 @@ function quietGroup(v) {
   const said = [st ? `${plural(st, "update")} ${st === 1 ? "changes" : "change"} how state marks a value's sensitivity; the apply records ${st === 1 ? "it" : "them"} in state and calls no provider.` : "", nv ? `${plural(nv, "update")} ${nv === 1 ? "keeps" : "keep"} every value your live ${pageThings()} report; the provider still runs its update, so ${stampWords(false, PN.scope)}.` : ""].filter(Boolean).join(" ");
   const quiet = by.length ? `<p class="say" data-closing="quiet">${esc(said)}</p>${table(["Resource", "Folder", "Why"], by.map((s) => `<tr><td><code>${esc(s.address)}</code></td><td>${esc(s.folder)}</td><td>${esc(s.why)}</td></tr>`))}` : "";
   // The engine's computed-only updates: planned on every run, never quiet, never counted against a clean plan.
-  const comp = settingResources(v.made.settings.filter((s) => s.kind === "computed"));
-  const computed = comp.length ? `<p class="say" data-closing="computed">${plural(comp.length, "update")}: the provider plans ${comp.length === 1 ? "this" : "these"} on every run; your code asks for no change.</p>${table(["Resource", "Folder", "Attributes"], comp.map((s) => `<tr><td><code>${esc(s.address)}</code></td><td>${esc(s.folder)}</td><td>${esc(s.attributes.join(", "))}</td></tr>`))}` : "";
+  // Each settings row is one attribute: a resource's attributes are its rows' attributes.
+  const compRows = v.made.settings.filter((s) => s.kind === "computed");
+  const comp = settingResources(compRows);
+  const attrsOf = (s) => [...new Set(compRows.filter((x) => x.folder === s.folder && x.address === s.address).map((x) => x.attribute).filter(Boolean))];
+  const computed = comp.length ? `<p class="say" data-closing="computed">${plural(comp.length, "update")}: the provider plans ${comp.length === 1 ? "this" : "these"} on every run; your code asks for no change.</p>${table(["Resource", "Folder", "Attributes"], comp.map((s) => `<tr><td><code>${esc(s.address)}</code></td><td>${esc(s.folder)}</td><td>${esc(attrsOf(s).join(", "))}</td></tr>`))}` : "";
   return quiet + computed;
 }
 
@@ -1556,7 +1570,7 @@ function pageWhere(v) {
   return `<h2>State file locations</h2>
 ${some}
 ${table(["Folder", "Location", "Proven by"], placeRows)}
-${recRows.length ? `<h3 data-closing="record">Each state file</h3><p class="say">These are new state files with a new lineage. Do not push an old state file over them. To re-check a folder, run its two lines there. terraform plan -detailed-exitcode exits 0.</p>${table(["Folder", "State", rec.every((u) => u.state && u.state.backend === "local") ? "Kind" : rec.some((u) => u.state && u.state.backend === "local") ? "Storage" : "Bucket", "Versions", "Re-check"], recRows)}` : ""}
+${recRows.length ? `<h3 data-closing="record">Each state file</h3><p class="say">These are new state files with a new lineage. Do not push an old state file over them. To re-check a folder, run its lines there. terraform plan -detailed-exitcode exits 0.</p>${table(["Folder", "State", rec.every((u) => u.state && u.state.backend === "local") ? "Kind" : rec.some((u) => u.state && u.state.backend === "local") ? "Storage" : "Bucket", "Versions", "Re-check"], recRows)}` : ""}
 ${secrets.length ? `<h3 data-closing="secrets">Secrets in the state</h3><p class="say">These state files hold secret values in clear text. ${limit}</p><ul class="steps">${secrets.map((x) => `<li>${esc(x.u.label)}: ${esc(andList(x.a))}</li>`).join("")}</ul>` : ""}`;
 }
 

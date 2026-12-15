@@ -49,7 +49,7 @@ import { declaredVariables, localStatePath, moduleInstanceOf, oldBackendHost, ou
 import { unreadStop, familyOfType, READ_PERMISSION, heldFolders, candidateFilter, untakenFilter, decideFamilyLists, decideFamilyRelists, estateScopes, familyPairs, familyScopeLines, listedFamilyNames, rootUpstream, usesAws, type EnvNeed, type VarNeed } from "./cold-start-families.ts";
 import { ACCOUNT_SCOPED, estateFamilies, estateNouns, FAMILY_WORDS, folderFamilies, kubeContextsFor, namedFamilies, PUBLIC_FAMILIES, providerSignInEnv, providerSignInLines, providersOfFamily } from "./cold-start-providers.ts";
 import { checksBucket, chosenStore, localStoreReads, parseRecordsUrl, recordsGiven, recordsUrl, storesHold, type StoreSplit } from "./cold-start-records.ts";
-import { fromScope, scopeKindsOf, type ScopeKind, fromFiles, fromLive as liveFinds, fromLogs, fromNames, fromTags, fromValidation, listedTags, listedNames, liveNameCount, merge as mergeFinds, varType, varUses, nameValues, literals, bucketVersioned, listBuckets, listRegions, prefixHolds, type AwsCall, type BucketPick, type CloudRead, type Found, type VarUse } from "./cold-start-finds.ts";
+import { fromScope, scopeKindsOf, type ScopeKind, fromFiles, fromLive as liveFinds, fromLogs, fromNames, fromTags, fromValidation, listedTags, listedNames, liveNameCount, merge as mergeFinds, varType, varUses, varPlaces, nameValues, literals, bucketVersioned, listBuckets, listRegions, prefixHolds, type AwsCall, type BucketPick, type CloudRead, type Found, type VarUse } from "./cold-start-finds.ts";
 import { beholdCacheDir, layoutKey } from "./layout.ts";
 import { secretId, valueImportsFile, valueVariable } from "./cold-start-values.ts";
 import { claim, heldWords, liveHolder, readHolder, release, type LockDeps } from "./cold-start-lock.ts";
@@ -1053,6 +1053,12 @@ interface Kept {
   noRead?: Record<string, string>;
   /** Of those, the ones kept live by an ignore of the argument: runs pass them empty, and the apply leaves the live secret as it is. */
   keptLive?: string[];
+  /**
+   * Secret variables the recovery goes on without: no value given, every use a
+   * resource argument ("<address>.<argument>"). Runs pass them empty, and the
+   * plan asks to keep the live value where each is used.
+   */
+  without?: Record<string, string[]>;
   /** Per secret variable, the live resource its value was read from: where the value lives, never the value. */
   holders?: Record<string, string>;
   logs: string[];
@@ -1423,6 +1429,7 @@ class Session {
           ...(obj(k.valueChecked) ? { valueChecked: Object.fromEntries(Object.entries(k.valueChecked).filter(([n, x]) => VAR_NAME.test(n) && typeof x === "string")) as Record<string, string> } : {}),
           ...(obj(k.noRead) ? { noRead: Object.fromEntries(Object.entries(k.noRead).filter(([n, x]) => VAR_NAME.test(n) && typeof x === "string" && x.length < 500)) as Record<string, string> } : {}),
           ...(Array.isArray(k.keptLive) ? { keptLive: k.keptLive.filter((x): x is string => typeof x === "string" && VAR_NAME.test(x)) } : {}),
+          ...(obj(k.without) ? { without: Object.fromEntries(Object.entries(k.without).filter(([n, x]) => VAR_NAME.test(n) && Array.isArray(x)).map(([n, x]) => [n, (x as unknown[]).filter((y): y is string => typeof y === "string" && y.length < 500)])) as Record<string, string[]> } : {}),
           ...(obj(k.valueSources) ? { valueSources: Object.fromEntries(Object.entries(k.valueSources).filter(([n, x]) => VAR_NAME.test(n) && typeof x === "string")) as Record<string, string> } : {}),
           ...(k.oldBackendOff === true ? { oldBackendOff: true } : {}),
           ...(k.readUpstream && typeof k.readUpstream === "object" ? { readUpstream: Object.fromEntries(Object.entries(k.readUpstream).filter(([, v]) => typeof v === "string")) as Record<string, string> } : {}),
@@ -2892,6 +2899,8 @@ function valueHold(s: Session, r: Any, x: Any, found: (Found & { pick?: boolean 
     // A read seen to give no value on an earlier pass: keeping the live value is the marked course from the start.
     const known = (s.kept.noRead ?? {})[x.name];
     if (known) keepLiveCourse(s, r, x, hold, known, give);
+    // No read back: a secret used only in resource arguments needs no value to check and match the folder. Going on without it is the marked course.
+    else if (!read) withoutCourse(s, r, x, hold, give);
     return hold;
   }
   const keep = (choice: string) => {
@@ -2933,6 +2942,62 @@ function valueHold(s: Session, r: Any, x: Any, found: (Found & { pick?: boolean 
     apply: async (choice) => keep(choice),
   };
 }
+
+/**
+ * Where a folder's code reads a secret variable, for going on without its
+ * value: every use a resource argument (at any depth inside it), as
+ * "<address>.<argument>"; or the uses that need the value to plan at all
+ * (a provider block, the terraform block, a data source, a local, a module
+ * call, a count or for_each, an output another folder reads), in words.
+ */
+export function withoutUses(s: { project: string; F: Any }, r: Any, name: string): { uses: string[] } | { needs: string[] } {
+  const p = varPlaces(join(s.project, r.dir), name);
+  const readers = Object.entries(G.readsFacts(s.F).per as Record<string, { reads: Any[] }>)
+    .filter(([d, x]) => d !== r.dir && (x.reads || []).some((y: Any) => y.upstream === r.dir))
+    .map(([d]) => G.folderLabel(d, s.F));
+  const needs = [...p.others, ...(readers.length ? p.outputs.map((o) => `the output ${o}, which ${readers.join(" and ")} ${readers.length === 1 ? "reads" : "read"}`) : [])];
+  if (needs.length || !p.args.length) return { needs };
+  return { uses: p.args.map((a) => `${a.address}.${a.arg}`) };
+}
+
+/**
+ * The value question of a secret with no read back, given a marked course
+ * that needs no value: every use is a resource argument, so runs pass the
+ * variable empty, and at Choose the plan asks to keep the live value where it
+ * is used (an ignore of that argument, marked there). Typing it stays the
+ * other course. A use that needs the value is said under the question.
+ */
+function withoutCourse(s: Session, r: Any, x: Any, hold: Hold, give: (v: string) => void): void {
+  const w = withoutUses(s, r, x.name);
+  if ("needs" in w) {
+    if (w.needs.length) hold.detail = [...(hold.detail ?? []), `${r.label} needs the value to plan: ${x.name} is used in ${andWords(w.needs)}.`];
+    return;
+  }
+  const typed = hold.apply!;
+  hold.detail = [
+    `${r.label} uses ${x.name} only in ${andWords(w.uses)}. ${WITHOUT_COURSE}`,
+    `Or type it: the wizard asks it with the echo off, and the apply writes the value you type. behold keeps it in memory only.`,
+    ...(hold.detail ?? []).slice(1),
+  ];
+  hold.choices = [{ value: "without", text: `Go on without ${x.name}.`, label: "go on without it: the plan asks to keep the live value where it is used (recommended)" }];
+  hold.recommend = "without";
+  hold.flag = answerFlag(hold.code, "without");
+  delete hold.exportLine;
+  hold.apply = async (choice) => {
+    if (choice !== "without") return typed(choice);
+    if (!s.kept.secretNames.includes(x.name)) s.kept.secretNames.push(x.name);
+    give("");
+    s.kept.without = { ...(s.kept.without ?? {}), [x.name]: w.uses };
+    s.save();
+    s.io.stderr(`Going on without ${x.name}: runs pass it empty, and the plan asks to keep the live value of ${andWords(w.uses)}.\n`);
+    return undefined;
+  };
+}
+
+/** The courses of going on without a secret, as the question says them. */
+const WITHOUT_COURSE = "Go on without it: runs pass it empty, and the plan asks to keep the live value where it is used.";
+
+const andWords = (xs: readonly string[]): string => (xs.length < 2 ? xs.join("") : `${xs.slice(0, -1).join(", ")} and ${xs[xs.length - 1]}`);
 
 /** The ask under a read that gives no value: the two courses, once. */
 const KEEP_LIVE_ASK = "Keep the live value (recommended), or type it.";
@@ -6209,6 +6274,29 @@ const WRITING_TAGS = "The plan names only tags, labels or annotations. The apply
 /** What accept does for such an update. */
 const WRITING_TAGS_ACCEPT = "The provider writes the new metadata. Nothing built or deployed from the resource runs again.";
 
+/** The variables a secret update's code refers to that the recovery went on without (Kept.without). */
+function withoutRefs(s: Session, o: Any): string[] {
+  const without = new Set(Object.keys(s.kept.without ?? {}));
+  const refs: string[] = (o.attrs as string[]).flatMap((a) => ((o.refs && o.refs[a]) || []) as string[]);
+  return [...new Set(refs.map((x) => /^var\.([A-Za-z_][A-Za-z0-9_-]*)/.exec(x)?.[1] ?? "").filter((n) => n && without.has(n)))].sort();
+}
+
+/** A writing update whose code refers only to resources the same plan imports, before its two courses. */
+const WRITING_REFS = "The code's value refers only to resources this plan imports, and the plan knows it in full. The import's read reports it in another order or shape.";
+
+/**
+ * The one marked course of a writing update: accept for an update of tags,
+ * labels or annotations only, and for one whose every changed argument the
+ * code sets to references to resources this same plan imports, its planned
+ * value known and nothing secret (the plan read's refsImported). Keep for any
+ * other: the ignore writes nothing live.
+ */
+export function writingMark(attrs: readonly string[], c: Any, tagsOnly: boolean): "accept" | "keep" {
+  if (tagsOnly) return "accept";
+  const refs: string[] = (c && Array.isArray(c.refsImported) && c.refsImported) || [];
+  return attrs.length > 0 && attrs.every((a) => refs.includes(a)) ? "accept" : "keep";
+}
+
 /** A setting whose change is the code uploaded again: a content hash or a local file path (the report's own test). */
 const UPLOAD_SETTING = /(_hash|^filename|^source_code_\w+)$/;
 
@@ -6244,12 +6332,17 @@ async function planChoiceHolds(s: Session, r: Any, p: Any): Promise<Hold[]> {
       if (dead !== undefined) o.detail = [...o.detail, dead];
       // The plan shows no new value for the secret: the course runs the provider's update, said as the plan says it.
       const course = o.unknown ? G.OVERWRITE_COURSES.update : G.OVERWRITE_COURSES.overwrite;
+      // A secret the recovery went on without: its code value is empty, so keeping the live value is the marked course.
+      const without = withoutRefs(s, o);
+      // A secret part the import's read had no value for: the ignore keeps a value the state cannot hold.
+      const unheld = (o.attrs as string[]).some((a) => ((o.unheld as string[] | undefined) ?? []).includes(a));
       holds.push({
         code: `overwrite.${r.key}.${o.address}`,
         unit: r.key,
         text: o.text,
-        detail: [...o.detail, ...(keepWorks ? [`keep: ${G.OVERWRITE_COURSES.keep.cost}`, ...(e && e.edit ? ["The edit for keep:", ...e.edit.diff] : [])] : []), ...(outs.length ? [`out: ${G.OVERWRITE_COURSES.out.cost}`] : []), `overwrite: ${course.cost}`],
+        detail: [...o.detail, ...(without.length ? [`Runs pass ${andWords(without.map((n) => `var.${n}`))} empty: the recovery went on without ${without.length === 1 ? "its value" : "their values"}. Keep the live value, or set TF_VAR_${without[0]} in this shell first to write a value.`] : []), ...(keepWorks ? [`keep: ${G.OVERWRITE_COURSES.keep.cost}`, ...(e && e.edit ? ["The edit for keep:", ...e.edit.diff] : [])] : []), ...(outs.length ? [`out: ${G.OVERWRITE_COURSES.out.cost}`] : []), `overwrite: ${course.cost}`],
         choices: [...(keepWorks ? [{ value: "keep", text: G.OVERWRITE_COURSES.keep.label }] : []), ...(outs.length ? [{ value: "out", text: `${G.OVERWRITE_COURSES.out.label}: ${outs.join(", ")}` }] : []), { value: "overwrite", text: course.label }],
+        ...(keepWorks && without.length ? { recommend: "keep" } : {}),
         flag: answerFlag(`overwrite.${r.key}.${o.address}`, `${keepWorks ? "keep|" : ""}${outs.length ? "out|" : ""}overwrite`),
         apply: async (choice: string) => {
           if (choice === "overwrite") {
@@ -6262,7 +6355,7 @@ async function planChoiceHolds(s: Session, r: Any, p: Any): Promise<Hold[]> {
           }
           if (choice === "keep") {
             if (!keepWorks) return "keep does not remove this update: overwrite or leave it out.";
-            return writeKeep(s, r, o.address, o.attrs, e);
+            return writeKeep(s, r, o.address, o.attrs, e, unheld);
           }
           if (choice === "out" && outs.length) {
             for (const g of outs) {
@@ -6288,15 +6381,15 @@ async function planChoiceHolds(s: Session, r: Any, p: Any): Promise<Hold[]> {
   if (p.status === "read-changes") {
     const holds: Hold[] = [];
     // keep: the ignore edit for an update that writes, shown in the hold and written on keep.
-    const tick = (key: string, text: string, detail: string[], codePart: string, screen?: Hold["screen"], keep?: { attrs: string[]; e: Any }, mark?: boolean): Hold => ({
+    const tick = (key: string, text: string, detail: string[], codePart: string, screen?: Hold["screen"], keep?: { attrs: string[]; e: Any }, mark?: "accept" | "keep"): Hold => ({
       code: `${codePart}`,
       unit: r.key,
       text,
       detail,
       ...(screen ? { screen } : {}),
-      choices: [{ value: "accept", text: G.UPDATE_COURSES.accept.label, label: `accept${mark ? " (recommended)" : ""}` }, ...(keep ? [{ value: "keep", text: G.UPDATE_COURSES.keep.label, label: "keep the live value" }] : [])],
-      // A writing update with keep: accept is marked when the engine names only tags, labels or annotations (a change of metadata, never a rebuild); else neither course is.
-      ...(mark ? { recommend: "accept" } : {}),
+      choices: [{ value: "accept", text: G.UPDATE_COURSES.accept.label, label: `accept${mark !== "keep" && (mark || !keep) ? " (recommended)" : ""}` }, ...(keep ? [{ value: "keep", text: G.UPDATE_COURSES.keep.label, label: `keep the live value${mark === "keep" ? " (recommended)" : ""}` }] : [])],
+      // Exactly one course is marked: keep where the change's own rule says so (writingMark), else accept.
+      recommend: keep && mark === "keep" ? "keep" : "accept",
       flag: answerFlag(codePart, keep ? "accept|keep" : "accept"),
       apply: async (choice) => {
         if (choice === "keep" && keep) return writeKeep(s, r, key, keep.attrs, keep.e);
@@ -6333,8 +6426,9 @@ async function planChoiceHolds(s: Session, r: Any, p: Any): Promise<Hold[]> {
         const e = attrs.length && dead === undefined ? await s.get(`/api/cold-start/lifecycle-edit?root=${encodeURIComponent(r.dir)}&address=${encodeURIComponent(key)}&attrs=${encodeURIComponent(attrs.join(","))}`).catch(() => null) : null;
         const keep = e && e.edit ? { attrs, e } : undefined;
         // The engine's writing update names only tags, labels or annotations: accept changes metadata, and nothing is built or deployed again.
-        const mark = !!keep && G.tagOnlyUpdate(attrs);
-        const detail = [...(dead !== undefined ? [dead] : []), ...(keep ? [mark ? WRITING_TAGS : WRITING_PICK, `accept: ${G.UPDATE_COURSES.accept.cost} ${mark ? WRITING_TAGS_ACCEPT : WRITING_ACCEPT}`, `keep: ${G.UPDATE_COURSES.keep.cost}`, "The edit for keep:", ...e.edit.diff] : [])];
+        const tags = !!keep && G.tagOnlyUpdate(attrs);
+        const mark = writingMark(attrs, c, tags);
+        const detail = [...(dead !== undefined ? [dead] : []), ...(keep ? [tags ? WRITING_TAGS : mark === "accept" ? WRITING_REFS : WRITING_PICK, `accept: ${G.UPDATE_COURSES.accept.cost} ${tags ? WRITING_TAGS_ACCEPT : WRITING_ACCEPT}`, `keep: ${G.UPDATE_COURSES.keep.cost}`, "The edit for keep:", ...e.edit.diff] : [])];
         // Only what the plan shows: an attribute it names, never a difference it does not show.
         // An update the code asks for in part or not at all says so; the provider plans the rest.
         const unasked: string[] = (c && c.unasked) || [];
@@ -6344,7 +6438,7 @@ async function planChoiceHolds(s: Session, r: Any, p: Any): Promise<Hold[]> {
           : asked.length
             ? `The plan updates ${key}. Your code sets ${asked.join(", ")}; the provider plans ${unasked.join(", ")}.`
             : `The plan updates ${key} (${unasked.join(", ")}). ${G.UNASKED_WORDS[0].toUpperCase()}${G.UNASKED_WORDS.slice(1)}.`;
-        holds.push(tick(key, says, detail, `changes.${r.key}.${key}`, { ask: `${r.label ? `${r.label}: ` : ""}${changeAsk(key, c)}`, ...(detail.length ? { body: detail } : {}), ...(keep && !mark ? { noDefault: true } : {}) }, keep, mark));
+        holds.push(tick(key, says, detail, `changes.${r.key}.${key}`, { ask: `${r.label ? `${r.label}: ` : ""}${changeAsk(key, c)}`, ...(detail.length ? { body: detail } : {}) }, keep, mark));
       }
     }
     return holds;
@@ -7171,6 +7265,12 @@ export async function decideDone(s: Session): Promise<Action | undefined> {
 
 /** Done's line for each secret argument an ignore keeps live: no read returns it, so the state holds none. */
 function keptLiveLines(facts: Any): string[] {
+  // Each unit's arguments kept live that its state holds no value for (readColdStartFacts keptLive), each once.
+  const units: Any[] = (facts && facts.units) || [];
+  if (units.some((u) => u && Array.isArray(u.keptLive))) {
+    const all = [...new Set(units.flatMap((u) => (u && Array.isArray(u.keptLive) ? u.keptLive : [])))];
+    return all.length ? [`Kept live, not in state: ${all.join(", ")}.`] : [];
+  }
   const l = G.keptLiveLine((facts && facts.codeEdits) || []);
   return l ? [l] : [];
 }
@@ -7185,7 +7285,7 @@ function planYourself(s: Session, facts: Any): string[] {
     return [];
   }
   if (!lines.length) return [];
-  return [`To plan ${lines.length === 1 ? "it" : "each one"} yourself, run its two lines. ${(Page as Any).planShowsWords(lines)}:`, ...lines.flatMap((x) => [...secretSetLines(s, x.label).map((l) => `  ${l}`), `  ${x.init}`, `  ${x.plan}`])];
+  return [`To plan ${lines.length === 1 ? "it" : "each one"} yourself, run ${lines.length === 1 ? "the" : "its"} lines below. ${(Page as Any).planShowsWords(lines)}:`, ...lines.flatMap((x) => [...secretSetLines(s, x.label).map((l) => `  ${l}`), `  ${x.init}`, `  ${x.plan}`])];
 }
 
 /**
@@ -7253,7 +7353,20 @@ function secretSetLines(s: Session, label: string): string[] {
   const sens = sensitiveVariables(dir);
   const defaulted = new Set(sens.filter((v) => v.defaultLine > 0).map((v) => v.name));
   const names = [...new Set([...sens.map((v) => v.name), ...[...secret].filter((n) => declared.has(n))])].filter((n) => declared.has(n) && !defaulted.has(n) && !given.has(n) && s.io.env[`TF_VAR_${n}`] === undefined).sort();
-  return names.flatMap((n) => {
+  // A scope value taken from the family's setting in this shell: the plan line names that setting, never its value.
+  const fromShell = [...declared]
+    .filter((n) => !given.has(n) && s.io.env[`TF_VAR_${n}`] === undefined && !names.includes(n))
+    .map((n) => [n, /^from ([A-Z][A-Z0-9_]*) in this shell$/.exec((s.kept.valueSources ?? {})[n] ?? "")?.[1] ?? ""] as const)
+    .filter(([, env]) => env)
+    .sort((a, b) => a[0].localeCompare(b[0]));
+  const shellLines = fromShell.flatMap(([n, env]) => [`Set TF_VAR_${n} from ${env} first. This recovery took var.${n} from ${env} in this shell:`, `  export TF_VAR_${n}=$${env}`]);
+  return [...shellLines, ...names.flatMap((n) => {
+    // Gone on without: runs passed it empty, and the plan keeps the live value where the code ignores its use.
+    const w = (s.kept.without ?? {})[n];
+    if (w) {
+      const ignored = w.filter((at) => ignoredInLedger(s, at));
+      return [ignored.length ? `Set TF_VAR_${n} empty first. The code ignores ${andWords(ignored)}, so the plan keeps ${ignored.length === 1 ? "its" : "their"} live value:` : `Set TF_VAR_${n} empty first, as this recovery passed it:`, `  export TF_VAR_${n}=""`];
+    }
     // Kept live by an ignore of its argument: the plan takes it empty.
     const live = (s.kept.keptLive ?? []).includes(n) ? (s.kept.noRead ?? {})[n] : undefined;
     if (live) return [`Set TF_VAR_${n} empty first. The code ignores ${live}, so the plan keeps its live value:`, `  export TF_VAR_${n}=""`];
@@ -7262,7 +7375,18 @@ function secretSetLines(s: Session, label: string): string[] {
     // A secret the person typed that no resource holds: named as theirs, with the way to pass it.
     if ((s.kept.valueSources ?? {})[n] === "typed") return [`Set TF_VAR_${n} to the value you typed for var.${n} first, or pass it with -var:`, `  ${exportLine(n)}`];
     return [`Set TF_VAR_${n} to its value first:`, `  ${exportLine(n)}`];
-  });
+  })];
+}
+
+/** Whether an ignore_changes edit of this recovery keeps "<address>.<argument>" (and was not taken out again). */
+function ignoredInLedger(s: Session, at: string): boolean {
+  let on = false;
+  for (const e of ((s.F.guide && s.F.guide.codeEdits) || []) as Any[]) {
+    if (!e || e.kind !== "ignore_changes" || !e.address || !at.startsWith(`${e.address}.`)) continue;
+    if (!(e.attributes || []).includes(at.slice(e.address.length + 1))) continue;
+    on = !e.removed;
+  }
+  return on;
 }
 
 /** The sentence for a unit whose reads wait on folders not back yet: "tracker waits for cluster's outputs. ...", or "" when it waits on none. */
@@ -7369,6 +7493,8 @@ async function tfvarsHolds(s: Session): Promise<Hold[]> {
       const each = deps.map((x: Any) => tfvarsValues(dir, s.secrets(x), secret, sharedVarFiles(dir)));
       values = Object.fromEntries(Object.entries(each[0] ?? {}).filter(([n, v]) => each.every((e) => e[n] === v)));
     }
+    // A value taken from a setting in this shell stays there: Done's plan line names the setting (secretSetLines), the file holds none of it.
+    values = Object.fromEntries(Object.entries(values).filter(([n]) => !/^from [A-Z][A-Z0-9_]* in this shell$/.test((s.kept.valueSources ?? {})[n] ?? "")));
     if (!Object.keys(values).length) continue;
     const res = await s.post("/api/cold-start/values-edit", { root: u.dir, file, values });
     const e = res.status === 200 && res.body.edit;
@@ -8514,7 +8640,7 @@ async function runBody(s: Session, o: Options, io: ColdStartCliIO, wiz: boolean)
   s.save();
   await s.refresh();
   // A secret kept live by an ignore of its argument: runs pass it empty, on every run of this command.
-  for (const n of s.kept.keptLive ?? []) if (s.memory[n] === undefined && s.secrets()[n] === undefined) s.memory[n] = "";
+  for (const n of [...(s.kept.keptLive ?? []), ...Object.keys(s.kept.without ?? {})]) if (s.memory[n] === undefined && s.secrets()[n] === undefined) s.memory[n] = "";
   // A start that gives nothing new (no answer, value, file, log or ending) after a finished recovery whose folders' code is as Done left it:
   // Done again, as it was said, with no plan, engine run or listing. Plan prints made with answers match no later process, so they are not asked.
   const givesNothing = !o.answers.length && !Object.keys(o.vars).length && !o.varFiles.length && !o.logs.length && !o.ending && !said.length;

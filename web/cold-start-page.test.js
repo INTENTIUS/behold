@@ -740,7 +740,7 @@ describe("the cold-start report deck", () => {
 
   it("E6: each state file carries its record and the lines that re-check it", () => {
     const t = text(pageOf(coldStartPage(fullFacts(), WHEN), "where"));
-    expect(t).toContain("These are new state files with a new lineage. Do not push an old state file over them. To re-check a folder, run its two lines there. terraform plan -detailed-exitcode exits 0.");
+    expect(t).toContain("These are new state files with a new lineage. Do not push an old state file over them. To re-check a folder, run its lines there. terraform plan -detailed-exitcode exits 0.");
     expect(t).toContain("net serial 1, lineage 0dccc77e, sha256 598f86c96548, 4 resources versioning Enabled, encryption aws:kms, locking none Terraform 1.9.8, hashicorp/aws 6.63.0, lock file not committed terraform init -reconfigure -backend-config=key=net/terraform.tfstate terraform plan -detailed-exitcode");
     expect(t).toContain("These state files hold secret values in clear text. Limit who can read the bucket. net: random_password.db");
     expect(text(pageOf(coldStartPage(stateFacts(), WHEN), "where"))).not.toContain("Each state file");
@@ -1608,8 +1608,44 @@ describe("a plan of only every-run updates, a secret updated at apply and one ke
     const f = stateFacts();
     f.run.units[1] = unit("app", 2, { acceptedChanges: [{ address: D1, attributes: ["client_secret"], kind: "overwrite", unknown: true }] });
     const out = followUps(deckView(f)).map((x) => x.text).join(" ");
-    expect(out).toContain(`Secret updated by the provider at apply: ${D1}.client_secret. The plan did not show the new value.`);
-    expect(out).not.toContain("lost");
+    expect(out).toContain(`The provider's update ran on ${D1}; the plan did not show the value of client_secret. Check whatever reads it still works.`);
+    expect(out).not.toMatch(/lost|Secret updated/);
+    // Where the state read holds no value for it, the line says so.
+    f.run.units[1] = unit("app", 2, { acceptedChanges: [{ address: D1, attributes: ["client_secret"], kind: "overwrite", unknown: true }], keptLive: [`${D1}.client_secret`] });
+    expect(followUps(deckView(f)).map((x) => x.text).join(" ")).toContain(`The provider's update ran on ${D1}; the plan did not show the value of client_secret, and state does not hold it.`);
+  });
+
+  // The Cloudflare walk's facts, trimmed, with placeholder ids: the report is written, every list a folder lacks read as empty.
+  it("writes the page from the walk's facts: an every-run update, a secret the provider decided, and arguments kept live", () => {
+    const f = stateFacts();
+    const TOKEN = "cloudflare_zero_trust_access_service_token.ci";
+    const TUNNEL = "cloudflare_zero_trust_tunnel_cloudflared.origin";
+    const WORKER = "cloudflare_workers_script.api";
+    f.run.units[1] = unit("app", 2, {
+      stateTarget: "terraform.tfstate",
+      plan: plan({ noChanges: false, change: 1, everyRun: [D1] }),
+      acceptedChanges: [
+        { address: D1, attributes: ["file_size", "num_tables", "version"], kind: "computed", why: "the provider plans this on every run; your code asks for no change" },
+        { address: TOKEN, attributes: ["client_secret"], kind: "overwrite", unknown: true },
+      ],
+      codeEdits: [
+        { kind: "ignore_changes", file: "main.tf", address: TUNNEL, attributes: ["tunnel_secret"], secret: true },
+        { kind: "backend", file: "terraform.tf" },
+        { kind: "ignore_changes", file: "main.tf", address: WORKER, attributes: ["bindings"], secret: true },
+        { kind: "ignore_changes", file: "zone.tf", address: "cloudflare_zero_trust_access_application.portal", attributes: ["policies"] },
+        { kind: "variable_file", file: "terraform.tfvars" },
+      ],
+      keptLive: [`${TUNNEL}.tunnel_secret`, `${WORKER}.bindings`, `${TOKEN}.client_secret`],
+      commands: { init: "terraform init -reconfigure", plan: "terraform plan" },
+    });
+    const page = text(coldStartPage(f, WHEN));
+    expect(page).toContain("file_size, num_tables, version");
+    expect(page).toContain(`Kept live, not in state: ${TUNNEL}.tunnel_secret, ${WORKER}.bindings, ${TOKEN}.client_secret.`);
+    expect(page).toContain(`The provider's update ran on ${TOKEN}; the plan did not show the value of client_secret, and state does not hold it.`);
+    // A folder whose facts lack a list: still a page.
+    const bare = stateFacts();
+    bare.run.units[1] = unit("app", 2, { acceptedChanges: [{ address: D1, kind: "computed" }, { address: TOKEN, kind: "overwrite", unknown: true }], codeEdits: [{ kind: "ignore_changes", file: "main.tf" }], plan: plan({ everyRun: undefined }) });
+    expect(() => coldStartPage(bare, WHEN)).not.toThrow();
   });
 
   it("lists a secret argument kept live once", () => {

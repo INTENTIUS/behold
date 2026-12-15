@@ -1801,6 +1801,9 @@ export function secretUpdates(updates, { readBack = {}, importedValues = [], cho
       text: from.length ? overwriteText(u.address) : unknown ? unknownSecretText(u.address, sens) : writeText(u.address, sens),
       ...(unknown ? { unknown: true } : {}),
       ...(noEdit ? { noEdit: true } : {}),
+      // The secrets the import's read has no value for, and what the code's value of each refers to.
+      ...(Array.isArray(u.unheld) && u.unheld.length ? { unheld: u.unheld } : {}),
+      ...(Object.keys(refs).length ? { refs } : {}),
       others,
       // Keep (ignoring the secret attributes) removes the whole update only when nothing else of it is written, and an edit of the code can clear it.
       keepRemoves: drives.length === 0 && !noEdit,
@@ -1894,7 +1897,7 @@ export function planView(plan, opts = {}) {
       // The engine names the changed attributes the code leaves unset: the provider plans those.
       const unasked = (unaskedOf.get(u.address) || []).filter((a) => shown.includes(a));
       if (unasked.length) return { address: u.address, attrs: shown, onlyUnread: false, effect: "", unasked, unaskedAll: unasked.length === shown.length, text: unaskedText(u.address, shown, unasked), ...(u.values ? { values: u.values } : {}) };
-      return { address: u.address, attrs: shown, onlyUnread: false, effect: "", ...(shown.length ? {} : { unnamed: true }), text: `${u.address}: ${named}`, ...(u.values ? { values: u.values } : {}) };
+      return { address: u.address, attrs: shown, onlyUnread: false, effect: "", ...(shown.length ? {} : { unnamed: true }), text: `${u.address}: ${named}`, ...(u.values ? { values: u.values } : {}), ...(u.refsImported ? { refsImported: u.refsImported } : {}) };
     }
     const unread = (u.unread || []).filter((a) => attrs.includes(a));
     const named = attrs.length ? attrs.join(", ") : "attributes left unnamed in the plan text";
@@ -1902,7 +1905,7 @@ export function planView(plan, opts = {}) {
     const onlyUnread = attrs.length > 0 && unread.length === attrs.length;
     const same = sameValue.get(u.address);
     if (same) return { address: u.address, attrs, onlyUnread: false, effect: "", sameValue: true, text: same.text };
-    return { address: u.address, attrs, onlyUnread, effect: onlyUnread ? unreadEffect(attrs) : "", ...(attrs.length ? {} : { unnamed: true }), text: onlyUnread ? `${u.address}: ${unreadEffect(attrs)}.` : `${u.address}: ${named}`, ...(u.values ? { values: u.values } : {}) };
+    return { address: u.address, attrs, onlyUnread, effect: onlyUnread ? unreadEffect(attrs) : "", ...(attrs.length ? {} : { unnamed: true }), text: onlyUnread ? `${u.address}: ${unreadEffect(attrs)}.` : `${u.address}: ${named}`, ...(u.values ? { values: u.values } : {}), ...(u.refsImported ? { refsImported: u.refsImported } : {}) };
   });
   // terraform sets what it could not read back: one tick for the group. Each real difference: a tick each.
   const unread = changeList.filter((c) => c.onlyUnread);
@@ -2951,8 +2954,19 @@ export function nextToolShown(state, facts, report = facts.report) {
  * for each applied plan and the values made anew: a live secret overwritten
  * first. `line` says it in one sentence; "" when the applies changed nothing.
  */
-/** The words for a secret whose update the provider ran at apply, its new value not shown by the plan. */
-export const SECRET_UPDATED = "Secret updated by the provider at apply";
+/** The words for a secret whose update the provider ran at apply, its value not shown by the plan. Nothing more is known of the secret. */
+export const SECRET_UPDATED = "The provider's update ran";
+
+/**
+ * The sentence for one resource whose secret arguments the provider's update
+ * ran on: only what is known. The plan showed no value; "state does not hold
+ * it" only where the state read says so (notHeld).
+ */
+export function secretRanLine(address, attrs, notHeld = false) {
+  const a = (attrs || []).filter(Boolean);
+  const what = a.length ? `the value of ${a.length === 1 ? a[0] : `${a.slice(0, -1).join(", ")} and ${a[a.length - 1]}`}` : "the secret's value";
+  return `${SECRET_UPDATED} on ${address}; the plan did not show ${what}${notHeld ? `, and state does not hold ${a.length > 1 ? "them" : "it"}` : ""}.`;
+}
 
 export function appliedChanges(state, facts, rows) {
   const accepted = (facts.guide && facts.guide.accepted) || {};
@@ -2961,6 +2975,9 @@ export function appliedChanges(state, facts, rows) {
   const quiet = [];
   const everyRun = [];
   const secretRun = [];
+  // The secret arguments the state read holds no value for (readColdStartFacts keptLive): said so of a secret the provider's update ran on.
+  const notHeld = new Set(((facts.run && facts.run.units) || []).flatMap((u) => (u && Array.isArray(u.keptLive) ? u.keptLive : [])));
+  const ranLines = [];
   for (const r of rows || []) {
     if (!r.done) continue;
     // An update that changes no value is said apart, by its kind: no change asked of the account.
@@ -2969,12 +2986,16 @@ export function appliedChanges(state, facts, rows) {
       // The provider's own update on every run, applied with the rest: the apply's change, said as the provider's.
       else if (c.kind === "computed") everyRun.push((c.attributes || []).length ? `${c.address} (${c.attributes.join(", ")})` : c.address);
       // A secret the plan showed no new value for: the provider's update ran, and the plan said no more.
-      else if (c.kind === "overwrite" && c.unknown) secretRun.push(`${c.address} (${(c.attributes || []).join(", ")})`);
+      else if (c.kind === "overwrite" && c.unknown) {
+        const attrs = c.attributes || [];
+        secretRun.push(`${c.address} (${attrs.join(", ")})`);
+        ranLines.push(secretRanLine(c.address, attrs, attrs.length > 0 && attrs.every((a) => notHeld.has(`${c.address}.${a}`))));
+      }
       else (c.kind === "overwrite" ? over : other).push((c.attributes || []).length ? `${c.address} (${c.attributes.join(", ")})` : `${c.address} (an update that names no attribute)`);
     }
     for (const [address, choice] of Object.entries((state.generated && state.generated[r.key]) || {})) if (choice === "accept") other.push(`${address} (a new value)`);
   }
-  const lines = [...over.map((x) => `Secret value overwritten: ${x}.`), ...secretRun.map((x) => `${SECRET_UPDATED}: ${x}. The plan did not show the new value.`), ...(other.length ? [`Changed in place: ${other.join(", ")}.`] : []), ...(everyRun.length ? [`Updated by the provider, as on every run: ${everyRun.join(", ")}.`] : [])];
+  const lines = [...over.map((x) => `Secret value overwritten: ${x}.`), ...ranLines, ...(other.length ? [`Changed in place: ${other.join(", ")}.`] : []), ...(everyRun.length ? [`Updated by the provider, as on every run: ${everyRun.join(", ")}.`] : [])];
   const n = over.length + secretRun.length + other.length + everyRun.length;
   const st = quiet.filter((c) => c.quietKind === "state").length;
   const nv = quiet.length - st;
@@ -3151,7 +3172,8 @@ export function goneAtFirstRead(graph) {
 
 export function someoneElses(diff, touched = () => false, appliedSet = new Set(), owners = new Map(), wrote = () => false, goneBefore = new Set()) {
   const all = sameObjectSpelledTwice((diff && diff.diff && diff.diff.nodes) || {});
-  const own = { reading: 0, status: 0, record: 0, copied: 0, settled: 0, followed: 0 };
+  // platform: the objects counted under reading and status, so the sentence names them.
+  const own = { reading: 0, status: 0, record: 0, copied: 0, settled: 0, followed: 0, platform: [] };
   // Made, at any depth, by a resource an apply of this recovery wrote to: a new revision of a rebuilt function, read off the later listing.
   const madeBy = (diff && diff.madeBy) || {};
   const madeByWritten = (key, seen = new Set()) => (Array.isArray(madeBy[key]) ? madeBy[key] : []).some((o) => !seen.has(o) && (seen.add(o), wrote(o) || madeByWritten(o, seen)));
@@ -3162,6 +3184,7 @@ export function someoneElses(diff, touched = () => false, appliedSet = new Set()
   const kept = (n) => {
     const k = ownChange(n, appliedSet);
     if (k) own[k]++;
+    if (k === "reading" || k === "status") own.platform.push(n);
     return !k && !touched(n && n.key);
   };
   const changed = [];
@@ -3274,7 +3297,7 @@ export function listingDifferences(diff, applied, appliedSet = new Set(), touche
   const removed = d.removed;
   const changed = d.changed.map((c) => c.node);
   const res = (n) => `${n} resource${n === 1 ? "" : "s"}`;
-  const ownSay = [own.record ? `The applies wrote ${own.record} of their own ${OWN_CHANGES.records[0].what}.` : "", own.reading + own.status ? `${res(own.reading + own.status)} changed only in what the platform reports: readings and status.` : "", copiedLine(own.copied), followedLine(own.followed), settledLine(own.settled), uncomparedLine(d.uncompared)].filter(Boolean);
+  const ownSay = [own.record ? `The applies wrote ${own.record} of their own ${OWN_CHANGES.records[0].what}.` : "", own.reading + own.status ? `${res(own.reading + own.status)} changed only in what the platform reports, readings and status: ${names(own.platform || [])}.` : "", copiedLine(own.copied), followedLine(own.followed), settledLine(own.settled), uncomparedLine(d.uncompared)].filter(Boolean);
   if (!added.length && !removed.length && !changed.length) return ownSay;
   const out = [];
   const made = [added.length ? `created ${res(added.length)}: ${names(added)}` : "", removed.length ? `deleted ${res(removed.length)}: ${names(removed)}` : ""].filter(Boolean);

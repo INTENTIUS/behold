@@ -2793,6 +2793,66 @@ export function stateAddresses(doc: unknown): string[] | undefined {
   return out.sort();
 }
 
+/** On a kept plan read's resource: the top-level arguments its values hold as null. Names only. */
+export const STATE_NULLS = "behold_null";
+
+/**
+ * The arguments a state holds no value for, as "<address>.<argument>": from a
+ * plan read's prior state as kept ({@link STATE_NULLS}), or from a state file.
+ */
+export function stateNullArgs(doc: unknown, stateFile = ""): Set<string> {
+  const out = new Set<string>();
+  const root = (doc as { prior_state?: { values?: { root_module?: unknown } } } | undefined)?.prior_state?.values?.root_module;
+  const walk = (m: unknown) => {
+    const mod = m as { resources?: unknown[]; child_modules?: unknown[] } | undefined;
+    for (const r of Array.isArray(mod?.resources) ? mod!.resources : []) {
+      const x = r as { mode?: unknown; address?: unknown; [STATE_NULLS]?: unknown };
+      if (x.mode === "managed" && typeof x.address === "string" && Array.isArray(x[STATE_NULLS])) for (const k of x[STATE_NULLS]) if (typeof k === "string") out.add(`${x.address}.${k}`);
+    }
+    for (const c of Array.isArray(mod?.child_modules) ? mod!.child_modules : []) walk(c);
+  };
+  if (root && typeof root === "object") walk(root);
+  if (stateFile) {
+    try {
+      const st = JSON.parse(readFileSync(stateFile, "utf8")) as { resources?: { mode?: string; module?: string; type?: string; name?: string; instances?: { index_key?: string | number; attributes?: Record<string, unknown> }[] }[] };
+      for (const r of st.resources ?? []) {
+        if (r.mode !== "managed" || !r.type || !r.name) continue;
+        for (const i of r.instances ?? []) {
+          const key = i.index_key === undefined ? "" : typeof i.index_key === "number" ? `[${i.index_key}]` : `[${JSON.stringify(i.index_key)}]`;
+          const address = `${r.module ? `${r.module}.` : ""}${r.type}.${r.name}${key}`;
+          for (const [k, v] of Object.entries(i.attributes ?? {})) if (v === null) out.add(`${address}.${k}`);
+        }
+      }
+    } catch {
+      // no state file
+    }
+  }
+  return out;
+}
+
+/**
+ * The arguments kept live that the state holds no value for, each once as
+ * "<address>.<argument>": every argument an ignore_changes edit of this
+ * recovery keeps (and did not take out again) that the import read had no
+ * value for (the edit's secret mark) or that the state holds as null, and
+ * every secret the provider's update decided at apply that the state holds as
+ * null. Derived from the edits ledger and the state read, whichever question
+ * led to them.
+ */
+export function keptLiveNotHeld(edits: readonly { kind: string; address?: string; attributes?: string[]; removed?: boolean; secret?: boolean }[], accepted: readonly { address: string; attributes: string[]; kind: string; unknown?: boolean }[], nulls: ReadonlySet<string>): string[] {
+  const on = new Map<string, boolean>();
+  for (const e of edits) {
+    if (e.kind !== "ignore_changes" || !e.address) continue;
+    for (const a of e.attributes ?? []) {
+      const k = `${e.address}.${a}`;
+      if (e.removed) on.delete(k);
+      else if (e.secret || nulls.has(k)) on.set(k, true);
+    }
+  }
+  for (const c of accepted) if (c.kind === "overwrite" && c.unknown) for (const a of c.attributes) if (nulls.has(`${c.address}.${a}`)) on.set(`${c.address}.${a}`, true);
+  return [...on.keys()];
+}
+
 export function stateIds(doc: unknown): string[] {
   const d = doc as { prior_state?: { values?: { root_module?: unknown } } } | undefined;
   const out = new Set<string>();
@@ -5937,6 +5997,8 @@ export interface ColdStartRunFacts {
     stateIds?: Record<string, string>;
     /** The code edits in this unit's folder. */
     codeEdits?: Array<{ kind: Exclude<CodeEdit["kind"], "set_aside">; file: string; address?: string; attributes?: string[]; removed?: boolean; secret?: boolean; commit?: string }>;
+    /** The arguments kept live that the state holds no value for, as "<address>.<argument>" (keptLiveNotHeld). */
+    keptLive?: string[];
     /**
      * Moving to a new backend: what the engine reads of the unit now. Its
      * release dry run counts the tagged resources and the records; its plan
@@ -6382,6 +6444,11 @@ function keptModule(m: unknown): unknown {
       ...(r.index !== undefined ? { index: scalarOf(r.index) } : {}),
       values: pickKeys(maskBy(r.values, r.sensitive_values), KEPT_RESOURCE_VALUES),
       ...(r.sensitive_values !== undefined ? { sensitive_values: r.sensitive_values } : {}),
+      // The arguments the read holds no value for: names only, never a value.
+      ...((): Record<string, string[]> => {
+        const nulls = Array.isArray(r[STATE_NULLS]) ? (r[STATE_NULLS] as unknown[]).filter((k): k is string => typeof k === "string") : isObj(r.values) ? Object.keys(r.values).filter((k) => r.values[k] === null).sort() : [];
+        return nulls.length ? { [STATE_NULLS]: nulls } : {};
+      })(),
     })),
     child_modules: (Array.isArray(m.child_modules) ? m.child_modules : []).map(keptModule).filter(Boolean),
   };
@@ -6668,6 +6735,7 @@ export async function readColdStartFacts(dir: string, env: NodeJS.ProcessEnv = p
     }
   }
   const facts: ColdStartRunFacts = { units: [] };
+  const nullsOf = new Map<string, Set<string>>();
   if (kept.ending) facts.ending = kept.ending;
   const list = rec("list");
   const relist = rec("relist");
@@ -6820,6 +6888,8 @@ export async function readColdStartFacts(dir: string, env: NodeJS.ProcessEnv = p
         readers.push({ address: g.address, readers: (g.consumers ?? []).filter((c) => c.address).map((c) => ({ address: c.address!, effect: c.action === "replace" ? "replace" : c.action === "update" ? "update" : "none" })) });
       }
       const showRec = rec("tfshow", root.dir, d);
+      // What the new state holds no value for: the newest plan read's prior state, and a state file in the folder.
+      nullsOf.set(key, stateNullArgs(read ? jsonOf(out("tfshow", root.dir, d)) : undefined, target && !target.startsWith("s3://") ? join(project, target) : ""));
       const outside = outsideOf(rootDir, listedScopes([list?.line, relist?.line, ...FAMILIES.filter((f) => f !== "aws").flatMap((f) => [rec("list", undefined, "", f)?.line, rec("relist", undefined, "", f)?.line])]), pairsText, report);
       // Secrets, from the plan's own sensitivity marks: the provider's schema and the code's sensitive variables.
       const name = d ? `${root.dir} (${d})` : root.dir;
@@ -6929,6 +6999,11 @@ export async function readColdStartFacts(dir: string, env: NodeJS.ProcessEnv = p
       const mine = facts.codeEdits.filter((e) => (u.root === "." ? !e.file.includes("/") || !facts.units.some((o) => o.root !== "." && e.file.startsWith(`${o.root}/`)) : e.file.startsWith(`${u.root}/`)));
       if (mine.length) u.codeEdits = mine;
     }
+  // Each unit's arguments kept live that its state holds no value for.
+  for (const u of facts.units) {
+    const live = keptLiveNotHeld(u.codeEdits ?? [], u.acceptedChanges, nullsOf.get(unitKey(u.root, u.deployment ?? "")) ?? new Set());
+    if (live.length) u.keptLive = live;
+  }
   // Code terraform's generator wrote: in the state once a plan started after it was kept says no changes.
   const gen = (kept.codeEdits ?? []).filter((e) => e.kind === "generated_code" && e.address);
   if (gen.length) {

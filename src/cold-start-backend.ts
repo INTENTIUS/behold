@@ -868,6 +868,15 @@ export interface PlanChange {
   sensitiveUnknown?: string[];
   /** For each of {@link sensitive}: what its expression in the code refers to (`var.x`, `random_password.p.result`). */
   sensitiveRefs?: Record<string, string[]>;
+  /**
+   * For an update: changed attributes, none of them sensitive or unknown after,
+   * whose code value refers only to resources this same plan imports. The
+   * planned value is known and is the code's; the difference is how the
+   * import's read reports it.
+   */
+  refsImported?: string[];
+  /** Of {@link sensitive}: those with a secret part the import's read has no value for (null or absent before, set after). The state cannot hold it from the read. */
+  unheld?: string[];
   /** For an update: each changed attribute's old and new value, as {@link planValues} reads them. */
   values?: PlanValues;
   /** For an update with no changed value: the top-level attributes whose sensitivity mark alone differs. terraform records it in state and calls no provider. */
@@ -911,7 +920,7 @@ export function planPathKey(steps: unknown): string {
 export interface PlanRead {
   changes: PlanChange[];
   creates: string[];
-  updates: { address: string; attrs: string[]; unknownOnly?: string[]; unread?: string[]; liveEqual?: Record<string, string>; sensitive?: string[]; sensitiveUnknown?: string[]; sensitiveRefs?: Record<string, string[]>; values?: PlanValues; marksOnly?: string[] }[];
+  updates: { address: string; attrs: string[]; unknownOnly?: string[]; unread?: string[]; liveEqual?: Record<string, string>; sensitive?: string[]; sensitiveUnknown?: string[]; sensitiveRefs?: Record<string, string[]>; unheld?: string[]; refsImported?: string[]; values?: PlanValues; marksOnly?: string[] }[];
   deletes: string[];
   replaces: string[];
   /** Replaces of an object the plan also imports: the import set these arguments otherwise than the code. */
@@ -1034,6 +1043,18 @@ function planValues(ch: Record<string, unknown>, attrs: string[], sensitive: str
   return out;
 }
 
+/**
+ * Whether a sensitive argument has a secret part the read before the change
+ * has no value for: a part the after-mark covers, set (or unknown) after, and
+ * null or absent before, at any depth (list and map elements, nested blocks).
+ */
+export function secretUnread(before: unknown, after: unknown, unknown: unknown, mark: unknown): boolean {
+  const at = (v: unknown, k: string | number): unknown => (Array.isArray(v) ? v[k as number] : isRec(v) ? v[k as string] : undefined);
+  if (mark === true) return ((after !== null && after !== undefined) || unknown === true) && (before === null || before === undefined);
+  const keys: (string | number)[] = Array.isArray(mark) ? mark.map((_, i) => i) : isRec(mark) ? Object.keys(mark) : [];
+  return keys.some((k) => secretUnread(at(before, k), at(after, k), unknown === true ? true : at(unknown, k), at(mark, k)));
+}
+
 /** A saved plan's JSON, read. Undefined when it is not one. */
 export function readPlanJson(doc: unknown): PlanRead | undefined {
   if (!isRec(doc) || !Array.isArray(doc.resource_changes)) return undefined;
@@ -1084,7 +1105,10 @@ export function readPlanJson(doc: unknown): PlanRead | undefined {
     const marksOnly = action === "update" && !shown.length ? marksChanged(ch) : [];
     // A secret whose planned value is wholly unknown: the provider decides it at apply, and the plan shows no new value for it.
     const sensitiveUnknown = sensitive.filter((k) => isRec(ch.after_unknown) && (ch.after_unknown as Record<string, unknown>)[k] === true);
-    changes.push({ address: rc.address, type: typeof rc.type === "string" ? rc.type : "", action, importing, attrs: shown, ...(marksOnly.length ? { marksOnly } : {}), ...(unknownOnly.length ? { unknownOnly } : {}), ...(sensitiveUnknown.length ? { sensitiveUnknown } : {}), ...(unread.length ? { unread } : {}), ...(Object.keys(liveEqual).length ? { liveEqual } : {}), ...(typeof idv === "string" ? { id: idv } : {}), ...(sensitive.length ? { sensitive } : {}), ...(Object.keys(values).length ? { values } : {}) });
+    // A secret part the read before the change has no value for: the state cannot hold it from the import.
+    const at = (v: unknown, k: string) => (isRec(v) ? v[k] : undefined);
+    const unheld = sensitive.filter((k) => secretUnread(at(ch.before, k), at(ch.after, k), at(ch.after_unknown, k), at(ch.after_sensitive, k)));
+    changes.push({ address: rc.address, type: typeof rc.type === "string" ? rc.type : "", action, importing, attrs: shown, ...(marksOnly.length ? { marksOnly } : {}), ...(unknownOnly.length ? { unknownOnly } : {}), ...(sensitiveUnknown.length ? { sensitiveUnknown } : {}), ...(unheld.length ? { unheld } : {}), ...(unread.length ? { unread } : {}), ...(Object.keys(liveEqual).length ? { liveEqual } : {}), ...(typeof idv === "string" ? { id: idv } : {}), ...(sensitive.length ? { sensitive } : {}), ...(Object.keys(values).length ? { values } : {}) });
   }
   // Configuration resources with their module path, to find who refers to whom.
   const configs: { address: string; expressions: unknown }[] = [];
@@ -1102,6 +1126,29 @@ export function readPlanJson(doc: unknown): PlanRead | undefined {
     const left = c.unknownOnly.filter((k) => !(k in ex));
     if (left.length) c.unknownOnly = left;
     else delete c.unknownOnly;
+  }
+  // An update's attributes whose code refers only to resources this plan imports, with the planned value known and nothing secret.
+  const importedConf = new Set(changes.filter((c) => c.importing).map((c) => configAddress(c.address)));
+  const rawOf = new Map(doc.resource_changes.filter(isRec).map((rc) => [String(rc.address), isRec(rc.change) ? rc.change : {}] as const));
+  for (const c of changes) {
+    if (c.action !== "update" || !c.attrs.length) continue;
+    const conf = configs.find((x) => x.address === configAddress(c.address));
+    const ex = conf && isRec(conf.expressions) ? conf.expressions : {};
+    const target = configAddress(c.address);
+    const local = target.replace(/^(module\.[^.]+\.)*/, "");
+    const modPrefix = target.slice(0, target.length - local.length);
+    const ch = rawOf.get(c.address) ?? {};
+    const after = isRec(ch.after_unknown) ? ch.after_unknown : {};
+    const as = isRec(ch.after_sensitive) ? ch.after_sensitive : {};
+    const bs = isRec(ch.before_sensitive) ? ch.before_sensitive : {};
+    const ok = c.attrs.filter((k) => {
+      if ((c.sensitive ?? []).includes(k) || marked(after[k]) || marked(as[k]) || marked(bs[k])) return false;
+      const refs = [...referencesOf(ex[k])];
+      if (!refs.length) return false;
+      // Every reference names a managed resource of this module that the plan imports.
+      return refs.every((r) => !/^(var|local|data|module|each|count|path|terraform|self)\./.test(r) && [...importedConf].some((a) => a.startsWith(modPrefix) && (r === a.slice(modPrefix.length) || r.startsWith(`${a.slice(modPrefix.length)}.`) || r.startsWith(`${a.slice(modPrefix.length)}[`))));
+    });
+    if (ok.length) c.refsImported = ok;
   }
   // What each overwritten secret's expression refers to: a variable read back from this resource, or a generated value.
   for (const c of changes) {
@@ -1137,7 +1184,7 @@ export function readPlanJson(doc: unknown): PlanRead | undefined {
   return {
     changes,
     creates: changes.filter((c) => c.action === "create").map((c) => c.address),
-    updates: changes.filter((c) => c.action === "update").map((c) => ({ address: c.address, attrs: c.attrs, ...(c.marksOnly ? { marksOnly: c.marksOnly } : {}), ...(c.unknownOnly ? { unknownOnly: c.unknownOnly } : {}), ...(c.unread ? { unread: c.unread } : {}), ...(c.liveEqual ? { liveEqual: c.liveEqual } : {}), ...(c.sensitive ? { sensitive: c.sensitive, sensitiveRefs: c.sensitiveRefs ?? {} } : {}), ...(c.sensitiveUnknown ? { sensitiveUnknown: c.sensitiveUnknown } : {}), ...(c.values ? { values: c.values } : {}) })),
+    updates: changes.filter((c) => c.action === "update").map((c) => ({ address: c.address, attrs: c.attrs, ...(c.marksOnly ? { marksOnly: c.marksOnly } : {}), ...(c.unknownOnly ? { unknownOnly: c.unknownOnly } : {}), ...(c.unread ? { unread: c.unread } : {}), ...(c.liveEqual ? { liveEqual: c.liveEqual } : {}), ...(c.sensitive ? { sensitive: c.sensitive, sensitiveRefs: c.sensitiveRefs ?? {} } : {}), ...(c.sensitiveUnknown ? { sensitiveUnknown: c.sensitiveUnknown } : {}), ...(c.unheld ? { unheld: c.unheld } : {}), ...(c.refsImported ? { refsImported: c.refsImported } : {}), ...(c.values ? { values: c.values } : {}) })),
     deletes: changes.filter((c) => c.action === "delete").map((c) => c.address),
     replaces: changes.filter((c) => c.action === "replace" && !c.importing).map((c) => c.address),
     // The attributes that force the replace (the plan's replace_paths), not every attribute the plan shows changing.
