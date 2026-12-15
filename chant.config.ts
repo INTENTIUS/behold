@@ -6,7 +6,11 @@
 //   headlamp-behold           surfaces/headlamp-behold           plugin tarball on a GitHub release, headlamp-behold-v<version>
 //   backstage-plugin-behold   surfaces/backstage-plugin-behold   dynamic-plugin image on ghcr.io, backstage-plugin-behold-v<version>
 //   argocd-behold             surfaces/argocd-behold             extension tarball on a GitHub release, argocd-behold-v<version>
-//   vscode-behold             surfaces/vscode-behold             .vsix on a GitHub release, vscode-behold-v<version>
+//
+// The VS Code extension (surfaces/vscode-behold) and the container image
+// (release/behold-image) are workspaces of their own, off the train: a train
+// cuts every member before it publishes any, so a member whose cut fails holds
+// back the rest.
 //
 // `just release` dispatches .github/workflows/release.yml, which `just
 // release-workflow` renders from this file (never edit it by hand). The run
