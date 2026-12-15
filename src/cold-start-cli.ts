@@ -549,7 +549,8 @@ type Action =
   | { kind: "apply"; unit?: Unit; command: string; text: string[]; offer?: Offer; oldBackend?: { line: string; steps: string[] }; aside?: boolean }
   /** `end`: the walk's own stop at its end (Choose or Done not complete), with no other folder's work left. */
   /** `chosen`: the person left it for themselves where nothing else goes on, so the wizard stops on it. */
-  | { kind: "fix"; text: string[]; lines?: string[]; unit?: Unit; aside?: boolean; end?: boolean; chosen?: boolean }
+  /** `install`: the stop names a tool to install; stopping is the marked choice, since checking again finds it only once it is on PATH. */
+  | { kind: "fix"; text: string[]; lines?: string[]; unit?: Unit; aside?: boolean; end?: boolean; chosen?: boolean; install?: boolean }
   | { kind: "failed"; text: string[]; tail?: string[]; lines?: string[]; unit?: Unit; run?: RunId }
   | { kind: "usage"; text: string[]; lines?: string[]; after?: string[]; need?: Need }
   | { kind: "recovered"; text: string[]; after?: string[] };
@@ -695,6 +696,8 @@ export interface Outcome {
   aside?: boolean;
   /** The person left this stop for themselves and nothing else goes on: the wizard ends on it. */
   chosen?: boolean;
+  /** The stop names a tool to install: stopping is the marked choice. */
+  install?: boolean;
   /** At the first apply: the old backend's one line, and its steps behind `?`. */
   oldBackend?: { line: string; steps: string[] };
   /** The wizard: the person pressed q. */
@@ -1475,6 +1478,8 @@ class Session {
   waitingUnits: Unit[] = [];
   /** The folders that read a folder set aside, each with the folder it waits on: out of the walk with it. */
   asideWaiting = new Map<string, string>();
+  /** terraform was found on PATH at Open: the check is not asked again in this process. */
+  terraformFound = false;
 
   /**
    * Folders, or deployments (`<folder>#<name>`) of a folder deployed more than
@@ -2393,13 +2398,29 @@ function secondListing(s: Session, since: number, once: boolean): Action | undef
   return undefined;
 }
 
-function decideOpen(s: Session): Action | undefined {
+/**
+ * The ending that gets the state back runs terraform for init and plan, so
+ * it is looked for at Open, before any question and before any file is
+ * written. The new-backend ending runs none. Each showing looks again at the
+ * PATH, so terraform installed into a directory already on it passes.
+ */
+async function terraformStop(s: Session): Promise<Action | undefined> {
+  if (s.terraformFound || s.state.choice === "stateless") return undefined;
+  const check = await s.get("/api/cold-start/check?run=tfinit");
+  const tool = ((check && check.checks) || []).find((c: Any) => c.key === "tool");
+  if (!tool || tool.status !== "fail") {
+    s.terraformFound = true;
+    return undefined;
+  }
+  return { kind: "fix", install: true, text: ["terraform is not on PATH.", "Install terraform, then start behold again from a terminal where `terraform version` runs. Your answers so far are kept."] };
+}
+
+async function decideOpen(s: Session): Promise<Action | undefined> {
   const open = G.openFacts(s.F.files);
   // Every folder set aside by the person: the walk ends at Done, which names each one and why.
   if (!open.roots && s.aside.size && s.waitingUnits.length && [...s.aside].every((k) => s.asideHeld(k))) return { kind: "recovered", text: [`Not finished. ${s.waitingUnits.length === 1 ? "The one folder is" : `All ${s.waitingUnits.length} folders are`} set aside, so nothing in this repository is in a state yet.`] };
   if (!open.roots) return { kind: "fix", text: [open.line, ...open.open] };
-  // The old service's cut-off is one checklist, asked once before the first apply.
-  return undefined;
+  return terraformStop(s);
 }
 
 /** A provider's scope variable asked at List: what this shell implies for it (the active gcloud project) is said, and typed in on the wizard's screen. A candidate only. */
@@ -7932,6 +7953,21 @@ export function leftFilesLine(changes: readonly { status: string; file: string }
   return `New files left in the repository: ${items.length === 1 ? items[0] : `${items.slice(0, -1).join(", ")} and ${items[items.length - 1]}`}.`;
 }
 
+/**
+ * Done's lines on a provider lock file terraform's init rewrote: per folder,
+ * one line that says so and, in a git repository, the line that puts the
+ * committed file back. The ledger carries the file (src/cold-start-run.ts).
+ */
+export function lockRewriteLines(written: readonly { file: string; how?: string; by?: string }[], repo: boolean, label: (dir: string) => string): string[] {
+  return written
+    .filter((w) => w.how === "edited" && w.by === G.LOCK_REWRITTEN_BY)
+    .map((w) => {
+      const dir = dirname(w.file);
+      const back = repo ? ` \`git checkout -- ${w.file}\` puts the committed one back.` : "";
+      return `${label(dir === "." ? "." : dir)}: ${G.LOCK_REWRITTEN_BY}.${back}`;
+    });
+}
+
 async function stateCounts(s: Session): Promise<{ lines: string[]; word: string }> {
   const f = await s.get("/api/cold-start/facts");
   // The report's own status, from the same facts the report reads: the terminal says what the report says.
@@ -8304,7 +8340,7 @@ function toOutcome(a: Action, status: boolean): Outcome {
     case "apply":
       return { exit: EXIT.apply, kind: "apply", text: a.text, command: a.command, ...(a.unit ? { unit: a.unit.key } : {}), ...(a.offer ? { offer: a.offer } : {}), ...(a.oldBackend ? { oldBackend: a.oldBackend } : {}), ...(a.aside ? { aside: true } : {}) };
     case "fix":
-      return { exit: EXIT.fix, kind: "fix", text: a.text, ...(a.lines ? { lines: a.lines } : {}), ...(a.unit ? { unit: a.unit.key } : {}), ...(a.aside ? { aside: true } : {}), ...(a.chosen ? { chosen: true } : {}) };
+      return { exit: EXIT.fix, kind: "fix", text: a.text, ...(a.lines ? { lines: a.lines } : {}), ...(a.unit ? { unit: a.unit.key } : {}), ...(a.aside ? { aside: true } : {}), ...(a.chosen ? { chosen: true } : {}), ...(a.install ? { install: true } : {}) };
     case "failed":
       return { exit: EXIT.failed, kind: "failed", text: a.text, ...(a.lines ? { lines: a.lines } : {}), ...(a.tail ? { tail: a.tail } : {}), ...(a.run ? { run: a.run } : {}), ...(a.unit ? { unit: a.unit.key } : {}) };
     case "usage":
@@ -8662,6 +8698,7 @@ async function runBody(s: Session, o: Options, io: ColdStartCliIO, wiz: boolean)
       const git = await s.get("/api/cold-start/git").catch(() => null);
       const left = git && Array.isArray(git.changes) ? leftFilesLine(git.changes, (s.F.written as Any[]) || []) : "";
       if (left) out.text.push(left);
+      out.text.push(...lockRewriteLines((s.F.written as Any[]) || [], !!(git && git.repo), (dir) => G.folderLabel(dir, s.F)));
       out.after = [...(out.after ?? []), ...g.rest];
     }
     if (out.kind === "recovered" && !o.status) {
@@ -9563,7 +9600,8 @@ async function textScreen(s: Session, t: Term, out: Outcome, repeat = false): Pr
   // Every stop offers a way on that is honoured: the folder set aside while another goes on, else stopping here.
   // Both ways on are choices, the first marked and recommended: Enter takes the marked one; s is the second's key too.
   const other = asideKey ? { key: "s", label: "set this folder aside", value: `aside:${asideKey}` } : { key: "s", label: "stop here, keep everything", value: "stop" };
-  const options = [{ label: `${again} (recommended)`, value: "again" }, { label: other.label, value: other.value }];
+  // A tool to install is found only once it is on PATH: stopping to install it is the marked choice.
+  const options = out.install ? [{ label: `${other.label} (recommended)`, value: other.value }, { label: again, value: "again" }] : [{ label: `${again} (recommended)`, value: "again" }, { label: other.label, value: other.value }];
   return menu(t, where(s), { question: q || (out.kind === "failed" ? "A run failed." : "Something to fix first."), body: [...body, ...(needs.length ? ["", ...needs] : [])], options, keys: [other], ...beholdKey(s, out.unit ?? "") });
 }
 

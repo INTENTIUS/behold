@@ -91,7 +91,7 @@ import { KEPT_MARK, keptValueEdits, generatedBlocks, maskSecretImportIds, addVal
 import { valueProvider } from "./cold-start-backend.ts";
 import { applyBackendEdit, applyRemoteStateEdit, backendEdit, editSha, findBackendBlock, hostedJsonFile, lineDiff, ignoreChangesEdit, argumentValueEdit, ignoredNow, removeIgnoreEdit, unfinishedOps, commonStem, oldServiceHits, outputNames, outsideResources, moduleCalls, localModuleDirs, setAsideEdit, keepReadersPlan, instanceAsideEdit, instanceReaders, readsOnlyForOrder, dropDependsOnEdit, putBackEdit, SET_ASIDE_MARK, sensitiveVariables, tfvarsSetting, planSecrets, type OldServiceHit, moduleCopyTargets, moduleSubdir, moduleSourceEdit, registryName, remoteModules, valuesEdit, versionNotes, writeFileEdit, type FileEdit, cloudWorkspaceName, deploymentHint, findCloudBlock, localStatePath, planSummary, readPlanJson, remoteReads, sensitiveChanged, SENSITIVE_CHANGED, SENSITIVE_MASK, remoteStateEdit, stateKey, supportsLockfile, updatesFromText, upstreamCandidates, type StatePlace, type PlanValues } from "./cold-start-backend.ts";
 // @ts-expect-error plain browser ESM: the old backend's follow-ups, the same words the guide says
-import { bucketObjects, CASE_BLIND_IDS, everyRunOnly, oldBackendSteps, ownershipOf } from "../web/cold-start-steps.js";
+import { bucketObjects, CASE_BLIND_IDS, LOCK_REWRITTEN_BY, everyRunOnly, oldBackendSteps, ownershipOf } from "../web/cold-start-steps.js";
 import { applyEstateOutputsEdit, enginePlanRead, estateOutputsEdit, publishedOutputs, publishedValues } from "./cold-start-outputs.ts";
 import { userIndexDir } from "./graph-db/sources.ts";
 import { awsCredentialSource, tfFiles } from "./index-defaults.ts";
@@ -1131,7 +1131,7 @@ export const defaultResolve: ResolveTool = (tool, env) => {
   if (tool === "terraform") {
     const tf = onPath("terraform", env);
     if (tf) return { cmd: tf, pre: [], from: tf };
-    return { missing: "terraform is not on the PATH behold started with.", fix: "Install terraform, then restart behold from a terminal where terraform runs." };
+    return { missing: "terraform is not on the PATH behold started with.", fix: "Install terraform, then start behold again from a terminal where terraform runs." };
   }
   const bad = missingEngineBin(env);
   if (bad) return { missing: `CHOUDOUFU_BIN is set to ${bad}, and there is no file there.`, fix: "Point CHOUDOUFU_BIN at the engine you built, or unset it to use choudoufu on PATH. Then restart behold." };
@@ -2043,6 +2043,37 @@ export const engineArgs = (rootDir: string, argv: string[]): string[] => [`-chdi
 
 /** The lock file an engine call must leave as it found it: its bytes, or that there was none. */
 export const LOCK_FILE = ".terraform.lock.hcl";
+
+const lockFirst = new Map<string, { bytes: Buffer | undefined }>();
+
+/**
+ * The folder's lock file as it was before the first terraform init behold ran
+ * there (kept for the process: a later init does not move it). Undefined when
+ * the folder had none, which init then makes new.
+ */
+function lockBytesBefore(project: string, root: string, path: string): { bytes: Buffer } | undefined {
+  const key = `${resolve(project)}\u0000${root}`;
+  if (!lockFirst.has(key)) lockFirst.set(key, { bytes: existsSync(path) ? readFileSync(path) : undefined });
+  const first = lockFirst.get(key)!;
+  return first.bytes ? { bytes: first.bytes } : undefined;
+}
+
+/**
+ * Whether the lock file git tracks in this folder differs from what git has
+ * (`git diff --quiet`); a folder outside git, or a file git does not track,
+ * is compared with the bytes read before the first init.
+ */
+export function lockRewritten(rootDir: string, before: Buffer | undefined, env: NodeJS.ProcessEnv): boolean {
+  const path = join(rootDir, LOCK_FILE);
+  if (!existsSync(path)) return false;
+  env = { ...env, PATH: env.PATH || process.env.PATH };
+  const tracked = spawnSync("git", ["ls-files", "--error-unmatch", "--", LOCK_FILE], { cwd: rootDir, env, encoding: "utf8", shell: false, timeout: 10_000 });
+  if (tracked.status === 0) {
+    const d = spawnSync("git", ["diff", "--quiet", "--", LOCK_FILE], { cwd: rootDir, env, encoding: "utf8", shell: false, timeout: 10_000 });
+    if (d.status === 0 || d.status === 1) return d.status === 1;
+  }
+  return before !== undefined && !readFileSync(path).equals(before);
+}
 
 /** Before an engine call: the folder's lock file as it is, with a copy under `unitDir`. */
 export function snapshotLock(rootDir: string, unitDir: string): { had: boolean; bytes?: Buffer } {
@@ -3819,6 +3850,8 @@ export function coldStartRunner(deps: RunnerDeps) {
     const before = root !== undefined ? new Set(e.writes(files).filter((f) => existsSync(join(rootDir, f)))) : new Set<string>();
     // The engine must leave the folder's lock file as it found it.
     const lock = e.tool === "engine" && root !== undefined ? snapshotLock(rootDir, unitDir) : undefined;
+    // terraform init rewrites the provider lock file: its bytes before the first init of the folder are what a folder outside git is compared with.
+    const lockBefore = id === "tfinit" && root !== undefined ? lockBytesBefore(project, root, join(rootDir, LOCK_FILE)) : undefined;
     let ended = false;
     let a: Active;
     const end = (patch: Partial<RunRecord>) => {
@@ -3927,6 +3960,7 @@ export function coldStartRunner(deps: RunnerDeps) {
       if (root !== undefined) {
         const now = e.writes(files).filter((f) => existsSync(join(rootDir, f)));
         noteWrites(project, now.map((f) => ({ file: rel(root, f), how: before.has(f) ? ("edited" as const) : ("created" as const), by: RUN_WORDS[id] })));
+        if (id === "tfinit" && lockBefore && lockRewritten(rootDir, lockBefore.bytes, env())) noteWrites(project, [{ file: rel(root, LOCK_FILE), how: "edited", by: LOCK_REWRITTEN_BY }]);
       }
       // A plan that says no changes: the imports file is evidence of how the state came back. Keep a copy under cold-start-record/.
       if (id === "tfplan" && done.state === "succeeded" && root !== undefined && planSummary(text)?.noChanges && existsSync(join(rootDir, files.imports))) {

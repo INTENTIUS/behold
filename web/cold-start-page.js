@@ -14,7 +14,7 @@
 // can disagree. The report names no product but its own maker, in the small
 // provenance line on page 1. The page has no script and loads nothing: its
 // style is inline and its pictures are inline SVG.
-import { MARKER_TAGS, pairedTypes, addressTable, appliedNames, closingCount, indexSources, ownershipLine, ownershipReasons, OWNERSHIP_RUNGS, shellWord, someoneElses, goneAtFirstRead, uncomparedLine, appliedQuietLine, stampWords, copiedLine, followedLine, settledLine, stampedKeys, diffOwners, markerChanges, noImportWords, bucketWords, putBackFlag, unitKeyOf, SECRET_UPDATED, planSettled, everyRunLine, keptLiveArgs } from "./cold-start-steps.js";
+import { MARKER_TAGS, pairedTypes, addressTable, appliedNames, closingCount, indexSources, ownershipLine, ownershipReasons, OWNERSHIP_RUNGS, shellWord, someoneElses, goneAtFirstRead, uncomparedLine, appliedQuietLine, stampWords, copiedLine, followedLine, settledLine, stampedKeys, diffOwners, markerChanges, noImportWords, bucketWords, putBackFlag, unitKeyOf, SECRET_UPDATED, planSettled, everyRunLine, keptLiveArgs, LOCK_REWRITTEN_BY } from "./cold-start-steps.js";
 
 /**
  * The nouns the page says the estate's cloud with: the run's own (one
@@ -791,7 +791,9 @@ function undoView(written, git, units, folderName) {
     // A file the recovery made and took out again is gone, as before. One it edited that git does not track was new to git: it is listed to delete too.
     const created = ws.filter((w) => w.how === "created" || (w.how === "edited" && repo && changes && !tracked(w.file))).map((w) => w.file);
     const byHand = !repo ? ws.filter((w) => w.how === "edited").map((w) => w.file) : [];
-    return { folder: r === "." && !hasRootUnit ? "Other files" : folderName(r), line: back.length ? `git checkout -- ${back.map(shellWord).join(" ")}` : "", back, created, byHand };
+    // A provider lock file terraform's init rewrote: its own row, with the line that puts the committed one back.
+    const lock = ws.filter((w) => w.how === "edited" && w.by === LOCK_REWRITTEN_BY).map((w) => ({ file: w.file, git: repo && tracked(w.file) }));
+    return { folder: r === "." && !hasRootUnit ? "Other files" : folderName(r), line: back.length ? `git checkout -- ${back.map(shellWord).join(" ")}` : "", back, created, byHand, lock };
   });
 }
 
@@ -1598,6 +1600,7 @@ function pageUndo(v) {
 <p class="lede">To put a folder back as it was, run its git line from the repository's top folder. Then delete each new file it lists.</p>
 ${table(["Folder", "Put back with git", "New files to delete"], rows)}
 ${v.undo.some((u) => u.created.some((f) => /(^|\/)cold-start-record\//.test(f))) ? `<p class="say" data-closing="record">${esc(RECORD_SAY)}</p>` : ""}
+${v.undo.flatMap((u) => u.lock.map((l) => `<p class="say" data-closing="undo-lock">${esc(`${u.folder}: ${LOCK_REWRITTEN_BY}.${l.git ? ` git checkout -- ${shellWord(l.file)} puts the committed one back.` : ""}`)}</p>`)).join("\n")}
 ${byHand.map((u) => `<p class="say">Put back ${esc(andList(u.byHand))} by hand. This repository is not in git.</p>`).join("\n")}
 ${keeps.length ? `<h3>The undo leaves</h3><ul class="steps" data-closing="undo-leaves">${keeps.map((k) => `<li>${esc(k)}</li>`).join("")}</ul>` : ""}
 ${written.length ? `<p class="say">After the undo, Terraform loses track of these resources again.</p>` : ""}`;

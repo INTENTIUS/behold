@@ -128,6 +128,10 @@ interface Opts {
   dry?: (root: string, cwd: string, env: NodeJS.ProcessEnv) => object | undefined;
   /** The engine pairs other families' listings (-index-scope), and a kubernetes listing writes its index under the cluster of the context it names. */
   k8s?: boolean;
+  /** terraform init's output for a folder, with exit 1: the stand-in prints it instead of initializing. */
+  tfInit?: (root: string) => string | undefined;
+  /** What terraform init writes to the folder's .terraform.lock.hcl, by folder, when it initializes. */
+  lockOnInit?: (root: string) => string | undefined;
   /** The imports run gives aws_vpc.main no ownership marker, with this reason in the engine's words. */
   noMarker?: string;
 }
@@ -339,7 +343,13 @@ function harness(o: Opts = {}) {
         const refused = (o.refused?.(root, opts.env) ?? []).map((x) => ({ ...x, status: "REFUSED" }));
         return out(c, JSON.stringify({ entries: [{ address: "aws_vpc.main", status: "IMPORT", ...(o.noMarker ? { ownership: "none", ownership_reason: o.noMarker } : {}) }, ...refused], recovered }));
       }
-      if (args[0] === "init") return out(c, "Terraform has been successfully initialized!\n");
+      if (args[0] === "init") {
+        const bad = o.tfInit?.(root);
+        if (bad !== undefined) return out(c, bad, 1);
+        const lock = o.lockOnInit?.(root);
+        if (lock !== undefined) writeFileSync(join(opts.cwd, ".terraform.lock.hcl"), lock);
+        return out(c, "Terraform has been successfully initialized!\n");
+      }
       if (args[0] === "plan" && a.includes("-generate-config-out=")) {
         // terraform's generator: code for each import block with none, or an error naming one.
         const to = args.find((x) => x.startsWith("-generate-config-out="))!.slice("-generate-config-out=".length);
@@ -8024,5 +8034,128 @@ describe("behold cold-start: the engine put in place on a fresh run", () => {
     expect(installed).toBe(true);
     expect(screens.filter((x) => /: check it\./.test(x)), screens.slice(-3).join("\n=====\n")).toEqual([]);
     expect(r.code, screens.slice(-3).join("\n=====\n")).toBe(EXIT.recovered);
+  });
+});
+
+// A recovery that gets the state back runs terraform: it is looked for at Open, before any question and any write.
+describe("behold cold-start: terraform missing, found at Open", () => {
+  const missing: ResolveTool = (tool, env) => (tool === "terraform" ? { missing: "terraform is not on the PATH behold started with.", fix: "Install terraform, then start behold again from a terminal where terraform runs." } : resolveOk(tool, env));
+  const tfFiles = (dir: string) => ["net", "app"].map((r) => readFileSync(join(dir, r, "main.tf"), "utf8"));
+
+  it("in the wizard: the first screen is the stop, stopping is marked, and nothing is run or written", async () => {
+    const h = harness();
+    const before = tfFiles(h.dir);
+    const t = autoTerm(10);
+    const r = await h.run(FIRST, { term: t as never, ...applyRunner(h), coldStartRun: { ...h.io().coldStartRun!, resolve: missing } });
+    const screens = t.screens();
+    const first = screens.find((x) => /terraform is not on PATH/.test(x)) ?? "";
+    expect(first, screens.join("\n=====\n")).toContain("terraform is not on PATH.");
+    expect(first.replace(/\s+/g, " ")).toContain("Install terraform, then start behold again from a terminal where `terraform version` runs. Your answers so far are kept.");
+    expect(first).toMatch(/› 1 {2}stop here, keep everything \(recommended\)\n\s+2 {2}check again/);
+    expect(first).not.toMatch(/\(recommended\)[^\n]*check again|check again \(recommended\)/);
+    // The stop is the first screen of the walk: no question came before it.
+    expect(screens.findIndex((x) => /terraform is not on PATH/.test(x))).toBeLessThanOrEqual(1);
+    expect(h.calls, JSON.stringify(h.calls)).toEqual([]);
+    expect(tfFiles(h.dir)).toEqual(before);
+    expect(existsSync(join(h.dir, "net", "terraform.tf"))).toBe(false);
+    expect(r.code).not.toBe(EXIT.recovered);
+    expect(t.out.join("")).toContain("Everything so far is kept");
+  });
+
+  it("check again looks at the PATH again: terraform installed since passes and the walk goes on", async () => {
+    const h = harness();
+    let installed = false;
+    const resolve: ResolveTool = (tool, env) => (installed ? resolveOk(tool, env) : missing(tool, env));
+    const t = autoTerm(200, (screen) => {
+      if (/terraform is not on PATH/.test(screen) && !installed) {
+        installed = true;
+        return "2";
+      }
+      return undefined;
+    });
+    const r = await h.run(FIRST, { term: t as never, ...applyRunner(h), coldStartRun: { ...h.io().coldStartRun!, resolve } });
+    const screens = t.screens();
+    expect(installed).toBe(true);
+    expect(screens.filter((x) => /terraform is not on PATH/.test(x)).length, screens.slice(-2).join("\n=====\n")).toBe(1);
+    expect(h.calls.length).toBeGreaterThan(0);
+    expect(r.code, screens.slice(-3).join("\n=====\n")).toBe(EXIT.recovered);
+  });
+
+  it("the new-backend ending needs no terraform and is not stopped", async () => {
+    const h = harness();
+    const t = autoTerm(10);
+    await h.run([...FIRST, "--ending", "stateless"], { term: t as never, ...applyRunner(h), coldStartRun: { ...h.io().coldStartRun!, resolve: missing } });
+    expect(t.screens().some((x) => /terraform is not on PATH/.test(x)), t.screens().join("\n=====\n")).toBe(false);
+  });
+
+  it("without a terminal the same stop is the answer, with the whole fix line", async () => {
+    const h = harness();
+    const r = await h.run([...FIRST, "--plain"], { ...applyRunner(h), coldStartRun: { ...h.io().coldStartRun!, resolve: missing } });
+    expect(r.out + r.err).toContain("terraform is not on PATH.");
+    expect(r.out + r.err).toContain("start behold again from a terminal where `terraform version` runs");
+    expect(h.calls).toEqual([]);
+  });
+});
+
+// A configuration error at terraform init is the code's, said with terraform's own line, never as a download failure.
+describe("behold cold-start: terraform init stops on the code", () => {
+  const ENC = "Initializing the backend...\n\nError: Terraform encountered problems during initialisation, including problems\nwith the configuration, described below.\n\nThe Terraform configuration must be valid before initialization so that\nTerraform can determine which modules and providers need to be installed.\n\nError: Unsupported block type\n\n  on terraform.tf line 4, in terraform:\n   4:   encryption {\n\nBlocks of type \"encryption\" are not expected here.\n";
+  const NET = "Initializing provider plugins...\n\nError: Failed to query available provider packages\n\nCould not retrieve the list of available versions for provider hashicorp/aws: could not connect to registry.terraform.io: dial tcp: i/o timeout\n";
+
+  it("in the wizard: the stop names the code and its line, quotes terraform, and says nothing of the internet", async () => {
+    const h = harness({ tfInit: () => ENC });
+    const t = autoTerm(120);
+    const r = await h.run(FIRST, { term: t as never, ...applyRunner(h) });
+    const screens = t.screens();
+    const s = screens.find((x) => /terraform init \(/.test(x) && /Unsupported block type/.test(x)) ?? "";
+    expect(s.replace(/\s+/g, " "), screens.slice(-3).join("\n=====\n")).toContain("terraform init stopped on the code: Error: Unsupported block type (terraform.tf:4)");
+    expect(s).toContain("Blocks of type \"encryption\" are not expected here.");
+    expect(s).not.toMatch(/internet|could not be downloaded|module source/);
+    expect(r.code).not.toBe(EXIT.recovered);
+  });
+
+  it("in the wizard: a registry or network failure keeps the download wording", async () => {
+    const h = harness({ tfInit: () => NET });
+    const t = autoTerm(120);
+    await h.run(FIRST, { term: t as never, ...applyRunner(h) });
+    const s = t.screens().find((x) => /could not be downloaded/.test(x)) ?? "";
+    expect(s, t.screens().slice(-3).join("\n=====\n")).toContain("Check this computer's internet connection");
+    expect(s).not.toContain("stopped on the code");
+  });
+});
+
+// terraform init rewrites a committed provider lock file: Done names it, per folder, with the line that puts the committed one back.
+describe("behold cold-start: a provider lock file terraform init rewrote", () => {
+  const COMMITTED = '# This file is maintained automatically by "tofu init".\nprovider "registry.opentofu.org/hashicorp/aws" {\n  version = "5.0.0"\n}\n';
+  const REWRITTEN = '# This file is maintained automatically by "terraform init".\nprovider "registry.terraform.io/hashicorp/aws" {\n  version = "5.0.0"\n}\n';
+  const git = (dir: string, ...a: string[]) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", ...a], { cwd: dir });
+
+  it("in the wizard: a committed lock file init changed is named on Done with its git line, and nothing new is asked", async () => {
+    const h = harness({ lockOnInit: (root) => (root === "net" ? REWRITTEN : undefined) });
+    writeFileSync(join(h.dir, "net", ".terraform.lock.hcl"), COMMITTED);
+    git(h.dir, "init", "-q");
+    git(h.dir, "add", ".");
+    git(h.dir, "commit", "-qm", "code");
+    const t = autoTerm(200);
+    const r = await h.run(FIRST, { term: t, ...applyRunner(h), coldStartRun: { ...h.io().coldStartRun!, git: (d, env) => defaultGit(d, { ...env, PATH: process.env.PATH }) } });
+    expect(r.code, t.screens().slice(-2).join("\n==\n")).toBe(EXIT.recovered);
+    const done = (t.screens().filter((x) => /^Cold Start[^\n]*\n\nRecovered/.test(x)).at(-1) ?? "").replace(/\s+/g, " ");
+    expect(done).toContain("net: terraform's init rewrote the provider lock file. `git checkout -- net/.terraform.lock.hcl` puts the committed one back.");
+    // The folder whose init left the file as it was is not named.
+    expect(done).not.toContain("app: terraform's init rewrote");
+    expect(readFileSync(join(h.dir, "net", ".terraform.lock.hcl"), "utf8")).toBe(REWRITTEN);
+  });
+
+  it("a folder outside git is compared with the file read before the first init", async () => {
+    const h = harness({ lockOnInit: () => REWRITTEN });
+    writeFileSync(join(h.dir, "net", ".terraform.lock.hcl"), COMMITTED);
+    writeFileSync(join(h.dir, "app", ".terraform.lock.hcl"), REWRITTEN);
+    const t = autoTerm(200);
+    const r = await h.run(FIRST, { term: t, ...applyRunner(h), coldStartRun: { ...h.io().coldStartRun!, git: () => ({ repo: false, branch: "", changes: [] }) } });
+    expect(r.code, t.screens().slice(-2).join("\n==\n")).toBe(EXIT.recovered);
+    const done = (t.screens().filter((x) => /^Cold Start[^\n]*\n\nRecovered/.test(x)).at(-1) ?? "").replace(/\s+/g, " ");
+    expect(done).toContain("net: terraform's init rewrote the provider lock file.");
+    expect(done).not.toContain("git checkout -- net/.terraform.lock.hcl");
+    expect(done).not.toContain("app: terraform's init rewrote");
   });
 });

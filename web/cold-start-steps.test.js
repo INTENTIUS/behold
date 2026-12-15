@@ -518,6 +518,19 @@ describe("a run's state and its one next action", () => {
     expect(runView("list", entry, r({ state: "timed-out" }), null, "", at)).toMatchObject({ headline: "Stopped after 10 minutes without finishing.", action: { kind: "retry" } });
   });
 
+  it("says a configuration error at terraform init as the code's, and a download failure as the network's", () => {
+    const code = failureHelp("tfinit", { tail: ["Initializing the backend...", "Error: Terraform encountered problems during initialisation, including problems", "with the configuration, described below.", "Terraform can determine which modules and providers need to be installed.", "Error: Unsupported block type", "  on terraform.tf line 4, in terraform:", "   4:   encryption {", 'Blocks of type "encryption" are not expected here.'] });
+    expect(code.what).toBe("terraform init stopped on the code: Error: Unsupported block type (terraform.tf:4)");
+    expect(`${code.what} ${code.fix}`).not.toMatch(/internet|downloaded|module source/);
+    expect(failureHelp("tfinit", { tail: ["Error: Unsupported argument", "  on main.tf line 12, in resource \"aws_vpc\" \"main\":"] }).what).toBe("terraform init stopped on the code: Error: Unsupported argument (main.tf:12)");
+    expect(failureHelp("tfinit", { tail: ["Error: Invalid provider configuration", "  on main.tf line 2:"] }).what).toBe("terraform init stopped on the code: Error: Invalid provider configuration (main.tf:2)");
+    for (const net of ["Error: Failed to query available provider packages", "could not connect to registry.terraform.io: dial tcp: i/o timeout", "Error: Failed to download module"]) {
+      expect(failureHelp("tfinit", { tail: [net] }).what).toBe("The folder's providers or modules could not be downloaded.");
+    }
+    // The words "providers" and "modules" in terraform's own preface are not a download.
+    expect(failureHelp("tfinit", { tail: ["Terraform can determine which modules and providers need to be installed."] }).what).toMatch(/stopped with/);
+  });
+
   it("explains a failure in plain words from the tool's own lines", () => {
     expect(failureHelp("list", { tail: ["ExpiredToken: The security token included in the request is expired"] }).what).toMatch(/expired/);
     expect(failureHelp("pair", { startError: "spawn choudoufu ENOENT" }).action).toMatchObject({ kind: "run", run: "install" });
