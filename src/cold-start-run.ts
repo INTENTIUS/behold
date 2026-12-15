@@ -549,7 +549,7 @@ export async function initFileLock(cache: string, pollMs = 250): Promise<() => v
 }
 
 /** The engine release behold fetches when none is in place. */
-export const ENGINE_VERSION = "0.38.0";
+export const ENGINE_VERSION = "0.39.0";
 export const ENGINE_RELEASES = "https://github.com/INTENTIUS/choudoufu/releases/download";
 
 /**

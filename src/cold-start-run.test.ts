@@ -155,7 +155,7 @@ describe("the run table", () => {
       tfinit: ["terraform", "init", "-input=false", "-no-color", "-reconfigure"],
       tfplan: ["terraform", "plan", "-input=false", "-no-color", "-lock=false", "-out=<cache>/plan.tfplan"],
       tfshow: ["terraform", "show", "-json", "-no-color", "<cache>/plan.tfplan"],
-      install: ["fetch", "fetch", "choudoufu 0.38.0"],
+      install: ["fetch", "fetch", "choudoufu 0.39.0"],
       bucket: ["engine", "live-bucket", "-bucket=acme-records", "-region=us-east-1", "-bucket-owner=123456789012", "-json"],
       init: ["engine", "init", "-input=false", "-no-color"],
       dryrun: ["engine", "live-import", "-no-color", "-ids=pairs.jsonl", "-json"],
