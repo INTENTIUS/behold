@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { fromScope, scopeKindsOf, fromFiles, fromLive, fromLogs, fromNames, fromTags, fromValidation, listBuckets, liveNameCount, prefixHolds, varType, varUses, type AwsCall } from "./cold-start-finds.ts";
+import { fromScope, scopeKindsOf, fromFiles, fromLive, fromLogs, fromNames, fromTags, fromValidation, listBuckets, liveNameCount, prefixHolds, varPlaces, varType, varUses, type AwsCall } from "./cold-start-finds.ts";
 
 function repo(files: Record<string, string>): string {
   const dir = mkdtempSync(join(tmpdir(), "behold-finds-"));
@@ -247,5 +247,64 @@ describe("a scope variable's value from the environment", () => {
     const probe = (k: string) => (k === "project" ? { value: "quill-test-4821", source: "the active gcloud project" } : undefined);
     expect(fromScope([d], "project_id", probe as never)).toEqual([{ value: "quill-test-4821", source: "the active gcloud project", route: "env" }]);
     expect(fromScope([d], "sub", probe as never)).toEqual([]);
+  });
+
+  it("reads the account of a family set on each resource from the family's table", () => {
+    const d = mkdtempSync(join(tmpdir(), "scope-"));
+    writeFileSync(join(d, "main.tf"), 'variable "account_id" {}\nvariable "zone" {}\n\nresource "cloudflare_d1_database" "app" {\n  account_id = var.account_id\n  name       = "app"\n}\n\nresource "x_thing" "y" {\n  account_id = var.zone\n}\n');
+    expect(scopeKindsOf([d], "account_id")).toEqual(["cloudflare account"]);
+    // The same argument on a family with no row: no scope.
+    expect(scopeKindsOf([d], "zone")).toEqual([]);
+  });
+});
+
+describe("the places a variable is used", () => {
+  it("names a resource argument at any depth, and every other use by its block", () => {
+    const d = mkdtempSync(join(tmpdir(), "places-"));
+    writeFileSync(
+      join(d, "main.tf"),
+      [
+        'variable "token" { sensitive = true }',
+        'resource "x_script" "api" {',
+        '  name = "api"',
+        "  bindings = [",
+        '    { name = "PLAIN", text = "a" },',
+        '    { name = "TOKEN", text = var.token },',
+        "  ]",
+        "}",
+        'resource "x_thing" "nested" {',
+        "  settings {",
+        "    inner {",
+        "      value = var.token",
+        "    }",
+        "  }",
+        "}",
+        "",
+      ].join("\n"),
+    );
+    expect(varPlaces(d, "token")).toEqual({ args: [{ address: "x_script.api", arg: "bindings" }, { address: "x_thing.nested", arg: "settings" }], outputs: [], others: [] });
+    writeFileSync(
+      join(d, "more.tf"),
+      [
+        'provider "x" {',
+        "  api_token = var.token",
+        "}",
+        'data "x_zone" "z" {',
+        "  name = var.token",
+        "}",
+        'resource "x_thing" "counted" {',
+        '  count = var.token == "" ? 0 : 1',
+        "}",
+        'output "token" {',
+        "  value     = var.token",
+        "  sensitive = true",
+        "}",
+        "",
+      ].join("\n"),
+    );
+    const p = varPlaces(d, "token");
+    expect(p.outputs).toEqual(["token"]);
+    expect(p.others).toEqual(expect.arrayContaining(["the provider block x", "the data source x_zone.z", "the count of x_thing.counted"]));
+    expect(p.others).toHaveLength(3);
   });
 });

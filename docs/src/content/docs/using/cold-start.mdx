@@ -34,8 +34,11 @@ A clean `terraform plan`.
 | Azure | your `az` login; behold asks `az` for a token and takes its default subscription or the one you pick; or set `BEHOLD_AZURE_TOKEN` | a subscription | a file in each folder; records in a folder or Azure Blob Storage | — | 10 resources; every resource, tag and role assignment unchanged |
 | Google Cloud | your `gcloud` login; behold asks `gcloud` for a fresh token for each listing, engine and terraform run, hands it to the provider as `GOOGLE_OAUTH_ACCESS_TOKEN`, and takes its default project or the one you pick; or set `BEHOLD_GCP_TOKEN`; your own `GOOGLE_OAUTH_ACCESS_TOKEN`, `GOOGLE_APPLICATION_CREDENTIALS` or `GOOGLE_CREDENTIALS` takes precedence | a project | a file in each folder; records in a folder or Cloud Storage | — | 10 resources; every resource, label and IAM policy unchanged |
 | Kubernetes | the kubeconfig context your code names, else the current one; `KUBE_CONFIG_PATH` names the file when the provider block has no `config_path`; a sign-in command in the kubeconfig runs as kubectl runs it; an EKS cluster your code reads takes your AWS credentials | a cluster's namespaces | a file in each folder; records in a folder | objects a controller made: ReplicaSets, Pods, EndpointSlices | 10 objects; every `resourceVersion` unchanged |
+| Cloudflare | an API token in `CLOUDFLARE_API_TOKEN`; `CLOUDFLARE_ACCOUNT_ID` names the account when your code takes it from a variable | an account and its zones | a file in each folder; records in a folder | — | 30 of 30 resources in state |
 
 An Azure resource pairs on its resource id, compared without regard to letter case. The import uses the spelling your code renders. A child that no subscription listing returns pairs beside its paired parent and a provider read confirms it. A role assignment pairs on its scope, principal and role.
+
+Cloudflare returns a secret once, when it is made. behold keeps each such value live with `ignore_changes`, and Done lists it as kept live. Cloudflare's provider updates a D1 database's size readings on every run; `terraform plan` shows that one update after the recovery, and Done names it.
 
 When your code takes its project from a variable, behold offers the active gcloud project and you confirm it. Import ids use the project id where the inventory gives a project number. A secret version pairs under its paired secret. IAM grants the inventory search misses pair beside their parent from the code. A listing drops rows whose parent is gone and stores no one's email.
 
@@ -281,7 +284,23 @@ Your repository mounts at `/work`. The `behold-cache` volume keeps your answers 
 
 The first run fetches the newest terraform your `required_version` allows. It checks the download against the published SHA256SUMS and keeps it on the volume. `-e TERRAFORM_VERSION=1.9.8` picks a version.
 
+The image runs terraform when the first argument is `terraform`, so the plan lines on the Done screen go after the image name:
+
+```sh
+docker run --rm -it --user "$(id -u):$(id -g)" \
+  -v "$PWD:/work" -w /work \
+  -v behold-cache:/var/cache/behold \
+  -v "$HOME/.aws:/tmp/.aws" -e AWS_PROFILE \
+  ghcr.io/intentius/behold:latest terraform -chdir=cluster plan
+```
+
 Behind a proxy, pass `-e HTTPS_PROXY -e HTTP_PROXY -e NO_PROXY` on `docker run`. The terraform and engine downloads go through the proxy, and hosts listed in `NO_PROXY` go direct.
+
+## OpenTofu repositories
+
+behold matches your code and writes the import blocks with its own engine. It runs terraform for init, plan and apply: terraform from your PATH with npm, and the terraform the image fetches with Docker. A repository written for OpenTofu recovers when terraform accepts its code too, with terraform installed beside `tofu` on the npm path. `tofu plan` on the recovered state then reports no changes.
+
+Code terraform rejects, such as an `encryption` block, stops the recovery at `terraform init` with terraform's error. The `imports.tf` behold wrote by then holds every import, and `tofu plan` reads it.
 
 ## Without a terminal
 
@@ -305,7 +324,7 @@ Keep any old copy of the state file you find. The new state goes in a new place.
 platform.example.com (organisation quillfield) may still hold a state for these folders. Switch it off there before you change anything with this state.
 To switch it off: Lock or delete these folders' workspaces on platform.example.com (organisation quillfield); Remove its webhook from this repository; Remove the cloud role or keys it used; Stop CI from planning or applying through it.
 This line writes the state. The plan changes nothing in your account.
-Run it yourself in your terminal. Then run behold cold-start again: it plans again until the plan says no changes.
+Run it yourself in your terminal. Then run behold cold-start again: it plans again until the plan shows no changes or only the provider's every-run update.
 terraform plans again and asks for yes before it writes. A sensitive variable takes its value from TF_VAR_<name> in that shell.
 ```
 
@@ -345,7 +364,7 @@ behold Cold Start and terrafound start from the code you already have; Terraform
 | Generated values (`random_password`, `random_id`) | yes | not documented | not documented | not documented | yes |
 | Workspace variables, secret ones included | partial | yes | not documented | not documented | partial |
 | Lists the account again and compares | yes | not documented | not documented | not documented | not documented |
-| Clouds | AWS, Azure, Google Cloud, Kubernetes | not documented | any provider | AWS, Azure, Google Cloud and more | AWS |
+| Clouds | AWS, Azure, Google Cloud, Kubernetes, Cloudflare | not documented | any provider | AWS, Azure, Google Cloud and more | AWS |
 
 Checked on 2026-12-12 against these pages: [Spacelift Break Glass](https://spacelift.io/break-glass) and its [migration tool](https://docs.spacelift.io/product/migrating-to-spacelift), [Terraform import](https://developer.hashicorp.com/terraform/language/import), [OpenTofu import](https://opentofu.org/docs/language/import/), [Terraformer](https://github.com/GoogleCloudPlatform/terraformer), [terrafound](https://github.com/indent-com/terrafound).
 

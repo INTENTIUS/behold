@@ -109,6 +109,8 @@ export function beholdStages(base: ImageBase): CiImageStage[] {
       `TF_PLUGIN_CACHE_DIR=${CACHE}/plugins`,
       // The serve answers outside the container; the docs publish its port on 127.0.0.1 only.
       "BEHOLD_HOST=0.0.0.0",
+      // behold says the lines it prints in the image's terms: the docker run line, terraform -chdir, the cache volume.
+      "BEHOLD_IMAGE=1",
     ],
     args: ["BEHOLD_PACKAGE", "BEHOLD_EXTRA", "ENGINE_FILE", "TERRAFORM_VERSION"],
     steps: [

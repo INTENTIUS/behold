@@ -1,6 +1,6 @@
 // behold#1273: the cold-start result as a deck of pages. Facts in, HTML out; no browser.
 import { describe, expect, it } from "vitest";
-import { COLD_START_PAGE_FILE, FOLLOW_UP_CODES, NEXT_TOOL, TERRAGUCCI_LINK, coldStartPage, deckView, followUps, gainedMarkers, nextToolBand, otherChanges, placeWord, reportView, resourceWords, whenText } from "./cold-start-page.js";
+import { COLD_START_PAGE_FILE, FOLLOW_UP_CODES, NEXT_TOOL, TERRAGUCCI_LINK, coldStartPage, deckView, followUps, gainedMarkers, nextToolBand, otherChanges, placeWord, reportView, resourceWords, whenText, planYourselfLines, planShowsWords } from "./cold-start-page.js";
 
 const ACCT = "123456789012";
 const WHEN = "2026-12-12T10:20:00Z";
@@ -239,7 +239,7 @@ describe("the cold-start report deck", () => {
     const r = reportView(f);
     expect(r.status.word).toBe("Not finished: 4 of 4 folders are open: net, app, notify (stage) and notify (prod).");
     expect(r.rows[1].after.big).toBe("0 of 9");
-    expect(r.rows[1].note).toBe("9 wait for their folder's release dry run and a clean plan.");
+    expect(r.rows[1].note).toBe("9 wait for their folder's release dry run and a plan with no changes.");
     expect(r.line).toEqual({ text: "The account was not scanned a second time.", tone: "none" });
   });
 
@@ -254,15 +254,15 @@ describe("the cold-start report deck", () => {
     expect(cells(html)[0]).toEqual(["state", "None", "3 of 4", "state files in S3"]);
     expect(cells(html)[1]).toEqual(["resources", "0 of 9", "7 of 9", "in state"]);
     expect(cells(html)[2]).toEqual(["plan", "No state", "3 of 4", "plans show no changes"]);
-    expect(html).toContain('data-note="resources">1 is not linked to a live resource yet. 1 wait for a clean terraform plan.</span>');
+    expect(html).toContain('data-note="resources">1 is not linked to a live resource yet. 1 wait for a terraform plan that confirms the state.</span>');
     expect(html).toContain('<p class="line none" data-closing="account-line">');
     const p2 = pageOf(html, "folders");
     expect(p2).toMatch(/data-unit="app">.*data-h="In state after">0 <span class="sub warn">not done<\/span>.*1 to add <span class="sub warn">1 left<\/span>/);
     expect(p2).not.toMatch(/data-unit="net">.*not done/);
     // The state file page lists every deployment: page 1's count is a count of its rows.
-    expect(text(pageOf(html, "where"))).toContain("app s3://qf-state/app/terraform.tfstate No clean plan yet");
-    expect([...pageOf(html, "where").matchAll(/Clean terraform plan/g)]).toHaveLength(3);
-    expect(text(pageOf(html, "where"))).toContain("3 of 4 state files are proven by a clean terraform plan.");
+    expect(text(pageOf(html, "where"))).toContain("app s3://qf-state/app/terraform.tfstate terraform plan shows changes");
+    expect([...pageOf(html, "where").matchAll(/terraform plan shows no changes/g)]).toHaveLength(3);
+    expect(text(pageOf(html, "where"))).toContain("3 of 4 state files are proven by a terraform plan that shows no changes.");
     // The resource list gives an id only to a resource with a match.
     const res = pageOf(html, "resources");
     expect(res).toMatch(/<td data-h="Address">aws_thing\.app_0<\/td>.*fn-0/);
@@ -386,6 +386,14 @@ describe("the cold-start report deck", () => {
     expect(t).not.toContain("are not in this code");
   });
 
+  it("says how the listed count adds up when the listing's bases are known: the code's own, the platform's, and those with no code", () => {
+    const f = stateFacts();
+    f.run.notInCode = [{ where: "Cloudflare account 00000000000000000000000000000000", count: 20, listed: 59, platform: 9 }, { where: "AWS account 123456789012", count: 2, listed: 5, platform: 0 }];
+    const t = text(pageOf(coldStartPage(f, WHEN), "account"));
+    expect(t).toContain("Of the 59 resources of the kinds this code uses in Cloudflare account 00000000000000000000000000000000, 30 are the code's own, 9 the platform made itself, and 20 have no code in this repository.");
+    expect(t).toContain("Of the 5 resources of the kinds this code uses in AWS account 123456789012, 3 are the code's own and 2 have no code in this repository.");
+  });
+
   it("names each scope's own listing counts when an account and a cluster were listed", () => {
     const f = stateFacts();
     f.run.scopeListings = [
@@ -443,6 +451,13 @@ describe("the cold-start report deck", () => {
     expect(warn).toMatch(/data-closing="safety"><svg[^>]*><path d="M12 2\.8L22\.2 20\.5H1\.8Z"/);
   });
 
+  it("undo names a provider lock file terraform's init rewrote, with the line that puts the committed one back", () => {
+    const f = stateFacts({ written: [{ file: "net/.terraform.lock.hcl", how: "edited", by: "terraform's init rewrote the provider lock file" }], git: { repo: true, changes: [{ status: " M", file: "net/.terraform.lock.hcl" }] } });
+    const t = text(pageOf(coldStartPage(f, WHEN), "undo"));
+    expect(t).toContain("net: terraform's init rewrote the provider lock file. git checkout -- net/.terraform.lock.hcl puts the committed one back.");
+    expect(t).toContain("net git checkout -- net/.terraform.lock.hcl");
+  });
+
   it("undo lists every folder's line and says what it leaves", () => {
     const f = stateFacts({ written: [{ file: "net/backend.tf", how: "edited" }, { file: "net/imports.tf", how: "created" }, { file: "notify/imports.stage.tf", how: "created" }, { file: "notify/imports.prod.tf", how: "created" }, { file: "app/backend.tf", how: "edited" }], git: { repo: true } });
     f.run.units[0] = unit("net", 3, { acceptedChanges: [{ address: "aws_thing.net_1", attributes: ["policy"], kind: "unread" }] });
@@ -452,7 +467,7 @@ describe("the cold-start report deck", () => {
     expect(t).toContain("app git checkout -- app/backend.tf");
     expect(t).toContain("notify notify/imports.stage.tf notify/imports.prod.tf");
     expect(t).toContain("To put a folder back as it was, run its git line from the repository's top folder. Then delete each new file it lists.");
-    expect(t).toContain("The 4 state files in S3. They stay where they are.");
+    expect(t).toContain("The undo leaves the 4 state files where they are: s3://qf-state/net/terraform.tfstate, s3://qf-state/app/terraform.tfstate, s3://qf-state/notify/stage/terraform.tfstate and s3://qf-state/notify/prod/terraform.tfstate.");
     expect(t).not.toContain("Account changes lists them.");
     expect(t).toContain("After the undo, Terraform loses track of these resources again.");
     expect(t.toLowerCase()).not.toContain("guide");
@@ -545,7 +560,7 @@ describe("the cold-start report deck", () => {
     expect([...html.matchAll(/data-page="([\w-]+)"/g)].map((m) => m[1])).toEqual(["before-after", "rely", "folders", "account", "accepted", "generated", "hand", "where", "undo", "resources", "next"]);
     expect(html).toContain("Page 10 of 11");
     expect(html).toContain("Page 11 of 11");
-    expect(text(pageOf(html, "hand"))).toContain("Manual matches A person chose the live resource for 2 resources. A clean plan confirms each object fits the code. It cannot tell apart objects the code describes identically. Folder Resources net 2");
+    expect(text(pageOf(html, "hand"))).toContain("Manual matches A person chose the live resource for 2 resources. The plan after the import confirms each object fits the code. It cannot tell apart objects the code describes identically. Folder Resources net 2");
     expect(pageOf(html, "resources")).toContain('<td data-h="Address">aws_thing.net_0</td><td data-h="Folder">net</td><td data-h="Deployment"></td><td data-h="ID" class="id">vpc-0abc</td>');
   });
 
@@ -631,7 +646,7 @@ describe("the cold-start report deck", () => {
     expect(text(pageOf(html, "next"))).toContain("aws_thing.app_0 app No match is on record.");
     expect(accountLine(html)).toBe("Two scans show nothing created, changed or deleted in us-east-1.");
     expect(html).toContain('<p class="line none" data-closing="account-line">');
-    expect(pageOf(html, "account")).toContain('<span class="n">12</span><span class="k">resources in the latest scan');
+    expect(pageOf(html, "account")).toContain('<span class="n">12</span><span class="k">resources of every kind in the latest scan');
   });
   // The expert's review: what a Terraform-core reader and a corporate audience need.
   /** The state fixture with every optional fact the run record can carry. */
@@ -709,7 +724,7 @@ describe("the cold-start report deck", () => {
 
   it("E4: Changes in this recovery lists each code edit once, with the cost of an ignore", () => {
     const t = text(pageOf(coldStartPage(fullFacts(), WHEN), "accepted"));
-    expect(t).toContain("Code changed to reach No changes: 3");
+    expect(t).toContain("Code changed by this recovery: 3");
     expect(t).toContain("3 settings in 2 blocks are set to be ignored. Terraform no longer updates these from the code.");
     expect(t).toContain("Settings ignored net/main.tf aws_thing.net_0 filename, publish f09c595");
     expect(t).toContain("Reads another folder's state net/data.tf data.terraform_remote_state.x 2db4b80");
@@ -728,12 +743,12 @@ describe("the cold-start report deck", () => {
     expect(res).toMatch(/aws_thing\.net_0<\/td>.*data-h="Matched by">code identifiers</);
     expect(res).toMatch(/aws_thing\.net_1<\/td>.*data-h="Matched by">tags</);
     expect(res).toMatch(/aws_thing\.net_2<\/td>.*data-h="Matched by">a person</);
-    expect(text(pageOf(html, "hand"))).toContain("A clean plan confirms each object fits the code. It cannot tell apart objects the code describes identically.");
+    expect(text(pageOf(html, "hand"))).toContain("The plan after the import confirms each object fits the code. It cannot tell apart objects the code describes identically.");
   });
 
   it("E6: each state file carries its record and the lines that re-check it", () => {
     const t = text(pageOf(coldStartPage(fullFacts(), WHEN), "where"));
-    expect(t).toContain("These are new state files with a new lineage. Do not push an old state file over them. To re-check a folder, run its two lines there. terraform plan -detailed-exitcode exits 0.");
+    expect(t).toContain("These are new state files with a new lineage. Do not push an old state file over them. To re-check a folder, run its lines there. terraform plan -detailed-exitcode exits 0.");
     expect(t).toContain("net serial 1, lineage 0dccc77e, sha256 598f86c96548, 4 resources versioning Enabled, encryption aws:kms, locking none Terraform 1.9.8, hashicorp/aws 6.63.0, lock file not committed terraform init -reconfigure -backend-config=key=net/terraform.tfstate terraform plan -detailed-exitcode");
     expect(t).toContain("These state files hold secret values in clear text. Limit who can read the bucket. net: random_password.db");
     expect(text(pageOf(coldStartPage(stateFacts(), WHEN), "where"))).not.toContain("Each state file");
@@ -957,14 +972,14 @@ describe("resources of other providers", () => {
   it("lists set-aside edits as code changed with the cost line, from either source", () => {
     const f = asideFacts();
     let p = text(pageOf(coldStartPage(f, WHEN), "accepted"));
-    expect(p).toContain("Code changed to reach No changes: 2");
+    expect(p).toContain("Code changed by this recovery: 2");
     expect(p).toContain("Set aside");
     expect(p).toContain("This code is commented out. Terraform does not manage these resources.");
     const g = stateFacts();
     g.run.units[0] = unit("net", 3, { codeEdits: [{ kind: "set_aside", file: "net/main.tf", address: "google_pubsub_topic.a" }], outside: [{ address: "google_pubsub_topic.a", provider: "google", course: "set-aside" }] });
     const html = coldStartPage(g, WHEN);
     p = text(pageOf(html, "accepted"));
-    expect(p).toContain("Code changed to reach No changes: 1");
+    expect(p).toContain("Code changed by this recovery: 1");
     expect(p).toContain("net/main.tf");
     expect(deckView(g).total).toBe(9);
   });
@@ -1098,9 +1113,9 @@ describe("the recovery report a team signs: each claim backed", () => {
     const html = coldStartPage(mixed(), WHEN);
     expect(cells(html)[0][2]).toBe("3 of 4");
     const where = pageOf(html, "where");
-    expect([...where.matchAll(/Clean terraform plan|No clean plan yet/g)]).toHaveLength(4);
-    expect(text(where)).toContain("notify (stage) s3://qf-state/notify/stage/terraform.tfstate No clean plan yet");
-    expect(text(where)).toContain("3 of 4 state files are proven by a clean terraform plan.");
+    expect([...where.matchAll(/terraform plan shows no changes|terraform plan shows changes|Waiting for terraform plan after the import/g)]).toHaveLength(4);
+    expect(text(where)).toContain("notify (stage) s3://qf-state/notify/stage/terraform.tfstate terraform plan shows changes");
+    expect(text(where)).toContain("3 of 4 state files are proven by a terraform plan that shows no changes.");
     // The regenerated value is in the state and listed apart, never in the resource count.
     expect(cells(html)[1][0]).toBe("resources");
     expect(cells(html)[1][1]).toBe("0 of 9");
@@ -1153,7 +1168,7 @@ describe("the recovery report a team signs: each claim backed", () => {
     const t = text(pageOf(coldStartPage(clean, WHEN), "next"));
     expect(t).toMatch(/Commit these files app\/\.terraform\.lock\.hcl app\/terraform\.tf notify\/stage\.tfbackend Read before you commit/);
     expect(t).toContain("Read before you commit A variables file can hold values you keep out of git. notify/stage.tfvars");
-    expect(t).toContain("Delete these files They hold the import blocks terraform has applied. Each file's first lines ask for it to be deleted after the apply. app/imports.tf");
+    expect(t).toContain("Delete these files They hold the import blocks terraform has applied, and the imports are in state. Each file's first lines ask for it to be deleted after the apply. app/imports.tf");
     expect(t).toContain("The recovery's own record These files record how each resource was matched. terraform does not read them. Commit them to keep that record, or delete them. app/pairs.jsonl cold-start-record/app/imports.tf");
     expect(t).toContain("Never commit these files This is a state file. It holds secret values in clear text. Check that git ignores *.tfstate. app/terraform.tfstate");
     expect(t).toContain("Where the state lives now In these places.");
@@ -1553,7 +1568,29 @@ describe("the report's small grammar", () => {
     const f = stateFacts({ written: [{ file: "net/imports.tf", how: "created" }], git: { repo: true }, run: { ...stateFacts().run, units: [unit("net", 3, { stateTarget: "net/terraform.tfstate" })] } });
     const t = text(pageOf(coldStartPage(f, WHEN), "undo"));
     expect(t).not.toMatch(/The 1 state file/);
-    expect(t).toContain("The state file in a local file. It stays where it is.");
+    expect(t).toContain("The undo leaves the state file where it is: net/terraform.tfstate.");
+    expect(t).not.toMatch(/It stays where it is/);
+  });
+});
+
+describe("the report's word for a secret the plan left to the provider", () => {
+  it("gives the row no old and new value, and says the plan's other provider-decided attributes as Done does", () => {
+    const f = stateFacts();
+    const T = "cloudflare_zero_trust_access_service_token.ci";
+    f.run.units[1] = { ...f.run.units[1], acceptedChanges: [{ address: T, attributes: ["client_secret"], kind: "overwrite", unknown: true, decided: ["expires_at", "updated_at"] }], applied: { import: 2, add: 0, change: 1, destroy: 0 } };
+    const html = coldStartPage(f, WHEN);
+    const t = text(html);
+    expect(html).toContain('<td data-h="Value">decided by the provider at apply; the plan did not show it</td>');
+    expect(html).not.toMatch(/client_secret<\/code><\/td><td[^>]*>not kept/);
+    expect(t).toContain("The plan leaves these for the provider to decide at apply: expires_at, updated_at.");
+  });
+});
+
+describe("the Undo page and Done list the same new files", () => {
+  it("lists a lock file terraform's init made, untracked, with the ledger's own new files", () => {
+    const f = stateFacts({ written: [{ file: "net/imports.tf", how: "created" }, { file: "net/main.tf", how: "edited" }], git: { repo: true, changes: [{ status: "??", file: "net/imports.tf" }, { status: "??", file: "net/.terraform.lock.hcl" }, { status: " M", file: "net/main.tf" }] }, run: { ...stateFacts().run, units: [unit("net", 3, { stateTarget: "net/terraform.tfstate" })] } });
+    const html = pageOf(coldStartPage(f, WHEN), "undo");
+    expect(html).toMatch(/<code>net\/imports\.tf<\/code><br><code>net\/\.terraform\.lock\.hcl<\/code>/);
   });
 });
 
@@ -1563,5 +1600,228 @@ describe("a set-aside resource's to-do says the true thing for its cause", async
     expect(asideTodo("for_each is not statically known")).toBe("It is still live and out of the state only. Put it back and match it, or import it by hand.");
     expect(asideTodo("the provider found nothing with the id x")).toBe("Delete its block once you are sure it is gone. Or put it back and match it.");
     expect(asideTodo("")).toBe("Delete its block once you are sure it is gone. Or put it back and match it.");
+  });
+});
+
+// The Cloudflare walk: a folder whose plan shows only the provider's every-run update is recovered, with one line for it.
+describe("a plan of only every-run updates, a secret updated at apply and one kept live", () => {
+  const D1 = "aws_thing.app_1";
+  const every = () => {
+    const f = stateFacts();
+    f.run.units[1] = unit("app", 2, { plan: plan({ noChanges: false, change: 1, everyRun: [D1] }), commands: { init: "terraform -chdir=app init", plan: "terraform -chdir=app plan" } });
+    return f;
+  };
+
+  it("is recovered on the report, as Done says it, with the update named once", () => {
+    const r = reportView(every());
+    expect(r.status).toMatchObject({ word: "Recovered.", tone: "ok" });
+    expect(r.rows[1].after.big).toBe("9 of 9");
+    expect(r.rows[1].note).toContain(`1 resource plans an update on every run that your code does not ask for: ${D1}.`);
+    expect(r.rows[1].note).not.toContain("wait for a clean terraform plan");
+  });
+
+  it("gives the plan line for it, saying what the plan shows", () => {
+    const lines = planYourselfLines(deckView(every()));
+    const app = lines.find((x) => x.label === "app");
+    expect(app).toMatchObject({ init: "terraform -chdir=app init", plan: "terraform -chdir=app plan", everyRun: [D1] });
+    // The address is said once, in the line of the provider's update: the plan line says only what the plan shows.
+    expect(planShowsWords(lines)).toBe("terraform plan shows only the provider's every-run update");
+    expect(planShowsWords([{ init: "a", plan: "b" }])).toBe("terraform plan says No changes");
+  });
+
+  it("gives the plan's own command beside a plan that still shows a change", () => {
+    const f = stateFacts();
+    f.run.units[1] = unit("app", 2, { plan: plan({ noChanges: false, change: 1 }), commands: { init: "terraform -chdir=app init", plan: "terraform -chdir=app plan" } });
+    expect(text(coldStartPage(f, WHEN))).toContain("app: terraform plan shows 1 to change. Review it before you apply. To plan it yourself: terraform -chdir=app init then terraform -chdir=app plan");
+  });
+
+  it("names a secret the provider updated at apply from the plan, never as lost", () => {
+    const f = stateFacts();
+    f.run.units[1] = unit("app", 2, { acceptedChanges: [{ address: D1, attributes: ["client_secret"], kind: "overwrite", unknown: true }] });
+    const out = followUps(deckView(f)).map((x) => x.text).join(" ");
+    expect(out).toContain(`The provider's update ran on ${D1}; the plan did not show the value of client_secret. Check whatever reads it still works.`);
+    expect(out).not.toMatch(/lost|Secret updated/);
+    // Where the state read holds no value for it, the line says so.
+    f.run.units[1] = unit("app", 2, { acceptedChanges: [{ address: D1, attributes: ["client_secret"], kind: "overwrite", unknown: true }], keptLive: [`${D1}.client_secret`] });
+    expect(followUps(deckView(f)).map((x) => x.text).join(" ")).toContain(`The provider's update ran on ${D1}; the plan did not show the value of client_secret, and state does not hold it.`);
+  });
+
+  // The Cloudflare walk's facts, trimmed, with placeholder ids: the report is written, every list a folder lacks read as empty.
+  it("writes the page from the walk's facts: an every-run update, a secret the provider decided, and arguments kept live", () => {
+    const f = stateFacts();
+    const TOKEN = "cloudflare_zero_trust_access_service_token.ci";
+    const TUNNEL = "cloudflare_zero_trust_tunnel_cloudflared.origin";
+    const WORKER = "cloudflare_workers_script.api";
+    f.run.units[1] = unit("app", 2, {
+      stateTarget: "terraform.tfstate",
+      plan: plan({ noChanges: false, change: 1, everyRun: [D1] }),
+      acceptedChanges: [
+        { address: D1, attributes: ["file_size", "num_tables", "version"], kind: "computed", why: "the provider plans this on every run; your code asks for no change" },
+        { address: TOKEN, attributes: ["client_secret"], kind: "overwrite", unknown: true },
+      ],
+      codeEdits: [
+        { kind: "ignore_changes", file: "main.tf", address: TUNNEL, attributes: ["tunnel_secret"], secret: true },
+        { kind: "backend", file: "terraform.tf" },
+        { kind: "ignore_changes", file: "main.tf", address: WORKER, attributes: ["bindings"], secret: true },
+        { kind: "ignore_changes", file: "zone.tf", address: "cloudflare_zero_trust_access_application.portal", attributes: ["policies"] },
+        { kind: "variable_file", file: "terraform.tfvars" },
+      ],
+      keptLive: [`${TUNNEL}.tunnel_secret`, `${WORKER}.bindings`, `${TOKEN}.client_secret`],
+      commands: { init: "terraform init -reconfigure", plan: "terraform plan" },
+    });
+    const page = text(coldStartPage(f, WHEN));
+    expect(page).toContain("file_size, num_tables, version");
+    expect(page).toContain(`Kept live, not in state: ${TUNNEL}.tunnel_secret, ${WORKER}.bindings, ${TOKEN}.client_secret.`);
+    expect(page).toContain(`The provider's update ran on ${TOKEN}; the plan did not show the value of client_secret, and state does not hold it.`);
+    // A folder whose facts lack a list: still a page.
+    const bare = stateFacts();
+    bare.run.units[1] = unit("app", 2, { acceptedChanges: [{ address: D1, kind: "computed" }, { address: TOKEN, kind: "overwrite", unknown: true }], codeEdits: [{ kind: "ignore_changes", file: "main.tf" }], plan: plan({ everyRun: undefined }) });
+    expect(() => coldStartPage(bare, WHEN)).not.toThrow();
+  });
+
+  // The third Cloudflare recovery's report, trimmed, with placeholder ids: every sentence about the applies says the plan's own facts.
+  const walk = () => {
+    const f = stateFacts();
+    const TOKEN = "cloudflare_zero_trust_access_service_token.ci";
+    const APP = "cloudflare_zero_trust_access_application.portal";
+    f.run.units = [unit("net", 3, { plan: plan({ noChanges: false, change: 1, everyRun: [D1] }) }), unit("app", 2, { plan: plan({ noChanges: false, change: 1, everyRun: [D1] }), acceptedChanges: [
+      { address: D1, attributes: ["file_size", "num_tables", "version"], kind: "computed", why: "the provider plans this on every run; your code asks for no change" },
+      { address: APP, attributes: ["policies"], kind: "real" },
+      { address: TOKEN, attributes: ["client_secret"], kind: "overwrite", unknown: true },
+    ], keptLive: [`${TOKEN}.client_secret`] })];
+    f.run.units[0].plan = plan({ noChanges: true });
+    return { f, TOKEN, APP };
+  };
+
+  // The fourth Cloudflare recovery: every sentence about a folder's final plan comes from one fact (zero changes, only every-run updates, other).
+  const fourth = () => {
+    const f = stateFacts();
+    const TOKEN = "cloudflare_zero_trust_access_service_token.ci";
+    const TUNNEL = "cloudflare_zero_trust_tunnel_cloudflared.origin";
+    const state = { backend: "local", serial: 3, lineage: "00000000-0000", sha256: "0".repeat(64), resources: 2 };
+    f.run.units = [
+      unit("net", 3, { stateTarget: "net/terraform.tfstate", state, commands: { first: [], init: "terraform -chdir=net init", plan: "terraform -chdir=net plan" }, codeEdits: [{ kind: "ignore_changes", file: "main.tf", address: "aws_thing.net_0", attributes: ["name"] }] }),
+      unit("app", 2, {
+        stateTarget: "app/terraform.tfstate",
+        state,
+        commands: { first: [], init: "terraform -chdir=app init", plan: "terraform -chdir=app plan" },
+        plan: plan({ noChanges: false, change: 1, everyRun: [D1] }),
+        acceptedChanges: [
+          { address: D1, attributes: ["file_size", "num_tables", "version"], kind: "computed", why: "the provider plans this on every run; your code asks for no change" },
+          { address: TOKEN, attributes: ["client_secret"], kind: "overwrite", unknown: true },
+        ],
+        codeEdits: [{ kind: "ignore_changes", file: "main.tf", address: TUNNEL, attributes: ["tunnel_secret"], secret: true }, { kind: "backend", file: "terraform.tf" }],
+      }),
+    ];
+    return { f, TOKEN, TUNNEL };
+  };
+
+  it("says each folder's final plan from its one fact: the ignore advice, the heading, Proven by and the exit code", () => {
+    const { f, TUNNEL } = fourth();
+    const rely = followUps(deckView(f)).map((x) => x.text);
+    expect(rely).toContainEqual(expect.stringContaining(`main.tf sets ${TUNNEL} to ignore tunnel_secret. Changes to it in the code have no effect. Remove it from ignore_changes once the code holds the value the account holds; terraform plan then shows only the provider's every-run update.`));
+    expect(rely).toContainEqual(expect.stringContaining("main.tf sets aws_thing.net_0 to ignore name. Changes to it in the code have no effect. Remove it from ignore_changes once the code holds the value the account holds; terraform plan then shows no changes."));
+    const html = coldStartPage(f, WHEN);
+    const all = text(html);
+    expect(all).toContain("Code changed by this recovery: 3");
+    expect(all).not.toMatch(/Code changed to reach|Clean terraform plan|clean plan/);
+    const where = text(pageOf(html, "where"));
+    expect(where).toContain("app app/terraform.tfstate terraform plan shows only the provider's every-run update");
+    expect(where).toContain("net net/terraform.tfstate terraform plan shows no changes");
+    expect(where).toContain("terraform plan -detailed-exitcode exits 0 where the plan shows no changes, and 2, for the every-run update alone, where it shows only the provider's every-run update.");
+    // A single folder: exit 2 for its every-run plan, 0 for a plan of zero changes.
+    const one = fourth().f;
+    one.run.units = [one.run.units[1]];
+    expect(text(pageOf(coldStartPage(one, WHEN), "where"))).toContain("terraform plan -detailed-exitcode exits 2, for the every-run update alone.");
+    one.run.units[0].plan = plan();
+    expect(text(pageOf(coldStartPage(one, WHEN), "where"))).toContain("terraform plan -detailed-exitcode exits 0.");
+  });
+
+  it("says the provider's own updates apart from settings set from the code, and says from the code only for those", () => {
+    const { f } = fourth();
+    const accepted = text(pageOf(coldStartPage(f, WHEN), "accepted"));
+    expect(accepted).toContain("The provider's update ran on 2 resources.");
+    expect(accepted).not.toContain("from the code. Each was written");
+    f.run.units[1].acceptedChanges.push({ address: "aws_thing.app_0", attributes: ["name"], kind: "real", values: { name: { before: "a", after: "b" } } });
+    const both = text(pageOf(coldStartPage(f, WHEN), "accepted"));
+    expect(both).toContain("terraform apply set 1 setting on 1 resource from the code.");
+    expect(both).toContain("The provider's update ran on 2 resources.");
+  });
+
+  it("says a resource changed only in what the platform reports as Done does, and nothing else only when there is none", () => {
+    const { f } = fourth();
+    const k = key("domain-1");
+    f.diff = { diff: { nodes: { added: [], removed: [], changed: [{ key: k, properties: [{ path: "attrs.status.ownership" }] }] } }, tagChanges: [] };
+    f.graph.pairing[0].report.paired.push({ address: "aws_thing.net_1", node: k });
+    const html = coldStartPage(f, WHEN);
+    const LINE = "1 resource changed only in what the platform reports, readings and status: aws_thing.net_1 (domain-1).";
+    expect(text(pageOf(html, "account"))).toContain(LINE);
+    expect(text(html)).not.toContain("Nothing else changed.");
+    expect(reportView(f).line.text).toContain(`show nothing else created or deleted in us-east-1. ${LINE}`);
+    expect(reportView(f).line.text).not.toContain("created, changed or deleted");
+    f.diff = { diff: { nodes: { added: [], removed: [], changed: [] } }, tagChanges: [] };
+    expect(text(coldStartPage(f, WHEN))).toContain("Nothing else changed.");
+    expect(reportView(f).line.text).toContain("nothing else created, changed or deleted");
+  });
+
+  it("never counts a secret whose value the plan did not show as overwritten: page 1 says the provider's update ran, as Done does", () => {
+    const { f, TOKEN } = walk();
+    const line = reportView(f).line.text;
+    expect(line).not.toMatch(/overwrote/);
+    expect(line).toContain(`The provider's update ran on ${TOKEN}; the plan did not show the value of client_secret, and state does not hold it.`);
+  });
+
+  it("says the every-run update once on page 1, as the provider's update that ran, never as recorded in state only", () => {
+    const { f } = walk();
+    const r = reportView(f);
+    const page1 = `${r.rows.map((x) => x.note || "").join(" ")} ${r.line.text}`;
+    expect(page1.split(D1).length - 1).toBe(1);
+    expect(page1).toContain(`The provider's update ran on ${D1} (file_size, num_tables, version); terraform plan shows it again on every run, and your code asks for no change.`);
+    expect(page1).not.toContain("recorded in state only");
+  });
+
+  it("says a plan of only every-run updates as such: no changes only for a plan with zero changes, the summary row and the folder table alike", () => {
+    const { f } = walk();
+    const r = reportView(f);
+    expect(r.rows[2].after).toEqual({ big: "1 of 2", small: "plans show no changes and 1 shows only the provider's every-run update" });
+    const html = coldStartPage(f, WHEN);
+    expect(text(html)).toContain("1 of 2 plans show no changes and 1 shows only the provider's every-run update");
+    expect(text(html)).not.toMatch(/2 of 2 plans show no changes/);
+    const one = stateFacts();
+    one.run.units = [unit("app", 2, { plan: plan({ noChanges: false, change: 1, everyRun: [D1] }) })];
+    expect(reportView(one).rows[2].after).toEqual({ big: "1 of 1", small: "plan shows only the provider's every-run update" });
+  });
+
+  it("counts the settings written to the account from one list: page 2 and the Undo page name the same write", () => {
+    const { f, APP } = walk();
+    f.written = [{ file: "app/main.tf", how: "edited" }];
+    f.git = { repo: true, tracked: ["app/main.tf"], changes: [] };
+    const html = coldStartPage(f, WHEN);
+    const up = followUps(deckView(f)).find((x) => x.key === "updated");
+    expect(up && up.text).toMatch(/^1 setting from the code was written to the account\./);
+    expect(text(pageOf(html, "undo"))).toContain(`The setting written to the account: ${APP} (policies). Account changes lists it.`);
+  });
+
+  it("says a scan of every place as Done says the scope: the family's account, and the zone the matched resources sit in, never *", () => {
+    const f = stateFacts();
+    const Z = "00000000000000000000000000000000";
+    f.run.nouns = { scope: "account", place: "zone", name: "Cloudflare" };
+    f.run.account = "";
+    f.run.regions = [];
+    f.graph = { ...f.graph, sources: [{ source: "index", scopeKey: `cloud/cloudflare/${Z}/ab12cd`, indexVersion: "20261212T101500Z-ab12cd34ef56.json", nodes: 62, coverage: { declaredUnlisted: [] } }], pairing: [{ root: "app", report: { index: { regions: ["*"] }, paired: [
+      { address: "cloudflare_dns_record.api", node: `cloudflare/${Z}/example.com/zones%2Fdns_records/1` },
+      { address: "cloudflare_queue.jobs", node: `cloudflare/${Z}/account/queues/2` },
+    ], owned: [] } }] };
+    const html = coldStartPage(f, WHEN);
+    const acct = text(pageOf(html, "account"));
+    expect(acct).toContain(`Cloudflare account ${Z}, zone example.com.`);
+    expect(text(html)).not.toMatch(/, \*\.| \* /);
+  });
+
+  it("lists a secret argument kept live once", () => {
+    const f = stateFacts();
+    const edit = { kind: "ignore_changes", file: "app/main.tf", address: D1, attributes: ["tunnel_secret"], secret: true };
+    f.run.units[1] = unit("app", 2, { codeEdits: [edit, edit] });
+    expect(reportView(f).rows[1].note).toContain(`Kept live, not in state: ${D1}.tunnel_secret.`);
   });
 });

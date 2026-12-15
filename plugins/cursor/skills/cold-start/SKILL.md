@@ -11,7 +11,7 @@ writes the import blocks and plans. It never runs `terraform apply`, never
 tags and never writes to the cloud. The apply is the person's.
 
 1. Ask the person for the AWS account id and the regions. Run from the repo
-   root: `npx -y @intentius/behold@0.34.1 cold-start . --json --account <id> --regions <r> --state local`.
+   root: `npx -y @intentius/behold@0.34.11 cold-start . --json --account <id> --regions <r> --state local`.
    Use `--state s3://<bucket>/<prefix>` if they name a bucket.
 2. Read the exit status and the document's `next`.
    - 4: a choice is needed. Show the person each hold's `text` and

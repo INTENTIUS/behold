@@ -141,6 +141,28 @@ import {
   generationView,
   GENERATED_SAY,
   GENERATED_FIX,
+  everyRunOnly,
+  everyRunLine,
+  everyRunRanLine,
+  plansShowWords,
+  planFact,
+  planShowsText,
+  exitCodeLine,
+  platformLine,
+  pairedAddressOf,
+  chdirLine,
+  planSettled,
+  keptLiveArgs,
+  keptLiveLine,
+  wroteOf,
+  touchedOf,
+  SECRET_UPDATED,
+  listingsReading,
+  LISTINGS_SEE,
+  providerDecidesLine,
+  secretRanLine,
+  importsDeleteLine,
+  newFilesLeft,
 } from "./cold-start-steps.js";
 
 const raw = JSON.parse(readFileSync(new URL("../src/graph-db/__fixtures__/pairing/pairs.jsonl.report.json", import.meta.url), "utf8"));
@@ -508,6 +530,19 @@ describe("a run's state and its one next action", () => {
     expect(runView("list", entry, r({ state: "cancelled" }), null, "", at).action.kind).toBe("retry");
     expect(runView("list", entry, r({ state: "interrupted" }), null, "", at)).toMatchObject({ headline: "behold stopped while this ran. The run stopped with it.", action: { kind: "retry" } });
     expect(runView("list", entry, r({ state: "timed-out" }), null, "", at)).toMatchObject({ headline: "Stopped after 10 minutes without finishing.", action: { kind: "retry" } });
+  });
+
+  it("says a configuration error at terraform init as the code's, and a download failure as the network's", () => {
+    const code = failureHelp("tfinit", { tail: ["Initializing the backend...", "Error: Terraform encountered problems during initialisation, including problems", "with the configuration, described below.", "Terraform can determine which modules and providers need to be installed.", "Error: Unsupported block type", "  on terraform.tf line 4, in terraform:", "   4:   encryption {", 'Blocks of type "encryption" are not expected here.'] });
+    expect(code.what).toBe("terraform init stopped on the code: Error: Unsupported block type (terraform.tf:4)");
+    expect(`${code.what} ${code.fix}`).not.toMatch(/internet|downloaded|module source/);
+    expect(failureHelp("tfinit", { tail: ["Error: Unsupported argument", "  on main.tf line 12, in resource \"aws_vpc\" \"main\":"] }).what).toBe("terraform init stopped on the code: Error: Unsupported argument (main.tf:12)");
+    expect(failureHelp("tfinit", { tail: ["Error: Invalid provider configuration", "  on main.tf line 2:"] }).what).toBe("terraform init stopped on the code: Error: Invalid provider configuration (main.tf:2)");
+    for (const net of ["Error: Failed to query available provider packages", "could not connect to registry.terraform.io: dial tcp: i/o timeout", "Error: Failed to download module"]) {
+      expect(failureHelp("tfinit", { tail: [net] }).what).toBe("The folder's providers or modules could not be downloaded.");
+    }
+    // The words "providers" and "modules" in terraform's own preface are not a download.
+    expect(failureHelp("tfinit", { tail: ["Terraform can determine which modules and providers need to be installed."] }).what).toMatch(/stopped with/);
   });
 
   it("explains a failure in plain words from the tool's own lines", () => {
@@ -1407,9 +1442,11 @@ describe("a live secret the apply overwrites in place", () => {
         from: ["random_password.webhook_signing"],
         chosen: false,
         text: "The apply overwrites the secret value of aws_ssm_parameter.webhook_signing_secret. The live one is lost.",
+        refs: { value: ["random_password.webhook_signing", "random_password.webhook_signing.result"] },
         others: ["version"],
+        decided: ["version"],
         keepRemoves: true,
-        detail: ["The secret attribute: value.", "Its value comes from random_password.webhook_signing, which this plan imports. The import does not carry the live value. Leave random_password.webhook_signing out of state to keep it.", "It also changes version."],
+        detail: ["The secret attribute: value.", "Its value comes from random_password.webhook_signing, which this plan imports. The import does not carry the live value. Leave random_password.webhook_signing out of state to keep it.", "The plan leaves this for the provider to decide at apply: version."],
       },
     ]);
     expect(overwriteText("a.b")).toBe("The apply overwrites the secret value of a.b. The live one is lost.");
@@ -1497,15 +1534,17 @@ describe("listingDifferences: what differs between the listings, by name, for a 
 
   it("names what someone else created and says the applies did not make it", () => {
     expect(listingDifferences(diff({ added }), { lines: ["x"] })).toEqual([
+      "The two listings differ in 4 resources.",
       "Between the two listings someone else created 4 resources: cs1-worker, cs1-events, cs1-jobs, /cs1-app/queue-url. The applies did not make them.",
       "None were deleted.",
       "None changed.",
+      "Page 4 of the report lists each one.",
     ]);
   });
 
   it("names ten and counts the rest", () => {
     const many = Array.from({ length: 13 }, (_, i) => node("AWS::IAM::Role", `cs1-r${i}`));
-    expect(listingDifferences(diff({ added: many }), { lines: [] })[0]).toBe("Between the two listings someone else created 13 resources: cs1-r0, cs1-r1, cs1-r2, cs1-r3, cs1-r4, cs1-r5, cs1-r6, cs1-r7, cs1-r8, cs1-r9 and 3 more. The applies did not make them.");
+    expect(listingDifferences(diff({ added: many }), { lines: [] })[1]).toBe("Between the two listings someone else created 13 resources: cs1-r0, cs1-r1, cs1-r2, cs1-r3, cs1-r4, cs1-r5, cs1-r6, cs1-r7, cs1-r8, cs1-r9 and 3 more. The applies did not make them.");
   });
 
   it("says nothing when the listings match", () => {
@@ -1693,7 +1732,7 @@ describe("changes at Done that are not someone else's", () => {
     expect(ownChange(diff.diff.nodes.changed[1], names)).toBe("status");
     expect(ownChange(diff.diff.nodes.changed[3], names)).toBe("");
     const lines = listingDifferences(diff, { lines: [] }, names);
-    expect(lines.join(" ")).toBe("Between the two listings someone else created 1 resource: stray. The applies did not make it. None were deleted. 1 resource changed by someone else: hand-edited. The applies wrote 2 of their own release revision records. 2 resources changed only in what the platform reports: readings and status.");
+    expect(lines.join(" ")).toBe("The two listings differ in 2 resources. Between the two listings someone else created 1 resource: stray. The applies did not make it. None were deleted. 1 resource changed by someone else: hand-edited. Page 4 of the report lists each one. The applies wrote 2 of their own release revision records. 2 resources changed only in what the platform reports, readings and status: node-1, web.");
   });
 });
 
@@ -1955,5 +1994,173 @@ describe("the blocks a folder's leave-outs set aside, and the old backend's foll
     expect(oldBackendSteps("h", ["kubernetes"]).join(" ")).not.toContain("cloud");
     expect(oldBackendSteps("h", ["aws", "kubernetes"])).toContain("Remove the cloud role or keys it used.");
     expect(oldBackendSteps("h", ["aws"])).toContain("Remove the cloud role or keys it used.");
+  });
+});
+
+// The Cloudflare walk: a recovery whose own apply updated a service token and planned a D1 update on every run.
+describe("a Cloudflare recovery's own writes and every-run updates", () => {
+  const TOKEN = "cloudflare_zero_trust_access_service_token.ci";
+  const D1 = "cloudflare_d1_database.app";
+  const tokenId = "00000000-0000-0000-0000-000000000001";
+  const dbId = "00000000-0000-0000-0000-000000000002";
+  const node = (kind, id) => `cloudflare/000000/account/${encodeURIComponent(kind)}/${id}`;
+  const pairing = [{ root: ".", file: "pairs.jsonl", report: { paired: [{ address: TOKEN, node: node("access/service_tokens", tokenId), native_id: tokenId }, { address: D1, node: node("d1/database", dbId), native_id: dbId }] } }];
+  const facts = (changes) => ({ files: { roots: [{ dir: "." }] }, graph: { pairing }, guide: { accepted: { ".": { changes } } } });
+  const state = {};
+
+  it("counts an accepted secret update and an every-run update as the recovery's own writes", () => {
+    const changes = [{ address: TOKEN, attributes: ["client_secret"], kind: "overwrite", unknown: true }, { address: D1, attributes: ["read_replication"], kind: "computed" }];
+    for (const of of [touchedOf, wroteOf]) {
+      const t = of(state, facts(changes));
+      expect(t(node("access/service_tokens", tokenId))).toBe(true);
+      expect(t(node("d1/database", dbId))).toBe(true);
+      expect(t(node("d1/database", "00000000-0000-0000-0000-000000000003"))).toBe(false);
+    }
+  });
+
+  it("lists them under the recovery's changes, the secret as the provider's update with no value shown", () => {
+    const a = appliedChanges({}, facts([{ address: TOKEN, attributes: ["client_secret"], kind: "overwrite", unknown: true }, { address: D1, attributes: ["read_replication"], kind: "computed" }]), [{ key: ".", done: true }]);
+    expect(a.line).toContain(`${SECRET_UPDATED} on ${TOKEN}; the plan did not show the value of client_secret.`);
+    expect(a.line).not.toContain("state does not hold");
+    // The state read holds no value for it: the line says so, and claims nothing more of the secret.
+    const held = appliedChanges({}, { ...facts([{ address: TOKEN, attributes: ["client_secret"], kind: "overwrite", unknown: true }]), run: { units: [{ keptLive: [`${TOKEN}.client_secret`] }] } }, [{ key: ".", done: true }]);
+    expect(held.line).toContain(`The provider's update ran on ${TOKEN}; the plan did not show the value of client_secret, and state does not hold it.`);
+    expect(held.line).not.toMatch(/Secret updated|new value/);
+    expect(a.line).toContain(`The provider's update ran on ${D1} (read_replication); terraform plan shows it again on every run, and your code asks for no change.`);
+    expect(a.line).not.toContain("recorded in state");
+    expect(a.line).not.toContain("lost");
+  });
+
+  it("is one test of a plan of only every-run updates, said in one line", () => {
+    const doc = { plan: { computed_unknown_updates: [{ address: D1 }] } };
+    expect(everyRunOnly({ import: 0, add: 0, change: 1, destroy: 0 }, doc)).toEqual([D1]);
+    expect(everyRunOnly({ import: 0, add: 1, change: 1, destroy: 0 }, doc)).toBeNull();
+    expect(everyRunOnly({ import: 0, add: 0, change: 2, destroy: 0 }, doc)).toBeNull();
+    expect(everyRunOnly({ import: 0, add: 0, change: 1, destroy: 0 }, { plan: {} })).toBeNull();
+    expect(planSettled({ noChanges: false, everyRun: [D1] })).toBe(true);
+    expect(planSettled({ noChanges: false })).toBe(false);
+    expect(everyRunLine([D1])).toBe(`1 resource plans an update on every run that your code does not ask for: ${D1}.`);
+    expect(everyRunLine([D1, TOKEN])).toBe(`2 resources plan an update on every run that your code does not ask for: ${D1}, ${TOKEN}.`);
+    expect(everyRunLine([])).toBe("");
+  });
+
+  it("says an every-run update the applies ran once, with its attributes, and plans of only such updates apart from plans with no changes", () => {
+    expect(everyRunRanLine([{ address: D1, attributes: ["file_size"] }, { address: D1, attributes: ["version"] }])).toBe(`The provider's update ran on ${D1} (file_size, version); terraform plan shows it again on every run, and your code asks for no change.`);
+    expect(everyRunRanLine([])).toBe("");
+    expect(plansShowWords([{ noChanges: false, everyRun: [D1] }])).toBe("1 of 1 plan shows only the provider's every-run update");
+    expect(plansShowWords([{ noChanges: true }, { noChanges: true }])).toBe("2 of 2 plans show no changes");
+    expect(plansShowWords([{ noChanges: true }, { noChanges: false, everyRun: [D1, TOKEN] }, {}])).toBe("1 of 3 plans show no changes and 1 shows only the provider's every-run updates");
+  });
+
+  it("says every sentence about a final plan from one fact: zero changes, only every-run updates, other", () => {
+    expect([planFact({ noChanges: true }), planFact({ noChanges: false, everyRun: [D1] }), planFact({ noChanges: false, change: 1 }), planFact(null)]).toEqual(["none", "every-run", "other", "other"]);
+    expect(planShowsText({ noChanges: true })).toBe("no changes");
+    expect(planShowsText({ noChanges: false, everyRun: [D1] })).toBe("only the provider's every-run update");
+    expect(planShowsText([{ noChanges: false, everyRun: [D1] }, { noChanges: false, everyRun: [TOKEN] }])).toBe("only the provider's every-run updates");
+    expect(planShowsText([{ noChanges: true }, { noChanges: false, everyRun: [D1] }])).toBe("no changes or only the provider's every-run update");
+    expect(exitCodeLine([{ noChanges: true }])).toBe("terraform plan -detailed-exitcode exits 0.");
+    expect(exitCodeLine([{ noChanges: false, everyRun: [D1] }])).toBe("terraform plan -detailed-exitcode exits 2, for the every-run update alone.");
+    expect(exitCodeLine([{ noChanges: true }, { noChanges: false, everyRun: [D1, TOKEN] }])).toBe("terraform plan -detailed-exitcode exits 0 where the plan shows no changes, and 2, for the every-run updates alone, where it shows only the provider's every-run updates.");
+    expect(exitCodeLine([{ noChanges: false, change: 1 }])).toBe("");
+    expect(platformLine([])).toBe("");
+  });
+
+  it("names a resource whose listing changed only in what the platform reports by its address, its name after it", () => {
+    const Z = "00000000000000000000000000000000";
+    const key = `cloudflare/${Z}/account/r2%2Fbuckets%2Fdomains%2Fcustom/cs1-data/cs1-files.example.com`;
+    const diff = { diff: { nodes: { added: [], removed: [], changed: [{ key, properties: [{ path: "attrs.status.ownership" }] }] } } };
+    const pairing = [{ report: { paired: [{ address: "cloudflare_r2_custom_domain.data", node: key }] } }];
+    const said = listingDifferences(diff, { lines: [] }, new Set(), () => false, new Map(), () => false, new Set(), pairedAddressOf(pairing)).join(" ");
+    expect(said).toContain("1 resource changed only in what the platform reports, readings and status: cloudflare_r2_custom_domain.data (cs1-files.example.com).");
+  });
+
+  it("raises no listings-differ line for a change the recovery's own apply made, the provider-decided update of a token included", () => {
+    const key = node("access/service_tokens", tokenId);
+    const diff = { diff: { nodes: { added: [], removed: [], changed: [{ key, properties: [{ path: "attrs.expires_at", before: "2027-12-15T08:54:21Z", after: "2027-12-15T09:02:56Z" }, { path: "attrs.updated_at", before: "2026-12-15T08:54:21Z", after: "2026-12-15T09:02:56Z" }] }] } } };
+    const f = { ...facts([{ address: TOKEN, attributes: ["client_secret"], kind: "overwrite", unknown: true }]), diff };
+    const d = doneFacts({ ...initialColdStartState(), choice: "state" }, { ...f, runs: {} });
+    expect(d.line).not.toMatch(/listings differ|drawing/);
+    expect(d.terminalLine).toBe("");
+    expect(d.listings).toMatchObject({ differ: false, created: [], deleted: [], changed: [] });
+  });
+
+  it("names each difference nobody here made, by address or name, with no pointer at a drawing the terminal and the JSON do not show", () => {
+    const other = node("access/service_tokens", "00000000-0000-0000-0000-000000000009");
+    const diff = { diff: { nodes: { added: [{ key: node("d1/database", "00000000-0000-0000-0000-000000000003"), attrs: { name: "scratch" } }], removed: [], changed: [{ key: node("d1/database", dbId), properties: [{ path: "attrs.name", before: "a", after: "b" }] }, { key: other, properties: [{ path: "attrs.name", before: "x", after: "y" }] }] } } };
+    const d = doneFacts({ ...initialColdStartState(), choice: "state" }, { ...facts([]), diff, runs: {} });
+    expect(d.listings).toMatchObject({ differ: true, created: ["scratch"], deleted: [], changed: [`${D1} (${dbId})`, "00000000-0000-0000-0000-000000000009"] });
+    expect(d.terminalLine).toContain("The two listings differ in 3 resources.");
+    expect(d.terminalLine).toContain(`2 resources changed by someone else: ${D1} (${dbId}), 00000000-0000-0000-0000-000000000009.`);
+    expect(d.terminalLine).toContain(LISTINGS_SEE);
+    expect(d.terminalLine).not.toMatch(/drawing|below/);
+    // The browser's page draws them: its line points there.
+    expect(d.line).toContain("Look at the drawing below");
+    // One reading for Done and the report: the same lists from the same differences.
+    const r = listingsReading(someoneElses(diff), pairedAddressOf(pairing));
+    expect(r).toMatchObject({ differ: true, created: d.listings.created, changed: d.listings.changed });
+  });
+
+  it("words the attributes a plan marks known after apply as the provider's to decide, in the question and in Done", () => {
+    const u = { address: TOKEN, attrs: ["client_secret", "client_secret_version", "enabled", "expires_at", "name"], unknownOnly: ["client_secret_version", "enabled", "expires_at"], sensitive: ["client_secret"], sensitiveUnknown: ["client_secret"], sensitiveRefs: {} };
+    const o = secretUpdates([u]).overwrites[0];
+    expect(o.decided).toEqual(["client_secret_version", "enabled", "expires_at"]);
+    expect(o.detail).toContain("It also changes name.");
+    expect(o.detail).toContain("The plan leaves these for the provider to decide at apply: client_secret_version, enabled, expires_at.");
+    expect(o.detail.join(" ")).not.toMatch(/also changes [^.]*expires_at/);
+    expect(providerDecidesLine(["expires_at"])).toBe("The plan leaves this for the provider to decide at apply: expires_at.");
+    expect(providerDecidesLine([])).toBe("");
+    const a = appliedChanges({}, facts([{ address: TOKEN, attributes: ["client_secret"], kind: "overwrite", unknown: true, decided: ["expires_at"] }]), [{ key: ".", done: true }]);
+    expect(a.line).toContain(secretRanLine(TOKEN, ["client_secret"], false, ["expires_at"]));
+    expect(a.line).toContain("The plan leaves this for the provider to decide at apply: expires_at.");
+  });
+
+  it("lists the new files left once, for Done and the Undo page, and says to delete an applied imports file", () => {
+    const changes = [{ status: "??", file: ".terraform.lock.hcl" }, { status: "??", file: "imports.tf" }, { status: "??", file: "notes.txt" }, { status: " M", file: "main.tf" }, { status: "??", file: "cold-start-record/imports.tf" }];
+    const written = [{ file: "imports.tf", how: "created" }, { file: "main.tf", how: "edited" }];
+    expect(newFilesLeft(changes, written)).toEqual({ files: [".terraform.lock.hcl", "imports.tf"], record: true });
+    expect(newFilesLeft(null, [...written, { file: ".terraform.lock.hcl", how: "created" }]).files).toEqual(["imports.tf", ".terraform.lock.hcl"]);
+    expect(importsDeleteLine([".terraform.lock.hcl", "imports.tf", "pairs.jsonl"])).toBe("Delete imports.tf once you have committed: the imports are in state.");
+    expect(importsDeleteLine(["pairs.jsonl"])).toBe("");
+  });
+
+  it("knows a secret's empty read from the import's read in hand, so no read back is offered for it", () => {
+    const row = { key: ".", findings: [{ kind: "sensitive_variable", address: "var.tunnel_secret" }] };
+    const v = valuesFacts(row, {}, [{ variable: "tunnel_secret", address: "cloudflare_zero_trust_tunnel_cloudflared.t", attribute: "tunnel_secret", read: "empty" }]);
+    expect(v.vars[0]).toMatchObject({ name: "tunnel_secret", secret: true, readable: false, emptyRead: "cloudflare_zero_trust_tunnel_cloudflared.t.tunnel_secret" });
+    expect(valuesFacts(row, {}, []).vars[0].emptyRead).toBeUndefined();
+  });
+
+  it("says a line in behold's image as terraform's own -chdir", () => {
+    expect(chdirLine("cd app && terraform plan")).toBe("terraform -chdir=app plan");
+    expect(chdirLine("terraform plan")).toBe("terraform plan");
+  });
+
+  it("names each secret argument kept live once, and drops one whose ignore was taken out", () => {
+    const edits = [
+      { kind: "ignore_changes", address: "cloudflare_zero_trust_tunnel_cloudflared.t", attributes: ["tunnel_secret"], secret: true },
+      { kind: "ignore_changes", address: "cloudflare_zero_trust_tunnel_cloudflared.t", attributes: ["tunnel_secret"], secret: true },
+      { kind: "ignore_changes", address: "cloudflare_workers_script.w", attributes: ["bindings"] },
+      { kind: "ignore_changes", address: TOKEN, attributes: ["client_secret"], secret: true },
+      { kind: "ignore_changes", address: TOKEN, attributes: ["client_secret"], removed: true },
+    ];
+    expect(keptLiveArgs(edits)).toEqual(["cloudflare_zero_trust_tunnel_cloudflared.t.tunnel_secret"]);
+    expect(keptLiveLine(edits)).toBe("Kept live, not in state: cloudflare_zero_trust_tunnel_cloudflared.t.tunnel_secret.");
+    expect(keptLiveLine([])).toBe("");
+  });
+
+  it("words a secret the plan shows unknown from the plan, and says when no edit clears it", () => {
+    const u = { address: TOKEN, attrs: ["client_secret"], sensitive: ["client_secret"], sensitiveUnknown: ["client_secret"], sensitiveRefs: {} };
+    const o = secretUpdates([u], { unasked: new Map([[TOKEN, ["client_secret"]]]) }).overwrites[0];
+    expect(o.unknown).toBe(true);
+    expect(o.text).toContain("the provider decides this value at apply; the plan does not show it");
+    expect(o.text).not.toContain("gone");
+    expect(o.noEdit).toBe(true);
+    expect(o.keepRemoves).toBe(false);
+    expect(o.detail.join(" ")).toContain("No edit of the code clears this update");
+    expect(OVERWRITE_COURSES.update.cost).toContain("The provider decides this value at apply; the plan does not show it.");
+    // A known new value is still the write of a secret, never worded as unknown.
+    const known = secretUpdates([{ ...u, sensitiveUnknown: [] }]).overwrites[0];
+    expect(known.unknown).toBeUndefined();
+    expect(known.keepRemoves).toBe(true);
   });
 });

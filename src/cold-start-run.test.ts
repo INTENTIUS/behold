@@ -100,6 +100,7 @@ import {
   stateIds,
   unclaimedObjects,
   notInCodeByScope,
+  listedBases,
   codePrint,
   noteValueSources,
   planInputPrint,
@@ -124,8 +125,10 @@ import {
   dropHeldPlans,
   dropHeldPlan,
   dropCachedPlans,
+  keptLiveNotHeld,
 } from "./cold-start-run.ts";
 import { layoutKey } from "./layout.ts";
+import { findSecrets } from "./secret-scan.ts";
 import { ignoreChangesEdit, meetsConstraint, unfinishedOps, valuesEdit, writeFileEdit, planSecrets, outsideResources, setAsideEdit, putBackEdit } from "./cold-start-backend.ts";
 import { spawnSync } from "node:child_process";
 import { applyEstateOutputsEdit, enginePlanRead, estateOutputsEdit, outputsPlanView, publishedOutputs } from "./cold-start-outputs.ts";
@@ -154,7 +157,7 @@ describe("the run table", () => {
       tfinit: ["terraform", "init", "-input=false", "-no-color", "-reconfigure"],
       tfplan: ["terraform", "plan", "-input=false", "-no-color", "-lock=false", "-out=<cache>/plan.tfplan"],
       tfshow: ["terraform", "show", "-json", "-no-color", "<cache>/plan.tfplan"],
-      install: ["fetch", "fetch", "choudoufu 0.38.0"],
+      install: ["fetch", "fetch", "choudoufu 0.39.0"],
       bucket: ["engine", "live-bucket", "-bucket=acme-records", "-region=us-east-1", "-bucket-owner=123456789012", "-json"],
       init: ["engine", "init", "-input=false", "-no-color"],
       dryrun: ["engine", "live-import", "-no-color", "-ids=pairs.jsonl", "-json"],
@@ -1555,6 +1558,24 @@ describe("walk 2's findings", () => {
     expect((await h.post("/api/cold-start/read-value", { root: "net", variable: "x", inputs: {} })).status).toBe(409);
   });
 
+  // The Cloudflare walk: a tunnel secret no read returns. The dry run's live_values say the read gave it no value.
+  it("says a read back that gave the argument no value, from the engine's live_values", async () => {
+    const h = harness();
+    writeFileSync(join(h.dir, "app", "pairs.jsonl"), '{"pairs":"v1"}\n{"address":"aws_ssm_parameter.t","id":"/t"}\n');
+    const answer = h.post("/api/cold-start/read-value", { root: "app", variable: "tunnel_secret", inputs: {} });
+    await tick();
+    await tick();
+    h.children[0]!.stdout.write(JSON.stringify({ variable: "tunnel_secret", address: "aws_ssm_parameter.t", attribute: "value", error: "The provider's read gave this argument no value, so the live object does not show it.", value_present: false }));
+    h.children[0]!.emit("close", 1, null);
+    await tick();
+    await tick();
+    h.children[1]!.stdout.write(JSON.stringify({ live_import_ids: "v1", entries: [], live_values: [{ variable: "tunnel_secret", address: "aws_ssm_parameter.t", attribute: "value", read: "empty" }] }));
+    h.children[1]!.emit("close", 0, null);
+    const res = await answer;
+    expect(res.status).toBe(422);
+    expect(await res.json()).toEqual({ error: "The provider's read gave this argument no value, so the live object does not show it.", code: "cold-start-read-value", address: "aws_ssm_parameter.t", attribute: "value", noValue: true });
+  });
+
   /** A Google Cloud folder (net), and a stand-in gcloud on PATH that counts its calls and prints a token. */
   const TOKEN = "ya29.PLACEHOLDER-TOKEN-0000";
   const gcpHarness = (env: NodeJS.ProcessEnv = {}) => {
@@ -2050,6 +2071,46 @@ describe("what the recovery leaves for an expert to check", () => {
     expect(await h.get(q("cidr_block", "10.0.0.0/16"))).toEqual({ none: "aws_vpc.v sets cidr_block from an expression in the code. Change it there yourself." });
     expect(await h.get(q("tenancy", "x"))).toEqual({ none: "aws_vpc.v leaves tenancy to the provider in the code. Set it there yourself." });
     expect((await h.post("/api/cold-start/argument-edit", { root: "app", address: "aws_vpc.v", attr: "instance_tenancy", value: { a: 1 }, sha: shown.edit.sha })).status).toBe(400);
+  });
+
+  it("keeps an ignore of a secret kept live as such, for Done and the report", async () => {
+    const h = harness();
+    writeFileSync(join(h.dir, "app", "fn.tf"), 'resource "aws_lambda_function" "f" {\n  function_name = "x"\n}\n');
+    const shown = (await h.get("/api/cold-start/lifecycle-edit?root=app&address=aws_lambda_function.f&attrs=environment")) as { edit: { sha: string } };
+    expect((await h.post("/api/cold-start/lifecycle-edit", { root: "app", address: "aws_lambda_function.f", attrs: ["environment"], sha: shown.edit.sha, secret: true })).status).toBe(200);
+    const f = await readColdStartFacts(h.dir, { BEHOLD_CACHE_DIR: h.cache });
+    expect(f.codeEdits).toEqual([{ kind: "ignore_changes", file: "app/fn.tf", address: "aws_lambda_function.f", attributes: ["environment"], secret: true }]);
+  });
+
+  // The Cloudflare walk: the D1 database planned an update on every run, and the service token's secret was updated at apply.
+  it("reads a plan of only every-run updates as recovered, and keeps the recovery's own updates", async () => {
+    const h = harness();
+    const dir = join(h.cache, "cold-start", layoutKey(h.dir));
+    mkdirSync(dir, { recursive: true });
+    const key = (id: string, root: string) => `${id}--${createHash("sha256").update(root).digest("hex").slice(0, 16)}`;
+    const put = (id: string, root: string, rec: object, out = "") => {
+      writeFileSync(join(dir, `${key(id, root)}.json`), JSON.stringify(rec));
+      writeFileSync(join(dir, `${key(id, root)}.out`), out);
+    };
+    writeFileSync(join(h.dir, "net", "pairs.jsonl"), ['{"pairs":"v1"}', '{"address":"aws_vpc.main","id":"vpc-1","from":"index:x"}', ""].join("\n"));
+    const endedAt = "2026-12-12T10:05:04.000Z";
+    put("tfplan", "net", { run: "tfplan", root: "net", state: "succeeded", startedAt: "2026-12-12T10:05:00.000Z", endedAt }, "Plan: 0 to add, 1 to change, 0 to destroy.\n");
+    const unitDir = unitCacheDir(dir, "net");
+    mkdirSync(unitDir, { recursive: true });
+    const cls = (at: string) => writeFileSync(join(unitDir, "plan-class.json"), JSON.stringify({ at, plan: { computed_unknown_updates: [{ address: "aws_vpc.main" }] } }));
+    cls(endedAt);
+    await h.post("/api/cold-start/guide", { ending: "state" });
+    await h.post("/api/cold-start/guide", { unit: "net", accepted: { at: endedAt, changes: [{ address: "aws_vpc.main", attributes: ["dhcp_options_id"], kind: "computed" }, { address: "aws_vpc.main", attributes: ["secret"], kind: "overwrite", unknown: true }] } });
+    let net = (await readColdStartFacts(h.dir, { BEHOLD_CACHE_DIR: h.cache })).units.find((u) => u.root === "net")!;
+    expect(net.plan).toMatchObject({ noChanges: false, change: 1, everyRun: ["aws_vpc.main"] });
+    expect(net.acceptedChanges).toEqual([
+      { address: "aws_vpc.main", attributes: ["dhcp_options_id"], kind: "computed" },
+      { address: "aws_vpc.main", attributes: ["secret"], kind: "overwrite", unknown: true },
+    ]);
+    // A classification of another plan says nothing of this one.
+    cls("2026-12-12T09:00:00.000Z");
+    net = (await readColdStartFacts(h.dir, { BEHOLD_CACHE_DIR: h.cache })).units.find((u) => u.root === "net")!;
+    expect(net.plan!.everyRun).toBeUndefined();
   });
 
   it("keeps the ignores, the reads and the backend it wrote as code edits, and takes an ignore back out with its own edit", async () => {
@@ -3020,6 +3081,29 @@ describe("the live resources no code claims, per listed scope", () => {
   });
 });
 
+describe("the bases of the count of resources with no code", () => {
+  // The Cloudflare walk: 59 listed objects of the code's kinds, 30 matched, 9 the platform made, 20 with no code.
+  it("counts the listing's objects of the matched kinds and those the platform made itself, per scope, so the three numbers add up", () => {
+    const Z = "00000000000000000000000000000000";
+    const d = mkdtempSync(join(tmpdir(), "behold-bases-"));
+    const store = mkdtempSync(join(tmpdir(), "behold-store-"));
+    writeFileSync(join(d, "main.tf"), 'terraform {}\nprovider "cloudflare" {}\nresource "cloudflare_dns_record" "a" {}\n');
+    const n = (kind: string, id: string, made = "") => ({ id: `cloudflare/${Z}/zone/${encodeURIComponent(kind)}/${id}`, listedType: kind, ...(made ? { listedFacts: { platformMade: made } } : {}) });
+    const nodes = [n("zones/dns_records", "r1"), n("zones/dns_records", "r2"), n("zones/dns_records", "r3", "the host of a custom domain"), n("zones/rulesets", "s1", "its kind is managed"), n("zones/rulesets", "s2"), n("zones", "z1")];
+    mkdirSync(join(store, "index", "cloud/cloudflare/x"), { recursive: true });
+    writeFileSync(join(store, "index", "cloud/cloudflare/x", "v1.json"), JSON.stringify({ graph: { nodes } }));
+    writeFileSync(join(d, "pairs.jsonl.report.json"), JSON.stringify({ index: { scope: "cloud/cloudflare/x", version: "v1.json" }, paired: [{ address: "cloudflare_dns_record.a", listed_type: "zones/dns_records", node: nodes[0]!.id }, { address: "cloudflare_ruleset.s", listed_type: "zones/rulesets", node: nodes[4]!.id }], unclaimed: [] }));
+    const bases = listedBases(d, "", store);
+    expect(bases.get(`cloudflare/${Z}`)).toEqual({ listed: 5, platform: 2 });
+    const o = (id: string) => ({ type: "t", id, name: "", tags: {}, node: `cloudflare/${Z}/zone/zones%2Fdns_records/${id}` });
+    expect(notInCodeByScope([o("r2")], bases)).toEqual([{ where: `Cloudflare account ${Z}`, count: 1, listed: 5, platform: 2 }]);
+    // Bases that do not add up are left out: the count stands alone.
+    expect(notInCodeByScope([o("r2")], new Map([[`cloudflare/${Z}`, { listed: 2, platform: 2 }]]))).toEqual([{ where: `Cloudflare account ${Z}`, count: 1 }]);
+    // A listing that is not there gives no bases.
+    expect(listedBases(d, "", mkdtempSync(join(tmpdir(), "behold-store-"))).size).toBe(0);
+  });
+});
+
 describe("whether a plan is of the inputs its folder holds now", () => {
   it("counts behold's own writes for this deployment, and never another deployment's imports", () => {
     const d = mkdtempSync(join(tmpdir(), "behold-inputs-"));
@@ -3198,11 +3282,189 @@ describe("saved plans are held outside the cache", () => {
     expect(existsSync(join(unit, "typed.tfvars.json"))).toBe(true);
   });
 
+  it("a plan that says no changes goes once it is read, and a new plan of the folder drops the one it supersedes before it runs", async () => {
+    const PLANT = "pw-0000-planted-in-plan";
+    const h = harness();
+    const main = join(h.dir, "net", "main.tf");
+    writeFileSync(main, readFileSync(main, "utf8").replace(/\n\s*cloud\s*\{[\s\S]*?\n  \}\n/, "\n"));
+    writeFileSync(join(h.dir, "net", "imports.tf"), `${IMPORTS_HEADER} from pairs.jsonl.\nimport {\n  to = aws_vpc.main\n  id = "vpc-1"\n}\n`);
+    const plan = heldPlanFile(unitCacheDir(join(h.cache, "cold-start", layoutKey(h.dir)), "net"));
+    // terraform's -out: the plan archive, with the run's variable values in clear.
+    const wrote = () => {
+      mkdirSync(join(plan, ".."), { recursive: true });
+      writeFileSync(plan, `variables db_password=${PLANT}`);
+    };
+    const held = () => readdirSync(tmpdir()).filter((n) => n.startsWith(`behold-plans-${process.pid}-`)).flatMap((n) => findSecrets(join(tmpdir(), n), [PLANT]).map((x) => x.file));
+    // An earlier plan of the folder: a new plan drops it before it runs, so a plan that stops leaves none.
+    wrote();
+    expect((await h.post("/api/cold-start/run", { run: "tfplan", root: "net" })).status).toBe(202);
+    expect(existsSync(plan)).toBe(false);
+    wrote();
+    h.children[0]!.stdout.write("Plan: 1 to import, 0 to add, 0 to change, 0 to destroy.\n");
+    h.children[0]!.emit("close", 0, null);
+    await tick();
+    await tick();
+    // Its read: the plan stays, for the apply the person is offered.
+    expect(h.calls[1]!.args).toContain("show");
+    h.children[1]!.stdout.write(JSON.stringify({ format_version: "1.2", resource_changes: [] }));
+    h.children[1]!.emit("close", 0, null);
+    await tick();
+    expect(held()).toEqual([plan]);
+    // After the apply: the plan that says no changes, and its read. Then no plan holds the value.
+    expect((await h.post("/api/cold-start/run", { run: "tfplan", root: "net" })).status).toBe(202);
+    wrote();
+    h.children[2]!.stdout.write("No changes. Your infrastructure matches the configuration.\n");
+    h.children[2]!.emit("close", 0, null);
+    await tick();
+    await tick();
+    expect(h.calls[3]!.args).toContain("show");
+    expect(existsSync(plan)).toBe(true);
+    h.children[3]!.stdout.write(JSON.stringify({ format_version: "1.2", resource_changes: [] }));
+    h.children[3]!.emit("close", 0, null);
+    await tick();
+    expect(existsSync(plan)).toBe(false);
+    expect(held()).toEqual([]);
+    expect(findSecrets(h.cache, [PLANT])).toEqual([]);
+  });
+
+  it("a plan whose only change is the provider's every-run update goes once it is read and classified; a plan with a writing update stays for its apply", async () => {
+    const PLANT = "pw-0000-planted-every-run";
+    const h = harness();
+    const main = join(h.dir, "net", "main.tf");
+    writeFileSync(main, readFileSync(main, "utf8").replace(/\n\s*cloud\s*\{[\s\S]*?\n  \}\n/, "\n"));
+    writeFileSync(join(h.dir, "net", "imports.tf"), `${IMPORTS_HEADER} from pairs.jsonl.\nimport {\n  to = aws_vpc.main\n  id = "vpc-1"\n}\n`);
+    const plan = heldPlanFile(unitCacheDir(join(h.cache, "cold-start", layoutKey(h.dir)), "net"));
+    const held = () => readdirSync(tmpdir()).filter((n) => n.startsWith(`behold-plans-${process.pid}-`)).flatMap((n) => findSecrets(join(tmpdir(), n), [PLANT]).map((x) => x.file));
+    // The check after an apply: terraform's -out writes the archive, the variable's value in clear, and its read shows the value as sensitive.
+    const planAndRead = async (k: number) => {
+      expect((await h.post("/api/cold-start/run", { run: "tfplan", root: "net" })).status).toBe(202);
+      mkdirSync(join(plan, ".."), { recursive: true });
+      writeFileSync(plan, `variables db_password=${PLANT}`);
+      h.children[k]!.stdout.write("  # aws_vpc.main will be updated in-place\nPlan: 0 to add, 1 to change, 0 to destroy.\n");
+      h.children[k]!.emit("close", 0, null);
+      await tick();
+      await tick();
+      expect(h.calls[k + 1]!.args).toContain("show");
+      h.children[k + 1]!.stdout.write(JSON.stringify({ format_version: "1.2", variables: { db_password: { value: PLANT } }, configuration: { root_module: { variables: { db_password: { sensitive: true } } } }, resource_changes: [{ address: "aws_vpc.main", mode: "managed", type: "aws_vpc", change: { actions: ["update"], before: { password: PLANT, version: 1 }, after: { password: PLANT }, after_unknown: { version: true }, before_sensitive: { password: true }, after_sensitive: { password: true } } }] }));
+      h.children[k + 1]!.emit("close", 0, null);
+      await tick();
+      await tick();
+      // Read: the saved plan is still there, for the classification.
+      expect(held()).toEqual([plan]);
+    };
+    const classify = async (k: number, doc: Record<string, unknown>) => {
+      const answer = h.post("/api/cold-start/classify-plan", { root: "net", inputs: {} });
+      await tick();
+      await tick();
+      expect(h.calls[k]!.args.slice(1)).toEqual(["live-import", "-classify-plan=-"]);
+      h.children[k]!.stdout.write(JSON.stringify({ format: "live-import-classify/v1", plan_file: "-", plan: doc }));
+      h.children[k]!.emit("close", 0, null);
+      expect((await answer).status).toBe(200);
+    };
+    await planAndRead(0);
+    await classify(2, { ran: true, update: 1, quiet_updates: [], writing_updates: [], computed_unknown_updates: [{ address: "aws_vpc.main", attributes: ["version"] }] });
+    expect(existsSync(plan)).toBe(false);
+    expect(held()).toEqual([]);
+    // The same plan with an update that writes: offered for an apply, so its file stays.
+    await planAndRead(3);
+    await classify(5, { ran: true, update: 1, quiet_updates: [], writing_updates: [{ address: "aws_vpc.main", attributes: ["password"] }] });
+    expect(held()).toEqual([plan]);
+    // The kept reads (the plan's JSON and its classification) hold no value.
+    expect(findSecrets(h.cache, [PLANT])).toEqual([]);
+  });
+
+  // The end of a recovery is one plan fact (planFact none or every-run): a final plan of the provider's every-run update alone ends it as a plan of no changes does.
+  describe("a final plan of only the provider's every-run update ends the recovery", () => {
+    const setUp = async () => {
+      const h = harness();
+      const main = join(h.dir, "net", "main.tf");
+      writeFileSync(main, readFileSync(main, "utf8").replace(/\n\s*cloud\s*\{[\s\S]*?\n  \}\n/, "\n"));
+      writeFileSync(join(h.dir, "net", "imports.tf"), `${IMPORTS_HEADER} from pairs.jsonl.\nimport {\n  to = aws_vpc.main\n  id = "vpc-1"\n}\n`);
+      expect((await h.post("/api/cold-start/value-import", { root: "net", address: "random_password.web" })).status).toBe(200);
+      const plan = heldPlanFile(unitCacheDir(join(h.cache, "cold-start", layoutKey(h.dir)), "net"));
+      // Each plan: terraform's text, then the read behold starts once it ends.
+      const planAndRead = async (k: number, text: string) => {
+        expect((await h.post("/api/cold-start/run", { run: "tfplan", root: "net" })).status).toBe(202);
+        mkdirSync(join(plan, ".."), { recursive: true });
+        writeFileSync(plan, "plan");
+        h.children[k]!.stdout.write(text);
+        h.children[k]!.emit("close", 0, null);
+        await tick();
+        await tick();
+        expect(h.calls[k + 1]!.args).toContain("show");
+        h.children[k + 1]!.stdout.write(JSON.stringify({ format_version: "1.2", resource_changes: [{ address: "aws_vpc.main", mode: "managed", type: "aws_vpc", change: { actions: ["update"], before: { version: 1 }, after: {}, after_unknown: { version: true } } }] }));
+        h.children[k + 1]!.emit("close", 0, null);
+        await tick();
+        await tick();
+      };
+      const classify = async (k: number, doc: Record<string, unknown>) => {
+        const answer = h.post("/api/cold-start/classify-plan", { root: "net", inputs: {} });
+        await tick();
+        await tick();
+        h.children[k]!.stdout.write(JSON.stringify({ format: "live-import-classify/v1", plan_file: "-", plan: doc }));
+        h.children[k]!.emit("close", 0, null);
+        expect((await answer).status).toBe(200);
+      };
+      // The import plan the person applies.
+      await planAndRead(0, "Plan: 1 to import, 0 to add, 0 to change, 0 to destroy.\n");
+      // The plan after the apply: one change in place.
+      await planAndRead(2, "  # aws_vpc.main will be updated in-place\nPlan: 0 to add, 1 to change, 0 to destroy.\n");
+      const guide = async () => (await h.get("/api/cold-start/guide")) as { planned?: Record<string, { import: number; change: number }>; applied?: Record<string, { import: number; change: number }> };
+      const written = async () => ((await h.get("/api/cold-start/roots")) as { written: { file: string; how: string }[] }).written;
+      return { h, classify, guide, written };
+    };
+
+    it("keeps the imports copy, retires the by-value blocks and records the applied plan once the engine reads the update as every-run", async () => {
+      const { h, classify, guide, written } = await setUp();
+      // Before the classification: nothing of the end yet.
+      expect(existsSync(join(h.dir, RECORD_DIR, "net", "imports.tf"))).toBe(false);
+      expect((await guide()).applied).toBeUndefined();
+      await classify(4, { ran: true, update: 1, quiet_updates: [], writing_updates: [], computed_unknown_updates: [{ address: "aws_vpc.main", attributes: ["version"] }] });
+      expect(existsSync(join(h.dir, RECORD_DIR, "net", "imports.tf"))).toBe(true);
+      expect(existsSync(join(h.dir, "net", "imports-by-value.tf"))).toBe(false);
+      expect(existsSync(join(h.dir, RECORD_DIR, "net", "imports-by-value.tf"))).toBe(true);
+      // The apply the person ran is the import plan; the every-run plan is no plan of theirs.
+      const g = await guide();
+      expect(g.applied?.net).toMatchObject({ import: 1, change: 0 });
+      expect(g.planned?.net).toMatchObject({ import: 1, change: 0 });
+      expect(await written()).toContainEqual(expect.objectContaining({ file: `${RECORD_DIR}/net/imports.tf`, how: "created" }));
+      // The plan record's prints follow behold's own clean-up: the plan is still of the folder as it is.
+      const facts = (await h.get("/api/cold-start/facts")) as { units: { root: string; plan?: { everyRun?: string[] }; applied?: unknown }[] };
+      const net = facts.units.find((u) => u.root === "net")!;
+      expect(net.plan?.everyRun).toEqual(["aws_vpc.main"]);
+      expect(net.applied).toMatchObject({ import: 1 });
+    });
+
+    it("a change in place that writes is the plan to apply: none of the end's actions, and it is the planned one", async () => {
+      const { h, classify, guide } = await setUp();
+      await classify(4, { ran: true, update: 1, quiet_updates: [], writing_updates: [{ address: "aws_vpc.main", attributes: ["cidr_block"] }] });
+      expect(existsSync(join(h.dir, RECORD_DIR, "net", "imports.tf"))).toBe(false);
+      expect(existsSync(join(h.dir, "net", "imports-by-value.tf"))).toBe(true);
+      const g = await guide();
+      expect(g.applied).toBeUndefined();
+      expect(g.planned?.net).toMatchObject({ import: 0, change: 1 });
+    });
+  });
+
   it("removes a plan folder whose process is gone when it makes its own", () => {
     dropHeldPlans();
     const left = mkdtempSync(join(tmpdir(), "behold-plans-999999-"));
     writeFileSync(join(left, "plan.tfplan"), "plan");
     heldPlansDir();
     expect(existsSync(left)).toBe(false);
+  });
+});
+
+// The Cloudflare walk: keep marked on a writing update ignores a plain argument the state holds a value for. It is kept by the ignore, never listed as kept live, not in state.
+describe("keptLiveNotHeld: arguments kept live that the state holds no value for", () => {
+  const APP = "cloudflare_zero_trust_access_application.portal";
+  const TUNNEL = "cloudflare_zero_trust_tunnel_cloudflared.origin";
+  it("lists a secret ignore and a null the state read gave, never a plain ignore the state holds", () => {
+    const edits = [
+      { kind: "ignore_changes", address: APP, attributes: ["policies"] },
+      { kind: "ignore_changes", address: TUNNEL, attributes: ["tunnel_secret"], secret: true },
+    ];
+    expect(keptLiveNotHeld(edits, [], new Set())).toEqual([`${TUNNEL}.tunnel_secret`]);
+    expect(keptLiveNotHeld(edits, [], new Set([`${APP}.policies`]))).toEqual([`${APP}.policies`, `${TUNNEL}.tunnel_secret`]);
   });
 });

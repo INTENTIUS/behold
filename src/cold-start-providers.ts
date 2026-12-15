@@ -82,8 +82,8 @@ export function estateNouns(families: readonly Family[]): { scope: string; place
 }
 
 /** The words a report says an estate's clouds with: one family's own, else neutral ones naming no cloud. */
-export function reportNouns(families: readonly Family[]): { scope: string; place: string } {
-  if (families.length === 1) return { scope: FAMILY_WORDS[families[0]!].scope, place: FAMILY_WORDS[families[0]!].place };
+export function reportNouns(families: readonly Family[]): { scope: string; place: string; name?: string } {
+  if (families.length === 1) return { scope: FAMILY_WORDS[families[0]!].scope, place: FAMILY_WORDS[families[0]!].place, name: FAMILY_WORDS[families[0]!].name };
   return { scope: "cloud", place: "location" };
 }
 
@@ -98,7 +98,7 @@ export const PUBLIC_FAMILIES: Readonly<Record<Family, { named: boolean; signIn: 
   kubernetes: { named: true, signIn: "Kubernetes: the kubeconfig context the code names, else the current one. An EKS cluster the code reads: your AWS credentials.", records: [] },
   azure: { named: true, signIn: "Azure: your az login. behold asks az for a token and takes the subscription from az.", records: ["azblob://account/container[/prefix]?resource_group=<group>"] },
   gcp: { named: true, signIn: "Google Cloud: your gcloud login. behold asks gcloud for a fresh token for each run and takes the project from gcloud.", records: ["gs://bucket[/prefix]"] },
-  cloudflare: { named: false, signIn: "Cloudflare: an API token in CLOUDFLARE_API_TOKEN.", records: [] },
+  cloudflare: { named: true, signIn: "Cloudflare: an API token in CLOUDFLARE_API_TOKEN. CLOUDFLARE_ACCOUNT_ID names the account when the code takes it from a variable.", records: [] },
 });
 
 /** The families public text names, in FAMILIES order. */
@@ -703,7 +703,10 @@ function accountScopes(family: Family, dir: string, label: string, providers: re
   for (const expr of resourceArgs(dir, providers, how.arg)) {
     const v = argValue(dir, expr, ctx.vars ?? {}, ctx.env, ctx.upstream);
     if (v && "variable" in v) return [stop("usage", [`${label}: its ${words.name} resources take their ${words.scope} from ${varWords(v)}, which has no value.`], [`--var ${v.variable}=<${words.scope} id>`])];
-    if (v && "value" in v) found.set(v.value, v.from);
+    // A variable the shell's own setting gave (src/cold-start-cli.ts takeScopeVar): said with where it came from.
+    const name = /^var\.([A-Za-z_][A-Za-z0-9_-]*)$/.exec(expr.trim())?.[1];
+    const viaEnv = v && "value" in v && name && v.from === `var.${name}` && fromEnv && ctx.env[fromEnv] === v.value && ctx.env[`TF_VAR_${name}`] === undefined;
+    if (v && "value" in v) found.set(v.value, viaEnv ? `var.${name}, from ${fromEnv} in this shell` : v.from);
     else if (v && !fromEnv) return [stop("fix", [`${label}: its ${words.name} resources take their ${words.scope} from ${v.expression}. behold cannot read that before the folder is planned.`, `Set ${how.env[0]}. Then run behold cold-start again.`])];
   }
   if (!found.size && fromEnv) found.set(ctx.env[fromEnv]!, fromEnv);

@@ -2,11 +2,15 @@
 // Generates the files that carry the listing text and the pinned version, so
 // each is written once and the plugins cannot drift from it.
 //
-//   node plugins/sync.mjs           write the generated files
-//   node plugins/sync.mjs --check   exit 1 if any generated file is stale (CI)
+//   node plugins/sync.mjs                 write the generated files
+//   node plugins/sync.mjs --check         exit 1 if any generated file is stale (CI)
+//   node plugins/sync.mjs --pin 0.35.0    move the pin to a published release, then write
 //
 // Sources: plugins/listing.json (the listing text, quoted, never reworded),
-// package.json (the version the MCP config pins), and
+// plugins/pin.json (the published behold the MCP config pins; a release
+// stamps its label into the tag and the package, and package.json on main
+// stays where it is, so the pin moves here in a pull request of its own after
+// each release), and
 // plugins/shared/skills (the skill, with {{VERSION}} filled in) and
 // plugins/shared/icon.png (square, from docs/public/brand/logo.svg).
 // The Claude Code and Cursor plugins are two folders written from the same
@@ -20,9 +24,18 @@ const root = dirname(here);
 const check = process.argv.includes("--check");
 
 const listing = JSON.parse(readFileSync(join(here, "listing.json"), "utf8"));
-const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
-const version = pkg.version;
 const json = (v) => JSON.stringify(v, null, 2) + "\n";
+const pinFile = join(here, "pin.json");
+const pinAt = process.argv.indexOf("--pin");
+if (pinAt !== -1) {
+  const to = (process.argv[pinAt + 1] ?? "").replace(/^(behold-)?v/, "");
+  if (!/^\d+\.\d+\.\d+$/.test(to)) {
+    console.error("--pin takes a published behold version, such as 0.35.0");
+    process.exit(2);
+  }
+  writeFileSync(pinFile, json({ version: to }));
+}
+const version = JSON.parse(readFileSync(pinFile, "utf8")).version;
 
 const mcpConfig = {
   mcpServers: {
