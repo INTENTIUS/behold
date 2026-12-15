@@ -14,7 +14,7 @@
 // can disagree. The report names no product but its own maker, in the small
 // provenance line on page 1. The page has no script and loads nothing: its
 // style is inline and its pictures are inline SVG.
-import { MARKER_TAGS, pairedTypes, addressTable, appliedNames, closingCount, indexSources, ownershipLine, ownershipReasons, OWNERSHIP_RUNGS, shellWord, someoneElses, goneAtFirstRead, uncomparedLine, appliedQuietLine, stampWords, copiedLine, followedLine, settledLine, stampedKeys, diffOwners, markerChanges, noImportWords, bucketWords, putBackFlag, unitKeyOf, SECRET_UPDATED, secretRanLine, planSettled, everyRunLine, everyRunRanLine, plansShowWords, EVERY_RUN_ONLY, keptLiveArgs, LOCK_REWRITTEN_BY } from "./cold-start-steps.js";
+import { MARKER_TAGS, pairedTypes, addressTable, appliedNames, closingCount, indexSources, ownershipLine, ownershipReasons, OWNERSHIP_RUNGS, shellWord, someoneElses, goneAtFirstRead, uncomparedLine, appliedQuietLine, stampWords, copiedLine, followedLine, settledLine, stampedKeys, diffOwners, markerChanges, noImportWords, bucketWords, putBackFlag, unitKeyOf, SECRET_UPDATED, secretRanLine, planSettled, everyRunLine, everyRunRanLine, plansShowWords, planShowsText, exitCodeLine, planFact, platformLine, pairedAddressOf, EVERY_RUN_ONLY, keptLiveArgs, LOCK_REWRITTEN_BY } from "./cold-start-steps.js";
 
 /**
  * The nouns the page says the estate's cloud with: the run's own (one
@@ -571,6 +571,8 @@ export function deckView(facts) {
   let copied = 0;
   let settled = 0;
   let followed = 0;
+  // The objects whose listing changed only in what the platform reports: Done's line, said the same here (platformLine).
+  let platform = "";
   if (hasDiff) {
     const ownNames = appliedNames(units.flatMap((u) => u.accepted.map((a) => a.address)), graph && graph.pairing);
     // A tag write is the new backend's: in the state ending a marker tag is no write of this recovery.
@@ -597,6 +599,7 @@ export function deckView(facts) {
     copied = d.own.copied;
     settled = d.own.settled;
     followed = d.own.followed;
+    platform = platformLine(d.own.platform, pairedAddressOf(graph && graph.pairing));
     for (const n of d.added) outside.push({ key: str(n.key), name: resourceWords(n.key), what: ["Created"] });
     for (const n of d.removed) outside.push({ key: str(n.key), name: resourceWords(n.key), what: ["Deleted"] });
     for (const c of d.changed) {
@@ -665,7 +668,7 @@ export function deckView(facts) {
       resources.push({ address, folder: u.folder, deployment: u.deployment, id: leftSet.has(address) || asideSet.has(address) ? "" : p && p.ids.length ? p.ids.join(" ") : "", state: asideSet.has(address) ? "set aside" : leftSet.has(address) ? "no match" : p && p.ids.length ? "" : "id not in this export", how: leftSet.has(address) || asideSet.has(address) ? "" : u.byRecord.has(address) ? HOW_SHORT[u.byRecord.get(address)] || "" : p ? p.how : "", ...(p && p.on && !leftSet.has(address) && !asideSet.has(address) ? { on: p.on } : {}) });
     }
   }
-  const generated = units.flatMap((u) => u.generated.map((g) => ({ ...g, folder: u.label, clean: u.planClean, ignoredIn: g.course === "out" && !!g.foundIn && u.codeEdits.some((e) => e.kind === "ignore_changes" && e.address === g.foundIn) })));
+  const generated = units.flatMap((u) => u.generated.map((g) => ({ ...g, folder: u.label, clean: u.planClean, shows: u.planClean ? planShowsText(u.planRaw) : "", ignoredIn: g.course === "out" && !!g.foundIn && u.codeEdits.some((e) => e.kind === "ignore_changes" && e.address === g.foundIn) })));
   // A found resource of a type the scan does not read is not in the scan's count.
   const unscanned = new Set(cov ? cov.typesNotListed : []);
   // Resources whose code terraform's generator wrote are in this code once their state is back.
@@ -707,6 +710,7 @@ export function deckView(facts) {
     plansClean: units.filter((u) => u.planClean).length,
     planBefore: units.length && units.every((u) => u.planBefore) ? sum((u) => u.planBefore.add) : null,
     stateFiles,
+    platform,
     stateWord: (() => {
       const words = [...new Set(stateFiles.map((s) => placeWord(s.where)))];
       return words.length === 1 ? words[0] : "";
@@ -887,6 +891,22 @@ export function writtenSettings(v) {
   return out;
 }
 
+/**
+ * The settings an apply of this recovery set, in two: those the code's value
+ * was written for (a known planned value: written to the account, an upload,
+ * a known secret overwrite, or recorded in state only), and the provider's own
+ * updates (a secret whose value the plan did not show, an every-run update, an
+ * update that keeps every value). Every page that counts them uses this split.
+ */
+export function settingSides(v) {
+  const all = (v && v.made && v.made.settings) || [];
+  const provider = (s) => (s.kind === "overwrite" && !!s.unknown) || s.kind === "computed" || keptValues(s);
+  return { fromCode: all.filter((s) => !provider(s)), fromProvider: all.filter(provider) };
+}
+
+/** How many resources a list of settings names, each folder and address once. */
+const resourceCount = (settings) => new Set(settings.map((s) => `${s.folder}\0${s.address}`)).size;
+
 /** What this recovery wrote to the account, as a clause list: "added tags to 68 resources", "updated 1 setting in place". */
 function madeClauses(v) {
   const out = [];
@@ -924,7 +944,9 @@ function accountSentence(v, complete) {
   // A setting the apply wrote that the scan does not show: say so here, so page 1 never reads as two claims at odds.
   const same = unchangedInScan(v);
   const sameSay = same.length ? `The second scan shows no difference on ${same.length === v.made.touched.length ? (same.length === 1 ? "that resource" : "those resources") : resourcesNamed(same)} either. Page 4 says why.` : "";
-  return { text: [madeSay, `${when} show nothing ${madeSay ? "else " : ""}created, changed or deleted${where}.`, sameSay].filter(Boolean).join(" "), tone: complete && L.secondListed ? "ok" : "none" };
+  // A resource changed only in what the platform reports is said as Done says it; "nothing else changed" only with none.
+  const scans = v.platform ? `${when} show nothing ${madeSay ? "else " : ""}created or deleted${where}. ${v.platform}` : `${when} show nothing ${madeSay ? "else " : ""}created, changed or deleted${where}.`;
+  return { text: [madeSay, scans, sameSay].filter(Boolean).join(" "), tone: complete && L.secondListed ? "ok" : "none" };
 }
 
 /** The word for a resource Terraform owns again: "in state", or "managed" in the tags ending. */
@@ -1020,7 +1042,7 @@ export function followUps(facts, pageOf = () => 0) {
   for (const g of v.generated.filter((x) => x.course === "out")) out.push({ key: "out", text: `${g.address} is kept out of state.${g.foundIn ? ` Its value lives only in ${g.foundIn}. Change it there by hand when it needs to change.` : " Terraform no longer manages its value."}${at("generated")}` });
   if (v.ignored && !has.has(C.ignored))
     for (const e of v.edits.filter((x) => x.kind === "ignore_changes" && x.attributes.length))
-      out.push({ key: "ignored", text: `${e.file} sets ${e.address} to ignore ${andList(e.attributes)}. Changes to ${e.attributes.length === 1 ? "it" : "them"} in the code have no effect. Remove ${e.attributes.length === 1 ? "it" : "them"} from ignore_changes once the code holds the value the ${PN.scope} holds; terraform plan then shows no changes.${at("accepted")}` });
+      out.push({ key: "ignored", text: `${e.file} sets ${e.address} to ignore ${andList(e.attributes)}. Changes to ${e.attributes.length === 1 ? "it" : "them"} in the code have no effect. Remove ${e.attributes.length === 1 ? "it" : "them"} from ignore_changes once the code holds the value the ${PN.scope} holds; terraform plan then shows ${planShowsText((v.units.find((u) => u.folder === e.folder) || {}).planRaw || { noChanges: true })}.${at("accepted")}` });
   const up = [...new Set(v.made.settings.filter((s) => s.kind === "upload").map((s) => s.address))];
   if (up.length) out.push({ key: "upload", text: `${v.engine ? "The applies" : "terraform apply"} ${uploadSay(up)}${at("accepted")}` });
   // The settings written come from one list (writtenSettings), the one the Undo page names; an upload and a known secret overwrite have their own follow-up above.
@@ -1095,11 +1117,11 @@ export function reportView(facts) {
   // Each line of its own on the page: the lead, the resources, and the engine's words quoted under them.
   if (v.asideRows.length) notes.push(`${v.asideRows.length} set aside: ${v.asideRows.map((x) => `${x.address}${x.file ? ` (${x.file})` : ""}`).join(", ")}.`);
   if (v.unconfirmed) {
-    if (stateless) notes.push(v.run ? `${v.unconfirmed} wait for their folder's release dry run and a clean plan.` : `${v.unconfirmed} wait for a second listing.`);
+    if (stateless) notes.push(v.run ? `${v.unconfirmed} wait for their folder's release dry run and a plan with no changes.` : `${v.unconfirmed} wait for a second listing.`);
     else if (v.run) {
       const toApply = v.units.filter((u) => !u.proven && u.planRaw && !u.planRaw.afterImport && num(u.planRaw.imports) > 0).reduce((a, u) => a + Math.max(0, u.declared - u.left.length), 0);
       if (toApply) notes.push(`${toApply} wait for terraform apply.`);
-      if (v.unconfirmed - toApply) notes.push(`${v.unconfirmed - toApply} wait for a clean terraform plan.`);
+      if (v.unconfirmed - toApply) notes.push(`${v.unconfirmed - toApply} wait for a terraform plan that confirms the state.`);
     } else notes.push(`${v.found} of ${v.total} found in the ${PN.scope}.`);
   }
 
@@ -1492,7 +1514,9 @@ function pageAccount(v) {
         )}`
       : `<h3 data-closing="outside">Not made by this recovery: <span class="c">0</span></h3>`;
     const unc = v.uncompared ? `<p class="say warn" data-closing="uncompared">${esc(uncomparedLine(v.uncompared))}</p>` : "";
-    body = `${made}\n${out}\n${unc}${v.uncompared ? "" : `<p class="say strong" data-closing="diff">Nothing else changed.</p>`}`;
+    const plat = v.platform ? `<p class="say" data-closing="platform">${esc(v.platform)}</p>` : "";
+    // "Nothing else changed" only when every change is accounted for above: none uncompared, none in what the platform reports.
+    body = `${made}\n${out}\n${unc}${plat}${v.uncompared || v.platform ? "" : `<p class="say strong" data-closing="diff">Nothing else changed.</p>`}`;
   }
   return `<h2>${esc(capWord(PN.scope))} changes</h2>
 <p class="lede">${esc([scope, ev].filter(Boolean).join(" "))}</p>
@@ -1522,18 +1546,20 @@ function pageAccepted(v) {
     return rows.length ? `<p class="say">${say}</p>${table(["Resource", "Folder", "Setting", "Old value", "New value"], rows.map((s) => `<tr><td><code>${esc(s.address)}</code></td><td>${esc(s.folder)}</td><td><code>${esc(s.attribute)}</code></td><td>${kind === "unread" ? "not read" : kept(s.before)}</td><td>${kind === "overwrite" ? "secret, not shown" : kept(s.after)}</td></tr>`))}` : "";
   };
   const edits = v.edits.length
-    ? `<h3 data-closing="code-edits">Code changed to reach No changes: <span class="c">${v.edits.length}</span></h3>${v.ignored ? `<p class="say">${plural(v.ignored, "setting")} in ${plural(v.ignoredBlocks, "block")} ${v.ignored === 1 ? "is" : "are"} set to be ignored. Terraform no longer updates these from the code.</p>` : ""}${table(
+    ? `<h3 data-closing="code-edits">Code changed by this recovery: <span class="c">${v.edits.length}</span></h3>${v.ignored ? `<p class="say">${plural(v.ignored, "setting")} in ${plural(v.ignoredBlocks, "block")} ${v.ignored === 1 ? "is" : "are"} set to be ignored. Terraform no longer updates these from the code.</p>` : ""}${table(
         ["What", "File", "Resource", "Settings", "Commit"],
         v.edits.map((e) => `<tr><td>${esc(EDITS[e.kind])}</td><td><code>${esc(e.file)}</code></td><td>${e.address ? `<code>${esc(e.address)}</code>` : ""}</td><td>${esc(e.attributes.join(", "))}</td><td><code>${esc(e.commit)}</code></td></tr>`),
       )}`
     : "";
-  const n = v.made.settings.length;
+  // The settings the code's value was written for, apart from the provider's own updates (settingSides): only the first are "from the code".
+  const { fromCode, fromProvider } = settingSides(v);
   const pub = v.engine && v.engine.published.length
     ? `<h3 data-closing="published">Outputs published: <span class="c">${v.engine.published.reduce((a, p) => a + p.names.length, 0)}</span></h3><p class="say">Each folder below published its outputs to the records bucket. A folder that reads them now reads them there.</p>${table(["Folder", "Outputs"], v.engine.published.map((p) => `<tr><td class="name">${esc(p.folder)}</td><td>${p.names.map((x) => `<code>${esc(x)}</code>`).join(", ")}</td></tr>`))}`
     : "";
   const costLine = v.edits.some((e) => e.kind === "set_aside") ? `<p class="say" data-closing="set-aside-cost">This code is commented out. Terraform does not manage these resources.</p>` : "";
   return `<h2>Changes in this recovery</h2>
-${n ? `<p class="lede">${v.engine ? "The applies" : "terraform apply"} set ${plural(n, "setting")} on ${plural(v.made.touched.length, "resource")} from the code. Each was written to the ${PN.scope} or recorded in state only. Old and new values show where the plan kept them and they are not secret.</p>` : ""}
+${fromCode.length ? `<p class="lede">${v.engine ? "The applies" : "terraform apply"} set ${plural(fromCode.length, "setting")} on ${plural(resourceCount(fromCode), "resource")} from the code. Each was written to the ${PN.scope} or recorded in state only. Old and new values show where the plan kept them and they are not secret.</p>` : ""}
+${fromProvider.length ? `<p class="lede" data-closing="provider-updates">${esc(`${SECRET_UPDATED} on ${plural(resourceCount(fromProvider), "resource")}.`)}</p>` : ""}
 ${group("overwrite", `${SECRET_OVERWRITTEN}. The apply wrote the code's value over the live secret. The live one is lost.`).replace("<p class=\"say\">", "<h3 class=\"bad\" data-closing=\"overwritten\">" + SECRET_OVERWRITTEN + "</h3><p class=\"say bad\">")}
 ${group("overwrite", `${SECRET_UPDATED} on these secrets. The provider decided each value at apply; the plan did not show it.`, true)}
 ${group("upload", `Written to the ${PN.scope}: code uploaded again from this repository. The code is the same if the repository has not changed since the last deploy: compare the hash.`)}
@@ -1574,7 +1600,7 @@ function pageGenerated(v) {
     if (g.course === "record") return `Recovered by record, read back from ${g.foundIn}.`;
     if (g.course === "import") return `${keeper} holds the old value, imported.`;
     if (g.course === "out") return `Left out of ${v.ending === "stateless" ? "the records" : "state"}.${g.foundIn ? ` ${g.foundIn} ${g.ignoredIn ? "ignores changes to it in the code" : "holds it"}.` : ""}`;
-    if (g.course === "new") return v.readersOf.has(g.address) || !g.clean ? `${keeper} holds a new value.` : `${keeper} holds a new value. terraform plan shows no changes, so nothing that uses it changed.`;
+    if (g.course === "new") return v.readersOf.has(g.address) || !g.clean ? `${keeper} holds a new value.` : `${keeper} holds a new value. terraform plan shows ${g.shows}, so nothing that uses it changed.`;
     return v.ending === "stateless" ? "Left out. No record carries it yet." : "Left out. It is not in the state yet.";
   };
   const readers = (g) => (v.readersOf.get(g.address) || []).map((r) => `${r.address} (${effect[r.effect]})`).join(", ");
@@ -1588,7 +1614,7 @@ function pageHand(v) {
   const n = v.handMatched.reduce((a, h) => a + h.n, 0);
   return `<h2>Manual matches</h2>
 <p class="lede">A person chose the ${liveThing()} for ${plural(n, "resource")}.</p>
-<p class="say">A clean plan confirms each object fits the code. It cannot tell apart objects the code describes identically.</p>
+<p class="say">The plan after the import confirms each object fits the code. It cannot tell apart objects the code describes identically.</p>
 ${table(["Folder", "Resources"], v.handMatched.map((h) => `<tr><td class="name">${esc(h.folder)}</td><td>${h.n}</td></tr>`))}`;
 }
 
@@ -1610,9 +1636,9 @@ function inStateWords(n, u) {
 
 function pageWhere(v) {
   // Every deployment has a row, so the count on page 1 is a count of these rows.
-  const some = v.stateFiles.length < v.units.length ? `<p class="lede">${v.stateFiles.length} of ${plural(v.units.length, "state file")} are proven by a clean terraform plan.</p>` : "";
   const proven = v.units.filter((u) => u.proven && u.stateTarget);
-  const placeRows = v.units.map((u) => `<tr><td class="name">${esc(u.label)}</td><td>${u.stateTarget ? `<code>${esc(u.stateTarget)}</code>` : "No state written"}</td><td>${u.proven && u.stateTarget ? "Clean terraform plan" : `<span class="warn">${u.stateTarget ? "No clean plan yet" : "Not written"}</span>`}</td></tr>`);
+  const some = v.stateFiles.length < v.units.length ? `<p class="lede">${esc(`${v.stateFiles.length} of ${plural(v.units.length, "state file")} are proven by a terraform plan that shows ${planShowsText(proven.map((u) => u.planRaw))}.`)}</p>` : "";
+  const placeRows = v.units.map((u) => `<tr><td class="name">${esc(u.label)}</td><td>${u.stateTarget ? `<code>${esc(u.stateTarget)}</code>` : "No state written"}</td><td>${u.proven && u.stateTarget ? esc(`terraform plan shows ${planShowsText(u.planRaw)}`) : `<span class="warn">${u.stateTarget ? (u.planRaw && u.planRaw.afterImport ? "terraform plan shows changes" : "Waiting for terraform plan after the import") : "Not written"}</span>`}</td></tr>`);
   const rec = proven.filter((u) => u.state || u.versions || u.commands);
   const short = (s, n) => (s.length > n ? s.slice(0, n) : s);
   const recRows = rec.map((u) => {
@@ -1633,7 +1659,7 @@ function pageWhere(v) {
   return `<h2>State file locations</h2>
 ${some}
 ${table(["Folder", "Location", "Proven by"], placeRows)}
-${recRows.length ? `<h3 data-closing="record">Each state file</h3><p class="say">These are new state files with a new lineage. Do not push an old state file over them. To re-check a folder, run its lines there. terraform plan -detailed-exitcode exits 0.</p>${table(["Folder", "State", rec.every((u) => u.state && u.state.backend === "local") ? "Kind" : rec.some((u) => u.state && u.state.backend === "local") ? "Storage" : "Bucket", "Versions", "Re-check"], recRows)}` : ""}
+${recRows.length ? `<h3 data-closing="record">Each state file</h3><p class="say">These are new state files with a new lineage. Do not push an old state file over them. To re-check a folder, run its lines there. ${esc(exitCodeLine(rec.map((u) => u.planRaw)))}</p>${table(["Folder", "State", rec.every((u) => u.state && u.state.backend === "local") ? "Kind" : rec.some((u) => u.state && u.state.backend === "local") ? "Storage" : "Bucket", "Versions", "Re-check"], recRows)}` : ""}
 ${secrets.length ? `<h3 data-closing="secrets">Secrets in the state</h3><p class="say">These state files hold secret values in clear text. ${limit}</p><ul class="steps">${secrets.map((x) => `<li>${esc(x.u.label)}: ${esc(andList(x.a))}</li>`).join("")}</ul>` : ""}`;
 }
 
@@ -1816,9 +1842,10 @@ export function planYourselfLines(v) {
 
 /** What those plans show, for the line before them: No changes, or the provider's every-run updates by address. */
 export function planShowsWords(lines) {
-  const er = [...new Set(list(lines).flatMap((x) => x.everyRun || []))];
+  // Each line is of a recovered folder: its plan has zero changes, or only the provider's every-run updates (planShowsText).
+  const plans = list(lines).map((x) => (x.everyRun && x.everyRun.length ? { everyRun: x.everyRun } : { noChanges: true }));
   // The addresses are said once, in the line about the provider's update; here only what the plan shows.
-  return er.length ? `terraform plan shows ${EVERY_RUN_ONLY}${er.length === 1 ? "" : "s"}` : "terraform plan says No changes";
+  return plans.every((p) => planFact(p) === "none") ? "terraform plan says No changes" : `terraform plan shows ${planShowsText(plans)}`;
 }
 
 export function coldStartPage(facts, when) {

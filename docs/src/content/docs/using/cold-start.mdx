@@ -321,7 +321,7 @@ Keep any old copy of the state file you find. The new state goes in a new place.
 platform.example.com (organisation quillfield) may still hold a state for these folders. Switch it off there before you change anything with this state.
 To switch it off: Lock or delete these folders' workspaces on platform.example.com (organisation quillfield); Remove its webhook from this repository; Remove the cloud role or keys it used; Stop CI from planning or applying through it.
 This line writes the state. The plan changes nothing in your account.
-Run it yourself in your terminal. Then run behold cold-start again: it plans again until the plan says no changes.
+Run it yourself in your terminal. Then run behold cold-start again: it plans again until the plan shows no changes or only the provider's every-run update.
 terraform plans again and asks for yes before it writes. A sensitive variable takes its value from TF_VAR_<name> in that shell.
 ```
 

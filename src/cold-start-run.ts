@@ -1507,7 +1507,9 @@ export function unitCacheDir(projectCache: string, root: string, deployment = ""
 // in one private folder per process (0700, in the temp directory), each plan
 // 0600. The folder goes when the session ends or the process exits. A plan
 // goes once its apply ends (whatever the exit), once a plan that says no
-// changes is read, and when the folder's next plan starts. A folder left by a process that is gone (a
+// changes is read, once a plan whose only changes are the provider's
+// every-run updates is read and classified, when the wizard leaves a plan it
+// offers no apply for, and when the folder's next plan starts. A folder left by a process that is gone (a
 // crash, a kill) is removed by the next process that makes its own. A plan
 // that is gone is planned again from the folder's inputs.
 // ---------------------------------------------------------------------------
@@ -5127,6 +5129,11 @@ export function coldStartRunner(deps: RunnerDeps) {
     if (going) return going;
     const p = classifyNow(project, root, inputs, unitDir).then((r) => {
       if (at && (r.ok || r.status === 422)) writePlanClass(unitDir, r.ok ? { at, plan: r.plan } : { at, error: r.error });
+      // A plan whose only changes the provider plans on every run is never applied: once read and classified, its saved file goes, as a plan of no changes does.
+      if (r.ok && at && planRunOf(project, root, deployment).id === "tfplan") {
+        const sum = planSummary(readFileSafe(file(project, "tfplan", root, "out", deployment)));
+        if (sum && everyRunOnly(sum, { plan: r.plan })) dropHeldPlan(heldPlanFile(unitDir));
+      }
       return { ...r, at } as Classified;
     });
     classifying.set(key, p);

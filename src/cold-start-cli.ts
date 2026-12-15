@@ -80,7 +80,7 @@ type Any = any;
 // ---------------------------------------------------------------------------
 
 export const EXIT = Object.freeze({
-  /** Every folder's plan after the import says no changes, and the second listing is done. */
+  /** Every folder's plan after the import shows no changes or only the provider's every-run update, and the second listing is done. */
   recovered: 0,
   /** A run failed. Its tool's last lines and what fixes it are printed. */
   failed: 1,
@@ -207,8 +207,8 @@ exits. There is no --yes: every acceptance is an --answer. On a terminal it
 opens behold, which shows the same step. Answers are given here.
 
 Exit statuses:
-  0  recovered: every folder's plan after the import says no changes, and the
-     second listing is done. The recovery report's path is printed.
+  0  recovered: every folder's plan after the import shows no changes or only
+     the provider's every-run update, and the second listing is done. The recovery report's path is printed.
   1  a run failed. Its last lines and what fixes it are printed.
   2  usage, no sign-in, or a sign-in for another ${helpScopes()}.
   3  your turn: run the printed line yourself (terraform apply, or the line
@@ -574,6 +574,12 @@ export interface Offer {
   unit?: Unit;
   /** The run that made the saved plan, and plans it again: terraform's plan, or the tool's own plan of a tagged folder. */
   planRun?: "tfplan" | "outputsplan";
+}
+
+/** The saved plan of a folder whose plan the wizard only reads (its state is back, or the plan is blocked): it goes as soon as the wizard has read it. */
+function dropReadPlan(s: Session, u: Unit): void {
+  const f = s.wizard && u.data ? (u.data as Any).planFile : "";
+  if (f) dropHeldPlan(f);
 }
 
 /** The offer for a saved plan, from its counts: none for an add, a destroy, or counts not read. */
@@ -5265,7 +5271,7 @@ async function decideState(s: Session): Promise<Action | undefined> {
     const again = ready && i.stateWhere === "s3" && !s.replanned.has(r.key) && !s.o.status;
     // The wizard applies the saved plan it read: one this process does not hold (an earlier session's, gone at its end) is planned again, once per pass.
     // An apply that stopped on these inputs is a stop, planned again only once they change.
-    const gone = s.wizard && !!plan && plan.state === "succeeded" && !!r.plan && r.plan.status !== "applied" && !(u.data && u.data.planFile) && !s.replanned.has(`gone:${r.key}`) && !s.o.status && s.applyStopped.get(u.key)?.print !== applyPrint(s, u);
+    const gone = s.wizard && !!plan && plan.state === "succeeded" && !!r.plan && r.plan.status !== "applied" && r.plan.status !== "blocked" && !(u.data && u.data.planFile) && !s.replanned.has(`gone:${r.key}`) && !s.o.status && s.applyStopped.get(u.key)?.print !== applyPrint(s, u);
     // A plan that failed is run again once per pass: the person fixed something, or a value is filled now.
     const retry = !!plan && plan.state === "failed" && !s.replanned.has(`failed:${r.key}`) && !s.o.status;
     if (!plan || plan.state === "running" || (plan.state !== "succeeded" && plan.state !== "failed") || at(plan.endedAt) < since || edited || again || retry || forced || gone) {
@@ -5291,6 +5297,8 @@ async function decideState(s: Session): Promise<Action | undefined> {
       return { kind: "fix", unit: u, text: [`terraform plan of ${r.label} finished, and behold cannot read it as a plan of the code as it is now. Check that nothing edits the folder while behold runs, then run behold cold-start again.`], ...(plan.tail ? { lines: plan.tail.slice(-3) } : {}) };
     }
     if (!p) return { kind: "fix", unit: u, text: [`terraform plan of ${r.label} stopped. Its last lines are below.`], ...(plan?.tail ? { lines: plan.tail } : {}) };
+    // A plan the wizard offers no apply for is only read: its saved file goes now (only a plan a screen offers to apply stays on disk).
+    if (p.status === "applied" || p.status === "blocked") dropReadPlan(s, u);
     if (p.status === "applied") continue;
     if (p.status === "blocked") {
       // Every resource the plan would make is one question: match it now, leave it out, keep it for later, or leave it for the person.
@@ -5451,7 +5459,7 @@ async function decideState(s: Session): Promise<Action | undefined> {
     if (old) text.push(old.line, `To switch it off: ${old.steps.map((x) => x.replace(/\.$/, "")).join("; ")}.`);
     // A deployment's workspace was made before its first plan (the check refuses terraform without it), so the apply needs no other line.
     text.push(G.applyEffect(p));
-    text.push("Run it yourself in your terminal. Then run behold cold-start again: it plans again until the plan says no changes.");
+    text.push("Run it yourself in your terminal. Then run behold cold-start again: it plans again until the plan shows no changes or only the provider's every-run update.");
     // Updates that change no value are kept for the report without a tick.
     if (((p.quiet || []).length || (p.computed || []).length || (p.overwrites || []).some((x: Any) => x.chosen)) && !s.o.status) await keepAccepted(s, r, p);
     // An apply of this folder that stopped is the stop, until the folder's inputs change: the same apply is not offered again.

@@ -3303,6 +3303,52 @@ describe("saved plans are held outside the cache", () => {
     expect(findSecrets(h.cache, [PLANT])).toEqual([]);
   });
 
+  it("a plan whose only change is the provider's every-run update goes once it is read and classified; a plan with a writing update stays for its apply", async () => {
+    const PLANT = "pw-0000-planted-every-run";
+    const h = harness();
+    const main = join(h.dir, "net", "main.tf");
+    writeFileSync(main, readFileSync(main, "utf8").replace(/\n\s*cloud\s*\{[\s\S]*?\n  \}\n/, "\n"));
+    writeFileSync(join(h.dir, "net", "imports.tf"), `${IMPORTS_HEADER} from pairs.jsonl.\nimport {\n  to = aws_vpc.main\n  id = "vpc-1"\n}\n`);
+    const plan = heldPlanFile(unitCacheDir(join(h.cache, "cold-start", layoutKey(h.dir)), "net"));
+    const held = () => readdirSync(tmpdir()).filter((n) => n.startsWith(`behold-plans-${process.pid}-`)).flatMap((n) => findSecrets(join(tmpdir(), n), [PLANT]).map((x) => x.file));
+    // The check after an apply: terraform's -out writes the archive, the variable's value in clear, and its read shows the value as sensitive.
+    const planAndRead = async (k: number) => {
+      expect((await h.post("/api/cold-start/run", { run: "tfplan", root: "net" })).status).toBe(202);
+      mkdirSync(join(plan, ".."), { recursive: true });
+      writeFileSync(plan, `variables db_password=${PLANT}`);
+      h.children[k]!.stdout.write("  # aws_vpc.main will be updated in-place\nPlan: 0 to add, 1 to change, 0 to destroy.\n");
+      h.children[k]!.emit("close", 0, null);
+      await tick();
+      await tick();
+      expect(h.calls[k + 1]!.args).toContain("show");
+      h.children[k + 1]!.stdout.write(JSON.stringify({ format_version: "1.2", variables: { db_password: { value: PLANT } }, configuration: { root_module: { variables: { db_password: { sensitive: true } } } }, resource_changes: [{ address: "aws_vpc.main", mode: "managed", type: "aws_vpc", change: { actions: ["update"], before: { password: PLANT, version: 1 }, after: { password: PLANT }, after_unknown: { version: true }, before_sensitive: { password: true }, after_sensitive: { password: true } } }] }));
+      h.children[k + 1]!.emit("close", 0, null);
+      await tick();
+      await tick();
+      // Read: the saved plan is still there, for the classification.
+      expect(held()).toEqual([plan]);
+    };
+    const classify = async (k: number, doc: Record<string, unknown>) => {
+      const answer = h.post("/api/cold-start/classify-plan", { root: "net", inputs: {} });
+      await tick();
+      await tick();
+      expect(h.calls[k]!.args.slice(1)).toEqual(["live-import", "-classify-plan=-"]);
+      h.children[k]!.stdout.write(JSON.stringify({ format: "live-import-classify/v1", plan_file: "-", plan: doc }));
+      h.children[k]!.emit("close", 0, null);
+      expect((await answer).status).toBe(200);
+    };
+    await planAndRead(0);
+    await classify(2, { ran: true, update: 1, quiet_updates: [], writing_updates: [], computed_unknown_updates: [{ address: "aws_vpc.main", attributes: ["version"] }] });
+    expect(existsSync(plan)).toBe(false);
+    expect(held()).toEqual([]);
+    // The same plan with an update that writes: offered for an apply, so its file stays.
+    await planAndRead(3);
+    await classify(5, { ran: true, update: 1, quiet_updates: [], writing_updates: [{ address: "aws_vpc.main", attributes: ["password"] }] });
+    expect(held()).toEqual([plan]);
+    // The kept reads (the plan's JSON and its classification) hold no value.
+    expect(findSecrets(h.cache, [PLANT])).toEqual([]);
+  });
+
   it("removes a plan folder whose process is gone when it makes its own", () => {
     dropHeldPlans();
     const left = mkdtempSync(join(tmpdir(), "behold-plans-999999-"));

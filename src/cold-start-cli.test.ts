@@ -139,6 +139,20 @@ interface Opts {
 }
 
 
+/** Every file under a folder, at any depth; none for a folder that is gone. */
+function allFilesUnder(dir: string): string[] {
+  let names: string[] = [];
+  try {
+    names = readdirSync(dir);
+  } catch {
+    return [];
+  }
+  return names.flatMap((n) => {
+    const p = join(dir, n);
+    return statSync(p).isDirectory() ? allFilesUnder(p) : [p];
+  });
+}
+
 /** Every file under the harness's folders (repository, cache, data, config, home) and this process's held-plan folders in the temp folder, searched for the planted values after exit. */
 function plantedHits(h: { base: string }, planted: readonly string[]): string[] {
   const roots = [h.base, ...readdirSync(tmpdir()).filter((n) => n.startsWith("behold-plans-")).map((n) => join(tmpdir(), n))];
@@ -8267,12 +8281,63 @@ describe("behold cold-start: a secret the provider decides at apply, and the rec
   });
 });
 
+// The Cloudflare walk: Enter on the screen of a secret the provider decides at apply records the course and writes nothing; the write runs only at the typed yes after it.
+describe("behold cold-start: Enter on a secret's update screen", () => {
+  const KEY = "aws_ssm_parameter.k";
+  const showOf = (root: string, cwd: string) => {
+    if (root !== "app" || existsSync(join(cwd, "terraform.tfstate"))) return undefined;
+    return { resource_changes: [{ address: KEY, mode: "managed", type: "aws_ssm_parameter", provider_name: "registry.terraform.io/hashicorp/aws", change: { actions: ["update"], importing: { id: "/k" }, before: { name: "/k", value: "LIVE-SECRET-1" }, after: { name: "/k" }, after_unknown: { value: true }, before_sensitive: { value: true }, after_sensitive: { value: true } } }] };
+  };
+
+  it("in the wizard: Enter alone runs no write; the apply that runs the update waits for the typed word yes", async () => {
+    const h = harness({
+      overwrite: true,
+      report: { app: () => ({ pairs: [{ address: KEY, id: "k-1" }] }) },
+      show: showOf,
+      classifyPlan: () => ({ ran: true, update: 1, quiet_updates: [], writing_updates: [{ address: KEY, attributes: ["value"], class: "default_fills_null" }] }),
+    });
+    // What happened, in order: the update screen answered with Enter, a typed answer, an apply run.
+    const events: string[] = [];
+    const t = autoTerm(120, (x) => {
+      if (x.includes(KEY) && /\[Enter\] run the update/i.test(x)) events.push("enter on the update screen");
+      return undefined;
+    });
+    const line = t.line;
+    t.line = async (prompt: string, o: { secret?: boolean } = {}) => {
+      const a = await line(prompt, o);
+      events.push(`typed ${a}`);
+      return a;
+    };
+    const ran: { line: string; env: NodeJS.ProcessEnv }[] = [];
+    const runner = applyRunner(h, ran);
+    const r = await h.run(FIRST, {
+      term: t as never,
+      ...runner,
+      runLine: async (l, cwd, env, on) => {
+        events.push(`apply ${/cd (\w+)/.exec(l)![1]}`);
+        return runner.runLine(l, cwd, env, on);
+      },
+    });
+    const screens = t.screens();
+    expect(r.code, screens.slice(-3).join("\n=====\n")).toBe(EXIT.recovered);
+    const at = events.indexOf("enter on the update screen");
+    expect(at, events.join("\n")).toBeGreaterThanOrEqual(0);
+    // After Enter there: the next thing is the typed yes, then app's apply; no apply of app runs before it.
+    const rest = events.slice(at + 1).filter((e) => e !== "enter on the update screen");
+    expect(rest.slice(0, 2), events.join("\n")).toEqual(["typed yes", "apply app"]);
+    // The screen of that apply asks for the word.
+    const applyScreen = screens.find((x) => /It also changes 1 resource in your account: aws_ssm_parameter\.k/.test(x)) ?? "";
+    expect(applyScreen, screens.join("\n=====\n")).toContain("Type yes to run the apply.");
+  });
+});
+
 // The Cloudflare walk: after the apply, the D1 database plans an update on every run that the code does not ask for.
 describe("behold cold-start: a folder whose plan shows only an every-run update", () => {
   const D1 = "aws_vpc.main";
   const applied = (cwd: string) => existsSync(join(cwd, "terraform.tfstate"));
-  const every = () =>
+  const every = (more: Opts = {}) =>
     harness({
+      ...more,
       needs: { app: [{ name: "api_key", secret: true }] },
       // Before the apply too: the import plans the same update.
       planText: (root, cwd) => (root === "app" ? `  # ${D1} will be updated in-place\nPlan: ${applied(cwd) ? "" : "1 to import, "}0 to add, 1 to change, 0 to destroy.\n` : undefined),
@@ -8295,13 +8360,58 @@ describe("behold cold-start: a folder whose plan shows only an every-run update"
     expect(done).toContain(LINE);
     expect(done.split(D1).length - 1, done).toBe(1);
     expect(done).not.toMatch(/not made by this recovery|someone else|Updated by the provider/);
-    expect(done).toContain("terraform plan shows only the provider's every-run update:");
+    // app shows the every-run update, net no changes: the line says both.
+    expect(done).toContain("terraform plan shows no changes or only the provider's every-run update:");
     expect(done).toMatch(/cd app && \S*terraform plan/);
     expect(done).toContain("Set TF_VAR_api_key to the value you typed for var.api_key first, or pass it with -var:");
     forgetPlanAnswers();
     const s = await h.run(["--status"]);
     expect(s.code, s.out).toBe(EXIT.recovered);
     expect(s.out.replace(/\s+/g, " ")).toContain(LINE);
+  });
+
+  it("in the wizard: the plan file is the one place a secret lives between the plan and its apply, and the check after the apply, which holds the every-run update, leaves no plan file on any later screen", async () => {
+    const SECRET = "pw-0000-planted-every-run";
+    const h = every({ planArchive: true });
+    writeFileSync(join(h.dir, "app", "key.tf"), 'variable "api_key" {\n  type      = string\n  sensitive = true\n}\n');
+    const env = { ...h.io().env, TF_VAR_api_key: SECRET };
+    const tfplans = () => [h.cache, ...readdirSync(tmpdir()).filter((n) => n.startsWith(`behold-plans-${process.pid}-`)).map((n) => join(tmpdir(), n))].flatMap((d) => allFilesUnder(d).filter((f) => f.endsWith("plan.tfplan")));
+    // At each apply: where the planted value is, and the plan file's and its folder's modes.
+    const atApply: { hits: string[]; plans: string[]; modes: number[] }[] = [];
+    // Each screen after an apply ran, other than one that offers another folder's apply (its plan is held for it).
+    const after: { screen: string; plans: string[]; hits: string[] }[] = [];
+    let applied = 0;
+    const t = autoTerm(80, (x) => {
+      if (applied && !/\[Enter\] run the apply|Type yes to run the apply/.test(x)) after.push({ screen: x.split("\n").slice(1, 3).join(" "), plans: tfplans(), hits: plantedHits(h, [SECRET]) });
+      return undefined;
+    });
+    const r = await h.run(FIRST, {
+      term: t as never,
+      env,
+      runLine: async (line, _cwd, _e, on) => {
+        const ps = tfplans();
+        atApply.push({ hits: plantedHits(h, [SECRET]).map((x) => x.replace(/!.*$/, "")), plans: ps, modes: ps.flatMap((p) => [statSync(p).mode & 0o777, statSync(dirname(dirname(p))).mode & 0o777]) });
+        applied++;
+        on("Apply complete! Resources: 1 imported, 0 added, 0 changed, 0 destroyed.");
+        h.apply(/cd (\w+)/.exec(line)![1]!);
+        return 0;
+      },
+      openUrl: () => undefined,
+      copy: () => true,
+    });
+    const out = t.out.join("");
+    expect(r.code, out).toBe(EXIT.recovered);
+    expect(atApply.length, out).toBeGreaterThan(0);
+    for (const a of atApply) {
+      // The plan applied, alone, 0600 in its 0700 folder outside the cache, is the only file that holds the value.
+      expect(a.plans, out).toHaveLength(1);
+      expect(a.plans[0]!.startsWith(h.cache)).toBe(false);
+      expect(a.hits).toEqual(a.plans);
+      expect(a.modes).toEqual([0o600, 0o700]);
+    }
+    expect(after.some((a) => a.screen.includes("Recovered.")), out).toBe(true);
+    for (const a of after) expect(a, a.screen).toEqual({ screen: a.screen, plans: [], hits: [] });
+    expect(plantedHits(h, [SECRET])).toEqual([]);
   });
 });
 

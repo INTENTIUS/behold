@@ -2023,6 +2023,49 @@ export function plansShowWords(plans) {
   return `${clean} of ${n} ${lead} no changes and ${every.length} ${verb(every.length)} ${only}`;
 }
 
+/**
+ * The one fact about a folder's final plan that every sentence about it comes
+ * from: "none" for zero changes, "every-run" for only the provider's every-run
+ * updates (plan.everyRun, from everyRunOnly), "other" for anything else.
+ */
+export function planFact(plan) {
+  if (plan && plan.noChanges === true) return "none";
+  if (plan && Array.isArray(plan.everyRun) && plan.everyRun.length > 0) return "every-run";
+  return "other";
+}
+
+/**
+ * The words after "terraform plan shows" for one or more settled plans:
+ * "no changes", "only the provider's every-run update(s)", or both joined by
+ * "or" when the folders differ. `plans` are each folder's { noChanges, everyRun }.
+ */
+export function planShowsText(plans) {
+  const ps = (Array.isArray(plans) ? plans : [plans]).filter(Boolean);
+  const every = ps.filter((p) => planFact(p) === "every-run");
+  const none = ps.some((p) => planFact(p) === "none");
+  if (!every.length) return "no changes";
+  const updates = new Set(every.flatMap((p) => p.everyRun)).size;
+  const only = `${EVERY_RUN_ONLY}${updates === 1 ? "" : "s"}`;
+  return none ? `no changes or ${only}` : only;
+}
+
+/**
+ * terraform plan -detailed-exitcode's exit for those plans, in one sentence:
+ * 0 for zero changes, 2 for a plan that holds the provider's every-run update.
+ * "" when no plan is settled.
+ */
+export function exitCodeLine(plans) {
+  const ps = (Array.isArray(plans) ? plans : [plans]).filter(Boolean);
+  const facts = ps.map(planFact);
+  const every = ps.filter((p) => planFact(p) === "every-run");
+  const updates = new Set(every.flatMap((p) => p.everyRun)).size;
+  const alone = `for the every-run update${updates === 1 ? "" : "s"} alone`;
+  const zero = facts.includes("none");
+  if (!every.length) return zero ? "terraform plan -detailed-exitcode exits 0." : "";
+  if (!zero) return `terraform plan -detailed-exitcode exits 2, ${alone}.`;
+  return `terraform plan -detailed-exitcode exits 0 where the plan shows no changes, and 2, ${alone}, where it shows ${EVERY_RUN_ONLY}${updates === 1 ? "" : "s"}.`;
+}
+
 /** A line run from the repository root as terraform's own -chdir: `cd app && terraform plan` is `terraform -chdir=app plan`. In behold's image every terraform line is said so. */
 export function chdirLine(line) {
   return String(line).replace(/^cd (\S+) && terraform /, "terraform -chdir=$1 ");
@@ -3291,6 +3334,24 @@ export function someoneElses(diff, touched = () => false, appliedSet = new Set()
   return { added, removed: list(all.removed).filter((n) => !wasGone(n)).filter(kept), changed, uncompared, own };
 }
 
+/**
+ * The one sentence for the objects whose listing changed only in what the
+ * platform reports (readings and status), on Done, --status and the report:
+ * each matched one by its resource address, its listed name after it where
+ * that says more. "" for none.
+ */
+export function platformLine(platform, addressOf = new Map()) {
+  const xs = Array.isArray(platform) ? platform : [];
+  if (!xs.length) return "";
+  const ns = xs.map((n) => {
+    const a = addressOf.get(String((n && n.key) || ""));
+    const name = listedName(n);
+    return a ? (name && !a.endsWith(`.${name}`) ? `${a} (${name})` : a) : name;
+  });
+  const shown = `${ns.slice(0, DIFF_NAMES_SHOWN).join(", ")}${ns.length > DIFF_NAMES_SHOWN ? ` and ${ns.length - DIFF_NAMES_SHOWN} more` : ""}`;
+  return `${xs.length} resource${xs.length === 1 ? "" : "s"} changed only in what the platform reports, readings and status: ${shown}.`;
+}
+
 /** The sentence for objects that carry the engine's marker because their controller copied it, or "". */
 export function copiedLine(n) {
   return n ? `${n} more carry the marker by their controller: ${n === 1 ? "its owner was" : "their owners were"} stamped, and ${n === 1 ? "it changed" : "they changed"} in nothing else.` : "";
@@ -3345,20 +3406,11 @@ export function listingDifferences(diff, applied, appliedSet = new Set(), touche
     const ns = xs.map(listedName);
     return `${ns.slice(0, DIFF_NAMES_SHOWN).join(", ")}${ns.length > DIFF_NAMES_SHOWN ? ` and ${ns.length - DIFF_NAMES_SHOWN} more` : ""}`;
   };
-  // A matched object is named by its resource address, its listed name after it where that says more.
-  const addressed = (xs) => {
-    const ns = xs.map((n) => {
-      const a = addressOf.get(String((n && n.key) || ""));
-      const name = listedName(n);
-      return a ? (name && !a.endsWith(`.${name}`) ? `${a} (${name})` : a) : name;
-    });
-    return `${ns.slice(0, DIFF_NAMES_SHOWN).join(", ")}${ns.length > DIFF_NAMES_SHOWN ? ` and ${ns.length - DIFF_NAMES_SHOWN} more` : ""}`;
-  };
   const added = d.added;
   const removed = d.removed;
   const changed = d.changed.map((c) => c.node);
   const res = (n) => `${n} resource${n === 1 ? "" : "s"}`;
-  const ownSay = [own.record ? `The applies wrote ${own.record} of their own ${OWN_CHANGES.records[0].what}.` : "", own.reading + own.status ? `${res(own.reading + own.status)} changed only in what the platform reports, readings and status: ${addressed(own.platform || [])}.` : "", copiedLine(own.copied), followedLine(own.followed), settledLine(own.settled), uncomparedLine(d.uncompared)].filter(Boolean);
+  const ownSay = [own.record ? `The applies wrote ${own.record} of their own ${OWN_CHANGES.records[0].what}.` : "", platformLine(own.platform, addressOf), copiedLine(own.copied), followedLine(own.followed), settledLine(own.settled), uncomparedLine(d.uncompared)].filter(Boolean);
   if (!added.length && !removed.length && !changed.length) return ownSay;
   const out = [];
   const made = [added.length ? `created ${res(added.length)}: ${names(added)}` : "", removed.length ? `deleted ${res(removed.length)}: ${names(removed)}` : ""].filter(Boolean);
@@ -3500,7 +3552,7 @@ export function doneFacts(state, facts) {
           : `The two listings differ. Look at the drawing below before going on.`,
     rows: s.rows,
     draw: facts.diff && facts.diff.draw,
-    open: s.rows.filter((r) => !r.done).map((r) => `${r.label}: run terraform plan again after the apply; it should say no changes.`),
+    open: s.rows.filter((r) => !r.done).map((r) => `${r.label}: run terraform plan again after the apply; it should show no changes or ${EVERY_RUN_ONLY}.`),
     notes: [ownershipLine(unitsOwnership(state, facts), stateCounts(facts.run)), ...ownershipReasons(unitsOwnership(state, facts))].filter(Boolean),
   };
 }

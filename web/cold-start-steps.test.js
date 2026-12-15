@@ -145,6 +145,10 @@ import {
   everyRunLine,
   everyRunRanLine,
   plansShowWords,
+  planFact,
+  planShowsText,
+  exitCodeLine,
+  platformLine,
   pairedAddressOf,
   chdirLine,
   planSettled,
@@ -2037,6 +2041,19 @@ describe("a Cloudflare recovery's own writes and every-run updates", () => {
     expect(plansShowWords([{ noChanges: false, everyRun: [D1] }])).toBe("1 of 1 plan shows only the provider's every-run update");
     expect(plansShowWords([{ noChanges: true }, { noChanges: true }])).toBe("2 of 2 plans show no changes");
     expect(plansShowWords([{ noChanges: true }, { noChanges: false, everyRun: [D1, TOKEN] }, {}])).toBe("1 of 3 plans show no changes and 1 shows only the provider's every-run updates");
+  });
+
+  it("says every sentence about a final plan from one fact: zero changes, only every-run updates, other", () => {
+    expect([planFact({ noChanges: true }), planFact({ noChanges: false, everyRun: [D1] }), planFact({ noChanges: false, change: 1 }), planFact(null)]).toEqual(["none", "every-run", "other", "other"]);
+    expect(planShowsText({ noChanges: true })).toBe("no changes");
+    expect(planShowsText({ noChanges: false, everyRun: [D1] })).toBe("only the provider's every-run update");
+    expect(planShowsText([{ noChanges: false, everyRun: [D1] }, { noChanges: false, everyRun: [TOKEN] }])).toBe("only the provider's every-run updates");
+    expect(planShowsText([{ noChanges: true }, { noChanges: false, everyRun: [D1] }])).toBe("no changes or only the provider's every-run update");
+    expect(exitCodeLine([{ noChanges: true }])).toBe("terraform plan -detailed-exitcode exits 0.");
+    expect(exitCodeLine([{ noChanges: false, everyRun: [D1] }])).toBe("terraform plan -detailed-exitcode exits 2, for the every-run update alone.");
+    expect(exitCodeLine([{ noChanges: true }, { noChanges: false, everyRun: [D1, TOKEN] }])).toBe("terraform plan -detailed-exitcode exits 0 where the plan shows no changes, and 2, for the every-run updates alone, where it shows only the provider's every-run updates.");
+    expect(exitCodeLine([{ noChanges: false, change: 1 }])).toBe("");
+    expect(platformLine([])).toBe("");
   });
 
   it("names a resource whose listing changed only in what the platform reports by its address, its name after it", () => {
