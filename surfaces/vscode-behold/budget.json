@@ -1,4 +1,4 @@
 {
-  "vsixBytes": 12582912,
-  "note": "Set from the first build (10.17 MB packed): 15 percent over, rounded up to the next 0.5 MB. Raise it in the change that adds the growth."
+  "vsixBytes": 13107200,
+  "note": "12.13 MB packed at chant 0.124.128, whose runtime the extension bundles: rounded up to the next 0.5 MB. Raise it in the change that adds the growth."
 }
