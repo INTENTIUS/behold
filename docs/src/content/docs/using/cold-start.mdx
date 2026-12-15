@@ -34,8 +34,11 @@ A clean `terraform plan`.
 | Azure | your `az` login; behold asks `az` for a token and takes its default subscription or the one you pick; or set `BEHOLD_AZURE_TOKEN` | a subscription | a file in each folder; records in a folder or Azure Blob Storage | — | 10 resources; every resource, tag and role assignment unchanged |
 | Google Cloud | your `gcloud` login; behold asks `gcloud` for a fresh token for each listing, engine and terraform run, hands it to the provider as `GOOGLE_OAUTH_ACCESS_TOKEN`, and takes its default project or the one you pick; or set `BEHOLD_GCP_TOKEN`; your own `GOOGLE_OAUTH_ACCESS_TOKEN`, `GOOGLE_APPLICATION_CREDENTIALS` or `GOOGLE_CREDENTIALS` takes precedence | a project | a file in each folder; records in a folder or Cloud Storage | — | 10 resources; every resource, label and IAM policy unchanged |
 | Kubernetes | the kubeconfig context your code names, else the current one; `KUBE_CONFIG_PATH` names the file when the provider block has no `config_path`; a sign-in command in the kubeconfig runs as kubectl runs it; an EKS cluster your code reads takes your AWS credentials | a cluster's namespaces | a file in each folder; records in a folder | objects a controller made: ReplicaSets, Pods, EndpointSlices | 10 objects; every `resourceVersion` unchanged |
+| Cloudflare | an API token in `CLOUDFLARE_API_TOKEN`; `CLOUDFLARE_ACCOUNT_ID` names the account when your code takes it from a variable | an account and its zones | a file in each folder; records in a folder | — | 30 of 30 resources in state |
 
 An Azure resource pairs on its resource id, compared without regard to letter case. The import uses the spelling your code renders. A child that no subscription listing returns pairs beside its paired parent and a provider read confirms it. A role assignment pairs on its scope, principal and role.
+
+Cloudflare returns a secret once, when it is made. behold keeps each such value live with `ignore_changes`, and Done lists it as kept live. Cloudflare's provider updates a D1 database's size readings on every run; `terraform plan` shows that one update after the recovery, and Done names it.
 
 When your code takes its project from a variable, behold offers the active gcloud project and you confirm it. Import ids use the project id where the inventory gives a project number. A secret version pairs under its paired secret. IAM grants the inventory search misses pair beside their parent from the code. A listing drops rows whose parent is gone and stores no one's email.
 
@@ -361,7 +364,7 @@ behold Cold Start and terrafound start from the code you already have; Terraform
 | Generated values (`random_password`, `random_id`) | yes | not documented | not documented | not documented | yes |
 | Workspace variables, secret ones included | partial | yes | not documented | not documented | partial |
 | Lists the account again and compares | yes | not documented | not documented | not documented | not documented |
-| Clouds | AWS, Azure, Google Cloud, Kubernetes | not documented | any provider | AWS, Azure, Google Cloud and more | AWS |
+| Clouds | AWS, Azure, Google Cloud, Kubernetes, Cloudflare | not documented | any provider | AWS, Azure, Google Cloud and more | AWS |
 
 Checked on 2026-12-12 against these pages: [Spacelift Break Glass](https://spacelift.io/break-glass) and its [migration tool](https://docs.spacelift.io/product/migrating-to-spacelift), [Terraform import](https://developer.hashicorp.com/terraform/language/import), [OpenTofu import](https://opentofu.org/docs/language/import/), [Terraformer](https://github.com/GoogleCloudPlatform/terraformer), [terrafound](https://github.com/indent-com/terrafound).
 

@@ -4792,8 +4792,8 @@ describe("behold cold-start: the listing line", () => {
 });
 
 describe("behold cold-start: --help names the families public text names", () => {
-  it("says the named families, their sign-in, their records schemes and their nouns; Cloudflare stays unnamed", () => {
-    expect(USAGE).toContain("It reads AWS accounts, Kubernetes clusters, Azure subscriptions and Google\nCloud projects. Sign-in:\n  AWS: your credentials in this shell (a profile, or AWS_* variables).\n  Kubernetes:");
+  it("says the named families, their sign-in, their records schemes and their nouns", () => {
+    expect(USAGE).toContain("It reads AWS accounts, Kubernetes clusters, Azure subscriptions, Google Cloud\nprojects and Cloudflare accounts. Sign-in:\n  AWS: your credentials in this shell (a profile, or AWS_* variables).\n  Kubernetes:");
     // Every named provider's sign-in says where its scope comes from, and no line is wider than 79 columns.
     expect(USAGE).toContain("EKS cluster the code reads: your AWS credentials.");
     expect(USAGE.replace(/\n +/g, " ")).toContain("Azure: your az login. behold asks az for a token and takes the subscription from az.");
@@ -4805,7 +4805,7 @@ describe("behold cold-start: --help names the families public text names", () =>
     expect(USAGE).toMatch(/It lists the account, cluster,\ssubscription or project the code uses/);
     expect(USAGE).toMatch(/the regions,\snamespaces or locations from the code/);
     expect(USAGE).toMatch(/a sign-in for another account, cluster, subscription or\s+project/);
-    expect(USAGE).not.toMatch(/Cloudflare/);
+    expect(USAGE.replace(/\n +/g, " ")).toContain("Cloudflare: an API token in CLOUDFLARE_API_TOKEN. CLOUDFLARE_ACCOUNT_ID names the account when the code takes it from a variable.");
   });
 });
 

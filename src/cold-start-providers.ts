@@ -98,7 +98,7 @@ export const PUBLIC_FAMILIES: Readonly<Record<Family, { named: boolean; signIn: 
   kubernetes: { named: true, signIn: "Kubernetes: the kubeconfig context the code names, else the current one. An EKS cluster the code reads: your AWS credentials.", records: [] },
   azure: { named: true, signIn: "Azure: your az login. behold asks az for a token and takes the subscription from az.", records: ["azblob://account/container[/prefix]?resource_group=<group>"] },
   gcp: { named: true, signIn: "Google Cloud: your gcloud login. behold asks gcloud for a fresh token for each run and takes the project from gcloud.", records: ["gs://bucket[/prefix]"] },
-  cloudflare: { named: false, signIn: "Cloudflare: an API token in CLOUDFLARE_API_TOKEN.", records: [] },
+  cloudflare: { named: true, signIn: "Cloudflare: an API token in CLOUDFLARE_API_TOKEN. CLOUDFLARE_ACCOUNT_ID names the account when the code takes it from a variable.", records: [] },
 });
 
 /** The families public text names, in FAMILIES order. */
