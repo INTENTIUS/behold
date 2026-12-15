@@ -1555,6 +1555,24 @@ describe("walk 2's findings", () => {
     expect((await h.post("/api/cold-start/read-value", { root: "net", variable: "x", inputs: {} })).status).toBe(409);
   });
 
+  // The Cloudflare walk: a tunnel secret no read returns. The dry run's live_values say the read gave it no value.
+  it("says a read back that gave the argument no value, from the engine's live_values", async () => {
+    const h = harness();
+    writeFileSync(join(h.dir, "app", "pairs.jsonl"), '{"pairs":"v1"}\n{"address":"aws_ssm_parameter.t","id":"/t"}\n');
+    const answer = h.post("/api/cold-start/read-value", { root: "app", variable: "tunnel_secret", inputs: {} });
+    await tick();
+    await tick();
+    h.children[0]!.stdout.write(JSON.stringify({ variable: "tunnel_secret", address: "aws_ssm_parameter.t", attribute: "value", error: "The provider's read gave this argument no value, so the live object does not show it.", value_present: false }));
+    h.children[0]!.emit("close", 1, null);
+    await tick();
+    await tick();
+    h.children[1]!.stdout.write(JSON.stringify({ live_import_ids: "v1", entries: [], live_values: [{ variable: "tunnel_secret", address: "aws_ssm_parameter.t", attribute: "value", read: "empty" }] }));
+    h.children[1]!.emit("close", 0, null);
+    const res = await answer;
+    expect(res.status).toBe(422);
+    expect(await res.json()).toEqual({ error: "The provider's read gave this argument no value, so the live object does not show it.", code: "cold-start-read-value", address: "aws_ssm_parameter.t", attribute: "value", noValue: true });
+  });
+
   /** A Google Cloud folder (net), and a stand-in gcloud on PATH that counts its calls and prints a token. */
   const TOKEN = "ya29.PLACEHOLDER-TOKEN-0000";
   const gcpHarness = (env: NodeJS.ProcessEnv = {}) => {
@@ -2050,6 +2068,46 @@ describe("what the recovery leaves for an expert to check", () => {
     expect(await h.get(q("cidr_block", "10.0.0.0/16"))).toEqual({ none: "aws_vpc.v sets cidr_block from an expression in the code. Change it there yourself." });
     expect(await h.get(q("tenancy", "x"))).toEqual({ none: "aws_vpc.v leaves tenancy to the provider in the code. Set it there yourself." });
     expect((await h.post("/api/cold-start/argument-edit", { root: "app", address: "aws_vpc.v", attr: "instance_tenancy", value: { a: 1 }, sha: shown.edit.sha })).status).toBe(400);
+  });
+
+  it("keeps an ignore of a secret kept live as such, for Done and the report", async () => {
+    const h = harness();
+    writeFileSync(join(h.dir, "app", "fn.tf"), 'resource "aws_lambda_function" "f" {\n  function_name = "x"\n}\n');
+    const shown = (await h.get("/api/cold-start/lifecycle-edit?root=app&address=aws_lambda_function.f&attrs=environment")) as { edit: { sha: string } };
+    expect((await h.post("/api/cold-start/lifecycle-edit", { root: "app", address: "aws_lambda_function.f", attrs: ["environment"], sha: shown.edit.sha, secret: true })).status).toBe(200);
+    const f = await readColdStartFacts(h.dir, { BEHOLD_CACHE_DIR: h.cache });
+    expect(f.codeEdits).toEqual([{ kind: "ignore_changes", file: "app/fn.tf", address: "aws_lambda_function.f", attributes: ["environment"], secret: true }]);
+  });
+
+  // The Cloudflare walk: the D1 database planned an update on every run, and the service token's secret was updated at apply.
+  it("reads a plan of only every-run updates as recovered, and keeps the recovery's own updates", async () => {
+    const h = harness();
+    const dir = join(h.cache, "cold-start", layoutKey(h.dir));
+    mkdirSync(dir, { recursive: true });
+    const key = (id: string, root: string) => `${id}--${createHash("sha256").update(root).digest("hex").slice(0, 16)}`;
+    const put = (id: string, root: string, rec: object, out = "") => {
+      writeFileSync(join(dir, `${key(id, root)}.json`), JSON.stringify(rec));
+      writeFileSync(join(dir, `${key(id, root)}.out`), out);
+    };
+    writeFileSync(join(h.dir, "net", "pairs.jsonl"), ['{"pairs":"v1"}', '{"address":"aws_vpc.main","id":"vpc-1","from":"index:x"}', ""].join("\n"));
+    const endedAt = "2026-12-12T10:05:04.000Z";
+    put("tfplan", "net", { run: "tfplan", root: "net", state: "succeeded", startedAt: "2026-12-12T10:05:00.000Z", endedAt }, "Plan: 0 to add, 1 to change, 0 to destroy.\n");
+    const unitDir = unitCacheDir(dir, "net");
+    mkdirSync(unitDir, { recursive: true });
+    const cls = (at: string) => writeFileSync(join(unitDir, "plan-class.json"), JSON.stringify({ at, plan: { computed_unknown_updates: [{ address: "aws_vpc.main" }] } }));
+    cls(endedAt);
+    await h.post("/api/cold-start/guide", { ending: "state" });
+    await h.post("/api/cold-start/guide", { unit: "net", accepted: { at: endedAt, changes: [{ address: "aws_vpc.main", attributes: ["dhcp_options_id"], kind: "computed" }, { address: "aws_vpc.main", attributes: ["secret"], kind: "overwrite", unknown: true }] } });
+    let net = (await readColdStartFacts(h.dir, { BEHOLD_CACHE_DIR: h.cache })).units.find((u) => u.root === "net")!;
+    expect(net.plan).toMatchObject({ noChanges: false, change: 1, everyRun: ["aws_vpc.main"] });
+    expect(net.acceptedChanges).toEqual([
+      { address: "aws_vpc.main", attributes: ["dhcp_options_id"], kind: "computed" },
+      { address: "aws_vpc.main", attributes: ["secret"], kind: "overwrite", unknown: true },
+    ]);
+    // A classification of another plan says nothing of this one.
+    cls("2026-12-12T09:00:00.000Z");
+    net = (await readColdStartFacts(h.dir, { BEHOLD_CACHE_DIR: h.cache })).units.find((u) => u.root === "net")!;
+    expect(net.plan!.everyRun).toBeUndefined();
   });
 
   it("keeps the ignores, the reads and the backend it wrote as code edits, and takes an ignore back out with its own edit", async () => {

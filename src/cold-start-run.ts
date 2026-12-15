@@ -91,7 +91,7 @@ import { KEPT_MARK, keptValueEdits, generatedBlocks, maskSecretImportIds, addVal
 import { valueProvider } from "./cold-start-backend.ts";
 import { applyBackendEdit, applyRemoteStateEdit, backendEdit, editSha, findBackendBlock, hostedJsonFile, lineDiff, ignoreChangesEdit, argumentValueEdit, ignoredNow, removeIgnoreEdit, unfinishedOps, commonStem, oldServiceHits, outputNames, outsideResources, moduleCalls, localModuleDirs, setAsideEdit, keepReadersPlan, instanceAsideEdit, instanceReaders, readsOnlyForOrder, dropDependsOnEdit, putBackEdit, SET_ASIDE_MARK, sensitiveVariables, tfvarsSetting, planSecrets, type OldServiceHit, moduleCopyTargets, moduleSubdir, moduleSourceEdit, registryName, remoteModules, valuesEdit, versionNotes, writeFileEdit, type FileEdit, cloudWorkspaceName, deploymentHint, findCloudBlock, localStatePath, planSummary, readPlanJson, remoteReads, sensitiveChanged, SENSITIVE_CHANGED, SENSITIVE_MASK, remoteStateEdit, stateKey, supportsLockfile, updatesFromText, upstreamCandidates, type StatePlace, type PlanValues } from "./cold-start-backend.ts";
 // @ts-expect-error plain browser ESM: the old backend's follow-ups, the same words the guide says
-import { bucketObjects, CASE_BLIND_IDS, oldBackendSteps, ownershipOf } from "../web/cold-start-steps.js";
+import { bucketObjects, CASE_BLIND_IDS, everyRunOnly, oldBackendSteps, ownershipOf } from "../web/cold-start-steps.js";
 import { applyEstateOutputsEdit, enginePlanRead, estateOutputsEdit, publishedOutputs, publishedValues } from "./cold-start-outputs.ts";
 import { userIndexDir } from "./graph-db/sources.ts";
 import { awsCredentialSource, tfFiles } from "./index-defaults.ts";
@@ -4873,7 +4873,7 @@ export function coldStartRunner(deps: RunnerDeps) {
    * file holds it. The answer goes to the person's browser, which keeps it in
    * memory and passes it to runs as TF_VAR_<name>.
    */
-  async function readValue(project: string, rawRoot: unknown, raw: unknown, variable: unknown): Promise<{ ok: true; variable: string; address: string; value: string } | { ok: false; status: 400 | 409 | 422; error: string; address?: string; reason?: string }> {
+  async function readValue(project: string, rawRoot: unknown, raw: unknown, variable: unknown): Promise<{ ok: true; variable: string; address: string; value: string } | { ok: false; status: 400 | 409 | 422; error: string; address?: string; reason?: string; attribute?: string; noValue?: boolean }> {
     if (typeof variable !== "string" || !VAR_NAME.test(variable)) return { ok: false, status: 400, error: "name the variable to read" };
     const root = typeof rawRoot === "string" ? rawRoot : "";
     if (!rootsFor(project).includes(root)) return { ok: false, status: 400, error: `${root || "that folder"} is not a folder behold found` };
@@ -4901,24 +4901,32 @@ export function coldStartRunner(deps: RunnerDeps) {
      * imports file, no -read-variable). Its stdout is the report and stays in
      * this process; the reason is the engine's sentence, which names no value.
      */
-    const refusal = (address: string): Promise<string> =>
+    /**
+     * The same report also lists, under live_values, each read of the
+     * variable: "empty" where the provider's read gave the argument no value
+     * (a secret the API never returns). That is noValue: no read brings it back.
+     */
+    const refusal = (address: string): Promise<{ reason: string; noValue: boolean }> =>
       new Promise((said) => {
         let rep = "";
         let dry: Spawned;
         try {
           dry = spawnRun(r.cmd, [...r.pre, ...engineArgs(rootDir, idsArgv.filter((a) => !a.startsWith("-imports-out=")))], { cwd: rootDir, env: childEnv, detached: false });
         } catch {
-          said("");
+          said({ reason: "", noValue: false });
           return;
         }
         dry.stdout?.on("data", (d) => {
           if (rep.length < 16 * 1024 * 1024) rep += String(d);
         });
-        dry.on("error", () => said(""));
+        dry.on("error", () => said({ reason: "", noValue: false }));
         dry.on("close", () => {
-          const hit = importsLeftOut(jsonOf(rep)).find((x) => x.address === address);
+          const doc = jsonOf(rep);
           rep = "";
-          said(hit?.reason ?? "");
+          const hit = importsLeftOut(doc).find((x) => x.address === address);
+          const lv = doc && typeof doc === "object" && Array.isArray((doc as { live_values?: unknown }).live_values) ? ((doc as { live_values: { variable?: unknown; address?: unknown; read?: unknown }[] }).live_values) : [];
+          const noValue = lv.some((x) => x && x.variable === variable && x.address === address && x.read === "empty");
+          said({ reason: hit?.reason ?? "", noValue });
         });
       });
     return new Promise((done) => {
@@ -4939,7 +4947,7 @@ export function coldStartRunner(deps: RunnerDeps) {
       });
       child.on("error", (err) => finish({ ok: false, status: 422, error: err.message }));
       child.on("close", () => {
-        const doc = jsonOf(out) as { address?: unknown; value?: unknown; error?: unknown; value_present?: unknown } | undefined;
+        const doc = jsonOf(out) as { address?: unknown; attribute?: unknown; value?: unknown; error?: unknown; value_present?: unknown } | undefined;
         out = "";
         if (doc && typeof doc.value === "string" && doc.value !== "") {
           finish({ ok: true, variable, address: typeof doc.address === "string" ? doc.address : "", value: doc.value });
@@ -4947,13 +4955,14 @@ export function coldStartRunner(deps: RunnerDeps) {
         }
         const error = doc && typeof doc.error === "string" ? doc.error : "The value could not be read back.";
         const address = doc && typeof doc.address === "string" ? doc.address : "";
-        // The engine read no object at all: its reason for the pair is in the dry run's report.
-        const unread = doc && address && doc.value_present === false && /could not be read/.test(error);
-        if (!unread) {
-          finish({ ok: false, status: 422, error, ...(address ? { address } : {}) });
+        const attribute = doc && typeof doc.attribute === "string" ? doc.attribute : "";
+        if (!address) {
+          finish({ ok: false, status: 422, error });
           return;
         }
-        void refusal(address).then((reason) => finish({ ok: false, status: 422, error, address, ...(reason ? { reason } : {}) }));
+        // The engine read no object at all: its reason for the pair is in the dry run's report. An object it read with the argument empty: the report's live_values say so.
+        const unread = doc && doc.value_present === false && /could not be read/.test(error);
+        void refusal(address).then((d) => finish({ ok: false, status: 422, error, address, ...(attribute ? { attribute } : {}), ...(unread && d.reason ? { reason: d.reason } : {}), ...(d.noValue ? { noValue: true } : {}) }));
       });
     });
   }
@@ -5350,7 +5359,7 @@ const LINE_KEYS = new Set(["root", "line", "deployment", "replace"]);
 const REMOTE_KEYS = new Set(["root", "name", "upstream", "inputs", "sha"]);
 const EDIT_KEYS = new Set(["root", "inputs", "sha", "replace"]);
 const VALUES_KEYS = new Set(["root", "file", "values", "secret", "sha"]);
-const LIFECYCLE_KEYS = new Set(["root", "address", "attrs", "sha", "remove"]);
+const LIFECYCLE_KEYS = new Set(["root", "address", "attrs", "sha", "remove", "secret"]);
 const ARGUMENT_KEYS = new Set(["root", "address", "attr", "value", "sha"]);
 const SET_ASIDE_KEYS = new Set(["root", "address", "sha", "back", "along", "drop"]);
 const MODULE_KEYS = new Set(["root", "name", "sha"]);
@@ -5603,7 +5612,7 @@ export function mountColdStartRuns(app: Hono, runner: ColdStartRunner, deps: Pic
     const b = await jsonBody(c, new Set(["root", "variable", "inputs"]));
     if (!b.ok) return b.res;
     const r = await runner.readValue(deps.projectDir(), b.body.root, b.body.inputs ?? {}, b.body.variable);
-    return r.ok ? c.json({ variable: r.variable, address: r.address, value: r.value }, 200, { "cache-control": "no-store" }) : c.json({ error: r.error, code: "cold-start-read-value", ...(r.address ? { address: r.address } : {}), ...(r.reason ? { reason: r.reason } : {}) }, r.status);
+    return r.ok ? c.json({ variable: r.variable, address: r.address, value: r.value }, 200, { "cache-control": "no-store" }) : c.json({ error: r.error, code: "cold-start-read-value", ...(r.address ? { address: r.address } : {}), ...(r.attribute ? { attribute: r.attribute } : {}), ...(r.reason ? { reason: r.reason } : {}), ...(r.noValue ? { noValue: true } : {}) }, r.status);
   });
 
   // The values a folder needs: shown (no sha) and written (with the sha of what was shown).
@@ -5694,7 +5703,7 @@ export function mountColdStartRuns(app: Hono, runner: ColdStartRunner, deps: Pic
       const w = runner.writeEdit(project, r.edit, b.body.sha, `taking ${String(b.body.address)}'s ignore out`, { kind: "ignore_changes", address: String(b.body.address), attributes: (Array.isArray(b.body.attrs) ? b.body.attrs : String(b.body.attrs ?? "").split(",")).map(String).filter(Boolean), removed: true });
       return w.ok ? c.json(w) : c.json({ error: w.error, code: "cold-start-lifecycle-edit" }, w.status);
     }
-    const w = runner.writeEdit(project, r.edit, b.body.sha, `leaving changes to ${String(b.body.address)} out`, { kind: "ignore_changes", address: String(b.body.address), attributes: (Array.isArray(b.body.attrs) ? b.body.attrs : String(b.body.attrs ?? "").split(",")).map(String).filter(Boolean) });
+    const w = runner.writeEdit(project, r.edit, b.body.sha, `leaving changes to ${String(b.body.address)} out`, { kind: "ignore_changes", address: String(b.body.address), attributes: (Array.isArray(b.body.attrs) ? b.body.attrs : String(b.body.attrs ?? "").split(",")).map(String).filter(Boolean), ...(b.body.secret === true ? { secret: true } : {}) });
     return w.ok ? c.json(w) : c.json({ error: w.error, code: "cold-start-lifecycle-edit" }, w.status);
   });
 
@@ -5859,8 +5868,9 @@ export interface ColdStartRunFacts {
     generated: Array<{ address: string; course: "import" | "new" | "left-out" | "out" | "record"; foundIn?: string }>;
     /** A deployment the guide names that has no pairs file yet: nothing of it is matched. */
     unmatched?: boolean;
-    plan?: { at: string; imports: number; add: number; change: number; destroy: number; noChanges: boolean; afterImport: boolean };
-    acceptedChanges: Array<{ address: string; attributes: string[]; kind: "unread" | "real" | "overwrite" | "quiet"; why?: string; values?: PlanValues }>;
+    /** everyRun: the addresses of a plan whose only changes are updates the engine says the provider plans on every run (G.everyRunOnly). */
+    plan?: { at: string; imports: number; add: number; change: number; destroy: number; noChanges: boolean; afterImport: boolean; everyRun?: string[] };
+    acceptedChanges: Array<{ address: string; attributes: string[]; kind: "unread" | "real" | "overwrite" | "quiet" | "computed"; why?: string; values?: PlanValues; unknown?: boolean }>;
     /** The engine's ownership rung of each resource, when it gave one. */
     ownership?: OwnershipRow[];
     stateTarget?: string;
@@ -5892,7 +5902,7 @@ export interface ColdStartRunFacts {
     /** The id the folder's local state holds for each resource in it, by address. */
     stateIds?: Record<string, string>;
     /** The code edits in this unit's folder. */
-    codeEdits?: Array<{ kind: Exclude<CodeEdit["kind"], "set_aside">; file: string; address?: string; attributes?: string[]; removed?: boolean; commit?: string }>;
+    codeEdits?: Array<{ kind: Exclude<CodeEdit["kind"], "set_aside">; file: string; address?: string; attributes?: string[]; removed?: boolean; secret?: boolean; commit?: string }>;
     /**
      * Moving to a new backend: what the engine reads of the unit now. Its
      * release dry run counts the tagged resources and the records; its plan
@@ -5902,7 +5912,7 @@ export interface ColdStartRunFacts {
     engine?: { estate?: string; bucket?: string; tagged: number; addresses?: string[]; stamped?: number; records: number; outputs?: number; unread: Array<{ address: string; why: string; stamped?: boolean }>; plan?: { at: string; noChanges: boolean; add: number; change: number; destroy: number; outputsOnly: boolean }; published: string[] };
   }>;
   /** Every edit of the code the guide made or wrote from a button, with the commit that holds it once committed. */
-  codeEdits?: Array<{ kind: Exclude<CodeEdit["kind"], "set_aside">; file: string; address?: string; attributes?: string[]; removed?: boolean; commit?: string }>;
+  codeEdits?: Array<{ kind: Exclude<CodeEdit["kind"], "set_aside">; file: string; address?: string; attributes?: string[]; removed?: boolean; secret?: boolean; commit?: string }>;
   coverage?: { regions: string[]; accounts: string[]; typesNotListed: string[] };
   /** Listed objects of the code's types that look like this estate's and that no address claims. Capped at {@link UNMANAGED_CAP}; `unmanagedMore` counts the rest. */
   unmanaged?: Array<{ type: string; id: string; why: string }>;
@@ -5945,6 +5955,8 @@ export interface CodeEdit {
   attributes?: string[];
   /** The edit took these attributes back out (a "Remove it" of an ignore). */
   removed?: boolean;
+  /** An ignore of a secret argument that keeps its live value: a value no read returns, so the state holds none. */
+  secret?: boolean;
   at: string;
 }
 
@@ -6000,7 +6012,7 @@ export interface GuideKept {
 }
 
 /** One plan change the person accepted, as kept. */
-export type AcceptedChange = { address: string; attributes: string[]; kind: "unread" | "real" | "overwrite" | "quiet"; quietKind?: "state" | "novalue"; why?: string; values?: PlanValues };
+export type AcceptedChange = { address: string; attributes: string[]; kind: "unread" | "real" | "overwrite" | "quiet" | "computed"; quietKind?: "state" | "novalue"; why?: string; values?: PlanValues; /** An overwrite whose planned secret value was unknown until the apply: the plan showed no new value. */ unknown?: boolean };
 
 /**
  * A unit's accepted changes after a new accept: moving to a new backend, a
@@ -6075,7 +6087,7 @@ export function readGuideKeptFrom(v: Record<string, unknown>): GuideKept {
   if (obj(v.accepted))
     for (const [k, a] of Object.entries(v.accepted)) {
       if (!obj(a) || typeof a.at !== "string" || !Array.isArray(a.changes)) continue;
-      const read = (list: unknown[]): AcceptedChange[] => list.filter((c): c is { address: string; attributes: string[]; kind: "unread" | "real" | "overwrite" | "quiet"; quietKind?: unknown; why?: string; values?: unknown } => obj(c) && typeof c.address === "string" && Array.isArray(c.attributes) && (c.kind === "unread" || c.kind === "real" || c.kind === "overwrite" || c.kind === "quiet")).map((c) => ({ address: c.address, attributes: c.attributes.map(String), kind: c.kind, ...(c.kind === "quiet" && (c.quietKind === "state" || c.quietKind === "novalue") ? { quietKind: c.quietKind } : {}), ...(typeof (c as { why?: unknown }).why === "string" ? { why: (c as { why: string }).why } : {}), ...(obj(c.values) ? { values: keptValues(c.values, c.attributes.map(String)) } : {}) }));
+      const read = (list: unknown[]): AcceptedChange[] => list.filter((c): c is { address: string; attributes: string[]; kind: "unread" | "real" | "overwrite" | "quiet" | "computed"; quietKind?: unknown; why?: string; values?: unknown } => obj(c) && typeof c.address === "string" && Array.isArray(c.attributes) && (c.kind === "unread" || c.kind === "real" || c.kind === "overwrite" || c.kind === "quiet" || c.kind === "computed")).map((c) => ({ address: c.address, attributes: c.attributes.map(String), kind: c.kind, ...(c.kind === "quiet" && (c.quietKind === "state" || c.quietKind === "novalue") ? { quietKind: c.quietKind } : {}), ...(c.kind === "overwrite" && (c as { unknown?: unknown }).unknown === true ? { unknown: true } : {}), ...(typeof (c as { why?: unknown }).why === "string" ? { why: (c as { why: string }).why } : {}), ...(obj(c.values) ? { values: keptValues(c.values, c.attributes.map(String)) } : {}) }));
       const earlier = Array.isArray(a.earlier) ? read(a.earlier) : [];
       out.accepted[k] = { at: a.at, changes: read(a.changes), ...(earlier.length ? { earlier } : {}) };
     }
@@ -6091,7 +6103,7 @@ export function readGuideKeptFrom(v: Record<string, unknown>): GuideKept {
   if (Array.isArray(v.codeEdits))
     out.codeEdits = v.codeEdits
       .filter((e): e is Record<string, unknown> => obj(e) && typeof e.kind === "string" && KINDS.includes(e.kind) && typeof e.file === "string" && typeof e.at === "string")
-      .map((e) => ({ kind: e.kind as CodeEdit["kind"], file: String(e.file), at: String(e.at), ...(typeof e.address === "string" ? { address: e.address } : {}), ...(Array.isArray(e.attributes) ? { attributes: e.attributes.map(String) } : {}), ...(e.removed === true ? { removed: true } : {}) }));
+      .map((e) => ({ kind: e.kind as CodeEdit["kind"], file: String(e.file), at: String(e.at), ...(typeof e.address === "string" ? { address: e.address } : {}), ...(Array.isArray(e.attributes) ? { attributes: e.attributes.map(String) } : {}), ...(e.removed === true ? { removed: true } : {}), ...(e.secret === true ? { secret: true } : {}) }));
   if (obj(v.safety)) {
     out.safety = {};
     for (const [k, x] of Object.entries(v.safety)) if (obj(x) && typeof x.backend === "string") out.safety[k] = { backend: x.backend, ...Object.fromEntries(["versioning", "encryption", "locking"].filter((f) => typeof x[f] === "string").map((f) => [f, String(x[f])])) };
@@ -6683,7 +6695,15 @@ export async function readColdStartFacts(dir: string, env: NodeJS.ProcessEnv = p
       const planRec = rec("tfplan", root.dir, d);
       const show = rec("tfshow", root.dir, d);
       const sum = planRec && planRec.state === "succeeded" ? planSummary(out("tfplan", root.dir, d)) : undefined;
+      // The engine's classification of this very plan: a plan whose only changes the provider plans on every run is a recovered one (everyRunOnly, one test for every surface).
+      const everyRun = (() => {
+        if (!sum || sum.noChanges || !planRec?.endedAt) return null;
+        const c = readPlanClass(unitCacheDir(cache, root.dir, d));
+        return c && c.at === planRec.endedAt && c.plan ? (everyRunOnly(sum, { plan: c.plan }) as string[] | null) : null;
+      })();
       const read = show && planRec && show.state === "succeeded" && Date.parse(show.startedAt) >= Date.parse(planRec.endedAt ?? planRec.startedAt) ? readPlanJson(jsonOf(out("tfshow", root.dir, d))) : undefined;
+      // The state is back: no changes, or only the provider's every-run updates.
+      const settled = !!(sum?.noChanges || everyRun);
       const generatedAddrs = new Set<string>();
       const impDoc = imp && impId ? (importsDoc(impId, jsonOf(out(impId, root.dir, d))) as { plan?: { generated?: { address?: string }[] } } | undefined) : undefined;
       for (const g of impDoc?.plan?.generated ?? []) if (g.address) generatedAddrs.add(g.address);
@@ -6744,7 +6764,7 @@ export async function readColdStartFacts(dir: string, env: NodeJS.ProcessEnv = p
       let state: NonNullable<ColdStartRunFacts["units"][number]["state"]> | undefined = safety ? { ...safety } : undefined;
       let appliedAt: string | undefined;
       // A state in a bucket: its addresses from the plan that said no changes, which read that very state.
-      if (target && target.startsWith("s3://") && sum?.noChanges && show && planRec && show.state === "succeeded" && Date.parse(show.startedAt) >= Date.parse(planRec.endedAt ?? planRec.startedAt)) {
+      if (target && target.startsWith("s3://") && settled && show && planRec && show.state === "succeeded" && Date.parse(show.startedAt) >= Date.parse(planRec.endedAt ?? planRec.startedAt)) {
         const addresses = stateAddresses(jsonOf(out("tfshow", root.dir, d)));
         if (addresses) state = { backend: "s3", ...(state ?? {}), resources: addresses.length, addresses };
       }
@@ -6752,7 +6772,7 @@ export async function readColdStartFacts(dir: string, env: NodeJS.ProcessEnv = p
         const meta = localStateMeta(join(project, target));
         state = { backend: "local", ...(state ?? {}), ...meta };
         // A plan only reads a folder state; an apply writes it. Once a later plan says no changes, the file's time is the apply's.
-        if (sum?.noChanges && planRec) {
+        if (settled && planRec) {
           try {
             const t = statSync(join(project, target)).mtime;
             if (t.getTime() <= Date.parse(planRec.startedAt)) appliedAt = t.toISOString();
@@ -6805,6 +6825,7 @@ export async function readColdStartFacts(dir: string, env: NodeJS.ProcessEnv = p
                 change: sum.change,
                 destroy: sum.destroy,
                 noChanges: sum.noChanges,
+                ...(everyRun ? { everyRun } : {}),
                 // The re-plan: once the person's apply imported the matches, a plan has nothing left to import.
                 // With no imports run on record (a cleared or moved cache), the folder's own state holding resources is the proof.
                 afterImport: paired.size > 0 && sum.import === 0 && (imp ? Date.parse(planRec.startedAt) > Date.parse(imp.startedAt) : (state?.resources ?? 0) > 0),
@@ -6813,7 +6834,7 @@ export async function readColdStartFacts(dir: string, env: NodeJS.ProcessEnv = p
           : {}),
         // Changes the person accepted: for the current plan, or for the plan they applied before a plan said no changes.
         // Moving to a new backend, every engine plan's accepted changes of this recovery: a later run adds to the earlier ones.
-        acceptedChanges: engineAccepted ? [...(acc!.earlier ?? []), ...acc!.changes] : acc && planRec && (acc.at === (planRec.endedAt ?? "") || (sum?.noChanges && Date.parse(acc.at) <= Date.parse(planRec.startedAt))) ? acc.changes : [],
+        acceptedChanges: engineAccepted ? [...(acc!.earlier ?? []), ...acc!.changes] : acc && planRec && (acc.at === (planRec.endedAt ?? "") || (settled && Date.parse(acc.at) <= Date.parse(planRec.startedAt))) ? acc.changes : [],
         ...(kept.applied?.[key] && sum?.noChanges ? { applied: { import: kept.applied[key]!.import, add: kept.applied[key]!.add, change: kept.applied[key]!.change, destroy: kept.applied[key]!.destroy } } : {}),
         ...(target ? { stateTarget: target } : {}),
         left,
@@ -6825,7 +6846,7 @@ export async function readColdStartFacts(dir: string, env: NodeJS.ProcessEnv = p
         ...(showRec?.planSha256 && showRec.state === "succeeded" ? { planSha256: showRec.planSha256 } : {}),
         ...(unf && unf.length ? { unfinished: unf } : {}),
         ...(appliedAt ? { appliedAt } : {}),
-        ...(wizardApplied.has(key) ? { appliedBy: "behold" as const } : appliedAt || (sum?.noChanges && paired.size > 0 && (state?.resources ?? 0) > 0) ? { appliedBy: "you" as const } : {}),
+        ...(wizardApplied.has(key) ? { appliedBy: "behold" as const } : appliedAt || (settled && paired.size > 0 && (state?.resources ?? 0) > 0) ? { appliedBy: "you" as const } : {}),
         ...(outside.length ? { outside: outside.map((o) => ({ address: o.address, provider: o.provider, course: o.course, ...(o.file ? { file: root.dir === "." ? o.file : `${root.dir}/${o.file}` } : {}) })) } : {}),
         ...(kept.leftWhy?.[key] && Object.keys(kept.leftWhy[key]!).length ? { leftWhy: kept.leftWhy[key] } : {}),
         ...(Object.keys(stateIdOf).length ? { stateIds: stateIdOf } : {}),
@@ -6846,7 +6867,7 @@ export async function readColdStartFacts(dir: string, env: NodeJS.ProcessEnv = p
   for (const w of readWrittenLedger(join(cache, "_written.json"))) if (w.by === "the estate file" && !edits.some((e) => e.file === w.file)) edits.push({ kind: "estate_file", file: w.file, at: "1970-01-01T00:00:00Z" });
   if (edits.length) facts.codeEdits = edits.map((e) => {
     const commit = commitOf(project, e.file, e.at, env);
-    return { kind: e.kind, file: e.file, ...(e.address ? { address: e.address } : {}), ...(e.attributes ? { attributes: e.attributes } : {}), ...(e.removed ? { removed: true } : {}), ...(commit ? { commit } : {}) };
+    return { kind: e.kind, file: e.file, ...(e.address ? { address: e.address } : {}), ...(e.attributes ? { attributes: e.attributes } : {}), ...(e.removed ? { removed: true } : {}), ...(e.secret ? { secret: true } : {}), ...(commit ? { commit } : {}) };
   });
   if (facts.regions || facts.account) facts.coverage = { regions: facts.regions ?? [], accounts: facts.account ? [facts.account] : [], typesNotListed: [...notListed].sort() };
   // Objects of the code's types no address claims that look like this estate's: a name with the matched stem, or under a matched parent.

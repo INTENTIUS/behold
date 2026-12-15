@@ -30,7 +30,15 @@ export interface Found {
  * variable (or a one-item list of it) makes the variable a scope variable.
  */
 export const SCOPE_ARGS: Readonly<Record<string, ScopeKind>> = { project: "project", subscription_id: "subscription", allowed_account_ids: "account", account_id: "account" };
-export type ScopeKind = "project" | "subscription" | "account";
+export type ScopeKind = "project" | "subscription" | "account" | "cloudflare account";
+
+/**
+ * A resource argument that names the scope its family's resources live in,
+ * by the resource type's provider prefix, to the kind of scope it names.
+ * Data: a family whose scope is set on each resource, not on its provider
+ * block (src/cold-start-providers.ts ACCOUNT_SCOPED).
+ */
+export const RESOURCE_SCOPE_ARGS: Readonly<Record<string, Readonly<Record<string, ScopeKind>>>> = { cloudflare: { account_id: "cloudflare account" } };
 
 /** The scope kinds a variable feeds through provider blocks of these folders. */
 export function scopeKindsOf(dirs: string[], name: string): ScopeKind[] {
@@ -40,11 +48,17 @@ export function scopeKindsOf(dirs: string[], name: string): ScopeKind[] {
     for (const file of tfFilesIn(dir)) {
       let level = 0;
       let inProvider = false;
+      // A resource of a family whose scope is set on each resource: the argument table of its provider prefix.
+      let resourceArgs: Readonly<Record<string, ScopeKind>> | undefined;
       for (const { code, raw } of lines(read(file))) {
-        if (level === 0) inProvider = /^\s*provider\s+"[^"]+"\s*\{/.test(raw);
-        if (level === 1 && inProvider) {
+        if (level === 0) {
+          inProvider = /^\s*provider\s+"[^"]+"\s*\{/.test(raw);
+          const r = /^\s*resource\s+"([a-z0-9]+)_[^"]*"\s+"[^"]+"\s*\{/.exec(raw);
+          resourceArgs = r ? RESOURCE_SCOPE_ARGS[r[1]!] : undefined;
+        }
+        if (level === 1 && (inProvider || resourceArgs)) {
           const m = re.exec(code);
-          const kind = m ? SCOPE_ARGS[m[1]!] : undefined;
+          const kind = m ? (inProvider ? SCOPE_ARGS : resourceArgs!)[m[1]!] : undefined;
           if (kind) out.add(kind);
         }
         for (const ch of code) {
