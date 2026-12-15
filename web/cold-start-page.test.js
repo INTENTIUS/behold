@@ -386,6 +386,14 @@ describe("the cold-start report deck", () => {
     expect(t).not.toContain("are not in this code");
   });
 
+  it("says how the listed count adds up when the listing's bases are known: the code's own, the platform's, and those with no code", () => {
+    const f = stateFacts();
+    f.run.notInCode = [{ where: "Cloudflare account 00000000000000000000000000000000", count: 20, listed: 59, platform: 9 }, { where: "AWS account 123456789012", count: 2, listed: 5, platform: 0 }];
+    const t = text(pageOf(coldStartPage(f, WHEN), "account"));
+    expect(t).toContain("Of the 59 resources of the kinds this code uses in Cloudflare account 00000000000000000000000000000000, 30 are the code's own, 9 the platform made itself, and 20 have no code in this repository.");
+    expect(t).toContain("Of the 5 resources of the kinds this code uses in AWS account 123456789012, 3 are the code's own and 2 have no code in this repository.");
+  });
+
   it("names each scope's own listing counts when an account and a cluster were listed", () => {
     const f = stateFacts();
     f.run.scopeListings = [
@@ -459,7 +467,7 @@ describe("the cold-start report deck", () => {
     expect(t).toContain("app git checkout -- app/backend.tf");
     expect(t).toContain("notify notify/imports.stage.tf notify/imports.prod.tf");
     expect(t).toContain("To put a folder back as it was, run its git line from the repository's top folder. Then delete each new file it lists.");
-    expect(t).toContain("The 4 state files in S3. They stay where they are.");
+    expect(t).toContain("The undo leaves the 4 state files where they are: s3://qf-state/net/terraform.tfstate, s3://qf-state/app/terraform.tfstate, s3://qf-state/notify/stage/terraform.tfstate and s3://qf-state/notify/prod/terraform.tfstate.");
     expect(t).not.toContain("Account changes lists them.");
     expect(t).toContain("After the undo, Terraform loses track of these resources again.");
     expect(t.toLowerCase()).not.toContain("guide");
@@ -1160,7 +1168,7 @@ describe("the recovery report a team signs: each claim backed", () => {
     const t = text(pageOf(coldStartPage(clean, WHEN), "next"));
     expect(t).toMatch(/Commit these files app\/\.terraform\.lock\.hcl app\/terraform\.tf notify\/stage\.tfbackend Read before you commit/);
     expect(t).toContain("Read before you commit A variables file can hold values you keep out of git. notify/stage.tfvars");
-    expect(t).toContain("Delete these files They hold the import blocks terraform has applied. Each file's first lines ask for it to be deleted after the apply. app/imports.tf");
+    expect(t).toContain("Delete these files They hold the import blocks terraform has applied, and the imports are in state. Each file's first lines ask for it to be deleted after the apply. app/imports.tf");
     expect(t).toContain("The recovery's own record These files record how each resource was matched. terraform does not read them. Commit them to keep that record, or delete them. app/pairs.jsonl cold-start-record/app/imports.tf");
     expect(t).toContain("Never commit these files This is a state file. It holds secret values in clear text. Check that git ignores *.tfstate. app/terraform.tfstate");
     expect(t).toContain("Where the state lives now In these places.");
@@ -1560,7 +1568,29 @@ describe("the report's small grammar", () => {
     const f = stateFacts({ written: [{ file: "net/imports.tf", how: "created" }], git: { repo: true }, run: { ...stateFacts().run, units: [unit("net", 3, { stateTarget: "net/terraform.tfstate" })] } });
     const t = text(pageOf(coldStartPage(f, WHEN), "undo"));
     expect(t).not.toMatch(/The 1 state file/);
-    expect(t).toContain("The state file in a local file. It stays where it is.");
+    expect(t).toContain("The undo leaves the state file where it is: net/terraform.tfstate.");
+    expect(t).not.toMatch(/It stays where it is/);
+  });
+});
+
+describe("the report's word for a secret the plan left to the provider", () => {
+  it("gives the row no old and new value, and says the plan's other provider-decided attributes as Done does", () => {
+    const f = stateFacts();
+    const T = "cloudflare_zero_trust_access_service_token.ci";
+    f.run.units[1] = { ...f.run.units[1], acceptedChanges: [{ address: T, attributes: ["client_secret"], kind: "overwrite", unknown: true, decided: ["expires_at", "updated_at"] }], applied: { import: 2, add: 0, change: 1, destroy: 0 } };
+    const html = coldStartPage(f, WHEN);
+    const t = text(html);
+    expect(html).toContain('<td data-h="Value">decided by the provider at apply; the plan did not show it</td>');
+    expect(html).not.toMatch(/client_secret<\/code><\/td><td[^>]*>not kept/);
+    expect(t).toContain("The plan leaves these for the provider to decide at apply: expires_at, updated_at.");
+  });
+});
+
+describe("the Undo page and Done list the same new files", () => {
+  it("lists a lock file terraform's init made, untracked, with the ledger's own new files", () => {
+    const f = stateFacts({ written: [{ file: "net/imports.tf", how: "created" }, { file: "net/main.tf", how: "edited" }], git: { repo: true, changes: [{ status: "??", file: "net/imports.tf" }, { status: "??", file: "net/.terraform.lock.hcl" }, { status: " M", file: "net/main.tf" }] }, run: { ...stateFacts().run, units: [unit("net", 3, { stateTarget: "net/terraform.tfstate" })] } });
+    const html = pageOf(coldStartPage(f, WHEN), "undo");
+    expect(html).toMatch(/<code>net\/imports\.tf<\/code><br><code>net\/\.terraform\.lock\.hcl<\/code>/);
   });
 });
 

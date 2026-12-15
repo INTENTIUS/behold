@@ -8345,6 +8345,8 @@ describe("behold cold-start: a folder whose plan shows only an every-run update"
       // The apply's own update moved the database: the second listing shows it changed.
       indexDiff: { diff: { unchanged: false, nodes: { added: [], removed: [], changed: [{ key: `aws/${ACCT}/us-east-1/AWS::EC2::VPC/vpc-app`, properties: [{ path: "attrs.ReadReplication" }] }] } }, tagChanges: [] },
       classifyPlan: (text) => (text.includes(`"${D1}"`) ? { ran: true, update: 1, quiet_updates: [], writing_updates: [], computed_unknown_updates: [{ address: D1, attributes: ["read_replication"] }] } : { ran: true, update: 0, quiet_updates: [], writing_updates: [] }),
+      // A test's own listings comparison, when it gives one.
+      ...(more.indexDiff ? { indexDiff: more.indexDiff } : {}),
     });
 
   it("in the wizard: Done says recovered with the update in one line, plans it yourself with what the plan shows, names the typed secret; --status exits 0 with the same line", async () => {
@@ -8368,6 +8370,44 @@ describe("behold cold-start: a folder whose plan shows only an every-run update"
     const s = await h.run(["--status"]);
     expect(s.code, s.out).toBe(EXIT.recovered);
     expect(s.out.replace(/\s+/g, " ")).toContain(LINE);
+  });
+
+  it("the second listing's change that the apply made is the recovery's: Done, --status and --status --json raise no listings-differ line and agree", async () => {
+    const h = every();
+    writeFileSync(join(h.dir, "app", "key.tf"), 'variable "api_key" {\n  type      = string\n  sensitive = true\n}\n');
+    const t = autoTerm(80);
+    const r = await h.run(FIRST, { term: t as never, ...applyRunner(h) });
+    expect(r.code).toBe(EXIT.recovered);
+    const done = (t.screens().filter((x) => /resources? in (the )?state/.test(x)).at(-1) ?? "").replace(/\s+/g, " ");
+    forgetPlanAnswers();
+    const s = await h.run(["--status"]);
+    const j = await h.run(["--status", "--json"]);
+    const doc = JSON.parse(j.out) as { next: { text: string[]; listings?: { differ: boolean; created: string[]; deleted: string[]; changed: string[] } } };
+    for (const said of [done, s.out, doc.next.text.join(" ")]) expect(said).not.toMatch(/listings differ|drawing|below before/);
+    expect(doc.next.listings).toMatchObject({ differ: false, created: [], deleted: [], changed: [] });
+  });
+
+  it("a change nobody here made: the terminal and the JSON name it and say where to see it, never a drawing below", async () => {
+    const h = every({ indexDiff: { diff: { unchanged: false, nodes: { added: [{ key: `aws/${ACCT}/us-east-1/AWS::SQS::Queue/someone-elses` }], removed: [], changed: [] } }, tagChanges: [] } });
+    writeFileSync(join(h.dir, "app", "key.tf"), 'variable "api_key" {\n  type      = string\n  sensitive = true\n}\n');
+    const t = autoTerm(80);
+    expect((await h.run(FIRST, { term: t as never, ...applyRunner(h) })).code).toBe(EXIT.recovered);
+    const done = (t.screens().filter((x) => /resources? in (the )?state/.test(x)).at(-1) ?? "").replace(/\s+/g, " ");
+    forgetPlanAnswers();
+    const s = (await h.run(["--status"])).out.replace(/\s+/g, " ");
+    const doc = JSON.parse((await h.run(["--status", "--json"])).out) as { next: { text: string[]; listings?: { differ: boolean; created: string[] } } };
+    const json = doc.next.text.join(" ");
+    for (const said of [done, s, json]) {
+      expect(said).toContain("The two listings differ in 1 resource.");
+      expect(said).toContain("Between the two listings someone else created 1 resource: someone-elses.");
+      expect(said).toContain("Page 4 of the report lists each one.");
+      expect(said).not.toMatch(/drawing|below before/);
+    }
+    // The [v] key is on the wizard's Done screen: there it shows them too. Plain output and the JSON offer no key.
+    expect(done).toContain("[v] view in behold shows them side by side.");
+    expect(s).not.toContain("[v]");
+    expect(json).not.toContain("[v]");
+    expect(doc.next.listings).toMatchObject({ differ: true, created: ["someone-elses"] });
   });
 
   it("in the wizard: the plan file is the one place a secret lives between the plan and its apply, and the check after the apply, which holds the every-run update, leaves no plan file on any later screen", async () => {

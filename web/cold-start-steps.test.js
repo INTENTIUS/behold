@@ -157,6 +157,12 @@ import {
   wroteOf,
   touchedOf,
   SECRET_UPDATED,
+  listingsReading,
+  LISTINGS_SEE,
+  providerDecidesLine,
+  secretRanLine,
+  importsDeleteLine,
+  newFilesLeft,
 } from "./cold-start-steps.js";
 
 const raw = JSON.parse(readFileSync(new URL("../src/graph-db/__fixtures__/pairing/pairs.jsonl.report.json", import.meta.url), "utf8"));
@@ -1438,8 +1444,9 @@ describe("a live secret the apply overwrites in place", () => {
         text: "The apply overwrites the secret value of aws_ssm_parameter.webhook_signing_secret. The live one is lost.",
         refs: { value: ["random_password.webhook_signing", "random_password.webhook_signing.result"] },
         others: ["version"],
+        decided: ["version"],
         keepRemoves: true,
-        detail: ["The secret attribute: value.", "Its value comes from random_password.webhook_signing, which this plan imports. The import does not carry the live value. Leave random_password.webhook_signing out of state to keep it.", "It also changes version."],
+        detail: ["The secret attribute: value.", "Its value comes from random_password.webhook_signing, which this plan imports. The import does not carry the live value. Leave random_password.webhook_signing out of state to keep it.", "The plan leaves this for the provider to decide at apply: version."],
       },
     ]);
     expect(overwriteText("a.b")).toBe("The apply overwrites the secret value of a.b. The live one is lost.");
@@ -1527,15 +1534,17 @@ describe("listingDifferences: what differs between the listings, by name, for a 
 
   it("names what someone else created and says the applies did not make it", () => {
     expect(listingDifferences(diff({ added }), { lines: ["x"] })).toEqual([
+      "The two listings differ in 4 resources.",
       "Between the two listings someone else created 4 resources: cs1-worker, cs1-events, cs1-jobs, /cs1-app/queue-url. The applies did not make them.",
       "None were deleted.",
       "None changed.",
+      "Page 4 of the report lists each one.",
     ]);
   });
 
   it("names ten and counts the rest", () => {
     const many = Array.from({ length: 13 }, (_, i) => node("AWS::IAM::Role", `cs1-r${i}`));
-    expect(listingDifferences(diff({ added: many }), { lines: [] })[0]).toBe("Between the two listings someone else created 13 resources: cs1-r0, cs1-r1, cs1-r2, cs1-r3, cs1-r4, cs1-r5, cs1-r6, cs1-r7, cs1-r8, cs1-r9 and 3 more. The applies did not make them.");
+    expect(listingDifferences(diff({ added: many }), { lines: [] })[1]).toBe("Between the two listings someone else created 13 resources: cs1-r0, cs1-r1, cs1-r2, cs1-r3, cs1-r4, cs1-r5, cs1-r6, cs1-r7, cs1-r8, cs1-r9 and 3 more. The applies did not make them.");
   });
 
   it("says nothing when the listings match", () => {
@@ -1723,7 +1732,7 @@ describe("changes at Done that are not someone else's", () => {
     expect(ownChange(diff.diff.nodes.changed[1], names)).toBe("status");
     expect(ownChange(diff.diff.nodes.changed[3], names)).toBe("");
     const lines = listingDifferences(diff, { lines: [] }, names);
-    expect(lines.join(" ")).toBe("Between the two listings someone else created 1 resource: stray. The applies did not make it. None were deleted. 1 resource changed by someone else: hand-edited. The applies wrote 2 of their own release revision records. 2 resources changed only in what the platform reports, readings and status: node-1, web.");
+    expect(lines.join(" ")).toBe("The two listings differ in 2 resources. Between the two listings someone else created 1 resource: stray. The applies did not make it. None were deleted. 1 resource changed by someone else: hand-edited. Page 4 of the report lists each one. The applies wrote 2 of their own release revision records. 2 resources changed only in what the platform reports, readings and status: node-1, web.");
   });
 });
 
@@ -2063,6 +2072,55 @@ describe("a Cloudflare recovery's own writes and every-run updates", () => {
     const pairing = [{ report: { paired: [{ address: "cloudflare_r2_custom_domain.data", node: key }] } }];
     const said = listingDifferences(diff, { lines: [] }, new Set(), () => false, new Map(), () => false, new Set(), pairedAddressOf(pairing)).join(" ");
     expect(said).toContain("1 resource changed only in what the platform reports, readings and status: cloudflare_r2_custom_domain.data (cs1-files.example.com).");
+  });
+
+  it("raises no listings-differ line for a change the recovery's own apply made, the provider-decided update of a token included", () => {
+    const key = node("access/service_tokens", tokenId);
+    const diff = { diff: { nodes: { added: [], removed: [], changed: [{ key, properties: [{ path: "attrs.expires_at", before: "2027-12-15T08:54:21Z", after: "2027-12-15T09:02:56Z" }, { path: "attrs.updated_at", before: "2026-12-15T08:54:21Z", after: "2026-12-15T09:02:56Z" }] }] } } };
+    const f = { ...facts([{ address: TOKEN, attributes: ["client_secret"], kind: "overwrite", unknown: true }]), diff };
+    const d = doneFacts({ ...initialColdStartState(), choice: "state" }, { ...f, runs: {} });
+    expect(d.line).not.toMatch(/listings differ|drawing/);
+    expect(d.terminalLine).toBe("");
+    expect(d.listings).toMatchObject({ differ: false, created: [], deleted: [], changed: [] });
+  });
+
+  it("names each difference nobody here made, by address or name, with no pointer at a drawing the terminal and the JSON do not show", () => {
+    const other = node("access/service_tokens", "00000000-0000-0000-0000-000000000009");
+    const diff = { diff: { nodes: { added: [{ key: node("d1/database", "00000000-0000-0000-0000-000000000003"), attrs: { name: "scratch" } }], removed: [], changed: [{ key: node("d1/database", dbId), properties: [{ path: "attrs.name", before: "a", after: "b" }] }, { key: other, properties: [{ path: "attrs.name", before: "x", after: "y" }] }] } } };
+    const d = doneFacts({ ...initialColdStartState(), choice: "state" }, { ...facts([]), diff, runs: {} });
+    expect(d.listings).toMatchObject({ differ: true, created: ["scratch"], deleted: [], changed: [`${D1} (${dbId})`, "00000000-0000-0000-0000-000000000009"] });
+    expect(d.terminalLine).toContain("The two listings differ in 3 resources.");
+    expect(d.terminalLine).toContain(`2 resources changed by someone else: ${D1} (${dbId}), 00000000-0000-0000-0000-000000000009.`);
+    expect(d.terminalLine).toContain(LISTINGS_SEE);
+    expect(d.terminalLine).not.toMatch(/drawing|below/);
+    // The browser's page draws them: its line points there.
+    expect(d.line).toContain("Look at the drawing below");
+    // One reading for Done and the report: the same lists from the same differences.
+    const r = listingsReading(someoneElses(diff), pairedAddressOf(pairing));
+    expect(r).toMatchObject({ differ: true, created: d.listings.created, changed: d.listings.changed });
+  });
+
+  it("words the attributes a plan marks known after apply as the provider's to decide, in the question and in Done", () => {
+    const u = { address: TOKEN, attrs: ["client_secret", "client_secret_version", "enabled", "expires_at", "name"], unknownOnly: ["client_secret_version", "enabled", "expires_at"], sensitive: ["client_secret"], sensitiveUnknown: ["client_secret"], sensitiveRefs: {} };
+    const o = secretUpdates([u]).overwrites[0];
+    expect(o.decided).toEqual(["client_secret_version", "enabled", "expires_at"]);
+    expect(o.detail).toContain("It also changes name.");
+    expect(o.detail).toContain("The plan leaves these for the provider to decide at apply: client_secret_version, enabled, expires_at.");
+    expect(o.detail.join(" ")).not.toMatch(/also changes [^.]*expires_at/);
+    expect(providerDecidesLine(["expires_at"])).toBe("The plan leaves this for the provider to decide at apply: expires_at.");
+    expect(providerDecidesLine([])).toBe("");
+    const a = appliedChanges({}, facts([{ address: TOKEN, attributes: ["client_secret"], kind: "overwrite", unknown: true, decided: ["expires_at"] }]), [{ key: ".", done: true }]);
+    expect(a.line).toContain(secretRanLine(TOKEN, ["client_secret"], false, ["expires_at"]));
+    expect(a.line).toContain("The plan leaves this for the provider to decide at apply: expires_at.");
+  });
+
+  it("lists the new files left once, for Done and the Undo page, and says to delete an applied imports file", () => {
+    const changes = [{ status: "??", file: ".terraform.lock.hcl" }, { status: "??", file: "imports.tf" }, { status: "??", file: "notes.txt" }, { status: " M", file: "main.tf" }, { status: "??", file: "cold-start-record/imports.tf" }];
+    const written = [{ file: "imports.tf", how: "created" }, { file: "main.tf", how: "edited" }];
+    expect(newFilesLeft(changes, written)).toEqual({ files: [".terraform.lock.hcl", "imports.tf"], record: true });
+    expect(newFilesLeft(null, [...written, { file: ".terraform.lock.hcl", how: "created" }]).files).toEqual(["imports.tf", ".terraform.lock.hcl"]);
+    expect(importsDeleteLine([".terraform.lock.hcl", "imports.tf", "pairs.jsonl"])).toBe("Delete imports.tf once you have committed: the imports are in state.");
+    expect(importsDeleteLine(["pairs.jsonl"])).toBe("");
   });
 
   it("knows a secret's empty read from the import's read in hand, so no read back is offered for it", () => {

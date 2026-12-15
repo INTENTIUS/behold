@@ -14,7 +14,7 @@
 // can disagree. The report names no product but its own maker, in the small
 // provenance line on page 1. The page has no script and loads nothing: its
 // style is inline and its pictures are inline SVG.
-import { MARKER_TAGS, pairedTypes, addressTable, appliedNames, closingCount, indexSources, ownershipLine, ownershipReasons, OWNERSHIP_RUNGS, shellWord, someoneElses, goneAtFirstRead, uncomparedLine, appliedQuietLine, stampWords, copiedLine, followedLine, settledLine, stampedKeys, diffOwners, markerChanges, noImportWords, bucketWords, putBackFlag, unitKeyOf, SECRET_UPDATED, secretRanLine, planSettled, everyRunLine, everyRunRanLine, plansShowWords, planShowsText, exitCodeLine, planFact, platformLine, pairedAddressOf, EVERY_RUN_ONLY, keptLiveArgs, LOCK_REWRITTEN_BY } from "./cold-start-steps.js";
+import { MARKER_TAGS, pairedTypes, addressTable, appliedNames, closingCount, indexSources, ownershipLine, ownershipReasons, OWNERSHIP_RUNGS, shellWord, someoneElses, goneAtFirstRead, uncomparedLine, appliedQuietLine, stampWords, copiedLine, followedLine, settledLine, stampedKeys, diffOwners, markerChanges, noImportWords, bucketWords, putBackFlag, unitKeyOf, SECRET_UPDATED, secretRanLine, planSettled, everyRunLine, everyRunRanLine, plansShowWords, planShowsText, exitCodeLine, planFact, listingsReading, pairedAddressOf, DECIDED_CELL, newFilesLeft, IMPORTS_FILE, IMPORTS_APPLIED, EVERY_RUN_ONLY, keptLiveArgs, LOCK_REWRITTEN_BY } from "./cold-start-steps.js";
 
 /**
  * The nouns the page says the estate's cloud with: the run's own (one
@@ -452,7 +452,7 @@ export function deckView(facts) {
         applied: obj(u.applied) ? { add: num(u.applied.add), change: num(u.applied.change), destroy: num(u.applied.destroy) } : null,
         // The engine's ownership rung of each resource, when it gave one.
         ownership: list(u.ownership).filter((o) => obj(o) && OWNERSHIP_RUNGS.includes(o.rung)).map((o) => ({ address: str(o.address), rung: o.rung, reason: str(o.reason) })),
-        accepted: list(u.acceptedChanges).map((a) => ({ address: str(a.address), attributes: list(a.attributes).map(str).filter(Boolean), kind: a.kind === "real" || a.kind === "overwrite" || a.kind === "quiet" || a.kind === "computed" ? a.kind : "unread", ...(a.kind === "quiet" ? { quietKind: a.quietKind === "state" ? "state" : "novalue" } : {}), ...(a.kind === "overwrite" && a.unknown === true ? { unknown: true } : {}), why: str(a.why), values: obj(a.values) ? a.values : {} })),
+        accepted: list(u.acceptedChanges).map((a) => ({ address: str(a.address), attributes: list(a.attributes).map(str).filter(Boolean), kind: a.kind === "real" || a.kind === "overwrite" || a.kind === "quiet" || a.kind === "computed" ? a.kind : "unread", ...(a.kind === "quiet" ? { quietKind: a.quietKind === "state" ? "state" : "novalue" } : {}), ...(a.kind === "overwrite" && a.unknown === true ? { unknown: true, decided: list(a.decided).map(str).filter(Boolean) } : {}), why: str(a.why), values: obj(a.values) ? a.values : {} })),
         // How each cloud resource was matched; regenerated values are listed apart, so they have no row here.
         how: recorded.length ? Object.fromEntries(Object.keys(HOW).map((k) => [k, k === "generated" ? 0 : recorded.filter((r) => r.how === k).length])) : obj(u.how) ? Object.fromEntries(Object.keys(HOW).map((k) => [k, k === "generated" ? 0 : num(u.how[k])])) : null,
         byRecord,
@@ -548,7 +548,7 @@ export function deckView(facts) {
     const s = shownValue(attr, x[side]);
     return s === null ? "" : s;
   };
-  const settings = units.flatMap((u) => u.accepted.flatMap((a) => a.attributes.map((attr) => ({ address: a.address, folder: u.label, attribute: attr, kind: a.kind, ...(a.quietKind ? { quietKind: a.quietKind } : {}), ...(a.unknown ? { unknown: true } : {}), why: a.why || "", before: valueOf(a, attr, "before"), after: valueOf(a, attr, "after"), node: (u.pairOf(a.address) || {}).node || "", ids: (u.pairOf(a.address) || {}).ids || [] }))));
+  const settings = units.flatMap((u) => u.accepted.flatMap((a) => a.attributes.map((attr) => ({ address: a.address, folder: u.label, attribute: attr, kind: a.kind, ...(a.quietKind ? { quietKind: a.quietKind } : {}), ...(a.unknown ? { unknown: true, decided: a.decided || [] } : {}), why: a.why || "", before: valueOf(a, attr, "before"), after: valueOf(a, attr, "after"), node: (u.pairOf(a.address) || {}).node || "", ids: (u.pairOf(a.address) || {}).ids || [] }))));
   // A write whose settings include a content hash or a local file path is the code uploaded again from this repository.
   const uploads = new Set(settings.filter((s) => s.kind === "real" && UPLOAD_SETTING.test(s.attribute)).map((s) => `${s.folder}|${s.address}`));
   for (const s of settings) if (s.kind === "real" && uploads.has(`${s.folder}|${s.address}`)) s.kind = "upload";
@@ -571,8 +571,10 @@ export function deckView(facts) {
   let copied = 0;
   let settled = 0;
   let followed = 0;
-  // The objects whose listing changed only in what the platform reports: Done's line, said the same here (platformLine).
+  // The objects whose listing changed only in what the platform reports: Done's line, said the same here (listingsReading).
   let platform = "";
+  // Whether a change nobody here explains is left: Done's and --status's answer, from the same reading.
+  let differ = false;
   if (hasDiff) {
     const ownNames = appliedNames(units.flatMap((u) => u.accepted.map((a) => a.address)), graph && graph.pairing);
     // A tag write is the new backend's: in the state ending a marker tag is no write of this recovery.
@@ -599,7 +601,9 @@ export function deckView(facts) {
     copied = d.own.copied;
     settled = d.own.settled;
     followed = d.own.followed;
-    platform = platformLine(d.own.platform, pairedAddressOf(graph && graph.pairing));
+    const reading = listingsReading(d, pairedAddressOf(graph && graph.pairing));
+    platform = reading.platformLine;
+    differ = reading.differ;
     for (const n of d.added) outside.push({ key: str(n.key), name: resourceWords(n.key), what: ["Created"] });
     for (const n of d.removed) outside.push({ key: str(n.key), name: resourceWords(n.key), what: ["Deleted"] });
     for (const c of d.changed) {
@@ -675,7 +679,7 @@ export function deckView(facts) {
   const generatedIn = list(run && run.generatedCode).filter((g) => obj(g) && g.inState === true && !unscanned.has(str(g.address).split(".")[0])).length;
   const foundScanned = found + generatedIn - resources.filter((r) => r.id && unscanned.has(r.address.split(".")[0])).length;
   // Per listed scope, the count Done says: live resources of the code's kinds that no code claims.
-  const notInCodeScopes = list(run && run.notInCode).filter((x) => obj(x) && typeof x.where === "string" && num(x.count) > 0).map((x) => ({ where: str(x.where), count: num(x.count) }));
+  const notInCodeScopes = list(run && run.notInCode).filter((x) => obj(x) && typeof x.where === "string" && num(x.count) > 0).map((x) => ({ where: str(x.where), count: num(x.count), ...(typeof x.listed === "number" && typeof x.platform === "number" ? { listed: num(x.listed), platform: num(x.platform) } : {}) }));
   const notInCode = notInCodeScopes.length ? null : first && run && foundScanned <= first.resources ? first.resources - foundScanned : null;
   const unread = units.filter((u) => !u.code.length && u.declared > 0).map((u) => u.label);
 
@@ -711,6 +715,7 @@ export function deckView(facts) {
     planBefore: units.length && units.every((u) => u.planBefore) ? sum((u) => u.planBefore.add) : null,
     stateFiles,
     platform,
+    differ,
     stateWord: (() => {
       const words = [...new Set(stateFiles.map((s) => placeWord(s.where)))];
       return words.length === 1 ? words[0] : "";
@@ -802,6 +807,8 @@ function undoView(written, git, units, folderName) {
     const back = ws.filter((w) => (w.how === "edited" || (w.how === "removed" && changes)) && tracked(w.file)).map((w) => w.file);
     // A file the recovery made and took out again is gone, as before. One it edited that git does not track was new to git: it is listed to delete too.
     const created = ws.filter((w) => w.how === "created" || (w.how === "edited" && repo && changes && !tracked(w.file))).map((w) => w.file);
+    // Done's list of new files left (newFilesLeft): a lock file or variables file terraform made here, untracked, is one to delete too.
+    if (changes) for (const f of newFilesLeft(changes, files).files) if (rootOf(f) === r && !created.includes(f) && !ws.some((w) => w.file === f && w.how === "edited" && tracked(f))) created.push(f);
     const byHand = !repo ? ws.filter((w) => w.how === "edited").map((w) => w.file) : [];
     // A provider lock file terraform's init rewrote: its own row, with the line that puts the committed one back.
     const lock = ws.filter((w) => w.how === "edited" && w.by === LOCK_REWRITTEN_BY).map((w) => ({ file: w.file, git: repo && tracked(w.file) }));
@@ -850,9 +857,18 @@ function resourcesNamed(settings) {
   return rs.length <= 3 ? andList(rs.map((s) => (twice.has(s.address) ? `${s.address} (${s.folder})` : s.address))) : plural(rs.length, "resource");
 }
 
-/** One scope's count of live resources no code claims: the sentence Done says too. */
+/**
+ * One scope's count of live resources no code claims: the sentence Done and
+ * --status say too. With the listing's bases (listed, platform) it says how
+ * the listed count adds up: the code's own, the platform's, and these.
+ */
 export function noCodeLine(x) {
-  return `${x.count === 1 ? "1 resource" : `${x.count} resources`} of the kinds this code uses in ${x.where} ${x.count === 1 ? "has" : "have"} no code in this repository.`;
+  const res = (n) => (n === 1 ? "1 resource" : `${n} resources`);
+  const none = `${x.count === 1 ? "has" : "have"} no code in this repository.`;
+  if (typeof x.listed !== "number" || typeof x.platform !== "number" || x.listed < x.platform + x.count) return `${res(x.count)} of the kinds this code uses in ${x.where} ${none}`;
+  const own = x.listed - x.platform - x.count;
+  const parts = [`${own} ${own === 1 ? "is" : "are"} the code's own`, ...(x.platform ? [`${x.platform} the platform made itself`] : []), `${x.count} ${none}`];
+  return `Of the ${res(x.listed)} of the kinds this code uses in ${x.where}, ${parts.slice(0, -1).join(", ")}${parts.length > 2 ? "," : ""} and ${parts[parts.length - 1]}`;
 }
 
 /** The resources terraform apply set settings on that the second scan shows unchanged. */
@@ -861,6 +877,9 @@ const unchangedInScan = (v) => v.made.touched.filter((t) => t.scan === "same");
 /** One setting the apply set: `publish: false to true` when the plan kept both values, else its name. */
 const settingWords = (s) => (s.before && s.after ? `${s.attribute}: ${s.before} to ${s.after}` : s.attribute);
 
+/** The attributes the plan left for the provider to decide on one resource's secret update, each once. */
+const decidedOf = (settings, address) => [...new Set(settings.filter((s) => s.address === address).flatMap((s) => s.decided || []))];
+
 /** The secrets the provider's update ran on, the plan showing no value: one secretRanLine per resource, as Done says them. */
 function ranSay(v) {
   const ran = v.made.settings.filter((s) => s.kind === "overwrite" && s.unknown);
@@ -868,7 +887,7 @@ function ranSay(v) {
   const notHeld = new Set(v.units.flatMap((u) => u.keptLive || []));
   const by = new Map();
   for (const s of ran) by.set(s.address, [...new Set([...(by.get(s.address) || []), s.attribute])]);
-  return [...by].map(([a, attrs]) => secretRanLine(a, attrs, attrs.every((x) => notHeld.has(`${a}.${x}`)))).join(" ");
+  return [...by].map(([a, attrs]) => secretRanLine(a, attrs, attrs.every((x) => notHeld.has(`${a}.${x}`)), decidedOf(ran, a))).join(" ");
 }
 
 /**
@@ -936,7 +955,7 @@ function accountSentence(v, complete) {
   const kept = v.made.settings.filter(keptValues);
   const settingsSay = [ranSay(v), real.length ? `${plural(real.length, "setting")} of ${resourcesNamed(real)} ${real.length === 1 ? "was" : "were"} written to the ${PN.scope}.` : "", unread.length ? `${plural(unread.length, "setting")} of ${resourcesNamed(unread)} ${unread.length === 1 ? "was" : "were"} recorded in state only.` : "", kept.length ? `${plural(kept.length, "setting")} of ${resourcesNamed(kept)} kept every value the live ${pageThings()} report; the provider still ran ${kept.length === 1 ? "its update" : "their updates"}, so ${stampWords(true, PN.scope)}.` : ""].filter(Boolean);
   const madeSay = [made.length ? `This recovery ${andList(made)}.` : "", ...settingsSay].filter(Boolean).join(" ");
-  if (v.outside.length) return { text: [madeSay, `${madeSay ? "It" : "This recovery"} did not make the other ${plural(v.outside.length, "change")}. Page 4 lists ${v.outside.length === 1 ? "it" : "them"}.`].filter(Boolean).join(" "), tone: "bad" };
+  if (v.differ && v.outside.length) return { text: [madeSay, `${madeSay ? "It" : "This recovery"} did not make the other ${plural(v.outside.length, "change")}. Page 4 lists ${v.outside.length === 1 ? "it" : "them"}.`].filter(Boolean).join(" "), tone: "bad" };
   const when = L.bracketed ? "Scans before and after" : L.first && L.second ? `Scans at ${clockOf(L.first.at)} and ${clockOf(L.second.at)} UTC` : "Two scans";
   // A scan of every place ("*") names no place.
   const named = v.scope.filter((r) => r && r !== "*");
@@ -1036,7 +1055,7 @@ export function followUps(facts, pageOf = () => 0) {
     const notHeld = new Set(v.units.flatMap((u) => u.keptLive || []));
     const by = new Map();
     for (const s of ran) by.set(s.address, [...(by.get(s.address) || []), s.attribute]);
-    const said = [...by].map(([a, attrs]) => secretRanLine(a, attrs, attrs.every((x) => notHeld.has(`${a}.${x}`))));
+    const said = [...by].map(([a, attrs]) => secretRanLine(a, attrs, attrs.every((x) => notHeld.has(`${a}.${x}`)), decidedOf(ran, a)));
     out.push({ key: "overwritten", text: `${said.join(" ")} Check whatever reads ${ran.length === 1 ? "it" : "them"} still works.${at("accepted")}` });
   }
   for (const g of v.generated.filter((x) => x.course === "out")) out.push({ key: "out", text: `${g.address} is kept out of state.${g.foundIn ? ` Its value lives only in ${g.foundIn}. Change it there by hand when it needs to change.` : " Terraform no longer manages its value."}${at("generated")}` });
@@ -1480,7 +1499,7 @@ function pageAccount(v) {
       const o = t.settings.filter((x) => x.kind === "overwrite" && !x.unknown);
       if (o.length) lines.push(`${SECRET_OVERWRITTEN}: ${esc(o.map((x) => x.attribute).join(", "))}. The live one is lost.`);
       const ou = t.settings.filter((x) => x.kind === "overwrite" && x.unknown);
-      if (ou.length) lines.push(esc(secretRanLine(ou[0].address, ou.map((x) => x.attribute), ou.every((x) => (v.units.find((u) => u.label === x.folder) || {}).keptLive?.includes(`${x.address}.${x.attribute}`)))));
+      if (ou.length) lines.push(esc(secretRanLine(ou[0].address, ou.map((x) => x.attribute), ou.every((x) => (v.units.find((u) => u.label === x.folder) || {}).keptLive?.includes(`${x.address}.${x.attribute}`)), decidedOf(ou, ou[0].address))));
       const up = t.settings.filter((x) => x.kind === "upload");
       if (up.length) lines.push(`Its code uploaded again from this repository, written to the ${PN.scope}: ${esc(up.map(settingWords).join(", "))}.${up.some((x) => !x.before) ? " Old value not kept." : ""}`);
       const r = t.settings.filter((x) => x.kind === "real");
@@ -1543,6 +1562,8 @@ function pageAccepted(v) {
   const group = (kind, say, unknown = false) => {
     const rows = v.made.settings.filter((s) => s.kind === kind && (kind !== "overwrite" || !!s.unknown === unknown));
     const kept = (x) => (x ? esc(x) : "not kept");
+    // A secret the plan left to the provider: one cell says so, with no old and new value that would read as a change.
+    if (kind === "overwrite" && unknown) return rows.length ? `<p class="say">${say}</p>${table(["Resource", "Folder", "Setting", "Value"], rows.map((s) => `<tr><td><code>${esc(s.address)}</code></td><td>${esc(s.folder)}</td><td><code>${esc(s.attribute)}</code></td><td>${esc(DECIDED_CELL)}</td></tr>`))}` : "";
     return rows.length ? `<p class="say">${say}</p>${table(["Resource", "Folder", "Setting", "Old value", "New value"], rows.map((s) => `<tr><td><code>${esc(s.address)}</code></td><td>${esc(s.folder)}</td><td><code>${esc(s.attribute)}</code></td><td>${kind === "unread" ? "not read" : kept(s.before)}</td><td>${kind === "overwrite" ? "secret, not shown" : kept(s.after)}</td></tr>`))}` : "";
   };
   const edits = v.edits.length
@@ -1686,13 +1707,13 @@ ${o.outputs.length ? `<h3>Outputs other repositories may read</h3><p class="say"
 function pageUndo(v) {
   const keeps = [];
   const written = v.ending === "state" ? v.units.filter((u) => u.stateTarget && u.planRaw && u.planRaw.afterImport) : [];
+  // The state files in one sentence, each by its place: a local file by its path from the repository's top folder, as the target says it.
+  let stateSay = "";
   if (written.length) {
-    const words = [...new Set(written.map((u) => placeWord(u.stateTarget)))];
-    const where = words.length === 1 ? ` in ${written.length === 1 && words[0] === "local files" ? "a local file" : words[0]}` : "";
-    // "The 1 state file in local files" reads wrong: one file is "the state file", several are counted, and "they" agrees.
     const n = written.length;
-    const which = n === v.stateFiles.length ? (n === 1 ? "The state file" : `The ${n} state files`) : "The state files written";
-    keeps.push(`${which}${where}. ${n === 1 && which === "The state file" ? "It stays" : "They stay"} where ${n === 1 && which === "The state file" ? "it is" : "they are"}.`);
+    const paths = [...new Set(written.map((u) => u.stateTarget))];
+    const which = n === v.stateFiles.length ? (n === 1 ? "the state file" : `the ${n} state files`) : "the state files written";
+    stateSay = `The undo leaves ${which} where ${n === 1 ? "it is" : "they are"}: ${andList(paths)}.`;
   }
   const wrote = writtenSettings(v);
   if (wrote.length) {
@@ -1709,7 +1730,7 @@ ${table(["Folder", "Put back with git", "New files to delete"], rows)}
 ${v.undo.some((u) => u.created.some((f) => /(^|\/)cold-start-record\//.test(f))) ? `<p class="say" data-closing="record">${esc(RECORD_SAY)}</p>` : ""}
 ${v.undo.flatMap((u) => u.lock.map((l) => `<p class="say" data-closing="undo-lock">${esc(`${u.folder}: ${LOCK_REWRITTEN_BY}.${l.git ? ` git checkout -- ${shellWord(l.file)} puts the committed one back.` : ""}`)}</p>`)).join("\n")}
 ${byHand.map((u) => `<p class="say">Put back ${esc(andList(u.byHand))} by hand. This repository is not in git.</p>`).join("\n")}
-${keeps.length ? `<h3>The undo leaves</h3><ul class="steps" data-closing="undo-leaves">${keeps.map((k) => `<li>${esc(k)}</li>`).join("")}</ul>` : ""}
+${stateSay || keeps.length ? `<h3>Left as it is</h3>${stateSay ? `<p class="say" data-closing="undo-state">${esc(stateSay)}</p>` : ""}${keeps.length ? `<p class="say">The undo ${stateSay ? "also " : ""}leaves:</p><ul class="steps" data-closing="undo-leaves">${keeps.map((k) => `<li>${esc(k)}</li>`).join("")}</ul>` : ""}` : ""}
 ${written.length ? `<p class="say">After the undo, Terraform loses track of these resources again.</p>` : ""}`;
 }
 
@@ -1761,7 +1782,7 @@ function commitView(v) {
   const out = { commit: [], remove: [], record: [], check: [], never: [], secrets: [], lives: [] };
   for (const f of [...back, ...created]) {
     if (/(^|\/)cold-start-record\//.test(f) || /(^|\/)([a-z0-9_-]+\.)?pairs\.jsonl(\.report\.json)?$/.test(f)) out.record.push(f);
-    else if (created.includes(f) && /(^|\/)imports(\.[a-z0-9_-]+)?\.tf$/.test(f)) out.remove.push(f);
+    else if (created.includes(f) && IMPORTS_FILE.test(f)) out.remove.push(f);
     else if (/\.tfvars(\.json)?$/.test(f)) out.check.push(f);
     else out.commit.push(f);
   }
@@ -1785,7 +1806,7 @@ function commitBlock(v) {
   const parts = [];
   if (c.commit.length) parts.push(`<h3 data-closing="commit">Commit these files</h3>${files(c.commit)}`);
   if (c.check.length) parts.push(`<h3 data-closing="check">Read before you commit</h3><p class="say">A variables file can hold values you keep out of git.</p>${files(c.check)}`);
-  if (c.remove.length) parts.push(`<h3 data-closing="remove">Delete these files</h3><p class="say">They hold the import blocks terraform has applied. Each file's first lines ask for it to be deleted after the apply.</p>${files(c.remove)}`);
+  if (c.remove.length) parts.push(`<h3 data-closing="remove">Delete these files</h3><p class="say">${esc(`They hold the import blocks terraform has applied, and ${IMPORTS_APPLIED}. Each file's first lines ask for it to be deleted after the apply.`)}</p>${files(c.remove)}`);
   if (c.record.length) parts.push(`<h3 data-closing="record-files">The recovery's own record</h3><p class="say">These files record how each resource was matched. terraform does not read them. Commit them to keep that record, or delete them.</p>${files(c.record)}`);
   if (c.never.length) {
     const secret = c.secrets.length === c.never.length ? ` ${c.never.length === 1 ? "It holds" : "They hold"} secret values in clear text.` : c.secrets.length ? ` ${andList(c.secrets)} ${c.secrets.length === 1 ? "holds" : "hold"} secret values in clear text.` : "";

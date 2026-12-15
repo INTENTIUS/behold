@@ -100,6 +100,7 @@ import {
   stateIds,
   unclaimedObjects,
   notInCodeByScope,
+  listedBases,
   codePrint,
   noteValueSources,
   planInputPrint,
@@ -3080,6 +3081,29 @@ describe("the live resources no code claims, per listed scope", () => {
   });
 });
 
+describe("the bases of the count of resources with no code", () => {
+  // The Cloudflare walk: 59 listed objects of the code's kinds, 30 matched, 9 the platform made, 20 with no code.
+  it("counts the listing's objects of the matched kinds and those the platform made itself, per scope, so the three numbers add up", () => {
+    const Z = "00000000000000000000000000000000";
+    const d = mkdtempSync(join(tmpdir(), "behold-bases-"));
+    const store = mkdtempSync(join(tmpdir(), "behold-store-"));
+    writeFileSync(join(d, "main.tf"), 'terraform {}\nprovider "cloudflare" {}\nresource "cloudflare_dns_record" "a" {}\n');
+    const n = (kind: string, id: string, made = "") => ({ id: `cloudflare/${Z}/zone/${encodeURIComponent(kind)}/${id}`, listedType: kind, ...(made ? { listedFacts: { platformMade: made } } : {}) });
+    const nodes = [n("zones/dns_records", "r1"), n("zones/dns_records", "r2"), n("zones/dns_records", "r3", "the host of a custom domain"), n("zones/rulesets", "s1", "its kind is managed"), n("zones/rulesets", "s2"), n("zones", "z1")];
+    mkdirSync(join(store, "index", "cloud/cloudflare/x"), { recursive: true });
+    writeFileSync(join(store, "index", "cloud/cloudflare/x", "v1.json"), JSON.stringify({ graph: { nodes } }));
+    writeFileSync(join(d, "pairs.jsonl.report.json"), JSON.stringify({ index: { scope: "cloud/cloudflare/x", version: "v1.json" }, paired: [{ address: "cloudflare_dns_record.a", listed_type: "zones/dns_records", node: nodes[0]!.id }, { address: "cloudflare_ruleset.s", listed_type: "zones/rulesets", node: nodes[4]!.id }], unclaimed: [] }));
+    const bases = listedBases(d, "", store);
+    expect(bases.get(`cloudflare/${Z}`)).toEqual({ listed: 5, platform: 2 });
+    const o = (id: string) => ({ type: "t", id, name: "", tags: {}, node: `cloudflare/${Z}/zone/zones%2Fdns_records/${id}` });
+    expect(notInCodeByScope([o("r2")], bases)).toEqual([{ where: `Cloudflare account ${Z}`, count: 1, listed: 5, platform: 2 }]);
+    // Bases that do not add up are left out: the count stands alone.
+    expect(notInCodeByScope([o("r2")], new Map([[`cloudflare/${Z}`, { listed: 2, platform: 2 }]]))).toEqual([{ where: `Cloudflare account ${Z}`, count: 1 }]);
+    // A listing that is not there gives no bases.
+    expect(listedBases(d, "", mkdtempSync(join(tmpdir(), "behold-store-"))).size).toBe(0);
+  });
+});
+
 describe("whether a plan is of the inputs its folder holds now", () => {
   it("counts behold's own writes for this deployment, and never another deployment's imports", () => {
     const d = mkdtempSync(join(tmpdir(), "behold-inputs-"));
@@ -3347,6 +3371,79 @@ describe("saved plans are held outside the cache", () => {
     expect(held()).toEqual([plan]);
     // The kept reads (the plan's JSON and its classification) hold no value.
     expect(findSecrets(h.cache, [PLANT])).toEqual([]);
+  });
+
+  // The end of a recovery is one plan fact (planFact none or every-run): a final plan of the provider's every-run update alone ends it as a plan of no changes does.
+  describe("a final plan of only the provider's every-run update ends the recovery", () => {
+    const setUp = async () => {
+      const h = harness();
+      const main = join(h.dir, "net", "main.tf");
+      writeFileSync(main, readFileSync(main, "utf8").replace(/\n\s*cloud\s*\{[\s\S]*?\n  \}\n/, "\n"));
+      writeFileSync(join(h.dir, "net", "imports.tf"), `${IMPORTS_HEADER} from pairs.jsonl.\nimport {\n  to = aws_vpc.main\n  id = "vpc-1"\n}\n`);
+      expect((await h.post("/api/cold-start/value-import", { root: "net", address: "random_password.web" })).status).toBe(200);
+      const plan = heldPlanFile(unitCacheDir(join(h.cache, "cold-start", layoutKey(h.dir)), "net"));
+      // Each plan: terraform's text, then the read behold starts once it ends.
+      const planAndRead = async (k: number, text: string) => {
+        expect((await h.post("/api/cold-start/run", { run: "tfplan", root: "net" })).status).toBe(202);
+        mkdirSync(join(plan, ".."), { recursive: true });
+        writeFileSync(plan, "plan");
+        h.children[k]!.stdout.write(text);
+        h.children[k]!.emit("close", 0, null);
+        await tick();
+        await tick();
+        expect(h.calls[k + 1]!.args).toContain("show");
+        h.children[k + 1]!.stdout.write(JSON.stringify({ format_version: "1.2", resource_changes: [{ address: "aws_vpc.main", mode: "managed", type: "aws_vpc", change: { actions: ["update"], before: { version: 1 }, after: {}, after_unknown: { version: true } } }] }));
+        h.children[k + 1]!.emit("close", 0, null);
+        await tick();
+        await tick();
+      };
+      const classify = async (k: number, doc: Record<string, unknown>) => {
+        const answer = h.post("/api/cold-start/classify-plan", { root: "net", inputs: {} });
+        await tick();
+        await tick();
+        h.children[k]!.stdout.write(JSON.stringify({ format: "live-import-classify/v1", plan_file: "-", plan: doc }));
+        h.children[k]!.emit("close", 0, null);
+        expect((await answer).status).toBe(200);
+      };
+      // The import plan the person applies.
+      await planAndRead(0, "Plan: 1 to import, 0 to add, 0 to change, 0 to destroy.\n");
+      // The plan after the apply: one change in place.
+      await planAndRead(2, "  # aws_vpc.main will be updated in-place\nPlan: 0 to add, 1 to change, 0 to destroy.\n");
+      const guide = async () => (await h.get("/api/cold-start/guide")) as { planned?: Record<string, { import: number; change: number }>; applied?: Record<string, { import: number; change: number }> };
+      const written = async () => ((await h.get("/api/cold-start/roots")) as { written: { file: string; how: string }[] }).written;
+      return { h, classify, guide, written };
+    };
+
+    it("keeps the imports copy, retires the by-value blocks and records the applied plan once the engine reads the update as every-run", async () => {
+      const { h, classify, guide, written } = await setUp();
+      // Before the classification: nothing of the end yet.
+      expect(existsSync(join(h.dir, RECORD_DIR, "net", "imports.tf"))).toBe(false);
+      expect((await guide()).applied).toBeUndefined();
+      await classify(4, { ran: true, update: 1, quiet_updates: [], writing_updates: [], computed_unknown_updates: [{ address: "aws_vpc.main", attributes: ["version"] }] });
+      expect(existsSync(join(h.dir, RECORD_DIR, "net", "imports.tf"))).toBe(true);
+      expect(existsSync(join(h.dir, "net", "imports-by-value.tf"))).toBe(false);
+      expect(existsSync(join(h.dir, RECORD_DIR, "net", "imports-by-value.tf"))).toBe(true);
+      // The apply the person ran is the import plan; the every-run plan is no plan of theirs.
+      const g = await guide();
+      expect(g.applied?.net).toMatchObject({ import: 1, change: 0 });
+      expect(g.planned?.net).toMatchObject({ import: 1, change: 0 });
+      expect(await written()).toContainEqual(expect.objectContaining({ file: `${RECORD_DIR}/net/imports.tf`, how: "created" }));
+      // The plan record's prints follow behold's own clean-up: the plan is still of the folder as it is.
+      const facts = (await h.get("/api/cold-start/facts")) as { units: { root: string; plan?: { everyRun?: string[] }; applied?: unknown }[] };
+      const net = facts.units.find((u) => u.root === "net")!;
+      expect(net.plan?.everyRun).toEqual(["aws_vpc.main"]);
+      expect(net.applied).toMatchObject({ import: 1 });
+    });
+
+    it("a change in place that writes is the plan to apply: none of the end's actions, and it is the planned one", async () => {
+      const { h, classify, guide } = await setUp();
+      await classify(4, { ran: true, update: 1, quiet_updates: [], writing_updates: [{ address: "aws_vpc.main", attributes: ["cidr_block"] }] });
+      expect(existsSync(join(h.dir, RECORD_DIR, "net", "imports.tf"))).toBe(false);
+      expect(existsSync(join(h.dir, "net", "imports-by-value.tf"))).toBe(true);
+      const g = await guide();
+      expect(g.applied).toBeUndefined();
+      expect(g.planned?.net).toMatchObject({ import: 0, change: 1 });
+    });
   });
 
   it("removes a plan folder whose process is gone when it makes its own", () => {

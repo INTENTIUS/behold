@@ -91,7 +91,7 @@ import { KEPT_MARK, keptValueEdits, generatedBlocks, maskSecretImportIds, addVal
 import { valueProvider } from "./cold-start-backend.ts";
 import { applyBackendEdit, applyRemoteStateEdit, backendEdit, editSha, findBackendBlock, hostedJsonFile, lineDiff, ignoreChangesEdit, argumentValueEdit, ignoredNow, removeIgnoreEdit, unfinishedOps, commonStem, oldServiceHits, outputNames, outsideResources, moduleCalls, localModuleDirs, setAsideEdit, keepReadersPlan, instanceAsideEdit, instanceReaders, readsOnlyForOrder, dropDependsOnEdit, putBackEdit, SET_ASIDE_MARK, sensitiveVariables, tfvarsSetting, planSecrets, type OldServiceHit, moduleCopyTargets, moduleSubdir, moduleSourceEdit, registryName, remoteModules, valuesEdit, versionNotes, writeFileEdit, type FileEdit, cloudWorkspaceName, deploymentHint, findCloudBlock, localStatePath, planSummary, readPlanJson, remoteReads, sensitiveChanged, SENSITIVE_CHANGED, SENSITIVE_MASK, remoteStateEdit, stateKey, supportsLockfile, updatesFromText, upstreamCandidates, type StatePlace, type PlanValues } from "./cold-start-backend.ts";
 // @ts-expect-error plain browser ESM: the old backend's follow-ups, the same words the guide says
-import { bucketObjects, CASE_BLIND_IDS, LOCK_REWRITTEN_BY, chdirLine, everyRunOnly, oldBackendSteps, ownershipOf } from "../web/cold-start-steps.js";
+import { bucketObjects, CASE_BLIND_IDS, LOCK_CREATED_BY, LOCK_REWRITTEN_BY, chdirLine, everyRunOnly, oldBackendSteps, ownershipOf } from "../web/cold-start-steps.js";
 import { applyEstateOutputsEdit, enginePlanRead, estateOutputsEdit, publishedOutputs, publishedValues } from "./cold-start-outputs.ts";
 import { userIndexDir } from "./graph-db/sources.ts";
 import { awsCredentialSource, tfFiles } from "./index-defaults.ts";
@@ -2057,6 +2057,11 @@ export function planStale(dir: string, deployment: string, rec: { inputSha?: str
   return codeEditedAfter(dir, rec.endedAt ?? rec.startedAt, rec.codeSha, created);
 }
 
+/** A plan of changes in place and nothing else: the only kind the provider's every-run updates alone can make (everyRunOnly). */
+export function changesInPlaceOnly(sum: { import?: number; add?: number; change?: number; destroy?: number }): boolean {
+  return Number(sum.change) > 0 && !Number(sum.import) && !Number(sum.add) && !Number(sum.destroy);
+}
+
 /** The engine's classification of a unit's newest plan, kept beside it: the plan it was of, and its result or why there is none. */
 const PLAN_CLASS = "plan-class.json";
 export function readPlanClass(unitDir: string): { at: string; plan?: Record<string, unknown>; error?: string } | undefined {
@@ -2620,7 +2625,7 @@ export function objectName(o: Pick<UnclaimedObject, "name" | "id">): string {
  * and scope (aws/<account>/..., kubernetes/<cluster>/...), each with the
  * words that name it: "AWS account 123456789012".
  */
-export function notInCodeByScope(all: readonly UnclaimedObject[]): { where: string; count: number }[] {
+export function notInCodeByScope(all: readonly UnclaimedObject[], bases: ReadonlyMap<string, ListedBase> = new Map()): NotInCode[] {
   const n = new Map<string, number>();
   for (const o of all) {
     const [family = "", scope = ""] = o.node.split("/");
@@ -2632,8 +2637,68 @@ export function notInCodeByScope(all: readonly UnclaimedObject[]): { where: stri
     .map(([key, count]) => {
       const [family, scope] = key.split("/") as [string, string];
       const w = isFamily(family) ? FAMILY_WORDS[family] : undefined;
-      return { where: w ? `${w.name} ${w.scope}${scope ? ` ${scope}` : ""}` : "the listing", count };
+      const b = bases.get(key);
+      // The bases only where they add up: every listed object of the kinds is the code's, the platform's, or one of these.
+      return { where: w ? `${w.name} ${w.scope}${scope ? ` ${scope}` : ""}` : "the listing", count, ...(b && b.listed >= b.platform + count ? { listed: b.listed, platform: b.platform } : {}) };
     });
+}
+
+/** One scope's count of live resources no code claims, with the bases it is counted from when the listing was read. */
+export interface NotInCode {
+  where: string;
+  count: number;
+  /** The listed objects of the kinds the code's matches name. */
+  listed?: number;
+  /** Of those, the ones the platform made itself (the listing's platformMade fact). */
+  platform?: number;
+}
+
+/** A scope's listed objects of the kinds this code uses, and how many of them the platform made itself. */
+export interface ListedBase {
+  listed: number;
+  platform: number;
+}
+
+/**
+ * Per listed scope (family/scope), the bases of the count of resources with no
+ * code: the objects of the listing each pairs report matched against whose
+ * listed kind a match names, and those of them the listing says the platform
+ * made itself. A scope whose listing cannot be read has none.
+ */
+export function listedBases(project: string, projectCache: string, store: string): Map<string, ListedBase> {
+  const abs = resolve(project);
+  const lower = (t: unknown) => (typeof t === "string" ? t.toLowerCase() : "");
+  // The kinds by listing file: every pairs report that read it.
+  const kinds = new Map<string, Set<string>>();
+  for (const r of rootsOf(abs)) {
+    const dir = join(abs, r.dir);
+    for (const d of unitsIn(dir)) {
+      const doc = jsonOf(readPairsReport(projectCache, dir, r.dir, d)) as Record<string, any> | undefined;
+      const idx = doc && doc.index && typeof doc.index === "object" ? doc.index : undefined;
+      if (!idx || typeof idx.scope !== "string" || typeof idx.version !== "string" || /(^|\/)\.\.(\/|$)/.test(`${idx.scope}/${idx.version}`)) continue;
+      const file = join(store, "index", idx.scope, idx.version);
+      const set = kinds.get(file) ?? new Set<string>();
+      for (const p of Array.isArray(doc!.paired) ? doc!.paired : []) if (lower(p && (p.listed_type ?? p.listedType))) set.add(lower(p.listed_type ?? p.listedType));
+      for (const c of Array.isArray(doc!.needs_confirmation) ? doc!.needs_confirmation : []) if (c && c.candidate && lower(c.candidate.listed_type ?? c.candidate.listedType)) set.add(lower(c.candidate.listed_type ?? c.candidate.listedType));
+      for (const x of Array.isArray(doc!.ambiguous) ? doc!.ambiguous : []) for (const c of (x && Array.isArray(x.candidates) ? x.candidates : [])) if (lower(c && (c.listed_type ?? c.listedType))) set.add(lower(c.listed_type ?? c.listedType));
+      if (set.size) kinds.set(file, set);
+    }
+  }
+  const out = new Map<string, ListedBase>();
+  for (const [file, set] of kinds) {
+    const doc = jsonOf(readFileSafe(file)) as { graph?: { nodes?: any[] } } | undefined;
+    const nodes = doc && doc.graph && Array.isArray(doc.graph.nodes) ? doc.graph.nodes : undefined;
+    if (!nodes) continue;
+    for (const n of nodes) {
+      if (!n || !set.has(lower(n.listedType))) continue;
+      const [family = "", scope = ""] = String(n.id || "").split("/");
+      const b = out.get(`${family}/${scope}`) ?? { listed: 0, platform: 0 };
+      b.listed++;
+      if (n.listedFacts && typeof n.listedFacts === "object" && n.listedFacts.platformMade) b.platform++;
+      out.set(`${family}/${scope}`, b);
+    }
+  }
+  return out;
 }
 
 export function unclaimedObjects(project: string, held: (root: string, deployment: string) => readonly string[] = () => [], projectCache = ""): { all: UnclaimedObject[]; batch: Map<string, string> } {
@@ -4054,68 +4119,20 @@ export function coldStartRunner(deps: RunnerDeps) {
         const now = e.writes(files).filter((f) => existsSync(join(rootDir, f)));
         noteWrites(project, now.map((f) => ({ file: rel(root, f), how: before.has(f) ? ("edited" as const) : ("created" as const), by: RUN_WORDS[id] })));
         if (id === "tfinit" && lockBefore && lockRewritten(rootDir, lockBefore.bytes, env())) noteWrites(project, [{ file: rel(root, LOCK_FILE), how: "edited", by: LOCK_REWRITTEN_BY }]);
+        // No lock file before this process's first init, and one now: the recovery's init made it, and the undo lists it to delete.
+        else if (id === "tfinit" && root !== undefined && !lockBefore && existsSync(join(rootDir, LOCK_FILE)) && !written(project).some((w) => w.file === rel(root, LOCK_FILE))) noteWrites(project, [{ file: rel(root, LOCK_FILE), how: "created", by: LOCK_CREATED_BY }]);
       }
-      // A plan that says no changes: the imports file is evidence of how the state came back. Keep a copy under cold-start-record/.
-      if (id === "tfplan" && done.state === "succeeded" && root !== undefined && planSummary(text)?.noChanges && existsSync(join(rootDir, files.imports))) {
-        try {
-          const kept = keepImportsCopy(resolve(project), root, files.imports);
-          if (kept) {
-            noteWrites(project, [{ file: kept, how: "created", by: "a copy of the import blocks, kept as the record" }]);
-            append(`behold: kept a copy of ${files.imports} at ${kept}\n`);
-          }
-        } catch (err) {
-          append(`behold: ${files.imports} could not be copied: ${(err as Error).message}\n`);
-        }
-      }
-      // The imports are in the state: the blocks that read a variable, and their variables, have done their job. A plain plan needs no input after this.
-      if (id === "tfplan" && done.state === "succeeded" && root !== undefined && planSummary(text)?.noChanges) {
-        try {
-          const keep = join(resolve(project), RECORD_DIR, ...(root === "." ? [] : [root]));
-          const gone = retireValueImports(rootDir, [files.imports], keep, deployment);
-          if (gone.length) {
-            // The folder's own by-value file is taken out whole: it leaves the ledger, and its copy in the record is what is left.
-            const own = valueImportsFile(deployment);
-            const recRel = (f: string) => [RECORD_DIR, ...(root === "." ? [] : [root]), f].join("/");
-            mkdirSync(dirOf(project), { recursive: true, mode: 0o700 });
-            if (gone.includes(own)) writeFileSync(ledgerFile(project), JSON.stringify(noteRemoved(written(project), [rel(root, own)], "taking out the import blocks that read a variable, once applied"), null, 2), { mode: 0o600 });
-            noteWrites(project, [
-              ...gone.filter((f) => f !== own).map((f) => ({ file: rel(root, f), how: "edited" as const, by: "taking out the import blocks that read a variable, once applied" })),
-              ...gone.map((f) => ({ file: recRel(f), how: "created" as const, by: "a copy of the import blocks that read a variable, kept as the record" })),
-            ]);
-            append(`behold: took the import blocks that read a variable out of ${gone.join(", ")}. A copy is in ${RECORD_DIR}.\n`);
-            // behold's own clean-up after the plan: the plan stays of what the folder now holds.
-            done.inputSha = planInputPrint(rootDir, deployment, answers);
-            done.fileSha = planInputPrint(rootDir, deployment);
-          }
-        } catch (err) {
-          append(`behold: the import blocks that read a variable could not be taken out: ${(err as Error).message}\n`);
-        }
-      }
-      // What the person's apply did, as terraform counted it: the last plan with something to do, once a later plan says no changes.
+      // A plan that says no changes ends the folder's recovery (settledPlan). One that holds only changes in place waits for the engine's classification (classifyPlan): only the provider's every-run updates end it too.
       if (id === "tfplan" && done.state === "succeeded" && root !== undefined) {
         const sum = planSummary(text);
         const key = unitKey(root, deployment);
-        if (sum && !sum.noChanges) setGuide(project, { unit: key, planned: { at: done.endedAt ?? done.startedAt, import: sum.import, add: sum.add, change: sum.change, destroy: sum.destroy } });
-        else if (sum?.noChanges) {
-          const k = guide(project);
-          const p = k.planned?.[key];
-          if (p && (!k.applied?.[key] || k.applied[key]!.at < p.at)) setGuide(project, { unit: key, applied: p });
+        if (sum?.noChanges) {
+          const patch = settledPlan(project, root, deployment, files.imports, answers, append);
+          Object.assign(done, patch);
+          if (deployment && patch.inputSha) done.tail = tailLines(text);
         }
-      }
-      // A deployment whose plan says no changes has its state back: its imports file goes, so the next deployment's can be written.
-      if (id === "tfplan" && done.state === "succeeded" && root !== undefined && deployment && planSummary(text)?.noChanges) {
-        try {
-          if (removeWrittenImports(rootDir, files.imports)) {
-            mkdirSync(dirOf(project), { recursive: true, mode: 0o700 });
-            writeFileSync(ledgerFile(project), JSON.stringify(noteRemoved(written(project), [rel(root, files.imports)], "the plan that said no changes"), null, 2), { mode: 0o600 });
-            append(`behold: removed ${files.imports}; the ${deployment} deployment has its state back\n`);
-            done.inputSha = planInputPrint(rootDir, deployment, answers);
-            done.fileSha = planInputPrint(rootDir, deployment);
-            done.tail = tailLines(text);
-          }
-        } catch (err) {
-          append(`behold: ${files.imports} could not be removed: ${(err as Error).message}\n`);
-        }
+        // What the person's apply did, as terraform counted it: the last plan with something to do, once a later plan says no changes.
+        else if (sum && !changesInPlaceOnly(sum)) setGuide(project, { unit: key, planned: { at: done.endedAt ?? done.startedAt, import: sum.import, add: sum.add, change: sum.change, destroy: sum.destroy } });
       }
       // A plan is read resource by resource as soon as it is made: the read is due before the plan shows as ended.
       // The saved plan holds variable values in clear: readable by this user only.
@@ -5111,6 +5128,97 @@ export function coldStartRunner(deps: RunnerDeps) {
    * file is emptied and removed when the engine ends. Answers the document's
    * `plan` object, or why there is none.
    */
+  /**
+   * The end of a folder's recovery, on its plan that shows the state back
+   * (planFact "none" or "every-run"): the imports file kept as the record,
+   * the import blocks that read a variable retired, the guide's `applied`
+   * entry, and a deployment's imports file removed. Answers the plan
+   * record's new prints when behold changed the folder's files.
+   */
+  function settledPlan(project: string, root: string, deployment: string, importsFile: string, answers: Record<string, string>, append: (t: string) => void): Partial<RunRecord> {
+    const rootDir = join(resolve(project), root);
+    const patch: Partial<RunRecord> = {};
+    const reprint = () => {
+      patch.inputSha = planInputPrint(rootDir, deployment, answers);
+      patch.fileSha = planInputPrint(rootDir, deployment);
+    };
+    // The imports file is evidence of how the state came back. Keep a copy under cold-start-record/.
+    if (existsSync(join(rootDir, importsFile))) {
+      try {
+        const kept = keepImportsCopy(resolve(project), root, importsFile);
+        if (kept) {
+          noteWrites(project, [{ file: kept, how: "created", by: "a copy of the import blocks, kept as the record" }]);
+          append(`behold: kept a copy of ${importsFile} at ${kept}\n`);
+        }
+      } catch (err) {
+        append(`behold: ${importsFile} could not be copied: ${(err as Error).message}\n`);
+      }
+    }
+    // The imports are in the state: the blocks that read a variable, and their variables, have done their job. A plain plan needs no input after this.
+    try {
+      const keep = join(resolve(project), RECORD_DIR, ...(root === "." ? [] : [root]));
+      const gone = retireValueImports(rootDir, [importsFile], keep, deployment);
+      if (gone.length) {
+        // The folder's own by-value file is taken out whole: it leaves the ledger, and its copy in the record is what is left.
+        const own = valueImportsFile(deployment);
+        const recRel = (f: string) => [RECORD_DIR, ...(root === "." ? [] : [root]), f].join("/");
+        mkdirSync(dirOf(project), { recursive: true, mode: 0o700 });
+        if (gone.includes(own)) writeFileSync(ledgerFile(project), JSON.stringify(noteRemoved(written(project), [rel(root, own)], "taking out the import blocks that read a variable, once applied"), null, 2), { mode: 0o600 });
+        noteWrites(project, [
+          ...gone.filter((f) => f !== own).map((f) => ({ file: rel(root, f), how: "edited" as const, by: "taking out the import blocks that read a variable, once applied" })),
+          ...gone.map((f) => ({ file: recRel(f), how: "created" as const, by: "a copy of the import blocks that read a variable, kept as the record" })),
+        ]);
+        append(`behold: took the import blocks that read a variable out of ${gone.join(", ")}. A copy is in ${RECORD_DIR}.\n`);
+        // behold's own clean-up after the plan: the plan stays of what the folder now holds.
+        reprint();
+      }
+    } catch (err) {
+      append(`behold: the import blocks that read a variable could not be taken out: ${(err as Error).message}\n`);
+    }
+    // What the person's apply did: the last plan with something to do becomes the applied one.
+    const key = unitKey(root, deployment);
+    const k = guide(project);
+    const p = k.planned?.[key];
+    if (p && (!k.applied?.[key] || k.applied[key]!.at < p.at)) setGuide(project, { unit: key, applied: p });
+    // A deployment with its state back: its imports file goes, so the next deployment's can be written.
+    if (deployment) {
+      try {
+        if (removeWrittenImports(rootDir, importsFile)) {
+          mkdirSync(dirOf(project), { recursive: true, mode: 0o700 });
+          writeFileSync(ledgerFile(project), JSON.stringify(noteRemoved(written(project), [rel(root, importsFile)], "the plan that said no changes"), null, 2), { mode: 0o600 });
+          append(`behold: removed ${importsFile}; the ${deployment} deployment has its state back\n`);
+          reprint();
+        }
+      } catch (err) {
+        append(`behold: ${importsFile} could not be removed: ${(err as Error).message}\n`);
+      }
+    }
+    return patch;
+  }
+
+  /**
+   * After the engine classified a folder's terraform plan of changes in place
+   * only: one of the provider's every-run updates alone (everyRunOnly) ends
+   * the recovery as a plan of no changes does (settledPlan); any other is the
+   * plan the person's apply will do (`planned`).
+   */
+  function afterClassified(project: string, root: string, deployment: string, unitDir: string, plan: Record<string, unknown> | undefined): void {
+    const rec = record(project, "tfplan", root, deployment);
+    if (!rec || rec.state !== "succeeded") return;
+    const sum = planSummary(readFileSafe(file(project, "tfplan", root, "out", deployment)));
+    if (!sum || sum.noChanges || !changesInPlaceOnly(sum)) return;
+    const key = unitKey(root, deployment);
+    if (plan && everyRunOnly(sum, { plan })) {
+      dropHeldPlan(heldPlanFile(unitDir));
+      const lines: string[] = [];
+      const patch = settledPlan(project, root, deployment, importsFileOf(deployment), PLAN_ANSWERS.get(`${pkey(project)}\0${key}`) ?? {}, (t) => void lines.push(t));
+      if (lines.length) appendFileSync(file(project, "tfplan", root, "log", deployment), lines.join(""));
+      if (Object.keys(patch).length) save(project, { ...rec, ...patch });
+      return;
+    }
+    setGuide(project, { unit: key, planned: { at: rec.endedAt ?? rec.startedAt, import: sum.import, add: sum.add, change: sum.change, destroy: sum.destroy } });
+  }
+
   type Classified = { ok: true; plan: Record<string, unknown>; at: string } | { ok: false; status: 400 | 409 | 422; error: string; at?: string };
   const classifying = new Map<string, Promise<Classified>>();
   async function classifyPlan(project: string, rawRoot: unknown, raw: unknown): Promise<Classified> {
@@ -5129,11 +5237,8 @@ export function coldStartRunner(deps: RunnerDeps) {
     if (going) return going;
     const p = classifyNow(project, root, inputs, unitDir).then((r) => {
       if (at && (r.ok || r.status === 422)) writePlanClass(unitDir, r.ok ? { at, plan: r.plan } : { at, error: r.error });
-      // A plan whose only changes the provider plans on every run is never applied: once read and classified, its saved file goes, as a plan of no changes does.
-      if (r.ok && at && planRunOf(project, root, deployment).id === "tfplan") {
-        const sum = planSummary(readFileSafe(file(project, "tfplan", root, "out", deployment)));
-        if (sum && everyRunOnly(sum, { plan: r.plan })) dropHeldPlan(heldPlanFile(unitDir));
-      }
+      // A plan whose only changes the provider plans on every run is never applied: once read and classified, its saved file goes and the folder's recovery ends, as with a plan of no changes.
+      if (at && (r.ok || r.status === 422) && planRunOf(project, root, deployment).id === "tfplan") afterClassified(project, root, deployment, unitDir, r.ok ? r.plan : undefined);
       return { ...r, at } as Classified;
     });
     classifying.set(key, p);
@@ -5356,7 +5461,7 @@ export function coldStartRunner(deps: RunnerDeps) {
     const mine = all.filter((o) => !o.foreign && (batch.get(o.id) ?? root) === root && (q || batch.get(o.id) === root || ownerOf(o, every)?.root === root));
     const f = filterUnclaimed(mine, signals, q);
     const open = openBatch(dir);
-    return { ok: true as const, root, stem: signals.stem, tags: signals.tags, q, cap: GENERATED_SHOWN_CAP, ...f, total: all.length, byScope: notInCodeByScope(all), shown: f.shown.map((o) => ({ type: o.type, id: o.id, name: objectName(o), why: o.why, picked: open.some((b) => b.id === o.id) })), batch: open, several: unitsIn(dir).some(Boolean) };
+    return { ok: true as const, root, stem: signals.stem, tags: signals.tags, q, cap: GENERATED_SHOWN_CAP, ...f, total: all.length, byScope: notInCodeByScope(all, listedBases(project, dirOf(project), dataDir(env()))), shown: f.shown.map((o) => ({ type: o.type, id: o.id, name: objectName(o), why: o.why, picked: open.some((b) => b.id === o.id) })), batch: open, several: unitsIn(dir).some(Boolean) };
   }
 
   /** The edit of a folder's generated imports file for the objects picked by id. */
@@ -5993,7 +6098,7 @@ export interface ColdStartRunFacts {
   firstListing?: { at: string; resources: number };
   secondListing?: { at: string; resources: number };
   /** Per listed scope, the live resources of the code's kinds that no code claims: the one number the terminal and the report say. */
-  notInCode?: { where: string; count: number }[];
+  notInCode?: NotInCode[];
   /** With several scopes listed: each scope's first and second listing, named. */
   scopeListings?: { where: string; first?: { at: string; resources: number }; second?: { at: string; resources: number } }[];
   /** The words the report says the estate's clouds with (reportNouns). */
@@ -6010,7 +6115,7 @@ export interface ColdStartRunFacts {
     unmatched?: boolean;
     /** everyRun: the addresses of a plan whose only changes are updates the engine says the provider plans on every run (G.everyRunOnly). */
     plan?: { at: string; imports: number; add: number; change: number; destroy: number; noChanges: boolean; afterImport: boolean; everyRun?: string[] };
-    acceptedChanges: Array<{ address: string; attributes: string[]; kind: "unread" | "real" | "overwrite" | "quiet" | "computed"; why?: string; values?: PlanValues; unknown?: boolean }>;
+    acceptedChanges: Array<{ address: string; attributes: string[]; kind: "unread" | "real" | "overwrite" | "quiet" | "computed"; why?: string; values?: PlanValues; unknown?: boolean; decided?: string[] }>;
     /** The engine's ownership rung of each resource, when it gave one. */
     ownership?: OwnershipRow[];
     stateTarget?: string;
@@ -6154,7 +6259,7 @@ export interface GuideKept {
 }
 
 /** One plan change the person accepted, as kept. */
-export type AcceptedChange = { address: string; attributes: string[]; kind: "unread" | "real" | "overwrite" | "quiet" | "computed"; quietKind?: "state" | "novalue"; why?: string; values?: PlanValues; /** An overwrite whose planned secret value was unknown until the apply: the plan showed no new value. */ unknown?: boolean };
+export type AcceptedChange = { address: string; attributes: string[]; kind: "unread" | "real" | "overwrite" | "quiet" | "computed"; quietKind?: "state" | "novalue"; why?: string; values?: PlanValues; /** An overwrite whose planned secret value was unknown until the apply: the plan showed no new value. */ unknown?: boolean; /** Of such an overwrite: the other attributes its plan marked known after apply, for the provider to decide. */ decided?: string[] };
 
 /**
  * A unit's accepted changes after a new accept: moving to a new backend, a
@@ -6229,7 +6334,7 @@ export function readGuideKeptFrom(v: Record<string, unknown>): GuideKept {
   if (obj(v.accepted))
     for (const [k, a] of Object.entries(v.accepted)) {
       if (!obj(a) || typeof a.at !== "string" || !Array.isArray(a.changes)) continue;
-      const read = (list: unknown[]): AcceptedChange[] => list.filter((c): c is { address: string; attributes: string[]; kind: "unread" | "real" | "overwrite" | "quiet" | "computed"; quietKind?: unknown; why?: string; values?: unknown } => obj(c) && typeof c.address === "string" && Array.isArray(c.attributes) && (c.kind === "unread" || c.kind === "real" || c.kind === "overwrite" || c.kind === "quiet" || c.kind === "computed")).map((c) => ({ address: c.address, attributes: c.attributes.map(String), kind: c.kind, ...(c.kind === "quiet" && (c.quietKind === "state" || c.quietKind === "novalue") ? { quietKind: c.quietKind } : {}), ...(c.kind === "overwrite" && (c as { unknown?: unknown }).unknown === true ? { unknown: true } : {}), ...(typeof (c as { why?: unknown }).why === "string" ? { why: (c as { why: string }).why } : {}), ...(obj(c.values) ? { values: keptValues(c.values, c.attributes.map(String)) } : {}) }));
+      const read = (list: unknown[]): AcceptedChange[] => list.filter((c): c is { address: string; attributes: string[]; kind: "unread" | "real" | "overwrite" | "quiet" | "computed"; quietKind?: unknown; why?: string; values?: unknown } => obj(c) && typeof c.address === "string" && Array.isArray(c.attributes) && (c.kind === "unread" || c.kind === "real" || c.kind === "overwrite" || c.kind === "quiet" || c.kind === "computed")).map((c) => ({ address: c.address, attributes: c.attributes.map(String), kind: c.kind, ...(c.kind === "quiet" && (c.quietKind === "state" || c.quietKind === "novalue") ? { quietKind: c.quietKind } : {}), ...(c.kind === "overwrite" && (c as { unknown?: unknown }).unknown === true ? { unknown: true } : {}), ...(c.kind === "overwrite" && (c as { unknown?: unknown }).unknown === true && Array.isArray((c as { decided?: unknown }).decided) && ((c as { decided?: unknown[] }).decided ?? []).length ? { decided: ((c as { decided?: unknown[] }).decided ?? []).map(String) } : {}), ...(typeof (c as { why?: unknown }).why === "string" ? { why: (c as { why: string }).why } : {}), ...(obj(c.values) ? { values: keptValues(c.values, c.attributes.map(String)) } : {}) }));
       const earlier = Array.isArray(a.earlier) ? read(a.earlier) : [];
       out.accepted[k] = { at: a.at, changes: read(a.changes), ...(earlier.length ? { earlier } : {}) };
     }
@@ -6987,7 +7092,7 @@ export async function readColdStartFacts(dir: string, env: NodeJS.ProcessEnv = p
         // Changes the person accepted: for the current plan, or for the plan they applied before a plan said no changes.
         // Moving to a new backend, every engine plan's accepted changes of this recovery: a later run adds to the earlier ones.
         acceptedChanges: engineAccepted ? [...(acc!.earlier ?? []), ...acc!.changes] : acc && planRec && (acc.at === (planRec.endedAt ?? "") || (settled && Date.parse(acc.at) <= Date.parse(planRec.startedAt))) ? acc.changes : [],
-        ...(kept.applied?.[key] && sum?.noChanges ? { applied: { import: kept.applied[key]!.import, add: kept.applied[key]!.add, change: kept.applied[key]!.change, destroy: kept.applied[key]!.destroy } } : {}),
+        ...(kept.applied?.[key] && settled ? { applied: { import: kept.applied[key]!.import, add: kept.applied[key]!.add, change: kept.applied[key]!.change, destroy: kept.applied[key]!.destroy } } : {}),
         ...(target ? { stateTarget: target } : {}),
         left,
         how,
@@ -7128,7 +7233,7 @@ export async function readColdStartFacts(dir: string, env: NodeJS.ProcessEnv = p
   if (scopeListings.length > 1) facts.scopeListings = scopeListings;
   // The live resources no code claims, per scope: the count Done says too.
   const held = (root: string, deployment: string) => (rec("tfshow", root, deployment)?.state === "succeeded" ? stateIds(jsonOf(out("tfshow", root, deployment))) : []);
-  const scopes = notInCodeByScope(unclaimedObjects(project, held, cache).all);
+  const scopes = notInCodeByScope(unclaimedObjects(project, held, cache).all, listedBases(project, cache, dataDir(env)));
   if (scopes.length) facts.notInCode = scopes;
   const firstWrite = Math.min(...writeTimes, ...(kept.codeEdits ?? []).map((e) => Date.parse(e.at)));
   if (list?.endedAt && Number.isFinite(firstWrite)) {
