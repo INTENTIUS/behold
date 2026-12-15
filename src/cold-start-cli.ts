@@ -44,7 +44,7 @@ import { userIndexDir } from "./graph-db/sources.ts";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { createApp, type ServerOptions } from "./server.ts";
-import { planInputPrint, dropCachedPlans, dropHeldPlan, dropHeldPlans, estateFileText, RECORD_DIR, codeEditedAfter, createdIn, planStale as planInputsStale, COLD_START_RUN_TABLE, type RunId, type RunRecord, type RunnerDeps, ACCOUNT, REGION, BUCKET, VAR_NAME, DEPLOYMENT, VAR_FILE, GENERATED_IMPORTS_FILE, openBatch, dropTypedSecrets, ENGINE_VERSION, PROVIDER_LOG_VARS, pairValueName, findEngine, dataDir, pairsReportAt, readPairsReport, personFiles, unitEnv, unitFiles, planAnswers, answerEnv, codePrint, parseInputs, fileGivenNames, planInputFiles } from "./cold-start-run.ts";
+import { planInputPrint, checkEnvPrint, dropCachedPlans, dropHeldPlan, dropHeldPlans, estateFileText, RECORD_DIR, codeEditedAfter, createdIn, planStale as planInputsStale, COLD_START_RUN_TABLE, type RunId, type RunRecord, type RunnerDeps, ACCOUNT, REGION, BUCKET, VAR_NAME, DEPLOYMENT, VAR_FILE, GENERATED_IMPORTS_FILE, openBatch, dropTypedSecrets, ENGINE_VERSION, PROVIDER_LOG_VARS, pairValueName, findEngine, dataDir, pairsReportAt, readPairsReport, personFiles, unitEnv, unitFiles, planAnswers, answerEnv, codePrint, parseInputs, fileGivenNames, planInputFiles } from "./cold-start-run.ts";
 import { declaredVariables, localStatePath, moduleInstanceOf, oldBackendHost, outsideResources, sensitiveVariables, undeclaredAddresses, variableReaders } from "./cold-start-backend.ts";
 import { unreadStop, familyOfType, READ_PERMISSION, heldFolders, candidateFilter, untakenFilter, decideFamilyLists, decideFamilyRelists, estateScopes, familyPairs, familyScopeLines, listedFamilyNames, rootUpstream, usesAws, type EnvNeed, type VarNeed } from "./cold-start-families.ts";
 import { ACCOUNT_SCOPED, estateFamilies, estateNouns, FAMILY_WORDS, folderFamilies, kubeContextsFor, namedFamilies, PUBLIC_FAMILIES, providerSignInEnv, providerSignInLines, providersOfFamily } from "./cold-start-providers.ts";
@@ -55,7 +55,8 @@ import { secretId, valueImportsFile, valueVariable } from "./cold-start-values.t
 import { claim, heldWords, liveHolder, readHolder, release, type LockDeps } from "./cold-start-lock.ts";
 import { dropScratchMadeHere } from "./terraform-member.ts";
 import { runExport } from "./export.ts";
-import { canOpenBrowser, offerPage, openPage, openUrl, type PageOpener } from "./cold-start-open.ts";
+import { canOpenBrowser, freePort, offerPage, openPage, openUrl, type PageOpener } from "./cold-start-open.ts";
+import { findServe } from "./serve-registry.ts";
 import { ESC_LINE, Live, asIs, say, clear, copyLine, diffLines, dim, firstSentence, headerLine, isDiff, menu, progressRow, realTerm, tickList, typed, visible, type MenuKey, type Term, type Where } from "./cold-start-wizard.ts";
 // @ts-expect-error plain browser ESM, shared with the page
 import { coldStartHash, sharedForm, sharedIsNewer, takeShared } from "../web/cold-start-handoff.js";
@@ -738,6 +739,8 @@ export interface ColdStartCliIO {
   openUrl?: (url: string) => void;
   /** Stop the serve the wizard started (tests stand in). */
   stopServe?: (pid: number) => void;
+  /** In the image: whether behold's serve of the project answers on the published port (listening), or would once v starts it (reachable). Default: the serve registry and a look at the port. */
+  imageServe?: (projectDir: string) => Promise<{ listening: boolean; reachable: boolean }>;
   /** Put a line on the clipboard; answers whether it went (tests stand in). */
   copy?: (text: string) => boolean;
   /** The engine's path and the version it reports ("" for a local build), or undefined when none is in place (tests stand in). */
@@ -1254,8 +1257,14 @@ class Session {
   /** The serve the wizard started for `v`, stopped at its end; whether its address was said. */
   beholdPid = 0;
   beholdSaid = false;
+  /** In the image: behold's serve answers on the published port, or would once v starts it. Outside the image: true. */
+  serveReachable = true;
+  /** In the image: behold's serve listens on the published port now. */
+  serveListening = false;
   /** Units to plan once more before an unchanged screen is shown again ("*" for every unit not applied). */
   readonly forcePlan = new Set<string>();
+  /** Folders whose check runs again at the next pass: the person chose check again on a stop of theirs ("*": every folder). */
+  readonly forceCheck = new Set<string>();
   /** Each set-aside this process wrote, in order: the folder and the address. A question that wrote one left it out. */
   readonly asideWrites: { dir: string; address: string }[] = [];
   /**
@@ -2672,6 +2681,17 @@ function stateStop(s: Session): Action {
 /** The step-3 holds and runs: deployments named, every unit checked, each finding settled. */
 async function decideCheck(s: Session): Promise<Action | undefined> {
   const F = { ...s.F, cut: s.state.cut };
+  // Check again, chosen by the person: the engine's check of that folder runs again, whatever its record says.
+  if (s.forceCheck.size) {
+    if (s.forceCheck.delete("*")) for (const u of s.units() as Unit[]) s.forceCheck.add(u.key);
+    const u = (s.units() as Unit[]).find((x) => s.forceCheck.has(x.key));
+    if (u) s.forceCheck.delete(u.key);
+    else s.forceCheck.clear();
+    if (u) {
+      s.tried.delete(`check@${u.key}`);
+      return runOrFail(s, "check", u);
+    }
+  }
   if (G.completed(F, "check", s.state)) return undefined;
   const c = G.checkFacts(s.state, s.F);
   // Folders deployed more than once: each deployment named first.
@@ -2717,7 +2737,8 @@ async function decideCheck(s: Session): Promise<Action | undefined> {
   // Every unit checked; checked again once the values or the code changed since its check.
   for (const r of rows) {
     const rec = s.rec("check", r.unit);
-    const changed = rec && rec.endedAt && (codeStale(s, r, rec) || (r.findings.some((x: Any) => (x.kind === "unset_variable" || x.kind === "sensitive_variable") && s.secrets(r.unit)[varName(x)] !== undefined)));
+    // A check is of its files and of the sign-in it ran with: a changed setting, kubeconfig or engine runs it again.
+    const changed = rec && rec.endedAt && (codeStale(s, r, rec) || rec.envSha !== checkEnvPrint(s.io.coldStartRun?.env ?? s.io.env) || (r.findings.some((x: Any) => (x.kind === "unset_variable" || x.kind === "sensitive_variable") && s.secrets(r.unit)[varName(x)] !== undefined)));
     // A value answered in this process after the check ran: the check runs once more, so a first run with every answer goes on.
     const older = !!changed && !!rec && at(rec.startedAt) < s.valuesAt;
     if (!r.checked || (rec && rec.state !== "succeeded") || (changed && !r.ready)) {
@@ -5194,7 +5215,8 @@ async function decideState(s: Session): Promise<Action | undefined> {
     // An apply to a bucket leaves no trace here: a ready plan is planned again once per pass.
     const again = ready && i.stateWhere === "s3" && !s.replanned.has(r.key) && !s.o.status;
     // The wizard applies the saved plan it read: one this process does not hold (an earlier session's, gone at its end) is planned again, once per pass.
-    const gone = s.wizard && !!plan && plan.state === "succeeded" && !!r.plan && r.plan.status !== "applied" && !(u.data && u.data.planFile) && !s.replanned.has(`gone:${r.key}`) && !s.o.status;
+    // An apply that stopped on these inputs is a stop, planned again only once they change.
+    const gone = s.wizard && !!plan && plan.state === "succeeded" && !!r.plan && r.plan.status !== "applied" && !(u.data && u.data.planFile) && !s.replanned.has(`gone:${r.key}`) && !s.o.status && s.applyStopped.get(u.key)?.print !== applyPrint(s, u);
     // A plan that failed is run again once per pass: the person fixed something, or a value is filled now.
     const retry = !!plan && plan.state === "failed" && !s.replanned.has(`failed:${r.key}`) && !s.o.status;
     if (!plan || plan.state === "running" || (plan.state !== "succeeded" && plan.state !== "failed") || at(plan.endedAt) < since || edited || again || retry || forced || gone) {
@@ -7275,6 +7297,11 @@ function keptLiveLines(facts: Any): string[] {
   return l ? [l] : [];
 }
 
+/** A line run from the repository root as terraform's own -chdir: `cd app && terraform plan` is `terraform -chdir=app plan`. */
+export function chdirLine(line: string): string {
+  return line.replace(/^cd (\S+) && terraform /, "terraform -chdir=$1 ");
+}
+
 /** Done's lines that plan each recovered unit, the report page's Re-check lines: its init, then its plan, which says no changes. */
 function planYourself(s: Session, facts: Any): string[] {
   if (s.state.choice !== "state" || !facts) return [];
@@ -7285,7 +7312,11 @@ function planYourself(s: Session, facts: Any): string[] {
     return [];
   }
   if (!lines.length) return [];
-  return [`To plan ${lines.length === 1 ? "it" : "each one"} yourself, run ${lines.length === 1 ? "the" : "its"} lines below. ${(Page as Any).planShowsWords(lines)}:`, ...lines.flatMap((x) => [...secretSetLines(s, x.label).map((l) => `  ${l}`), `  ${x.init}`, `  ${x.plan}`])];
+  // In the image: terraform -chdir, which the image runs as its first argument too.
+  const image = inImage(s);
+  const said = (l: string) => (image ? chdirLine(l) : l);
+  const head = image ? `To plan ${lines.length === 1 ? "it" : "each one"} yourself, run ${lines.length === 1 ? "the" : "its"} lines below in the container. With docker run, put each after the image name. ${(Page as Any).planShowsWords(lines)}:` : `To plan ${lines.length === 1 ? "it" : "each one"} yourself, run ${lines.length === 1 ? "the" : "its"} lines below. ${(Page as Any).planShowsWords(lines)}:`;
+  return [head, ...lines.flatMap((x) => [...secretSetLines(s, x.label).map((l) => `  ${l}`), `  ${said(x.init)}`, `  ${said(x.plan)}`])];
 }
 
 /**
@@ -8171,6 +8202,29 @@ export function statusDocument(s: Session, out: Outcome, ran: boolean) {
   };
 }
 
+/** Whether behold runs in its container image (the image sets BEHOLD_IMAGE). */
+function inImage(s: Session): boolean {
+  return !!s.io.env.BEHOLD_IMAGE;
+}
+
+/** The port the docs' docker run line publishes, on 127.0.0.1. */
+export const IMAGE_PORT = 4600;
+
+/** The default look at behold's serve in the image: the registry's serve of the project on the published port, else the port free for one. */
+async function imageServeDefault(projectDir: string): Promise<{ listening: boolean; reachable: boolean }> {
+  const e = findServe(projectDir);
+  if (e) {
+    const port = Number(/:(\d+)(?:\/|$)/.exec(e.url)?.[1] ?? 0);
+    return { listening: port === IMAGE_PORT, reachable: port === IMAGE_PORT };
+  }
+  return { listening: false, reachable: (await freePort(IMAGE_PORT, 1)) === IMAGE_PORT };
+}
+
+/** The words that go on after a stop: the command again, or in the image the same docker run line. */
+function goOnLine(s: Session): string {
+  return inImage(s) ? "To go on: run the same docker run line again." : `To go on: ${againLine(s)}`;
+}
+
 /** The command that runs the guide again on this repository, safe to paste. */
 function againLine(s: Session): string {
   const rel = relative(process.cwd(), s.project);
@@ -8588,7 +8642,7 @@ async function guarded(s: Session, io: ColdStartCliIO, plainErr: (t: string) => 
   const fatal = (e: unknown): number => {
     const log = errorLog(s, e);
     const why = e instanceof Error ? e.message : String(e);
-    leave([`behold stopped: ${why.split("\n")[0]}`, ...(log ? [`The full error is in ${log}.`] : []), `Everything so far is kept. To go on: ${againLine(s)}`]);
+    leave([`behold stopped: ${why.split("\n")[0]}`, ...(log ? [`The full error is in ${log}.`] : []), `Everything so far is kept. ${goOnLine(s)}`]);
     return EXIT.failed;
   };
   // Scoped to the wizard: an error thrown outside its await chain, or an interrupt sent to the process (raw mode reads Ctrl-C as a key).
@@ -8600,7 +8654,7 @@ async function guarded(s: Session, io: ColdStartCliIO, plainErr: (t: string) => 
   const onInt = () => {
     // A run in progress has its own handler: it cancels the runs and stops in order.
     if (process.listenerCount("SIGINT") > 1) return;
-    leave(["Stopped by an interrupt.", `Everything so far is kept. To go on: ${againLine(s)}`]);
+    leave(["Stopped by an interrupt.", `Everything so far is kept. ${goOnLine(s)}`]);
     setImmediate(() => process.exit(130));
   };
   process.on("uncaughtException", onError);
@@ -9081,18 +9135,21 @@ async function openBehold(s: Session, unit = ""): Promise<string> {
   const base = r.url.replace(/\/#.*$/, "");
   const first = !s.beholdSaid;
   s.beholdSaid = true;
+  if (inImage(s)) return `Open ${r.url.replace(/^(https?:\/\/)[^/:]+:\d+/, `$1127.0.0.1:${IMAGE_PORT}`)} in a browser while the container runs.`;
   if (!open) return `Open ${r.url} in a browser on this computer.`;
   return first ? `behold is at ${base}.` : "Opened behold.";
 }
 
 /** The `v` key and the hint for one screen: a hint shows once per run. The first screen after Match has results names the folders view. */
-function beholdKey(s: Session, unit = "", hint = ""): { b: () => Promise<string>; hint?: string } {
+function beholdKey(s: Session, unit = "", hint = ""): { b?: () => Promise<string>; hint?: string } {
   const once = (h: string): string | undefined => {
     if (!h || s.hints.has(h)) return undefined;
     s.hints.add(h);
     return h;
   };
   const matched = s.units().some((u: Any) => (s.rec("pair", u) || {}).state === "succeeded");
+  // In the image, behold is offered where the published port reaches its serve.
+  if (!s.serveReachable) return {};
   const shown = once(hint) ?? (matched ? once("See the folders and what reads what: [v]") : undefined);
   return { b: () => openBehold(s, unit), ...(shown ? { hint: shown } : {}) };
 }
@@ -9143,10 +9200,10 @@ function stopped(s: Session, t: Term, out: Outcome, pressed = ""): number {
   // A key pressed on a screen that names something to fix: the key is the stop, the blocker follows it.
   if (pressed && (out.kind === "fix" || out.kind === "failed" || out.kind === "usage")) {
     const blocker = firstSentence(wizWords(out.text[0] ?? ""))[0];
-    t.write(`\nStopped: ${pressed}\n${blocker ? `Still to do: ${blocker}\n` : ""}Everything so far is kept. To go on: ${againLine(s)}\n`);
+    t.write(`\nStopped: ${pressed}\n${blocker ? `Still to do: ${blocker}\n` : ""}Everything so far is kept. ${goOnLine(s)}\n`);
     return EXIT.hold;
   }
-  t.write(`\n${stopLine(s, t, out)}\nEverything so far is kept. To go on: ${againLine(s)}\n`);
+  t.write(`\n${stopLine(s, t, out)}\nEverything so far is kept. ${goOnLine(s)}\n`);
   return out.exit;
 }
 
@@ -9764,6 +9821,9 @@ function runLineInShell(line: string, cwd: string, env: NodeJS.ProcessEnv, onLin
   });
 }
 
+/** Said after an apply that stopped: its saved plan went with it. */
+export const PLAN_REMOVED = "behold removed the saved plan; the next step plans the folder again.";
+
 /**
  * Run an offered apply: the saved plan whose counts were shown, refused and
  * planned again when the file or an answer it read changed since. One live line; the full output
@@ -9815,6 +9875,9 @@ async function runOffer(s: Session, offer: Offer, shownHash: string): Promise<{ 
   s.io.stderr(`${label}: ${exit === 0 ? "done" : `stopped with exit ${exit}`} in ${secs(s.now() - started)}\n`);
   s.live!.pause();
   s.record(code, `ran by the wizard at the person's keypress${offer.planFile ? `, plan sha256:${shownHash}` : ""}, exit ${exit}, log ${log}`, "wizard");
+  // A saved plan goes as soon as its apply ends, whatever the exit: it holds variable values, and it is never applied twice.
+  if (offer.planFile) dropHeldPlan(offer.planFile);
+  const planGone = offer.planFile ? [PLAN_REMOVED] : [];
   // The folder's plan is made again after a tagging write, whatever it wrote.
   if ((offer.kind === "tags" || offer.planRun === "outputsplan") && u) s.tried.delete(`outputsplan@${u.key}`);
   // A tagging write that stopped with the engine's own FAILED or refusal lines: those lines are the stop, never the same write offered again.
@@ -9848,7 +9911,7 @@ async function runOffer(s: Session, offer: Offer, shownHash: string): Promise<{ 
     s.applyStopped.set(u.key, {
       print: applyPrint(s, u),
       ...(failedApplies(all).length ? { failed: failedApplies(all) } : {}),
-      text: [`${u.label}: the apply stopped with exit ${exit}.${prompt ? ` The engine asked for ${asked.length ? asked.join(", ") : "a value"}, and the wizard's run takes no input.` : ""}${quoted.length ? " The engine's lines:" : ""}`, ...(quoted.length ? quoted : tail.filter((l) => l.trim()).slice(-8)).map((l) => `  ${l}`), `The whole output: ${log}`],
+      text: [`${u.label}: the apply stopped with exit ${exit}.${prompt ? ` The engine asked for ${asked.length ? asked.join(", ") : "a value"}, and the wizard's run takes no input.` : ""}${quoted.length ? " The engine's lines:" : ""}`, ...(quoted.length ? quoted : tail.filter((l) => l.trim()).slice(-8)).map((l) => `  ${l}`), `The whole output: ${log}`, ...planGone],
     });
     s.save();
     await s.refresh(true);
@@ -9860,15 +9923,13 @@ async function runOffer(s: Session, offer: Offer, shownHash: string): Promise<{ 
     s.applyStopped.set(u.key, {
       print: applyPrint(s, u),
       ...(failedApplies(all).length ? { failed: failedApplies(all) } : {}),
-      text: [`${u.label}: the apply stopped with exit ${exit}.${quoted.length ? " terraform's lines:" : ""}`, ...(quoted.length ? quoted : tail.filter((l) => l.trim()).slice(-8)).map((l) => `  ${l}`), `The whole output: ${log}`],
+      text: [`${u.label}: the apply stopped with exit ${exit}.${quoted.length ? " terraform's lines:" : ""}`, ...(quoted.length ? quoted : tail.filter((l) => l.trim()).slice(-8)).map((l) => `  ${l}`), `The whole output: ${log}`, ...planGone],
     });
-    // A saved plan that stopped is never applied again: the folder is planned anew once its inputs change.
-    dropHeldPlan(offer.planFile);
     s.save();
     await s.refresh(true);
     return { ok: true };
   }
-  if (exit !== 0) return { ok: false, lines: [...tail.filter((l) => l.trim()).slice(-8), "", `The whole output: ${log}`] };
+  if (exit !== 0) return { ok: false, lines: [...tail.filter((l) => l.trim()).slice(-8), "", `The whole output: ${log}`, ...planGone] };
   if (u && s.applyStopped.delete(u.key)) s.save();
   // Exit 0 with the engine's own "Nothing was written": a stop with the engine's reason, never a success to offer again.
   const none = offer.kind === "tags" && u ? approveWroteNothing(summary) : undefined;
@@ -9886,8 +9947,6 @@ async function runOffer(s: Session, offer: Offer, shownHash: string): Promise<{ 
     s.approveRefused.delete(u.key);
     s.save();
   }
-  // An applied plan is never applied again, and it holds variable values: it goes now.
-  if (offer.planFile) dropHeldPlan(offer.planFile);
   await s.refresh(true);
   return { ok: true };
 }
@@ -9972,7 +10031,7 @@ async function applyScreen(s: Session, t: Term, out: Outcome, same: boolean): Pr
       t.write("\n");
       // One line, never wrapped: the keys of this screen read together.
       // Running the line in another terminal stays a key beside the others: done, once the line is on screen.
-      say(t, asIs(dim(t, `Type yes to run the apply. ${showLine ? "c copies the line" : `${asideDir ? "l" : "s"} shows the line`}.${asideDir ? " s sets this folder aside." : ""} v shows this folder and what changes.${old ? " ? shows how." : ""}${showLine ? " done after you run the line yourself." : ""} q then Enter stops.`)));
+      say(t, asIs(dim(t, `Type yes to run the apply. ${showLine ? "c copies the line" : `${asideDir ? "l" : "s"} shows the line`}.${asideDir ? " s sets this folder aside." : ""}${bk.b ? " v shows this folder and what changes." : ""}${old ? " ? shows how." : ""}${showLine ? " done after you run the line yourself." : ""} q then Enter stops.`)));
       let v: string;
       try {
         v = (await t.line("> ")).trim();
@@ -9989,7 +10048,7 @@ async function applyScreen(s: Session, t: Term, out: Outcome, same: boolean): Pr
       } else if (v === "s" && asideDir) return `aside:${asideDir}`;
       else if (v === "s" || v === "l") showLine = true;
       else if (v === "c") copy();
-      else if (v === "v") note = await bk.b();
+      else if (v === "v" && bk.b) note = await bk.b();
       else if (v === "?" && old) note = steps.join("\n");
       else if (v === "done" && showLine) return "again";
       else if (v === "q") {
@@ -10052,16 +10111,27 @@ function splitTop(s: string): string[] {
   return out;
 }
 
+/** In the image, where the report is: on the cache volume (the folder above XDG_CACHE_HOME, as the image sets it), by its path there. */
+function imageReportLine(s: Session, report: string): string {
+  const cacheHome = s.io.env.XDG_CACHE_HOME;
+  const volume = cacheHome ? dirname(resolve(cacheHome)) : "";
+  const r = resolve(report);
+  return volume && r.startsWith(`${volume}/`) ? `The report is on the cache volume at ${r.slice(volume.length + 1)}.` : `The report is in the container at ${r}.`;
+}
+
 /** Done: the result, what the applies changed, and the report. */
 async function doneScreen(s: Session, t: Term, out: Outcome): Promise<string> {
   const text = out.text.map(wizWords).filter(Boolean);
   const url = out.report ? pathToFileURL(out.report).href : "";
+  // In the image the report is a file on the cache volume, and no browser opens here.
+  const image = inImage(s);
+  const reportLines = !out.report ? [] : image ? [imageReportLine(s, out.report), ...(s.serveListening ? [`Open http://127.0.0.1:${IMAGE_PORT} while the container runs.`] : [])] : [`The report: ${url}`];
   let note = "";
   for (;;) {
     const pick = await menu(t, where(s), {
       question: out.head || "Recovered.",
-      body: [...doneLines(text), ...(url ? ["", asIs(`The report: ${url}`)] : [])],
-      keys: [...(url ? [{ key: "o", label: "open the report", value: "report" }] : []), { key: "enter", label: "finish", value: "finish" }],
+      body: [...doneLines(text), ...(reportLines.length ? ["", ...reportLines.map(asIs)] : [])],
+      keys: [...(url && !image ? [{ key: "o", label: "open the report", value: "report" }] : []), { key: "enter", label: "finish", value: "finish" }],
       help: (out.after ?? []).map(wizWords).filter(Boolean),
       note,
       ...beholdKey(s),
@@ -10115,6 +10185,10 @@ async function wizardSteps(s: Session, t: Term, drive: () => Promise<Outcome>): 
   for (let n = 0; n < 2000; n++) {
     s.newPass();
     s.whereCache = undefined;
+    if (inImage(s)) {
+      ({ listening: s.serveListening, reachable: s.serveReachable } = await (s.io.imageServe ?? imageServeDefault)(s.project));
+      s.live!.onB = s.serveReachable ? () => openBehold(s) : undefined;
+    }
     s.live!.start((key) => {
       s.stopAsked = true;
       s.stopCause = { key };
@@ -10161,6 +10235,7 @@ async function wizardSteps(s: Session, t: Term, drive: () => Promise<Outcome>): 
       s.forcePlan.clear();
       go = await textScreen(s, t, out, sig === lastFix);
       lastFix = sig;
+      if (go === "again") s.forceCheck.add(out.unit || "*");
     }
     if (out.kind === "apply" || out.kind === "hold" || out.kind === "usage") lastFix = "";
     if (out.kind !== "apply") lastApply = "";
@@ -10179,6 +10254,6 @@ async function wizardSteps(s: Session, t: Term, drive: () => Promise<Outcome>): 
     if (go === "stop") return stopped(s, t, { ...out, quit: true }, "you chose to stop here.");
     if (go === "quit") return stopped(s, t, { ...out, quit: true }, t.closed ? "" : (t.stopKey && STOP_KEYS[t.stopKey]) || STOP_KEYS.q!);
   }
-  t.write(`\nStopped: the guide went round without moving on.\nEverything so far is kept. To go on: ${againLine(s)}\n`);
+  t.write(`\nStopped: the guide went round without moving on.\nEverything so far is kept. ${goOnLine(s)}\n`);
   return EXIT.failed;
 }

@@ -126,6 +126,7 @@ import {
   dropCachedPlans,
 } from "./cold-start-run.ts";
 import { layoutKey } from "./layout.ts";
+import { findSecrets } from "./secret-scan.ts";
 import { ignoreChangesEdit, meetsConstraint, unfinishedOps, valuesEdit, writeFileEdit, planSecrets, outsideResources, setAsideEdit, putBackEdit } from "./cold-start-backend.ts";
 import { spawnSync } from "node:child_process";
 import { applyEstateOutputsEdit, enginePlanRead, estateOutputsEdit, outputsPlanView, publishedOutputs } from "./cold-start-outputs.ts";
@@ -3254,6 +3255,51 @@ describe("saved plans are held outside the cache", () => {
     expect(dropCachedPlans(join(cache, "cold-start", "p"))).toBe(1);
     expect(existsSync(join(unit, "plan.tfplan"))).toBe(false);
     expect(existsSync(join(unit, "typed.tfvars.json"))).toBe(true);
+  });
+
+  it("a plan that says no changes goes once it is read, and a new plan of the folder drops the one it supersedes before it runs", async () => {
+    const PLANT = "pw-0000-planted-in-plan";
+    const h = harness();
+    const main = join(h.dir, "net", "main.tf");
+    writeFileSync(main, readFileSync(main, "utf8").replace(/\n\s*cloud\s*\{[\s\S]*?\n  \}\n/, "\n"));
+    writeFileSync(join(h.dir, "net", "imports.tf"), `${IMPORTS_HEADER} from pairs.jsonl.\nimport {\n  to = aws_vpc.main\n  id = "vpc-1"\n}\n`);
+    const plan = heldPlanFile(unitCacheDir(join(h.cache, "cold-start", layoutKey(h.dir)), "net"));
+    // terraform's -out: the plan archive, with the run's variable values in clear.
+    const wrote = () => {
+      mkdirSync(join(plan, ".."), { recursive: true });
+      writeFileSync(plan, `variables db_password=${PLANT}`);
+    };
+    const held = () => readdirSync(tmpdir()).filter((n) => n.startsWith(`behold-plans-${process.pid}-`)).flatMap((n) => findSecrets(join(tmpdir(), n), [PLANT]).map((x) => x.file));
+    // An earlier plan of the folder: a new plan drops it before it runs, so a plan that stops leaves none.
+    wrote();
+    expect((await h.post("/api/cold-start/run", { run: "tfplan", root: "net" })).status).toBe(202);
+    expect(existsSync(plan)).toBe(false);
+    wrote();
+    h.children[0]!.stdout.write("Plan: 1 to import, 0 to add, 0 to change, 0 to destroy.\n");
+    h.children[0]!.emit("close", 0, null);
+    await tick();
+    await tick();
+    // Its read: the plan stays, for the apply the person is offered.
+    expect(h.calls[1]!.args).toContain("show");
+    h.children[1]!.stdout.write(JSON.stringify({ format_version: "1.2", resource_changes: [] }));
+    h.children[1]!.emit("close", 0, null);
+    await tick();
+    expect(held()).toEqual([plan]);
+    // After the apply: the plan that says no changes, and its read. Then no plan holds the value.
+    expect((await h.post("/api/cold-start/run", { run: "tfplan", root: "net" })).status).toBe(202);
+    wrote();
+    h.children[2]!.stdout.write("No changes. Your infrastructure matches the configuration.\n");
+    h.children[2]!.emit("close", 0, null);
+    await tick();
+    await tick();
+    expect(h.calls[3]!.args).toContain("show");
+    expect(existsSync(plan)).toBe(true);
+    h.children[3]!.stdout.write(JSON.stringify({ format_version: "1.2", resource_changes: [] }));
+    h.children[3]!.emit("close", 0, null);
+    await tick();
+    expect(existsSync(plan)).toBe(false);
+    expect(held()).toEqual([]);
+    expect(findSecrets(h.cache, [PLANT])).toEqual([]);
   });
 
   it("removes a plan folder whose process is gone when it makes its own", () => {

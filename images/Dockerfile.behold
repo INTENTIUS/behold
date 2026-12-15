@@ -19,6 +19,7 @@ ENV XDG_CACHE_HOME=/var/cache/behold/cache
 ENV XDG_DATA_HOME=/var/cache/behold/data
 ENV TF_PLUGIN_CACHE_DIR=/var/cache/behold/plugins
 ENV BEHOLD_HOST=0.0.0.0
+ENV BEHOLD_IMAGE=1
 ENV PATH=/opt/behold/node_modules/.bin:$PATH
 RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates tini && rm -rf /var/lib/apt/lists/* /var/log/apt/* /var/log/dpkg.log /var/cache/ldconfig/aux-cache
 RUN git config --system --add safe.directory '*'
