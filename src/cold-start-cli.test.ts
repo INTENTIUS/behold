@@ -1,3 +1,4 @@
+import { IMAGE_SERVE_HINT } from "./cold-start-open.ts";
 import { execFileSync, spawnSync } from "node:child_process";
 // behold cold-start: the guide in a terminal. The run table is stubbed the way
 // src/cold-start-run.test.ts stubs it (a fake spawn, a fake identity, the
@@ -2710,6 +2711,14 @@ describe("behold cold-start: the wizard", () => {
     expect(done).not.toContain("file://");
     expect(done).not.toContain("[o] open the report");
     expect(done).toContain("[v] view in behold");
+    // --status in the image: the report on the cache volume, and behold through the docker run line.
+    mkdirSync(h.reports[0]!, { recursive: true });
+    writeFileSync(join(h.reports[0]!, "cold-start.html"), "");
+    const st = await h.run(["--status"], { env });
+    expect(st.out).toMatch(/\nThe report is on the cache volume at cache\/\S+\/cold-start\.html\.\n/);
+    expect(st.out.split(IMAGE_SERVE_HINT).length - 1).toBe(1);
+    expect(st.out).not.toContain("file://");
+    expect(st.out).not.toContain("behold serve");
     // Nothing answers on the published port: no address, and no v on any screen.
     const h2 = harness();
     const t2 = scriptedTerm(["enter", "enter", "enter", "enter", "enter", "enter"]);

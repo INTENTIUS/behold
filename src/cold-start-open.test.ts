@@ -1,6 +1,6 @@
 // When `behold cold-start` opens behold, and the link the page reads.
 import { describe, expect, it } from "vitest";
-import { LONG_DIFF, diffLines, needsJudgment, offerPage, openAt, opener, serveHint, type Face } from "./cold-start-open.ts";
+import { IMAGE_SERVE_HINT, LONG_DIFF, diffLines, needsJudgment, offerPage, openAt, opener, serveHint, type Face } from "./cold-start-open.ts";
 // @ts-expect-error plain browser ESM, shared with the page
 import { coldStartHash, readColdStartLink, sharedForm, sharedIsNewer, takeShared, withoutColdStartLink } from "../web/cold-start-handoff.js";
 // @ts-expect-error plain browser ESM, shared with the page
@@ -90,6 +90,15 @@ describe("offerPage", () => {
     expect(o.err.join("")).toBe(`${serveHint("/p/repo")}\n`);
     expect(serveHint("/p/repo", "/p/repo")).toBe("See it in behold: npx @intentius/behold serve .");
     expect(serveHint("/p/repo", "/p")).toBe("See it in behold: npx @intentius/behold serve repo");
+  });
+
+  it("in the container image the line goes through docker run, also when the page cannot be served", async () => {
+    const o = io();
+    await offerPage("/p/repo", stop, { ...TTY, status: true }, { ...o, env: { BEHOLD_IMAGE: "1" } }, new Set());
+    expect(o.out.join("")).toBe(`${IMAGE_SERVE_HINT}\n`);
+    const e = io();
+    await offerPage("/p/repo", stop, TTY, { ...e, env: { BEHOLD_IMAGE: "1" }, openPage: async () => ({ error: "No port." }) }, new Set());
+    expect(e.out.join("")).toBe(`No port. ${IMAGE_SERVE_HINT}\n`);
   });
 
   it("uses the opener the reveal route uses", () => {
