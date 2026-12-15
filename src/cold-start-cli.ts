@@ -57,7 +57,7 @@ import { dropScratchMadeHere } from "./terraform-member.ts";
 import { runExport } from "./export.ts";
 import { canOpenBrowser, freePort, offerPage, openPage, openUrl, type PageOpener } from "./cold-start-open.ts";
 import { findServe } from "./serve-registry.ts";
-import { ESC_LINE, Live, asIs, say, clear, copyLine, diffLines, dim, firstSentence, headerLine, isDiff, menu, progressRow, realTerm, tickList, typed, visible, type MenuKey, type Term, type Where } from "./cold-start-wizard.ts";
+import { ESC_LINE, VIEW_KEY, Live, asIs, say, clear, copyLine, diffLines, dim, firstSentence, headerLine, isDiff, menu, progressRow, realTerm, tickList, typed, visible, type MenuKey, type Term, type Where } from "./cold-start-wizard.ts";
 // @ts-expect-error plain browser ESM, shared with the page
 import { coldStartHash, sharedForm, sharedIsNewer, takeShared } from "../web/cold-start-handoff.js";
 // @ts-expect-error plain browser ESM: one quoting for every line a person pastes
@@ -554,7 +554,16 @@ type Action =
   | { kind: "fix"; text: string[]; lines?: string[]; unit?: Unit; aside?: boolean; end?: boolean; chosen?: boolean; install?: boolean }
   | { kind: "failed"; text: string[]; tail?: string[]; lines?: string[]; unit?: Unit; run?: RunId }
   | { kind: "usage"; text: string[]; lines?: string[]; after?: string[]; need?: Need }
-  | { kind: "recovered"; text: string[]; after?: string[] };
+  | { kind: "recovered"; text: string[]; after?: string[]; listings?: Listings };
+
+/** The two listings as the JSON carries them (listingsReading): each list by address or name. */
+export interface Listings {
+  differ: boolean;
+  created: string[];
+  deleted: string[];
+  changed: string[];
+  platform: string[];
+}
 
 /**
  * An apply the wizard may offer to run at the person's keypress, decided
@@ -695,6 +704,8 @@ export interface Outcome {
   /** The first line in place of the kind's own: at the end, the report's status when it is not "Recovered.". */
   head?: string;
   report?: string;
+  /** At the end: the two listings' differences, by address or name. */
+  listings?: Listings;
   /** A usage stop's need, for the wizard. */
   need?: Need;
   /** An apply the wizard may offer to run. */
@@ -1147,7 +1158,7 @@ interface Kept {
    * inputs after Done's own writes: --status in any later process says the
    * same while no print moved.
    */
-  finished?: { prints: Record<string, string>; exit: number; head?: string; text: string[]; after?: string[]; report?: string };
+  finished?: { prints: Record<string, string>; exit: number; head?: string; text: string[]; after?: string[]; report?: string; listings?: Listings };
 }
 
 const FOLDER_FILE = /\.(tf|tfvars|tfvars\.json|tfstate)$/;
@@ -1426,7 +1437,7 @@ class Session {
                 finished: (() => {
                   const f = k.finished as Any;
                   const strs = (x: unknown): string[] => (Array.isArray(x) ? x.filter((l): l is string => typeof l === "string") : []);
-                  return { prints: Object.fromEntries(Object.entries(f.prints as Record<string, unknown>).filter(([, x]) => typeof x === "string")) as Record<string, string>, exit: f.exit, text: strs(f.text), ...(typeof f.head === "string" ? { head: f.head } : {}), ...(Array.isArray(f.after) ? { after: strs(f.after) } : {}), ...(typeof f.report === "string" ? { report: f.report } : {}) };
+                  return { prints: Object.fromEntries(Object.entries(f.prints as Record<string, unknown>).filter(([, x]) => typeof x === "string")) as Record<string, string>, exit: f.exit, text: strs(f.text), ...(typeof f.head === "string" ? { head: f.head } : {}), ...(Array.isArray(f.after) ? { after: strs(f.after) } : {}), ...(typeof f.report === "string" ? { report: f.report } : {}), ...(obj(f.listings) ? { listings: { differ: f.listings.differ === true, created: strs(f.listings.created), deleted: strs(f.listings.deleted), changed: strs(f.listings.changed), platform: strs(f.listings.platform) } } : {}) };
                 })(),
               }
             : {}),
@@ -6330,7 +6341,7 @@ async function keepAccepted(s: Session, r: Any, p: Any): Promise<void> {
     ...(p.computed || []).map((x: Any) => ({ address: x.address, attributes: x.attrs, kind: "computed", why: x.effect })),
     ...(p.real || []).filter((x: Any) => keys.has(x.address)).map((x: Any) => ({ address: x.address, attributes: x.attrs, kind: "real", ...(x.values ? { values: x.values } : {}) })),
     // An overwrite holds across a re-plan, as the plan view reads it (overwritesChosen): a keep of another update planned again in between.
-    ...(p.overwrites || []).filter((x: Any) => x.chosen || over.has(x.address)).map((x: Any) => ({ address: x.address, attributes: x.attrs, kind: "overwrite", ...(x.unknown ? { unknown: true } : {}) })),
+    ...(p.overwrites || []).filter((x: Any) => x.chosen || over.has(x.address)).map((x: Any) => ({ address: x.address, attributes: x.attrs, kind: "overwrite", ...(x.unknown ? { unknown: true } : {}), ...(x.unknown && x.decided ? { decided: x.decided } : {}) })),
   ];
   await s.post("/api/cold-start/guide", { unit: r.key, accepted: { at: r.planAt, changes } });
 }
@@ -7334,7 +7345,12 @@ export async function decideDone(s: Session): Promise<Action | undefined> {
   // Said once: an update the applies ran is in the applies' line (everyRunRanLine); only one they did not run is said here.
   const ran = new Set(((d.applied && d.applied.everyRun) || []).map((x: Any) => x.address));
   const everyRun = stateless ? "" : G.everyRunLine(((facts && facts.units) || []).flatMap((u: Any) => (u && u.plan && u.plan.afterImport && Array.isArray(u.plan.everyRun) ? u.plan.everyRun : [])).filter((a: string) => !ran.has(a)));
-  return { kind: "recovered", text: [line, ...(d.notes || []), everyRun, ...keptLiveLines(facts), ...leftOutLines(s, facts), ...asideLines, ...(stateless ? enginePlanYourself(s, d) : planYourself(s, facts))].filter(Boolean), after: (s.F.written || []).length ? [`To see what undoes the guide's edits: ${againWith(s, "--undo")}`] : [] };
+  return { kind: "recovered", text: [line, ...(d.notes || []), everyRun, ...keptLiveLines(facts), ...leftOutLines(s, facts), ...asideLines, ...(stateless ? enginePlanYourself(s, d) : planYourself(s, facts))].filter(Boolean), after: (s.F.written || []).length ? [`To see what undoes the guide's edits: ${againWith(s, "--undo")}`] : [], ...(d.listings ? { listings: listingsJson(d.listings) } : {}) };
+}
+
+/** The two listings' lists for the JSON, as listingsReading names them. */
+function listingsJson(l: Any): Listings {
+  return { differ: !!l.differ, created: [...l.created], deleted: [...l.deleted], changed: [...l.changed], platform: [...l.platform] };
 }
 
 /** Done's line for each secret argument an ignore keeps live: no read returns it, so the state holds none. */
@@ -8141,18 +8157,12 @@ function folderRows(s: Session): FolderRow[] {
  * and cold-start-record/ as one. Files git tracks or ignores are not named.
  */
 export function leftFilesLine(changes: readonly { status: string; file: string }[], written: readonly { file: string; how?: string }[]): string {
-  const ours = new Set(written.filter((w) => w.how !== "removed").map((w) => w.file));
+  // The one list the report's Undo page reads too (newFilesLeft).
+  const left = G.newFilesLeft(changes, written, RECORD_DIR) as { files: string[]; record: boolean };
   const byName = new Map<string, Set<string>>();
-  let record = false;
-  for (const c of changes) {
-    if (c.status.trim() !== "??") continue;
-    const f = c.file.replace(/^"|"$/g, "");
-    if (f === RECORD_DIR || f.startsWith(`${RECORD_DIR}/`)) {
-      record = true;
-      continue;
-    }
+  const record = left.record;
+  for (const f of left.files) {
     const name = basename(f);
-    if (!ours.has(f) && !/^\.terraform\.lock\.hcl$|\.tfvars(\.json)?$/.test(name)) continue;
     const dir = dirname(f);
     byName.set(name, (byName.get(name) ?? new Set()).add(dir));
   }
@@ -8345,7 +8355,7 @@ function nextJson(s: Session, out: Outcome) {
     case "pending":
       return { kind: "run", by: "behold", text: out.text, command: again };
     default:
-      return { kind: "done", by: "nobody", text: out.text, ...(out.report ? { report: out.report } : {}) };
+      return { kind: "done", by: "nobody", text: out.text, ...(out.listings ? { listings: out.listings } : {}), ...(out.report ? { report: out.report } : {}) };
   }
 }
 
@@ -8468,9 +8478,7 @@ export function stepWords(line: string): string {
   return line
     .replace(/\bStep ([1-6])\b/g, (_, n) => `The ${steps[Number(n) - 1].label} step`)
     .replace(/\bstep ([1-6])\b/g, (_, n) => `the ${steps[Number(n) - 1].label} step`)
-    .replace(/Go to the (\w+) step/g, "Go to $1")
-    // The terminal drives and behold shows: a page's own pointer becomes where to see it.
-    .replace(/Look at the drawing below before going on\./g, "behold shows them as a drawing.");
+    .replace(/Go to the (\w+) step/g, "Go to $1");
 }
 
 function printPerson(s: Session, out: Outcome): void {
@@ -8588,7 +8596,7 @@ function toOutcome(a: Action, status: boolean): Outcome {
     case "usage":
       return { exit: EXIT.usage, kind: "usage", text: a.text, ...(a.lines ? { lines: a.lines } : {}), ...(a.after ? { after: a.after } : {}), ...(a.need ? { need: a.need } : {}) };
     case "recovered":
-      return { exit: EXIT.recovered, kind: "recovered", text: a.text, ...(a.after && a.after.length ? { after: a.after } : {}) };
+      return { exit: EXIT.recovered, kind: "recovered", text: a.text, ...(a.after && a.after.length ? { after: a.after } : {}), ...(a.listings ? { listings: a.listings } : {}) };
   }
 }
 
@@ -8616,7 +8624,7 @@ function finishedOutcome(s: Session): Outcome | undefined {
   const now = finishPrints(s);
   const keys = Object.keys(f.prints);
   if (!keys.length || keys.length !== Object.keys(now).length || keys.some((k) => now[k] !== f.prints[k])) return undefined;
-  return { exit: f.exit, kind: "recovered", text: [...f.text], ...(f.head ? { head: f.head } : {}), ...(f.after ? { after: [...f.after] } : {}), ...(f.report && existsSync(f.report) ? { report: f.report } : {}) };
+  return { exit: f.exit, kind: "recovered", text: [...f.text], ...(f.head ? { head: f.head } : {}), ...(f.after ? { after: [...f.after] } : {}), ...(f.report && existsSync(f.report) ? { report: f.report } : {}), ...(f.listings ? { listings: f.listings } : {}) };
 }
 
 /** The command: answers its exit status. */
@@ -8940,6 +8948,9 @@ async function runBody(s: Session, o: Options, io: ColdStartCliIO, wiz: boolean)
       const git = await s.get("/api/cold-start/git").catch(() => null);
       const left = git && Array.isArray(git.changes) ? leftFilesLine(git.changes, (s.F.written as Any[]) || []) : "";
       if (left) out.text.push(left);
+      // The applied imports files among them: the report's words for them (importsDeleteLine), one line.
+      const imports = git && Array.isArray(git.changes) ? G.importsDeleteLine((G.newFilesLeft(git.changes, (s.F.written as Any[]) || [], RECORD_DIR) as { files: string[] }).files) : "";
+      if (imports) out.text.push(imports);
       out.text.push(...lockRewriteLines((s.F.written as Any[]) || [], !!(git && git.repo), (dir) => G.folderLabel(dir, s.F)));
       out.after = [...(out.after ?? []), ...g.rest];
     }
@@ -8956,7 +8967,7 @@ async function runBody(s: Session, o: Options, io: ColdStartCliIO, wiz: boolean)
     }
     // A finished recovery is kept as Done said it: a later --status says the same until the code changes.
     if (out.kind === "recovered" && !o.status) {
-      s.kept.finished = { prints: finishPrints(s), exit: out.exit, text: out.text, ...(out.head ? { head: out.head } : {}), ...(out.after ? { after: out.after } : {}), ...(out.report ? { report: out.report } : {}) };
+      s.kept.finished = { prints: finishPrints(s), exit: out.exit, text: out.text, ...(out.head ? { head: out.head } : {}), ...(out.after ? { after: out.after } : {}), ...(out.report ? { report: out.report } : {}), ...(out.listings ? { listings: out.listings } : {}) };
       s.save();
     } else if (!o.status && s.kept.finished && out.kind !== "recovered") {
       delete s.kept.finished;
@@ -10183,7 +10194,9 @@ function imageReportLine(s: Session, report: string): string {
 
 /** Done: the result, what the applies changed, and the report. */
 async function doneScreen(s: Session, t: Term, out: Outcome): Promise<string> {
-  const text = out.text.map(wizWords).filter(Boolean);
+  // Where the [v] key is offered, the listings' differences are side by side there too.
+  const view = !!s.serveReachable;
+  const text = out.text.map((l) => (view ? l.replace(G.LISTINGS_SEE, `${G.LISTINGS_SEE} ${VIEW_KEY} shows them side by side.`) : l)).map(wizWords).filter(Boolean);
   const url = out.report ? pathToFileURL(out.report).href : "";
   // In the image the report is a file on the cache volume, and no browser opens here.
   const image = inImage(s);

@@ -700,6 +700,53 @@ const minutes = (ms) => Math.max(1, Math.round(ms / 60000));
 /** The ledger's words for a provider lock file terraform's init changed: Done and the report name the file by them. */
 export const LOCK_REWRITTEN_BY = "terraform's init rewrote the provider lock file";
 
+/** A file of the import blocks the recovery wrote (imports.tf, a deployment's imports.<name>.tf): deleted after the apply. */
+export const IMPORTS_FILE = /(^|\/)imports(\.[a-z0-9_-]+)?\.tf$/;
+
+/** Why an applied imports file goes: the words Done and the report's "Delete these files" share. */
+export const IMPORTS_APPLIED = "the imports are in state";
+
+/** Done's one line on the imports files left after the apply; "" for none. */
+export function importsDeleteLine(files) {
+  const xs = (files || []).filter((f) => IMPORTS_FILE.test(String(f)));
+  if (!xs.length) return "";
+  const named = xs.length === 1 ? xs[0] : `${xs.slice(0, -1).join(", ")} and ${xs[xs.length - 1]}`;
+  return `Delete ${named} once you have committed: ${IMPORTS_APPLIED}.`;
+}
+
+/** The ledger's words for a provider lock file the recovery's terraform init made where there was none. */
+export const LOCK_CREATED_BY = "terraform's init";
+
+/**
+ * The new files the recovery leaves in the repository, one list for Done and
+ * the report's Undo page: each file git shows untracked that the ledger says
+ * the recovery made, and each untracked provider lock file and variables file
+ * (terraform's init and the typed values make them). `record`: the record
+ * folder is among them, said as one. Without git's list, the ledger's made files.
+ */
+export function newFilesLeft(changes, written, recordDir = "cold-start-record") {
+  const ours = (written || []).filter((w) => w && w.file && w.how !== "removed" && !(w.how === "created" && w.missing === true));
+  if (!Array.isArray(changes)) {
+    const made = ours.filter((w) => w.how === "created").map((w) => String(w.file));
+    return { files: made.filter((f) => f !== recordDir && !f.startsWith(`${recordDir}/`)), record: made.some((f) => f === recordDir || f.startsWith(`${recordDir}/`)) };
+  }
+  const mine = new Set(ours.map((w) => String(w.file)));
+  const files = [];
+  let record = false;
+  for (const c of changes) {
+    if (!c || String(c.status || "").trim() !== "??") continue;
+    const f = String(c.file || "").replace(/^"|"$/g, "");
+    if (f === recordDir || f.startsWith(`${recordDir}/`)) {
+      record = true;
+      continue;
+    }
+    const name = f.split("/").pop() || f;
+    if (!mine.has(f) && !/^\.terraform\.lock\.hcl$|\.tfvars(\.json)?$/.test(name)) continue;
+    files.push(f);
+  }
+  return { files, record };
+}
+
 /** terraform's words for a provider, registry or module that could not be fetched: a download or network failure, never a configuration error. */
 const DOWNLOAD_FAILURE = /Failed to query available provider packages|Could not retrieve the list of available versions|Failed to install provider|Failed to download module|Failed to install module|Error downloading|could not download|Unreachable registry|registry\.(?:terraform|opentofu)\.io|could not connect|dial tcp|i\/o timeout|connection (?:refused|reset)|no such host|TLS handshake|network is unreachable|context deadline exceeded|request canceled/i;
 
@@ -1727,6 +1774,22 @@ const READ_STOP = /remote_state|discovery document|terraform_remote_state|state 
 
 /** The sentence for a secret the apply overwrites in place. */
 export const overwriteText = (address) => `The apply overwrites the secret value of ${address}. The live one is lost.`;
+/**
+ * A value the plan marks known after apply: the provider decides it at apply.
+ * One wording for the question, Done and the report (providerDecidesLine,
+ * DECIDED_CELL), never "changes".
+ */
+export const PROVIDER_DECIDES = "the provider decides this value at apply";
+
+/** The attributes an update's plan marks known after apply, in one sentence; "" for none. */
+export function providerDecidesLine(attrs) {
+  const a = (attrs || []).filter(Boolean);
+  return a.length ? `The plan leaves ${a.length === 1 ? "this" : "these"} for the provider to decide at apply: ${a.join(", ")}.` : "";
+}
+
+/** A report cell for a secret whose value the plan left to the provider: it says no change of its own. */
+export const DECIDED_CELL = "decided by the provider at apply; the plan did not show it";
+
 /** An overwrite with the code's own value (no new generated value): the live one is lost only if it differs. */
 export const writeText = (address, attrs) => `The apply writes the code's value to ${attrs.join(", ")} of ${address}. A live value that differs is replaced.`;
 
@@ -1736,11 +1799,11 @@ export const OVERWRITE_COURSES = {
   overwrite: { label: "Overwrite it", cost: "The apply writes the code's value. The live secret is gone. Whatever reads it must take the new one." },
   out: { label: "Leave it out of state", cost: "The generated value is not imported. The resource that holds the secret ignores it and keeps the live one." },
   // The plan shows no new value for the secret: the provider decides it at apply. Said as the plan says it, and no more.
-  update: { label: "Run the update", cost: "The apply runs the provider's update. The provider decides this value at apply; the plan does not show it." },
+  update: { label: "Run the update", cost: `The apply runs the provider's update. ${PROVIDER_DECIDES[0].toUpperCase()}${PROVIDER_DECIDES.slice(1)}; the plan does not show it.` },
 };
 
 /** An update of a secret whose planned value is unknown until the apply: what the plan says of it, and no more. */
-export const unknownSecretText = (address, attrs) => `The apply runs the provider's update of ${attrs.join(", ")} of ${address}, and the provider decides this value at apply; the plan does not show it.`;
+export const unknownSecretText = (address, attrs) => `The apply runs the provider's update of ${attrs.join(", ")} of ${address}, and ${PROVIDER_DECIDES}; the plan does not show it.`;
 
 /** Why keep is not offered for a secret's update that a code edit cannot clear. */
 export const noEditClears = (attrs) => `No edit of the code clears this update: your code sets ${attrs.length === 1 ? "no" : "none of"} ${attrs.join(", ")}, so an ignore of ${attrs.length === 1 ? "it" : "them"} leaves the update as it is.`;
@@ -1789,6 +1852,8 @@ export function secretUpdates(updates, { readBack = {}, importedValues = [], cho
     const others = (u.attrs || []).filter((a) => !sens.includes(a));
     // What else the update writes: a computed attribute that only goes unknown follows the secret, and ignoring the secret takes it too.
     const drives = others.filter((a) => !(u.unknownOnly || []).includes(a));
+    // The rest the plan marks known after apply: the provider decides them, and the plan shows no new value.
+    const decided = others.filter((a) => (u.unknownOnly || []).includes(a));
     // Every secret the update names is planned unknown, and no generated value replaces it: the plan shows no new value, only the provider's update.
     const unknown = !from.length && sens.every((k) => (u.sensitiveUnknown || []).includes(k));
     // The engine says the code sets none of what the update changes: an ignore_changes edit clears none of it.
@@ -1807,12 +1872,14 @@ export function secretUpdates(updates, { readBack = {}, importedValues = [], cho
       ...(Array.isArray(u.unheld) && u.unheld.length ? { unheld: u.unheld } : {}),
       ...(Object.keys(refs).length ? { refs } : {}),
       others,
+      ...(decided.length ? { decided } : {}),
       // Keep (ignoring the secret attributes) removes the whole update only when nothing else of it is written, and an edit of the code can clear it.
       keepRemoves: drives.length === 0 && !noEdit,
       detail: [
         `The secret attribute${sens.length === 1 ? "" : "s"}: ${sens.join(", ")}.`,
         ...from.map((g) => `Its value comes from ${g}, which this plan imports. The import does not carry the live value. Leave ${g} out of state to keep it.`),
-        ...(others.length ? [`It also changes ${others.join(", ")}.`] : []),
+        ...(drives.length ? [`It also changes ${drives.join(", ")}.`] : []),
+        ...(decided.length ? [providerDecidesLine(decided)] : []),
         ...(noEdit ? [noEditClears(u.attrs)] : []),
       ],
     });
@@ -3050,10 +3117,11 @@ export const SECRET_UPDATED = "The provider's update ran";
  * ran on: only what is known. The plan showed no value; "state does not hold
  * it" only where the state read says so (notHeld).
  */
-export function secretRanLine(address, attrs, notHeld = false) {
+export function secretRanLine(address, attrs, notHeld = false, decided = []) {
   const a = (attrs || []).filter(Boolean);
   const what = a.length ? `the value of ${a.length === 1 ? a[0] : `${a.slice(0, -1).join(", ")} and ${a[a.length - 1]}`}` : "the secret's value";
-  return `${SECRET_UPDATED} on ${address}; the plan did not show ${what}${notHeld ? `, and state does not hold ${a.length > 1 ? "them" : "it"}` : ""}.`;
+  const more = providerDecidesLine(decided);
+  return `${SECRET_UPDATED} on ${address}; the plan did not show ${what}${notHeld ? `, and state does not hold ${a.length > 1 ? "them" : "it"}` : ""}.${more ? ` ${more}` : ""}`;
 }
 
 export function appliedChanges(state, facts, rows) {
@@ -3077,7 +3145,7 @@ export function appliedChanges(state, facts, rows) {
       else if (c.kind === "overwrite" && c.unknown) {
         const attrs = c.attributes || [];
         secretRun.push(`${c.address} (${attrs.join(", ")})`);
-        ranLines.push(secretRanLine(c.address, attrs, attrs.length > 0 && attrs.every((a) => notHeld.has(`${c.address}.${a}`))));
+        ranLines.push(secretRanLine(c.address, attrs, attrs.length > 0 && attrs.every((a) => notHeld.has(`${c.address}.${a}`)), c.decided || []));
       }
       else (c.kind === "overwrite" ? over : other).push((c.attributes || []).length ? `${c.address} (${c.attributes.join(", ")})` : `${c.address} (an update that names no attribute)`);
     }
@@ -3334,6 +3402,18 @@ export function someoneElses(diff, touched = () => false, appliedSet = new Set()
   return { added, removed: list(all.removed).filter((n) => !wasGone(n)).filter(kept), changed, uncompared, own };
 }
 
+/** A listed object as a sentence names it: its resource address where it is matched, its listed name after it where that says more. */
+function addressedName(n, addressOf = new Map()) {
+  const a = addressOf.get(String((n && n.key) || ""));
+  const name = listedName(n);
+  return a ? (name && !a.endsWith(`.${name}`) ? `${a} (${name})` : a) : name;
+}
+
+/** Names for a sentence: the first DIFF_NAMES_SHOWN, then a count of the rest. */
+function shownNames(ns) {
+  return `${ns.slice(0, DIFF_NAMES_SHOWN).join(", ")}${ns.length > DIFF_NAMES_SHOWN ? ` and ${ns.length - DIFF_NAMES_SHOWN} more` : ""}`;
+}
+
 /**
  * The one sentence for the objects whose listing changed only in what the
  * platform reports (readings and status), on Done, --status and the report:
@@ -3343,13 +3423,7 @@ export function someoneElses(diff, touched = () => false, appliedSet = new Set()
 export function platformLine(platform, addressOf = new Map()) {
   const xs = Array.isArray(platform) ? platform : [];
   if (!xs.length) return "";
-  const ns = xs.map((n) => {
-    const a = addressOf.get(String((n && n.key) || ""));
-    const name = listedName(n);
-    return a ? (name && !a.endsWith(`.${name}`) ? `${a} (${name})` : a) : name;
-  });
-  const shown = `${ns.slice(0, DIFF_NAMES_SHOWN).join(", ")}${ns.length > DIFF_NAMES_SHOWN ? ` and ${ns.length - DIFF_NAMES_SHOWN} more` : ""}`;
-  return `${xs.length} resource${xs.length === 1 ? "" : "s"} changed only in what the platform reports, readings and status: ${shown}.`;
+  return `${xs.length} resource${xs.length === 1 ? "" : "s"} changed only in what the platform reports, readings and status: ${shownNames(xs.map((n) => addressedName(n, addressOf)))}.`;
 }
 
 /** The sentence for objects that carry the engine's marker because their controller copied it, or "". */
@@ -3398,29 +3472,48 @@ export function pairedAddressOf(pairing) {
   return out;
 }
 
+/** Where a terminal and the JSON send the reader to see each difference between the listings: the report lists them. */
+export const LISTINGS_SEE = "Page 4 of the report lists each one.";
+
+/**
+ * The two listings, read once for Done, --status, --status --json and the
+ * report, from someoneElses: the objects someone else created, deleted or
+ * changed and the ones changed only in what the platform reports, each by its
+ * address or name, and the sentences that say them. `differ` holds only for a
+ * change nobody here explains: one an apply of this recovery made (an object
+ * in an apply's change list, a provider-decided update with it) is the
+ * recovery's, and raises no "listings differ" line.
+ */
+export function listingsReading(d, addressOf = new Map(), applied = null) {
+  const list = (xs) => (Array.isArray(xs) ? xs : []);
+  const name = (n) => addressedName(n, addressOf);
+  const own = (d && d.own) || {};
+  const created = list(d && d.added).map(name);
+  const deleted = list(d && d.removed).map(name);
+  const changed = list(d && d.changed).map((c) => name(c && c.node));
+  const platform = list(own.platform).map(name);
+  const differ = created.length + deleted.length + changed.length > 0;
+  const res = (n) => `${n} resource${n === 1 ? "" : "s"}`;
+  const platformSay = platformLine(own.platform, addressOf);
+  const ownSay = [own.record ? `The applies wrote ${own.record} of their own ${OWN_CHANGES.records[0].what}.` : "", platformSay, copiedLine(own.copied), followedLine(own.followed), settledLine(own.settled), uncomparedLine((d && d.uncompared) || 0)].filter(Boolean);
+  const out = [];
+  if (differ) {
+    const made = [created.length ? `created ${res(created.length)}: ${shownNames(created)}` : "", deleted.length ? `deleted ${res(deleted.length)}: ${shownNames(deleted)}` : ""].filter(Boolean);
+    out.push(`The two listings differ in ${res(created.length + deleted.length + changed.length)}.`);
+    if (made.length) out.push(`Between the two listings someone else ${made.join("; and ")}. The applies did not make ${created.length + deleted.length === 1 ? "it" : "them"}.`);
+    if (!created.length) out.push("None were created.");
+    if (!deleted.length) out.push("None were deleted.");
+    // Every object an apply or a tag write of this recovery touched is out of this list already: what is left is someone else's.
+    if (changed.length) out.push(`${res(changed.length)} changed by someone else: ${shownNames(changed)}.${applied && applied.lines && applied.lines.length ? " The applies' own changes follow." : ""}`);
+    else out.push("None changed.");
+    out.push(LISTINGS_SEE);
+  }
+  return { differ, created, deleted, changed, platform, platformLine: platformSay, lines: [...out, ...ownSay] };
+}
+
 export function listingDifferences(diff, applied, appliedSet = new Set(), touched = () => false, owners = new Map(), wrote = () => false, goneBefore = new Set(), addressOf = new Map()) {
   // What the platform and the applies made of themselves is said apart, never as someone else's.
-  const d = someoneElses(diff, touched, appliedSet, owners, wrote, goneBefore);
-  const own = d.own;
-  const names = (xs) => {
-    const ns = xs.map(listedName);
-    return `${ns.slice(0, DIFF_NAMES_SHOWN).join(", ")}${ns.length > DIFF_NAMES_SHOWN ? ` and ${ns.length - DIFF_NAMES_SHOWN} more` : ""}`;
-  };
-  const added = d.added;
-  const removed = d.removed;
-  const changed = d.changed.map((c) => c.node);
-  const res = (n) => `${n} resource${n === 1 ? "" : "s"}`;
-  const ownSay = [own.record ? `The applies wrote ${own.record} of their own ${OWN_CHANGES.records[0].what}.` : "", platformLine(own.platform, addressOf), copiedLine(own.copied), followedLine(own.followed), settledLine(own.settled), uncomparedLine(d.uncompared)].filter(Boolean);
-  if (!added.length && !removed.length && !changed.length) return ownSay;
-  const out = [];
-  const made = [added.length ? `created ${res(added.length)}: ${names(added)}` : "", removed.length ? `deleted ${res(removed.length)}: ${names(removed)}` : ""].filter(Boolean);
-  if (made.length) out.push(`Between the two listings someone else ${made.join("; and ")}. The applies did not make ${added.length + removed.length === 1 ? "it" : "them"}.`);
-  if (!added.length) out.push("None were created.");
-  if (!removed.length) out.push("None were deleted.");
-  // Every object an apply or a tag write of this recovery touched is out of this list already: what is left is someone else's.
-  if (changed.length) out.push(`${res(changed.length)} changed by someone else: ${names(changed)}.${applied && applied.lines.length ? " The applies' own changes follow." : ""}`);
-  else out.push("None changed.");
-  return [...out, ...ownSay];
+  return listingsReading(someoneElses(diff, touched, appliedSet, owners, wrote, goneBefore), addressOf, applied).lines;
 }
 
 /** The engine's ownership rungs, in the order the line says them. */
@@ -3532,24 +3625,30 @@ export function doneFacts(state, facts) {
   const s = stateFacts(state, facts);
   const applied = appliedChanges(state, facts, s.rows);
   const names = appliedNames(Object.values((facts.guide && facts.guide.accepted) || {}).flatMap((a) => ((a && a.changes) || []).map((c) => c.address)), facts.graph && facts.graph.pairing);
-  const differs = facts.diff && facts.diff.diff && !markers.unchanged ? listingDifferences(facts.diff, applied, names, touchedOf(state, facts), diffOwners(facts.diff), wroteOf(state, facts), goneAtFirstRead(facts.graph), pairedAddressOf(facts.graph && facts.graph.pairing)) : [];
+  // The listings read once (listingsReading): a difference an apply of this recovery made is the recovery's and raises no "listings differ" line.
+  const listings = facts.diff && facts.diff.diff && !markers.unchanged ? listingsReading(someoneElses(facts.diff, touchedOf(state, facts), names, diffOwners(facts.diff), wroteOf(state, facts), goneAtFirstRead(facts.graph)), pairedAddressOf(facts.graph && facts.graph.pairing), applied) : null;
+  const differs = listings ? listings.lines : [];
+  const others = !!(listings && listings.differ);
   return {
     choice: "state",
     listed,
     markers,
     applied,
+    listings,
     // The terminal has no drawing: it names what differs instead.
     // The updates that changed no value are their own line: a list sentence before it ends where the list ends.
     terminalLine: differs.length ? [[...differs, ...(applied.changed ? [applied.changed] : [])].join(" "), applied.still].filter(Boolean).join("\n") : "",
     line: !(facts.diff && facts.diff.diff)
       ? `List the ${NOUNS.scope} again to compare.`
       : applied.lines.length
-        ? `${markers.unchanged ? "The second listing shows no change beyond the applies. " : "The two listings differ. Look at the drawing below before going on. "}${applied.line}`
-        : markers.unchanged
-          ? applied.still
-            ? `The second listing shows no change. ${applied.still}`
-            : `Nothing in your ${NOUNS.scope} changed.`
-          : `The two listings differ. Look at the drawing below before going on.`,
+        ? `${others ? "The two listings differ. Look at the drawing below before going on. " : "The second listing shows no change beyond the applies. "}${applied.line}`
+        : others
+          ? `The two listings differ. Look at the drawing below before going on.`
+          : differs.length
+            ? differs.join(" ")
+            : applied.still
+              ? `The second listing shows no change. ${applied.still}`
+              : `Nothing in your ${NOUNS.scope} changed.`,
     rows: s.rows,
     draw: facts.diff && facts.diff.draw,
     open: s.rows.filter((r) => !r.done).map((r) => `${r.label}: run terraform plan again after the apply; it should show no changes or ${EVERY_RUN_ONLY}.`),
@@ -3614,7 +3713,7 @@ export function stepStatus(state, facts, index) {
  */
 export function acceptedChanges(view, ticks, chosen) {
   const one = (x, kind) => ({ address: x.address, attributes: x.attrs, kind, ...(x.values ? { values: x.values } : {}) });
-  return [...(ticks.has("unread") ? (view.unread || []).map((u) => one(u, "unread")) : []), ...(view.real || []).filter((u) => ticks.has(u.address)).map((u) => one(u, "real")), ...(view.overwrites || []).filter((o) => chosen.has(o.address)).map((o) => ({ address: o.address, attributes: o.attrs, kind: "overwrite" }))];
+  return [...(ticks.has("unread") ? (view.unread || []).map((u) => one(u, "unread")) : []), ...(view.real || []).filter((u) => ticks.has(u.address)).map((u) => one(u, "real")), ...(view.overwrites || []).filter((o) => chosen.has(o.address)).map((o) => ({ address: o.address, attributes: o.attrs, kind: "overwrite", ...(o.unknown ? { unknown: true } : {}), ...(o.unknown && o.decided ? { decided: o.decided } : {}) }))];
 }
 
 /** A step chip's hover: its blurb, and why its work done reads as not done yet. */
