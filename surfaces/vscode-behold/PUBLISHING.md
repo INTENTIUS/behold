@@ -4,15 +4,20 @@ Building and testing need nothing from this list. Publishing does, and every
 step here is for a maintainer: it needs an account or an organisation setting
 that an agent or a contributor cannot create.
 
-The extension is released on behold's release train: `chant.config.ts` in
-this folder is its member, and `just release` at the repository root starts
-`.github/workflows/release.yml`. A train that finds a change to the extension
-since its last release cuts the next version, stamps it into package.json,
-builds and packages the .vsix, runs the typecheck and the unit tests, and
-attaches the .vsix and `checksums.txt` to the GitHub release
-`vscode-behold-v<version>`. That is the only target today. The two registries
-below become targets of the member once their setup is done and the release
-workflow can run the Marketplace sign-in (INTENTIUS/chant#5318).
+The extension is released by itself. `chant.config.ts` in this folder
+declares the release, and the folder is a workspace of its own, so behold's
+release train leaves it out and a cut that fails here holds back no other
+product. From this folder, on a commit of main whose checks are green:
+
+    npx chant release cut <version> --yes --wait-checks
+    git push origin refs/tags/vscode-behold-v<version> chant/lifecycle
+    npx chant release publish <version> --yes
+
+The cut stamps the version into package.json, builds and packages the .vsix
+within its size budget (`budget.json`), and runs the typecheck and the unit
+tests. The publish attaches the .vsix and `checksums.txt` to the GitHub
+release `vscode-behold-v<version>`. That is the only target today. The two
+registries below become targets once their setup is done.
 
 ## Visual Studio Marketplace
 
