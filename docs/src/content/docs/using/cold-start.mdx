@@ -283,6 +283,12 @@ The first run fetches the newest terraform your `required_version` allows. It ch
 
 Behind a proxy, pass `-e HTTPS_PROXY -e HTTP_PROXY -e NO_PROXY` on `docker run`. The terraform and engine downloads go through the proxy, and hosts listed in `NO_PROXY` go direct.
 
+## OpenTofu repositories
+
+behold matches your code and writes the import blocks with its own engine. It runs terraform for init, plan and apply: terraform from your PATH with npm, and the terraform the image fetches with Docker. A repository written for OpenTofu recovers when terraform accepts its code too, with terraform installed beside `tofu` on the npm path. `tofu plan` on the recovered state then reports no changes.
+
+Code terraform rejects, such as an `encryption` block, stops the recovery at `terraform init` with terraform's error. The `imports.tf` behold wrote by then holds every import, and `tofu plan` reads it.
+
 ## Without a terminal
 
 With no terminal or with `--plain` each run goes as far as it can and prints the line that goes on. `--json` prints a document. `--help` lists every flag.
