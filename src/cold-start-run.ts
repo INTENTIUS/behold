@@ -1505,14 +1505,17 @@ export function unitCacheDir(projectCache: string, root: string, deployment = ""
 // Saved plans. A plan archive keeps the value of every input variable,
 // sensitive ones included, so a saved plan is held outside behold's cache:
 // in one private folder per process (0700, in the temp directory), each plan
-// 0600. The folder goes when the session ends or the process exits, and a
-// plan goes once it is applied. A folder left by a process that is gone (a
+// 0600. The folder goes when the session ends or the process exits. A plan
+// goes once its apply ends (whatever the exit), once a plan that says no
+// changes is read, and when the folder's next plan starts. A folder left by a process that is gone (a
 // crash, a kill) is removed by the next process that makes its own. A plan
 // that is gone is planned again from the folder's inputs.
 // ---------------------------------------------------------------------------
 
 const HELD_PREFIX = "behold-plans-";
 let heldRoot: string | undefined;
+/** Held plans that say no changes: each goes once its read (tfshow) ends. */
+const settledPlans = new Set<string>();
 let heldHook = false;
 
 /** Remove the plan folders of this user's processes that are gone. */
@@ -1875,6 +1878,32 @@ export function moduleInputFiles(dir: string): string[] {
 export function codePrint(dir: string, created: ReadonlySet<string> = new Set()): string {
   const h = createHash("sha256");
   for (const f of [...personFiles(dir, created), ...moduleInputFiles(dir)]) h.update(f).update("\0").update(readFileSafe(join(dir, f))).update("\0");
+  return h.digest("hex");
+}
+
+/** The settings a provider family reads for sign-in, by name: a check's outcome turns on them. */
+export const SIGN_IN_SETTING = new RegExp(`^(?:KUBE|AWS_|ARM_|GOOGLE_|CLOUDSDK_|CLOUDFLARE_|${Object.values(FAMILY_TOKENS).flat().join("$|")}$)`);
+
+/**
+ * What a check's outcome turns on outside the folder's files, as one hash:
+ * the names and values of the sign-in settings (SIGN_IN_SETTING), the path
+ * and time of the kubeconfig a setting names, and the engine binary's path,
+ * size and time. Only the hash is kept.
+ */
+export function checkEnvPrint(env: NodeJS.ProcessEnv): string {
+  const h = createHash("sha256");
+  for (const k of Object.keys(env).filter((n) => SIGN_IN_SETTING.test(n)).sort()) h.update(k).update("\0").update(env[k] ?? "").update("\0");
+  const stamp = (f: string) => {
+    try {
+      const st = statSync(f);
+      return `${f}\0${st.size}\0${st.mtimeMs}`;
+    } catch {
+      return `${f}\0-`;
+    }
+  };
+  for (const f of (env.KUBE_CONFIG_PATH || env.KUBE_CONFIG_PATHS || env.KUBECONFIG || "").split(delimiter).filter(Boolean)) h.update("kubeconfig\0").update(stamp(resolve(f))).update("\0");
+  const engine = findEngine(env);
+  h.update("engine\0").update(engine ? stamp(engine.path) : "-");
   return h.digest("hex");
 }
 
@@ -3104,6 +3133,8 @@ export interface RunRecord {
   planSha256?: string;
   /** For a plan: the hash of the folder's person files when it started (codePrint). */
   codeSha?: string;
+  /** For a check: the hash of what its outcome turns on outside the files (checkEnvPrint). No value is kept. */
+  envSha?: string;
   /** For a plan: the hash of every file it read (planInputPrint), as the folder stood when it started, or after behold's own clean-up at its end. */
   inputSha?: string;
   /** For a plan: the hash of the files it read alone, with no answers. A later process, which holds none of the answers, reads the plan as of its files. */
@@ -3839,7 +3870,7 @@ export function coldStartRunner(deps: RunnerDeps) {
     if (id === "tfplan" && root !== undefined) PLAN_ANSWERS.set(`${pkey(project)}\0${unitKey(root, deployment)}`, answers);
     // terraform's generator refuses a file that is there: each run gets a fresh one in behold's cache.
     if (id === "generate") files.generatedOut = join(unitDir, `generated-${now().getTime().toString(36)}-${randomBytes(3).toString("hex")}.tf`);
-    const r: RunRecord = { run: id, ...(root !== undefined ? { root } : {}), ...(deployment ? { deployment } : {}), ...(family ? { family, ...(inputs.scopeId ? { scopeId: inputs.scopeId } : {}) } : {}), runId: `${now().getTime().toString(36)}-${randomBytes(3).toString("hex")}`, line: c.line, cwd: rootDir, startedAt: now().toISOString(), state: "running", bytes: 0, owner: me, beat: now().toISOString(), ...(root !== undefined ? { codeSha: codePrint(rootDir, createdIn(written(project), root)) } : {}), ...(id === "tfplan" && root !== undefined ? { inputSha: planInputPrint(rootDir, deployment, answers), fileSha: planInputPrint(rootDir, deployment) } : {}) };
+    const r: RunRecord = { run: id, ...(root !== undefined ? { root } : {}), ...(deployment ? { deployment } : {}), ...(family ? { family, ...(inputs.scopeId ? { scopeId: inputs.scopeId } : {}) } : {}), runId: `${now().getTime().toString(36)}-${randomBytes(3).toString("hex")}`, line: c.line, cwd: rootDir, startedAt: now().toISOString(), state: "running", bytes: 0, owner: me, beat: now().toISOString(), ...(root !== undefined ? { codeSha: codePrint(rootDir, createdIn(written(project), root)) } : {}), ...(id === "check" ? { envSha: checkEnvPrint(env()) } : {}), ...(id === "tfplan" && root !== undefined ? { inputSha: planInputPrint(rootDir, deployment, answers), fileSha: planInputPrint(rootDir, deployment) } : {}) };
     mkdirSync(dirOf(project), { recursive: true, mode: 0o700 });
     const logFile = file(project, id, root, "log", deployment, family);
     const outFile = file(project, id, root, "out", deployment, family);
@@ -4093,6 +4124,9 @@ export function coldStartRunner(deps: RunnerDeps) {
           // its folder is 0700 already
         }
       }
+      // A plan that says no changes is never applied: it goes once it is read.
+      if (id === "tfplan" && done.state === "succeeded" && planSummary(text)?.noChanges) settledPlans.add(files.planFile);
+      if (id === "tfshow" && settledPlans.delete(files.planFile)) dropHeldPlan(files.planFile);
       const due = id === "tfplan" && done.state === "succeeded" ? `tfshow-due@${unitKey(root ?? ".", deployment)}` : "";
       if (due) showsDue.set(pkey(project), (showsDue.get(pkey(project)) ?? new Set()).add(due));
       save(project, done);
@@ -4133,7 +4167,12 @@ export function coldStartRunner(deps: RunnerDeps) {
       }
     }
     if (id === "tfplan" || id === "generate" || e.tool === "engine") mkdirSync(unitDir, { recursive: true, mode: 0o700 });
-    if (id === "tfplan" || id === "outputsplan") mkdirSync(dirname(files.planFile), { recursive: true, mode: 0o700 });
+    if (id === "tfplan" || id === "outputsplan") {
+      mkdirSync(dirname(files.planFile), { recursive: true, mode: 0o700 });
+      // The plan this one supersedes goes first: a plan that stops writes no file, and the old one is never applied after it.
+      settledPlans.delete(files.planFile);
+      dropHeldPlan(files.planFile);
+    }
     const tool = resolveTool(e.tool, env()) as Resolved;
     // The engine writes the log's path into each pairs line it reads: given from the folder, the file in the repository carries no local path.
     const argInputs = id === "logpairs" && inputs.log && isAbsolute(inputs.log) ? { ...inputs, log: relative(rootDir, inputs.log) } : inputs;

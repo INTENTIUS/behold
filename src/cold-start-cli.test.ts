@@ -134,6 +134,8 @@ interface Opts {
   lockOnInit?: (root: string) => string | undefined;
   /** The imports run gives aws_vpc.main no ownership marker, with this reason in the engine's words. */
   noMarker?: string;
+  /** app's check finds its provider names no credentials until its run's environment has this setting. */
+  providerCreds?: string;
 }
 
 
@@ -233,6 +235,7 @@ function harness(o: Opts = {}) {
       }
       if (a.includes("live-check")) {
         const findings: unknown[] = (o.needs?.[root] ?? []).filter((n) => opts.env[`TF_VAR_${n.name}`] === undefined).map((n) => ({ kind: n.secret ? "sensitive_variable" : "unset_variable", file: "main.tf", address: `var.${n.name}`, message: `Variable "${n.name}" has no value` }));
+        if (o.providerCreds && root === "app" && opts.env[o.providerCreds] === undefined) findings.push({ kind: "provider_credentials", file: "main.tf", address: 'provider "aws"', message: 'Provider "aws" names no credentials here and the environment gives none.' });
         if (o.module && root === "app" && readFileSync(join(opts.cwd, "mod.tf"), "utf8").includes("app.terraform.io")) findings.push({ kind: "module_source", file: "mod.tf", address: "module.queue", message: "The module comes from the hosted registry" });
         if (o.checkBeforeInit && !existsSync(join(String(opts.env.CHOUDOUFU_DATA_HOME ?? ""), root)))
           return out(c, JSON.stringify({ blocked: true, exit_code: 1, refusals: [{ rule: "unadmitted-type", layer: "lint", reason: "Resource type is outside the live-markers subset", remedy: 'resource type "aws_vpc" is not in the live-markers admission table, and neither the provider\'s identity schema nor this configuration\'s own arguments settled its identity either.', count: 1, types: [{ type: "aws_vpc", count: 1 }] }], hosted_service: { findings } }), 1);
@@ -2640,11 +2643,15 @@ describe("behold cold-start: the wizard", () => {
     writeFileSync(join(h.dir, "app", "reader.tf"), 'resource "aws_route_table" "r" {\n  vpc_id = aws_vpc.main.id\n}\n');
     const ran: string[] = [];
     // Enter: the state's place; Enter: the backend edit; Enter: run the apply, which fails; 2: leave the failed resource out; q.
-    const t = scriptedTerm(["enter", "enter", "enter", "2", "q"]);
+    // The saved plans held once the failed apply's screen is up: none.
+    let held: boolean | undefined;
+    const appPlan = () => existsSync(heldPlanFile(unitCacheDir(join(h.cache, "cold-start", layoutKey(h.dir)), "app")));
+    const t = scriptedTerm(["enter", "enter", "enter", () => (held = appPlan()), "2", "q"]);
     await h.run([], {
       term: t,
       runLine: async (line, _cwd, _e, on) => {
         ran.push(line);
+        expect(appPlan()).toBe(true);
         for (const l of ["╷", "│ Error: importing aws_vpc.main: AccessDenied", "│", "│   with aws_vpc.main,", "│   on main.tf line 1:", "╵"]) on(l);
         return 1;
       },
@@ -2656,10 +2663,44 @@ describe("behold cold-start: the wizard", () => {
     expect(ran, out).toHaveLength(1);
     expect(flat).toContain("app: the apply failed. behold offers it again once the code or a value it ran on changes.");
     expect(flat).toContain("Error: importing aws_vpc.main: AccessDenied");
+    expect(held, out).toBe(false);
+    expect(flat).toContain("behold removed the saved plan; the next step plans the folder again.");
     expect(flat).toMatch(/› 1 set app aside \(recommended\) 2 leave the failed object out with its readers 3 check again \(once you changed something\) 4 stop here/);
     expect(flat).toContain("Leaving aws_vpc.main out comments its block out of app. 1 block reads it and leaves with it: aws_route_table.r (not paired).");
     expect(readFileSync(join(h.dir, "app", "main.tf"), "utf8")).toContain("# Set aside by the cold-start guide until after the import: aws_vpc.main");
     expect(readFileSync(join(h.dir, "app", "reader.tf"), "utf8")).toContain("# Set aside by the cold-start guide until after the import: aws_route_table.r");
+  });
+
+  it("in the container image: Done prints terraform -chdir lines and the report on the cache volume, offers no report to open, and behold only where the published port reaches its serve; a stop goes on with the same docker run line", async () => {
+    const h = harness();
+    const env = { ...h.io().env, BEHOLD_IMAGE: "1", XDG_CACHE_HOME: join(h.base, "cache-home") };
+    // The serve listens on the published port: Done says the address, and v is offered.
+    const ran: string[] = [];
+    const t = scriptedTerm(["enter", "enter", "enter", "enter", "enter", "enter"]);
+    const r = await h.run([], { term: t, env, ...runner(h, ran), imageServe: async () => ({ listening: true, reachable: true }) });
+    expect(r.code, text(t)).toBe(EXIT.recovered);
+    const out = text(t);
+    const done = out.slice(out.indexOf("Recovered.\n"), out.indexOf("[q] stop", out.indexOf("Recovered.\n")));
+    expect(done.replace(/\s+/g, " ")).toContain("To plan each one yourself, run its lines below in the container. With docker run, put each after the image name. terraform plan says No changes: terraform -chdir=app init -reconfigure terraform -chdir=app plan terraform -chdir=net init -reconfigure terraform -chdir=net plan ");
+    expect(done).toContain("\nterraform -chdir=app init -reconfigure\nterraform -chdir=app plan\n");
+    expect(done).not.toContain("cd app &&");
+    expect(done).toMatch(/\nThe report is on the cache volume at cache\/\S+\/cold-start\.html\.\nOpen http:\/\/127\.0\.0\.1:4600 while the container runs\.\n/);
+    expect(done).not.toContain("file://");
+    expect(done).not.toContain("[o] open the report");
+    expect(done).toContain("[v] view in behold");
+    // Nothing answers on the published port: no address, and no v on any screen.
+    const h2 = harness();
+    const t2 = scriptedTerm(["enter", "enter", "enter", "enter", "enter", "enter"]);
+    const r2 = await h2.run([], { term: t2, env: { ...h2.io().env, BEHOLD_IMAGE: "1", XDG_CACHE_HOME: join(h2.base, "cache-home") }, ...runner(h2, []), imageServe: async () => ({ listening: false, reachable: false }) });
+    expect(r2.code, text(t2)).toBe(EXIT.recovered);
+    expect(text(t2)).not.toContain("[v]");
+    expect(text(t2)).not.toContain("127.0.0.1:4600");
+    // A stop: the line that goes on is the docker run line, never a command typed in the container.
+    const h3 = harness();
+    const t3 = scriptedTerm(["q"]);
+    await h3.run([], { term: t3, env: { ...h3.io().env, BEHOLD_IMAGE: "1" }, imageServe: async () => ({ listening: false, reachable: true }) });
+    expect(text(t3)).toContain("Everything so far is kept. To go on: run the same docker run line again.\n");
+    expect(text(t3)).not.toMatch(/To go on: behold cold-start/);
   });
 
   it("recovers a small estate in one process: one screen per stop, the import-only applies run on Enter", async () => {
@@ -2880,6 +2921,41 @@ describe("behold cold-start: the wizard", () => {
     expect(r.out).toContain("terraform plans again and asks for yes before it writes.");
     expect(findSecrets(h.cache, [SECRET])).toEqual([]);
     expect(r.out + r.err).not.toContain(SECRET);
+  });
+
+  it("a saved plan goes as soon as its apply finishes: the next screen and Done find no plan file anywhere while the wizard is open", async () => {
+    const SECRET = "pw-0000-planted-secret";
+    const h = harness({ planArchive: true, needs: { app: [{ name: "db_password", secret: true }] } });
+    writeFileSync(join(h.dir, "app", "vars.tf"), 'variable "db_password" {\n  type      = string\n  sensitive = true\n}\n');
+    const env = { ...h.io().env, TF_VAR_db_password: SECRET };
+    const plans = () => readdirSync(tmpdir()).filter((n) => n.startsWith(`behold-plans-${process.pid}-`)).flatMap((n) => findSecrets(join(tmpdir(), n), [SECRET], { maxDepth: 4 }).map((x) => x.file));
+    // Each screen after an apply ran, with the plan files held then and the planted value's hits.
+    const after: { screen: string; plans: string[]; hits: string[] }[] = [];
+    let applied = 0;
+    const ran: string[] = [];
+    const t = autoTerm(60, (x) => {
+      if (applied && !/\[Enter\] run the apply|Type yes to run the apply/.test(x)) after.push({ screen: x.split("\n").slice(1, 3).join(" "), plans: plans(), hits: plantedHits(h, [SECRET]) });
+      return undefined;
+    });
+    const r = await h.run([], {
+      term: t as never,
+      env,
+      runLine: async (line, _cwd, _e, on) => {
+        ran.push(line);
+        applied++;
+        on("Apply complete! Resources: 1 imported, 0 added, 0 changed, 0 destroyed.");
+        h.apply(/cd (\w+)/.exec(line)![1]!);
+        return 0;
+      },
+      openUrl: () => undefined,
+      copy: () => true,
+    });
+    const out = t.out.join("");
+    expect(r.code, out).toBe(EXIT.recovered);
+    expect(ran.length, out).toBe(2);
+    expect(after.length, out).toBeGreaterThan(0);
+    expect(after.some((a) => a.screen.includes("Recovered.")), out).toBe(true);
+    for (const a of after) expect(a, a.screen).toEqual({ screen: a.screen, plans: [], hits: [] });
   });
 
   it("a plan that changes a resource in place runs only on the typed word yes", async () => {
@@ -3364,6 +3440,35 @@ describe("behold cold-start: the wizard", () => {
     expect(at).toBeGreaterThan(out.lastIndexOf("Where does the new state go?"));
     expect(out.slice(at)).not.toContain("\x1b[2J");
     expect(out.slice(at)).toContain("Everything so far is kept. To go on: behold cold-start ");
+  });
+
+  it("a check that stopped on a provider's sign-in runs again once a sign-in setting is added, and check again with nothing changed runs it once more and says it came back unchanged", async () => {
+    const h = harness({ providerCreds: "KUBE_CONFIG_PATH" });
+    const checks = () => h.calls.filter((c) => c.cwd.endsWith("/app") && c.args.some((a) => a.includes("live-check"))).length;
+    const stop = (x: string) => x.includes("names no credentials here");
+    // The first start: the check of app stops on the provider's sign-in.
+    const t1 = scriptedTerm(["enter", "q"]);
+    await h.run([], { term: t1 });
+    expect(t1.screens().filter(stop).length, t1.out.join("")).toBe(1);
+    const first = checks();
+    expect(first).toBeGreaterThan(0);
+    // Check again with nothing changed: one more engine check, and the screen says it came back unchanged.
+    let atStop = -1;
+    const t2 = scriptedTerm([() => (atStop = checks()), "enter", "q"]);
+    await h.run([], { term: t2 });
+    expect(atStop, t2.out.join("")).toBe(first);
+    expect(checks(), t2.out.join("")).toBe(first + 1);
+    const shown = t2.screens().filter(stop);
+    expect(shown.length, t2.out.join("")).toBe(2);
+    expect(shown[1]!.replace(/\s+/g, " ")).toContain("This came back unchanged.");
+    // The same start with the sign-in setting added: the check runs again and the stop is gone.
+    const before = checks();
+    const kube = join(h.base, "kubeconfig");
+    writeFileSync(kube, "apiVersion: v1\n");
+    const t3 = scriptedTerm(["enter", "enter", "enter", "q"], { eof: "end" });
+    await h.run([], { term: t3, env: { ...h.io().env, KUBE_CONFIG_PATH: kube } }).catch(() => undefined);
+    expect(checks(), t3.out.join("")).toBe(before + 1);
+    expect(t3.screens().filter(stop), t3.out.join("")).toEqual([]);
   });
 
   it("a stop that comes back unchanged after check again says so the second time, and offers to stop", async () => {

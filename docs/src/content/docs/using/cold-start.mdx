@@ -281,6 +281,16 @@ Your repository mounts at `/work`. The `behold-cache` volume keeps your answers 
 
 The first run fetches the newest terraform your `required_version` allows. It checks the download against the published SHA256SUMS and keeps it on the volume. `-e TERRAFORM_VERSION=1.9.8` picks a version.
 
+The image runs terraform when the first argument is `terraform`, so the plan lines on the Done screen go after the image name:
+
+```sh
+docker run --rm -it --user "$(id -u):$(id -g)" \
+  -v "$PWD:/work" -w /work \
+  -v behold-cache:/var/cache/behold \
+  -v "$HOME/.aws:/tmp/.aws" -e AWS_PROFILE \
+  ghcr.io/intentius/behold:latest terraform -chdir=cluster plan
+```
+
 Behind a proxy, pass `-e HTTPS_PROXY -e HTTP_PROXY -e NO_PROXY` on `docker run`. The terraform and engine downloads go through the proxy, and hosts listed in `NO_PROXY` go direct.
 
 ## OpenTofu repositories

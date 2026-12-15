@@ -21,6 +21,7 @@ ENV XDG_CACHE_HOME=/var/cache/behold/cache
 ENV XDG_DATA_HOME=/var/cache/behold/data
 ENV TF_PLUGIN_CACHE_DIR=/var/cache/behold/plugins
 ENV BEHOLD_HOST=0.0.0.0
+ENV BEHOLD_IMAGE=1
 ENV PATH=/opt/behold/node_modules/.bin:$PATH
 RUN apk add --no-cache git=2.56.1-r1 ca-certificates=20261020-r0 tini=0.19.0-r6 || { echo "apk add failed. If Wolfi no longer serves a pinned version, move the pin: a newer chant moves its own (WOLFI_PACKAGE_PINS), and chant release images --repin <file> moves an apk:<name>=<version> entry in your source; then render this Dockerfile again." >&2; exit 1; } && mkdir -p /usr/local/bin
 RUN git config --system --add safe.directory '*'
