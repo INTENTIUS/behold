@@ -1,0 +1,69 @@
+---
+title: Look at a KubeMicroVM cluster
+description: Stand up KubeMicroVM against the m80 emulator on a local k3d cluster, create a MicroVM, and read it with behold. No AWS account is involved.
+---
+
+[KubeMicroVM](https://github.com/codriverlabs/KubeMicroVM) is a Kubernetes operator for AWS Lambda MicroVMs. [m80](https://github.com/INTENTIUS/m80) emulates the AWS side, so the operator runs unmodified on a local k3d cluster with nothing to pay for. This page goes from a fresh clone to a MicroVM drawn by behold.
+
+You need Docker, [k3d](https://k3d.io), kubectl, helm, and node with npm.
+
+## 1. Stand it up
+
+```sh
+git clone https://github.com/INTENTIUS/m80 && cd m80
+./uat/up.sh
+```
+
+It takes a few minutes, mostly for cert-manager, and ends with the operator's connectivity line:
+
+```
+stack up. operator health:
+  AWS connectivity confirmed: account=000000000000
+```
+
+The cluster is named `m80-uat`, so its kubeconfig context is `k3d-m80-uat`.
+
+## 2. Create a MicroVM
+
+```sh
+kubectl apply -f - <<'YAML'
+apiVersion: lambda.aws.amazon.com/v1alpha1
+kind: MicroVMImage
+metadata: { name: hello, namespace: default }
+spec:
+  region: us-east-1
+  baseImageArn: arn:aws:lambda:us-east-1:aws:microvm-image:al2023-1
+  buildRoleArn: arn:aws:iam::000000000000:role/demo
+  memorySizeMiB: 2048
+  source: { s3Bucket: demo, s3Key: code.zip }
+---
+apiVersion: lambda.aws.amazon.com/v1alpha1
+kind: MicroVM
+metadata: { name: hello-vm, namespace: default }
+spec:
+  region: us-east-1
+  imageRef: hello
+  desiredState: Running
+YAML
+
+kubectl get microvm hello-vm -o jsonpath='{.status.state}'
+```
+
+The last command prints `Running` once the operator has reconciled the VM. The bucket and key need not exist.
+
+## 3. Draw it
+
+```sh
+npx -p @intentius/behold -p @intentius/chant-k8s-client behold graph \
+  --context k3d-m80-uat --namespace default --svg -o microvm.svg
+```
+
+This reads the cluster through chant's read-only lister and writes nothing to it. Open `microvm.svg`. The `hello-vm` MicroVM and the `hello` MicroVMImage it references are cards in the `default` box. See [the graph document](/behold/using/graph-document/) for `--around`, `--logical` and the other views.
+
+## 4. Tear it down
+
+```sh
+k3d cluster delete m80-uat
+```
+
+Nothing was ever in AWS, so there is nothing else to clean up.
