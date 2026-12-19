@@ -11,7 +11,8 @@ prompt: |
 
 The **Policy** tab shows what policy found in each root's plan. It has one
 block per root. A block lists the denials, then the warnings, then whether the
-denial can be overridden.
+denial can be overridden. The cards each finding names are marked on the
+graph.
 
 ## Check a saved plan
 
@@ -30,6 +31,8 @@ behold runs your TypeScript plan policies over a plan you saved. It needs
 2. Open the **Policy** tab. Type the plan's path, `plans/dev.json`, and the
    policy path. The default is `policy`.
 3. Click **Check**.
+
+To clear a check and its marks, click **×** on its block.
 
 behold runs `chant plan policy <policy>` with the plan on stdin. chant runs
 each policy file in its sandbox. The block appears at the top of the tab.
@@ -80,7 +83,7 @@ written in the project, and the plan is not logged.
 | `chant/lifecycle` | A denial that can be overridden: the rules and the override line. Not the messages. |
 | A check in the tab | Each finding's rule, resource and message. Nothing records it. |
 
-The block's second line says which one it is. A block from a report reads
+The block's foot says which one it is. A block from a report reads
 "from the tf-apply report of wave 2 at commit 1a2b3c4d5e6f, 3h ago". A block
 from a check reads "checked by behold at 14:02 UTC over plans/dev.json with
 the policies in policy/".
@@ -94,9 +97,26 @@ tooltip.
 
 ## Warnings
 
-Warnings are listed after the denials, under "Warnings (these do not refuse
-the plan)". A root that passed with warnings still gets a block. Wave cards
+Warnings are listed after the denials, under **Warnings**. They do not
+refuse the plan. A root that passed with warnings still gets a block. Wave cards
 show only how many warnings a root has.
+
+## See the findings on the graph
+
+Each card a finding names gets a ring and a count. A solid ring means a
+denial. A dashed ring means warnings only. The tab's legend says the same.
+
+- Click a finding in the tab to select its card and centre it.
+- Click a marked card to see its findings in the **Inspect** pane, with the
+  rule and the engine.
+
+A finding marks the card of its resource. An indexed address such as
+`module.a.aws_s3_bucket.b[0]` marks its instance card, or its block's card
+when the instance has none. A finding whose resource has no card says
+"not on graph". So does every finding of a check when the graph has more
+than one Terraform root, since a saved plan does not say which root it is.
+
+The marks go when the verdict goes: clear the check, or run it again.
 
 ## Can it be overridden
 

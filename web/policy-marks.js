@@ -1,0 +1,156 @@
+// behold#1308: a policy verdict on the graph. Pure: which card each finding
+// names, and the marks to draw. app.js draws them the way it draws a change
+// set's (#681): a ring and a tag on the card, gone when the verdict is.
+//
+// A card's id is `<member>/<root>/<block path>`: module calls are path
+// segments and a counted block's instance card adds Terraform's key
+// (src/instance-cards.ts): `module.app[0].aws_eip.pool[1]` is
+// `<member>/<root>/module.app[0]/aws_eip.pool[1]`, under the block card
+// `<member>/<root>/module.app/aws_eip.pool`. A finding names an address in
+// one root. Where its root is:
+//
+// - a report's root: the terragucci answer's root with that path, by member
+//   and name (src/terragucci-overlay.ts).
+// - behold's own check: the plan says no root, so only a graph with exactly
+//   one Terraform root places it. With several, nothing is marked.
+//
+// An address goes to its instance card when that card is drawn, else to its
+// block card, else nowhere. Nothing is guessed: an address that does not
+// parse, or a root that is not drawn, marks no card.
+
+/** One address split into its module calls and its resource, keys kept. Null when it is not an address. */
+export function parseAddress(address) {
+  if (typeof address !== "string" || !address || /\s/.test(address)) return null;
+  // Tokens split at dots outside an instance key (a quoted key may hold a dot).
+  const tokens = [];
+  let cur = "";
+  for (let i = 0; i < address.length; i++) {
+    const c = address[i];
+    if (c === "[") {
+      const m = /^\[(?:\d+|"(?:[^"\\]|\\.)*")\]/.exec(address.slice(i));
+      if (!m) return null;
+      cur += m[0];
+      i += m[0].length - 1;
+    } else if (c === ".") {
+      tokens.push(cur);
+      cur = "";
+    } else cur += c;
+  }
+  tokens.push(cur);
+  if (tokens.some((t) => !t || !/^[A-Za-z_][A-Za-z0-9_-]*(\[(?:\d+|"(?:[^"\\]|\\.)*")\])?$/.test(t))) return null;
+  const modules = [];
+  let i = 0;
+  while (tokens[i] === "module" && i + 1 < tokens.length) {
+    modules.push(`module.${tokens[i + 1]}`);
+    i += 2;
+  }
+  const rest = tokens.slice(i);
+  // A resource is `type.name` or `data.type.name`; a key only on the name.
+  const dataSource = rest[0] === "data";
+  if (rest.length !== (dataSource ? 3 : 2)) return null;
+  if (rest.slice(0, -1).some((t) => t.includes("["))) return null;
+  return { modules, resource: rest.join(".") };
+}
+
+const unkey = (s) => s.replace(/\[(?:\d+|"(?:[^"\\]|\\.)*")\]$/, "");
+
+/** The card ids an address may be, most exact first: its instance card, then its block card. Empty when it is not an address. */
+export function cardIdsFor(prefix, address) {
+  const a = parseAddress(address);
+  if (!a) return [];
+  const exact = prefix + [...a.modules, a.resource].join("/");
+  const block = prefix + [...a.modules.map(unkey), unkey(a.resource)].join("/");
+  return exact === block ? [exact] : [exact, block];
+}
+
+/** The Terraform roots the graph draws, as `<member>/<root>/` prefixes: a node with `attrs.root` whose id holds `/<root>/`. */
+export function rootPrefixes(nodes) {
+  const out = new Set();
+  for (const n of nodes || []) {
+    const root = n && n.attrs && n.attrs.root;
+    if (typeof root !== "string" || !root) continue;
+    const at = n.id.indexOf(`/${root}/`);
+    if (at < 0) continue;
+    out.add(n.id.slice(0, at + root.length + 2));
+  }
+  return [...out].sort();
+}
+
+/** Why a finding marks no card, in the words its row shows. */
+export const OFF_GRAPH = {
+  noResource: "the finding names no resource",
+  notCard: "no card on the graph is this resource",
+  rootNotDrawn: "its root is not on the graph",
+  rootUnknown: "the plan does not say which root it is, and the graph has more than one",
+};
+
+/**
+ * The card prefix a view's findings are placed under, or why there is none. `ctx` is {nodes, tgRoots}: the graph's
+ * nodes and the terragucci answer's roots ({member, name, path}).
+ */
+export function viewPrefix(view, ctx) {
+  if (view.source && view.source.kind === "report") {
+    const r = (ctx.tgRoots || []).find((x) => x.path === view.root);
+    if (!r) return { prefix: null, why: OFF_GRAPH.rootNotDrawn };
+    const prefix = `${r.member}/${r.name}/`;
+    return rootPrefixes(ctx.nodes).includes(prefix) ? { prefix } : { prefix: null, why: OFF_GRAPH.rootNotDrawn };
+  }
+  const all = rootPrefixes(ctx.nodes);
+  if (all.length === 1) return { prefix: all[0] };
+  return { prefix: null, why: all.length ? OFF_GRAPH.rootUnknown : OFF_GRAPH.rootNotDrawn };
+}
+
+/** Where one finding is: `{node}` for its card, or `{why}` when it is not on the graph. `drawn` is the set of drawn card ids. */
+export function placeFinding(finding, place, drawn) {
+  if (!finding.resource) return { why: OFF_GRAPH.noResource };
+  if (!place.prefix) return { why: place.why };
+  const ids = cardIdsFor(place.prefix, finding.resource);
+  if (!ids.length) return { why: OFF_GRAPH.notCard };
+  const id = ids.find((x) => drawn.has(x));
+  return id ? { node: id } : { why: OFF_GRAPH.notCard };
+}
+
+/**
+ * Every view's findings placed on the graph, and the marks per card. `places` holds, per view (same order), its
+ * denials' and warnings' places. A card with a denial takes the failed tone; one with only warnings the warning tone.
+ * Each card's findings carry what the Inspect pane shows: message, rule, resource, engine and the view's root.
+ */
+export function policyMarks(views, ctx) {
+  const drawn = ctx.drawn instanceof Set ? ctx.drawn : new Set(ctx.drawn || []);
+  const nodes = {};
+  const places = (views || []).map((view) => {
+    const place = viewPrefix(view, ctx);
+    const at = (kind) => (f) => {
+      const p = placeFinding(f, place, drawn);
+      if (p.node) {
+        const m = (nodes[p.node] ??= { tone: "warning", denials: [], warnings: [] });
+        m[kind].push({ message: f.message, rule: f.rule || null, resource: f.resource, engine: view.engine || null, root: view.root });
+        if (kind === "denials") m.tone = "failed";
+      }
+      return p;
+    };
+    return { denials: view.denials.map(at("denials")), warnings: view.warnings.map(at("warnings")) };
+  });
+  return { nodes, places };
+}
+
+const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
+
+/** The tag on a marked card: its counts. */
+export function markTag(m) {
+  return [m.denials.length ? plural(m.denials.length, "denial") : "", m.warnings.length ? plural(m.warnings.length, "warning") : ""].filter(Boolean).join(" · ");
+}
+
+/** The card's tooltip: each finding on one line. */
+export function markTitle(m) {
+  return [...m.denials.map((f) => `denied: ${f.message}`), ...m.warnings.map((f) => `warning: ${f.message}`)].join("\n");
+}
+
+/** The legend's rows, only for the tones on the graph. */
+export function markLegend(marks) {
+  const tones = new Set(Object.values(marks.nodes).map((m) => m.tone));
+  return [
+    { tone: "failed", label: "denied" },
+    { tone: "warning", label: "warnings only" },
+  ].filter((r) => tones.has(r.tone));
+}
