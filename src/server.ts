@@ -218,6 +218,8 @@ import {
 } from "./layout.ts";
 import { emulatorDirs, emulatorsDown, emulatorsUp, mergedEnv, type EmulatorInfo } from "./emulator.ts";
 import { indexOnlyRefusal, servesNoProject } from "./index-only.ts";
+import { checkPlanPolicy } from "./policy-check.ts";
+import { fromLocalCheck } from "./policy-view.ts";
 import { productRefusal, refusedWrite, servedProductRepo, servesSqlYodeler, terragucciRefusal, yodelLiveRefusal } from "./terragucci-repo.ts";
 import { repoBase, servedChoudoufu, terragucciRoutes, type TerragucciOptions } from "./terragucci-view.ts";
 import { terragucciSource } from "./terragucci-source.ts";
@@ -1740,6 +1742,22 @@ export function createApp(
     return c.json({ approved: true, op: name, gate, next });
   });
 
+  // behold#1308: the policy check over a saved plan. A GET because it writes nothing: the plan is a `show -json`
+  // document the person saved in the project, sent to `chant plan policy <policy>` on stdin, and the verdict comes back
+  // with every value the plan marks sensitive replaced. Nothing is kept. The page sends it only when the person clicks
+  // Check in the Policy tab.
+  app.get("/api/policy/check", async (c) => {
+    let answer;
+    try {
+      answer = await checkPlanPolicy(cfg.projectDir, { plan: c.req.query("plan") ?? "", policy: c.req.query("policy") ?? "" });
+    } catch (e) {
+      if (!isReadBudgetRefusal(e) || c.req.raw.signal.aborted) throw e;
+      return busy(c, (e as Error).message);
+    }
+    if (!answer.ok) return c.json(answer.refusal, 422);
+    return c.json({ view: fromLocalCheck(answer.result) });
+  });
+
   // #477: a declared workspace's waiting gates, from `chant workspace status
   // <env> --json`, keyed member/op/gate the way arugula's workspace block keys
   // them, so a framed behold and the block show the same set. No env picked is
@@ -2945,6 +2963,7 @@ export function createApp(
         { method: "POST", path: "/api/apply", desc: "delegated apply: ?env=&component=<name|all> (guarded, preview-locked)" },
         { method: "POST", path: "/api/ops/:name/run", desc: "run a committed Op (delegated write)" },
         { method: "POST", path: "/api/ops/:name/signal/:gate", desc: "approve an Op's gate (releases the waiting run)" },
+        { method: "GET", path: "/api/policy/check", desc: "run the project's TypeScript plan policies over a saved plan, writing nothing (behold#1308): ?plan=<show -json file, relative to the project>&policy=<file or directory, default policy>; runs chant plan policy with the plan on stdin and answers {view}, a PolicyView whose messages have every value the plan marks sensitive replaced, or {error, code, remedy} with code plan-outside, policy-outside, plan-missing, plan-too-large, plan-unreadable, policy-missing, chant-too-old, chant-missing, plan-policy-failed or plan-policy-unreadable" },
         { method: "GET", path: "/api/workspace/gates", desc: "a declared workspace's waiting gates from chant workspace status <env> --json (?env=), keyed member/op/gate, with the approver behold would record (#477) as approver and approverIdentity {principal, source, forge, signs}, or approver null and approverRefusal (#690); a policy-override gate carries override {subject, rules, plan, digest, state, spentAt, product, command, source} and no approve path (#519)" },
         { method: "GET", path: "/api/workspace/lane", desc: "the trunk lane (#680): per environment in the members' promotion order, the trunk's commits from chant ci list --json (green, revoked or undecided, with phases, runs and work items), the gates waiting on one, and the releases and deploy records each environment runs, from chant workspace status <env> --json and chant release list --json; the release column (#692): releases newest first, each with its cut, config-only mark, where it runs and waits and the environment it promotes to next, and from chant 0.124.29 its revoked mark with the rollback line and the release gates chant reads as superseded (releaseColumn.full false below it); approver fields as /api/workspace/gates; a chant below 0.124.28 is refused with refusal code chant-too-old" },
         { method: "GET", path: "/api/workspace/stages", desc: "each pipeline stage's state (#1236), from chant workspace status <env> --json (?env=, default the served env) members[].pipeline (chant#5342): env, readAt (when behold asked chant, which leftMs counts from), members [{member, kind, pipeline, stages [{name, canary, after, release, gate, risk, soak, canaryHolds, paused, onVerifyFail, rollback, rollbackHeld, held, queue}]}] with each field as chant wrote it, held from promotionOrder[].held and queue from stageQueues[], others [{member, kind}] for members with no pipeline, all from one status read; behold runs none of the lines; a chant below 0.124.110 is refused with refusal code chant-too-old" },
