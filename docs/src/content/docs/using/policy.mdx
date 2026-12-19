@@ -113,8 +113,10 @@ denial. A dashed ring means warnings only. The tab's legend says the same.
 A finding marks the card of its resource. An indexed address such as
 `module.a.aws_s3_bucket.b[0]` marks its instance card, or its block's card
 when the instance has none. A finding whose resource has no card says
-"not on graph". So does every finding of a check when the graph has more
-than one Terraform root, since a saved plan does not say which root it is.
+"not on graph". When the graph has more than one Terraform root, a check's
+findings go to the one root whose cards hold every resource the plan's
+configuration declares. If no root or more than one root holds them all, the
+check marks nothing.
 
 The marks go when the verdict goes: clear the check, or run it again.
 

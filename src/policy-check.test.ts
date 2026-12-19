@@ -4,7 +4,7 @@ import { cpSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symli
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
-import { checkPlanPolicy, PLAN_FILE_CAP, type PolicyCheckDeps } from "./policy-check.ts";
+import { checkPlanPolicy, declaredResources, PLAN_FILE_CAP, type PolicyCheckDeps } from "./policy-check.ts";
 import type { ChantTransport, TransportRun } from "./workspace-reader.ts";
 
 const FIXTURE = join(import.meta.dirname, "__fixtures__", "plan-policy");
@@ -63,6 +63,36 @@ const VERDICT = JSON.stringify({
 
 const deps = (transport: ChantTransport, version = "0.124.129"): PolicyCheckDeps => ({ transport, chantVersion: () => version, now: () => new Date("2026-12-18T14:02:00Z") });
 
+describe("declaredResources (behold#1311)", () => {
+  it("lists the managed resources of the root module and every child module, by module path, unkeyed", () => {
+    const doc = {
+      configuration: {
+        root_module: {
+          resources: [
+            { address: "aws_vpc.main", mode: "managed", type: "aws_vpc", name: "main", expressions: { cidr_block: { constant_value: "10.0.0.0/16" } } },
+            { address: "data.aws_caller_identity.me", mode: "data", type: "aws_caller_identity", name: "me" },
+          ],
+          module_calls: {
+            app: {
+              count_expression: { constant_value: 2 },
+              module: {
+                resources: [{ address: "aws_eip.pool", mode: "managed", type: "aws_eip", name: "pool" }],
+                module_calls: { inner: { module: { resources: [{ address: "aws_iam_role.r", mode: "managed", type: "aws_iam_role", name: "r" }] } } },
+              },
+            },
+          },
+        },
+      },
+    };
+    expect(declaredResources(doc)).toEqual(["aws_vpc.main", "module.app.aws_eip.pool", "module.app.module.inner.aws_iam_role.r"]);
+  });
+
+  it("is empty for a plan with no configuration", () => {
+    expect(declaredResources({ format_version: "1.2", planned_values: {} })).toEqual([]);
+    expect(declaredResources(null)).toEqual([]);
+  });
+});
+
 describe("checkPlanPolicy", () => {
   it("runs chant plan policy with the plan on stdin, never in argv, and replaces each sensitive value in the verdict", async () => {
     const dir = project();
@@ -77,6 +107,7 @@ describe("checkPlanPolicy", () => {
       checkedAt: "2026-12-18T14:02:00.000Z",
       denials: [{ rule: "no-plain-password", resource: "local_sensitive_file.db", message: "local_sensitive_file.db writes (sensitive value)" }],
       warnings: [{ rule: "file-mode", resource: "local_file.readme", message: "local_file.readme is world-readable" }],
+      declared: ["local_file.readme", "local_sensitive_file.db", "random_pet.name"],
     });
     expect(s.calls).toHaveLength(1);
     expect(s.calls[0]!.argv.slice(0, 2)).toEqual(["plan", "policy"]);
