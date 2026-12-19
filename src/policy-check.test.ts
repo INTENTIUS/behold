@@ -108,7 +108,10 @@ describe("checkPlanPolicy", () => {
       denials: [{ rule: "no-plain-password", resource: "local_sensitive_file.db", message: "local_sensitive_file.db writes (sensitive value)" }],
       warnings: [{ rule: "file-mode", resource: "local_file.readme", message: "local_file.readme is world-readable" }],
       declared: ["local_file.readme", "local_sensitive_file.db", "random_pet.name"],
+      changes: expect.any(Object),
+      ruleFiles: { "no-plain-password": "policy/no-plain-password.ts" },
     });
+    expect(Object.keys(answer.result.changes!).sort()).toEqual(["local_file.readme", "local_sensitive_file.db"]);
     expect(s.calls).toHaveLength(1);
     expect(s.calls[0]!.argv.slice(0, 2)).toEqual(["plan", "policy"]);
     expect(s.calls[0]!.argv[2]).toMatch(/\/policy$/);
@@ -225,5 +228,32 @@ describe("checkPlanPolicy", () => {
     const a = await checkPlanPolicy(dir, { plan: "plans/dev.json", policy: "policy/no-plain-password.ts" }, deps(s.transport));
     expect(a.ok && a.result.policy).toBe("policy/no-plain-password.ts");
     expect(s.calls[0]!.argv[2]).toMatch(/policy\/no-plain-password\.ts$/);
+  });
+});
+
+// behold#1313: the policy file a rule came from, and the root behold skipped.
+describe("ruleFilesOf", () => {
+  it("maps a rule to the one file chant runs that has its base name and a default export", async () => {
+    const { ruleFilesOf } = await import("./policy-check.ts");
+    const dir = project();
+    const pol = join(dir, "policy");
+    writeFileSync(join(pol, "named.ts"), "export const other = policy(() => []);\n");
+    writeFileSync(join(pol, "twin.ts"), "export default policy(() => []);\n");
+    writeFileSync(join(pol, "twin.mjs"), "export default policy(() => []);\n");
+    writeFileSync(join(pol, "t.test.ts"), "export default 1;\n");
+    expect(ruleFilesOf(dir, pol, ["no-plain-password", "file-mode", "named", "twin", "t.test", "t", ""])).toEqual({ "no-plain-password": "policy/no-plain-password.ts" });
+    // A file named as the policy path itself.
+    expect(ruleFilesOf(dir, join(pol, "no-plain-password.ts"), ["no-plain-password"])).toEqual({ "no-plain-password": "policy/no-plain-password.ts" });
+    expect(ruleFilesOf(dir, join(dir, "missing"), ["x"])).toEqual({});
+  });
+});
+
+describe("skippedRootOf", () => {
+  it("names the directory nearest the plan that the root scan skipped, with the scan's reason", async () => {
+    const { skippedRootOf } = await import("./policy-check.ts");
+    const dir = project();
+    expect(skippedRootOf(dir, join(dir, "plans", "dev.json"))).toBeUndefined(); // the fixture's root has a terraform block
+    writeFileSync(join(dir, "main.tf"), 'resource "local_file" "x" {}\n');
+    expect(skippedRootOf(dir, join(dir, "plans", "dev.json"))).toEqual({ dir: ".", why: "no `terraform` or `provider` block — a root states the providers it needs" });
   });
 });

@@ -108,6 +108,8 @@ const REFUSED_READS: Array<[RegExp, string]> = [
   [/^\/api\/capabilities$/, "it runs chant, and the public view doesn't read the capability catalog"],
   // behold#1308: the check runs the project's own policies in chant's sandbox, which leaves the network open to them.
   [/^\/api\/policy\/check$/, "it runs the project's policies with chant on this machine"],
+  // behold#1313: the list of saved plans is for the check, which a public view does not run.
+  [/^\/api\/policy\/plans$/, "it lists the project's saved plans, for a check a public view does not run"],
 ];
 
 /** Query parameters that turn a source-graph read into a live one, or re-point it. */

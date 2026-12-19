@@ -218,7 +218,9 @@ import {
 } from "./layout.ts";
 import { emulatorDirs, emulatorsDown, emulatorsUp, mergedEnv, type EmulatorInfo } from "./emulator.ts";
 import { indexOnlyRefusal, servesNoProject } from "./index-only.ts";
-import { checkPlanPolicy } from "./policy-check.ts";
+import { checkPlanPolicy, DEFAULT_POLICY_PATH } from "./policy-check.ts";
+import { findSavedPlans } from "./policy-plans.ts";
+import { createPolicyWatch, type PolicyWatch } from "./policy-watch.ts";
 import { fromLocalCheck } from "./policy-view.ts";
 import { productRefusal, refusedWrite, servedProductRepo, servesSqlYodeler, terragucciRefusal, yodelLiveRefusal } from "./terragucci-repo.ts";
 import { repoBase, servedChoudoufu, terragucciRoutes, type TerragucciOptions } from "./terragucci-view.ts";
@@ -1746,17 +1748,41 @@ export function createApp(
   // document the person saved in the project, sent to `chant plan policy <policy>` on stdin, and the verdict comes back
   // with every value the plan marks sensitive replaced. Nothing is kept. The page sends it only when the person clicks
   // Check in the Policy tab.
+  // behold#1313: once a check has run, its plan file and policy path are watched, and a change sends a
+  // `policy-input` event naming them, so the page can run that check again. One watch per served project.
+  let policyWatch: { dir: string; watch: PolicyWatch } | undefined;
+  const watchPolicyInputs = (plan: string, policy: string): void => {
+    if (!plan.trim()) return;
+    if (policyWatch?.dir !== cfg.projectDir) {
+      policyWatch?.watch.close();
+      try {
+        policyWatch = { dir: cfg.projectDir, watch: createPolicyWatch(cfg.projectDir, (paths) => broadcaster.emit("policy-input", JSON.stringify({ paths }))) };
+      } catch {
+        policyWatch = undefined;
+        return;
+      }
+    }
+    policyWatch.watch.add(plan, policy.trim() || DEFAULT_POLICY_PATH);
+  };
   app.get("/api/policy/check", async (c) => {
+    const plan = c.req.query("plan") ?? "";
+    const policy = c.req.query("policy") ?? "";
     let answer;
     try {
-      answer = await checkPlanPolicy(cfg.projectDir, { plan: c.req.query("plan") ?? "", policy: c.req.query("policy") ?? "" });
+      answer = await checkPlanPolicy(cfg.projectDir, { plan, policy });
     } catch (e) {
       if (!isReadBudgetRefusal(e) || c.req.raw.signal.aborted) throw e;
       return busy(c, (e as Error).message);
     }
+    // A check that could not run is watched too: saving the plan again is how it is fixed. A path outside is not.
+    if (answer.ok || (answer.refusal.code !== "plan-outside" && answer.refusal.code !== "policy-outside")) watchPolicyInputs(plan, policy);
     if (!answer.ok) return c.json(answer.refusal, 422);
     return c.json({ view: fromLocalCheck(answer.result) });
   });
+
+  // behold#1313: the saved `show -json` plans in the project, for the Policy tab to offer. Relative paths and modified
+  // times only: a file's head is read to tell whether it is a plan, and none of it is sent.
+  app.get("/api/policy/plans", (c) => c.json(findSavedPlans(cfg.projectDir)));
 
   // #477: a declared workspace's waiting gates, from `chant workspace status
   // <env> --json`, keyed member/op/gate the way arugula's workspace block keys
@@ -2953,7 +2979,7 @@ export function createApp(
         { method: "GET", path: "/api/operator/log", desc: "the operating loop's timeline: converge ticks + gate resolutions, newest ?limit=n (max 200) from ?since=<iso>" },
         { method: "GET", path: "/api/history", desc: "recent source commits (rollback targets)" },
         { method: "GET", path: "/api/frames", desc: "captured lanes frames" },
-        { method: "GET", path: "/api/events", desc: "SSE: changed / op / apply / run / pr / view" },
+        { method: "GET", path: "/api/events", desc: "SSE: changed / op / apply / run / pr / view / policy-input" },
         {
           method: "POST",
           path: "/api/view",
@@ -2963,7 +2989,8 @@ export function createApp(
         { method: "POST", path: "/api/apply", desc: "delegated apply: ?env=&component=<name|all> (guarded, preview-locked)" },
         { method: "POST", path: "/api/ops/:name/run", desc: "run a committed Op (delegated write)" },
         { method: "POST", path: "/api/ops/:name/signal/:gate", desc: "approve an Op's gate (releases the waiting run)" },
-        { method: "GET", path: "/api/policy/check", desc: "run the project's TypeScript plan policies over a saved plan, writing nothing (behold#1308): ?plan=<show -json file, relative to the project>&policy=<file or directory, default policy>; runs chant plan policy with the plan on stdin and answers {view}, a PolicyView whose messages have every value the plan marks sensitive replaced, or {error, code, remedy} with code plan-outside, policy-outside, plan-missing, plan-too-large, plan-unreadable, policy-missing, chant-too-old, chant-missing, plan-policy-failed or plan-policy-unreadable" },
+        { method: "GET", path: "/api/policy/check", desc: "run the project's TypeScript plan policies over a saved plan, writing nothing (behold#1308): ?plan=<show -json file, relative to the project>&policy=<file or directory, default policy>; runs chant plan policy with the plan on stdin and answers {view}, a PolicyView whose messages have every value the plan marks sensitive replaced, or {error, code, remedy} with code plan-outside, policy-outside, plan-missing, plan-too-large, plan-unreadable, policy-missing, chant-too-old, chant-missing, plan-policy-failed or plan-policy-unreadable. The view's source carries changes (what the plan changes on each resource a finding names, sensitive values replaced) and ruleFiles (the policy file a rule came from, where certain). After a check, its plan and policy paths are watched and a change sends a policy-input event on /api/events naming them (behold#1313)" },
+        { method: "GET", path: "/api/policy/plans", desc: "the saved show -json plans inside the project, newest first, for the Policy tab to offer (behold#1313): {plans: [{path, modified}], policy, capped}; policy is `policy` when that path exists, else null. Reads only each JSON file's head, sends no content; skips node_modules, .terraform, .git, dist and dot directories, and caps depth, directories and files" },
         { method: "GET", path: "/api/workspace/gates", desc: "a declared workspace's waiting gates from chant workspace status <env> --json (?env=), keyed member/op/gate, with the approver behold would record (#477) as approver and approverIdentity {principal, source, forge, signs}, or approver null and approverRefusal (#690); a policy-override gate carries override {subject, rules, plan, digest, state, spentAt, product, command, source} and no approve path (#519)" },
         { method: "GET", path: "/api/workspace/lane", desc: "the trunk lane (#680): per environment in the members' promotion order, the trunk's commits from chant ci list --json (green, revoked or undecided, with phases, runs and work items), the gates waiting on one, and the releases and deploy records each environment runs, from chant workspace status <env> --json and chant release list --json; the release column (#692): releases newest first, each with its cut, config-only mark, where it runs and waits and the environment it promotes to next, and from chant 0.124.29 its revoked mark with the rollback line and the release gates chant reads as superseded (releaseColumn.full false below it); approver fields as /api/workspace/gates; a chant below 0.124.28 is refused with refusal code chant-too-old" },
         { method: "GET", path: "/api/workspace/stages", desc: "each pipeline stage's state (#1236), from chant workspace status <env> --json (?env=, default the served env) members[].pipeline (chant#5342): env, readAt (when behold asked chant, which leftMs counts from), members [{member, kind, pipeline, stages [{name, canary, after, release, gate, risk, soak, canaryHolds, paused, onVerifyFail, rollback, rollbackHeld, held, queue}]}] with each field as chant wrote it, held from promotionOrder[].held and queue from stageQueues[], others [{member, kind}] for members with no pipeline, all from one status read; behold runs none of the lines; a chant below 0.124.110 is refused with refusal code chant-too-old" },
