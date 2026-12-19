@@ -1,0 +1,114 @@
+---
+title: Check a plan against your policies
+description: See what policy found in each root's plan, and check a saved plan against the project's TypeScript policies.
+prompt: |
+  Read https://intentius.io/behold/using/policy/.
+  Ask me which saved plan to check, and where the policies are if not in `policy/`.
+  Serve this project with `npx @intentius/behold serve .`, then read `GET /api/policy/check?plan=<path>&policy=<path>`.
+  List each denial and warning with its rule and resource, and say whether it can be overridden.
+  Never deploy with the Deploy button, `POST /api/apply` or `POST /api/ci/dispatch`. Gate approvals stay mine as well (`/api/ops/:name/signal/:gate`, `/api/workspace/gates/approve`, `/api/operator/approve/:op/:gate`). Op runs (`/api/ops/:name/run`) and rollbacks (`/api/rollback`) are mine too. Leave `--auto-sync` off, and keep a `behold preview` or `--public` serve read-only.
+---
+
+The **Policy** tab shows what policy found in each root's plan. It has one
+block per root. A block lists the denials, then the warnings, then whether the
+denial can be overridden.
+
+## Check a saved plan
+
+behold runs your TypeScript plan policies over a plan you saved. It needs
+`@intentius/chant` 0.124.129 or newer installed in the project.
+
+1. Save the plan inside the project:
+
+   ```bash
+   terraform plan -out=p
+   terraform show -json p > plans/dev.json
+   ```
+
+   `tofu show -json` works the same way.
+
+2. Open the **Policy** tab. Type the plan's path, `plans/dev.json`, and the
+   policy path. The default is `policy`.
+3. Click **Check**.
+
+behold runs `chant plan policy <policy>` with the plan on stdin. chant runs
+each policy file in its sandbox. The block appears at the top of the tab.
+[Plan policies in TypeScript](https://intentius.io/chant/guide/plan-policies/)
+says how to write one.
+
+The same check is `GET /api/policy/check?plan=plans/dev.json&policy=policy`.
+
+behold does not run `plan` or `show`. It does not read a binary plan file. It
+refuses a plan terragucci stored beside a report, because that plan is already
+redacted. A public view does not run the check.
+
+### When the check is refused
+
+The answer is `{error, code, remedy}`. Nothing runs before these pass:
+
+| `code` | Why |
+|---|---|
+| `plan-outside`, `policy-outside` | The path is not inside the project, after links are followed. |
+| `plan-missing` | The plan file does not exist. |
+| `plan-too-large` | The plan file is over 64 MiB. |
+| `plan-unreadable` | The file is not a `show -json` plan, or the plan errored. |
+| `policy-missing` | The policy path does not exist. |
+| `chant-too-old` | The project's chant is older than 0.124.129, or its version is unknown. |
+| `chant-missing` | chant could not be started. |
+| `plan-policy-failed` | chant could not run the policies. Its message follows. |
+| `plan-policy-unreadable` | chant printed something that is not a verdict. |
+
+No refusal is read as a pass.
+
+## What is redacted
+
+A policy can quote any value in the plan. behold replaces every value the
+plan marks sensitive with `(sensitive value)`. That covers sensitive
+attributes, sensitive outputs and variables declared `sensitive`.
+
+Values the plan marks sensitive are replaced. A value a policy derived from
+one, such as a substring or a hash, is shown as the policy wrote it.
+
+Nothing is kept. The plan and the verdict live for one request. No file is
+written in the project, and the plan is not logged.
+
+## Where a verdict comes from
+
+| Source | What it gives |
+|---|---|
+| terragucci's report | Each root's denials and warnings, the engine, its rules, and whether a rule is hard-mandatory. |
+| `chant/lifecycle` | A denial that can be overridden: the rules and the override line. Not the messages. |
+| A check in the tab | Each finding's rule, resource and message. Nothing records it. |
+
+The block's second line says which one it is. A block from a report reads
+"from the tf-apply report of wave 2 at commit 1a2b3c4d5e6f, 3h ago". A block
+from a check reads "checked by behold at 14:02 UTC over plans/dev.json with
+the policies in policy/".
+
+When a root has one rule, each denial shows that rule. With more than one,
+the report does not say which rule gave which message, so the block lists the
+rules once.
+
+A rule id from a plan engine is shown decoded. The id as recorded is in its
+tooltip.
+
+## Warnings
+
+Warnings are listed after the denials, under "Warnings (these do not refuse
+the plan)". A root that passed with warnings still gets a block. Wave cards
+show only how many warnings a root has.
+
+## Can it be overridden
+
+A block shows an override command only where an override counts. You run the
+command at your shell, with a reason. behold has no button that overrides.
+
+Otherwise the block says why there is none:
+
+- No override: every denial from engine chant is hard-mandatory, since its verdict carries no enforcement level. Change the plan or the policy, then plan again.
+- No override: no-public-subnets is hard-mandatory. Change the plan or the policy, then plan again.
+- No override is recorded for this denial, and the report does not say who may write one. Change the plan or the policy, then plan again.
+- Checked by behold, not by a pipeline: nothing records this denial, so there is nothing to override.
+
+The first line names choudoufu for a choudoufu engine. The second names the
+rules that are hard-mandatory.
