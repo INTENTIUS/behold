@@ -111,6 +111,12 @@ https://intentius.io/behold/using/agents/.
 Never deploy with the Deploy button, `POST /api/apply` or `POST /api/ci/dispatch`. Gate approvals stay mine as well (`/api/ops/:name/signal/:gate`, `/api/workspace/gates/approve`, `/api/operator/approve/:op/:gate`). Op runs (`/api/ops/:name/run`) and rollbacks (`/api/rollback`) are mine too. Leave `--auto-sync` off, and keep a `behold preview` or `--public` serve read-only.
 ```
 
+### Check a plan against your policies
+
+Save a plan with `terraform show -json p > plan.json` or the `tofu` form. In the **Policy** tab, pick it and click **Check**. behold runs the project's TypeScript policies on it with `chant plan policy`, lists each denial and warning, and rings the resources they name on the graph. Save the plan again and it checks again.
+
+[Check a plan against your policies](https://intentius.io/behold/using/policy/) is the reference. [The tutorial](https://intentius.io/tutorials/policy/) starts from an empty directory.
+
 ### Check a project first: `behold doctor`
 
 ```sh
