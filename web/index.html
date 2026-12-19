@@ -405,24 +405,57 @@
       #tab-terragucci .tg-none, #tab-terragucci .tg-ok { color: var(--muted); }
       #tab-terragucci a { color: inherit; }
       /* #506: the audit record's lane, in the tab and in a card's inspect pane. */
-      /* behold#1308: the Policy tab. Rule and resource in small type above each message; warnings in the neutral tone. */
+      /* behold#1308: the Policy tab. A block per verdict: a status pill and the root, counts as pills, each finding a
+         row with its message first and its rule and resource as labels, warnings their own group, the override line a
+         note, and where the verdict came from small at the foot. Denials carry the failed tone (--degraded), warnings
+         the warning tone (--foreign), on the left bar the other panels use (.ws-gate's inset bar, behold#571). */
       #panel-body #tab-policy.active { display: flex; flex-direction: column; gap: var(--s3); font-size: var(--t-caption); }
       #tab-policy .tg-legend { color: var(--muted); }
       #tab-policy .tg-refusal { color: var(--degraded); font-weight: 600; }
-      #tab-policy .ws-gate { background: var(--panel); border: 1px solid var(--rule); border-radius: var(--r-ctl); padding: var(--s2) var(--s3); display: flex; flex-direction: column; gap: 3px; }
-      #tab-policy .policy-failed { border-color: var(--degraded); }
-      #tab-policy .ws-gate-title { font-weight: 600; }
-      #tab-policy .ws-gate-facts, #tab-policy .ws-gate-note, #tab-policy .policy-meta { color: var(--muted); overflow-wrap: anywhere; }
-      #tab-policy .policy-meta { font-size: 0.9em; }
-      #tab-policy .policy-finding { border-top: 1px solid var(--rule); padding-top: var(--s1); }
-      #tab-policy .policy-message { overflow-wrap: anywhere; white-space: pre-wrap; }
-      #tab-policy .policy-warnings { color: var(--muted); }
-      #tab-policy .policy-error { color: var(--degraded); overflow-wrap: anywhere; white-space: pre-wrap; }
-      #tab-policy .tg-command { font-family: var(--font-mono); overflow-wrap: anywhere; }
-      #tab-policy .policy-form { display: flex; flex-wrap: wrap; gap: var(--s2); align-items: end; }
-      #tab-policy .policy-form label { display: flex; flex-direction: column; gap: 2px; color: var(--muted); }
-      #tab-policy .policy-form input { font-family: var(--font-mono); }
+      #tab-policy .policy-refusal { display: flex; flex-direction: column; gap: 2px; overflow-wrap: anywhere; }
+      #tab-policy .policy-form { display: grid; grid-template-columns: auto 1fr auto; gap: var(--s1) var(--s2); align-items: center; }
+      #tab-policy .policy-form label { color: var(--muted); }
+      #tab-policy .policy-form input { font: var(--t-caption) var(--font-mono); min-width: 0; padding: 3px var(--s1); background: var(--bg); color: var(--fg); border: 1px solid var(--line); border-radius: var(--r-ctl); }
+      #tab-policy .policy-form input[name="plan"] { grid-column: 2 / 4; }
+      #tab-policy .policy-help { font-family: var(--font-mono); font-size: 0.95em; overflow-wrap: anywhere; }
+      #tab-policy .policy-block { background: var(--panel); border: 1px solid var(--line); border-radius: var(--r-ctl); padding: var(--s2) var(--s3); display: flex; flex-direction: column; gap: var(--s2); }
+      #tab-policy .policy-block.policy-failed { --bar: var(--bar-degraded); }
+      #tab-policy .policy-head { display: flex; align-items: center; gap: var(--s2); min-width: 0; }
+      #tab-policy .policy-status { flex: none; font-weight: 700; text-transform: uppercase; letter-spacing: .04em; font-size: 0.85em; padding: 2px var(--s1); border-radius: var(--r-ctl); color: var(--bg); background: var(--bar-neutral); }
+      #tab-policy .policy-status-denied, #tab-policy .policy-status-error { background: var(--bar-degraded); }
+      #tab-policy .policy-root { font: 600 var(--t-caption) var(--font-mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; flex: 1; }
+      #tab-policy .policy-clear { flex: none; background: none; border: none; color: var(--muted); cursor: pointer; font-size: var(--t-body); line-height: 1; padding: 0 2px; }
+      #tab-policy .policy-clear:hover { color: var(--fg); }
+      #tab-policy .policy-counts { display: flex; flex-wrap: wrap; gap: var(--s1); }
+      #tab-policy .policy-pill { font-size: 0.9em; padding: 1px var(--s2); border-radius: 999px; border: 1px solid var(--line); color: var(--muted); font-variant-numeric: tabular-nums; }
+      #tab-policy .policy-pill-failed { color: var(--degraded); border-color: var(--degraded); font-weight: 600; }
+      #tab-policy .policy-pill-warning { color: var(--foreign); border-color: var(--foreign); font-weight: 600; }
+      #tab-policy .policy-error { color: var(--degraded); overflow-wrap: anywhere; white-space: pre-wrap; font-family: var(--font-mono); }
+      #tab-policy .policy-rules { color: var(--muted); overflow-wrap: anywhere; }
+      .policy-finding { position: relative; display: flex; flex-direction: column; gap: 2px; padding: var(--s1) var(--s2) var(--s1) var(--s3); border-radius: var(--r-ctl); background: var(--bg); }
+      .policy-finding::before { content: ""; position: absolute; left: 0; top: 0; bottom: 0; width: 3px; border-radius: var(--r-ctl) 0 0 var(--r-ctl); background: var(--bar-neutral); }
+      .policy-finding.policy-denial::before { background: var(--bar-degraded); }
+      .policy-finding.policy-warning::before { background: var(--bar-foreign); }
+      .policy-finding.on-graph { cursor: pointer; }
+      .policy-finding.on-graph:hover, .policy-finding.on-graph:focus-visible { background: var(--active); outline: none; }
+      .policy-message { color: var(--fg); font-size: var(--t-body); overflow-wrap: anywhere; white-space: pre-wrap; }
+      .policy-meta { display: flex; flex-wrap: wrap; gap: 2px var(--s2); color: var(--muted); font-size: 0.92em; }
+      .policy-resource { font-family: var(--font-mono); overflow-wrap: anywhere; }
+      .policy-rule { overflow-wrap: anywhere; }
+      .policy-off { font-style: italic; }
+      #tab-policy .policy-warnings { display: flex; flex-direction: column; gap: var(--s1); }
+      #tab-policy .policy-group { color: var(--muted); font-weight: 600; text-transform: uppercase; letter-spacing: .04em; font-size: 0.85em; }
+      #tab-policy .policy-override { color: var(--ink2); background: var(--well); border-radius: var(--r-ctl); padding: var(--s1) var(--s2); overflow-wrap: anywhere; }
+      #tab-policy .policy-command { display: flex; gap: var(--s2); align-items: start; }
+      #tab-policy .tg-command { font-family: var(--font-mono); overflow-wrap: anywhere; flex: 1; }
+      #tab-policy .policy-foot { color: var(--muted); font-size: 0.9em; border-top: 1px solid var(--line); padding-top: var(--s1); overflow-wrap: anywhere; }
+      #tab-policy .policy-footnote { text-decoration: underline dotted; cursor: help; }
+      #tab-policy .policy-legend { display: flex; flex-wrap: wrap; gap: var(--s1) var(--s3); align-items: center; color: var(--muted); }
+      #tab-policy .policy-key::before { content: ""; display: inline-block; width: 9px; height: 9px; border-radius: 2px; border: 2px solid var(--muted); margin-right: var(--s1); vertical-align: -1px; }
+      #tab-policy .policy-key-failed::before { border-color: var(--degraded); }
+      #tab-policy .policy-key-warning::before { border-color: var(--foreign); border-style: dashed; }
       #tab-policy a { color: inherit; }
+      .policy-inspect { display: flex; flex-direction: column; gap: var(--s1); font-size: var(--t-caption); }
       #tab-terragucci .tg-timeline-title { font-weight: 600; border-top: 1px solid var(--rule); padding-top: var(--s2); }
       .tg-timeline { display: flex; flex-direction: column; gap: 3px; font-size: var(--t-caption); }
       /* #680: the trunk lane. */
@@ -648,6 +681,10 @@
          drift hues own saturation now, and "which node am I looking at" earns
          one of them. */
       .sel rect, .sel path, .sel > rect { stroke: var(--pending) !important; stroke-width: 2.5 !important; }
+      /* behold#1308: a selected card keeps its policy ring's tone; the selection outline is the card's own. */
+      .sel[data-policy-mark="failed"] > rect[data-policy-mark="ring"] { stroke: var(--degraded) !important; stroke-width: 3 !important; }
+      .sel[data-policy-mark="warning"] > rect[data-policy-mark="ring"] { stroke: var(--foreign) !important; stroke-width: 3 !important; }
+      .sel > rect[data-policy-mark="pill"] { stroke: none !important; }
       /* #881: a trace's hops, open or closed; the cards it doesn't touch fade. */
       #graph svg.tracing g[data-node-id]:not(.trace-open):not(.trace-closed) { opacity: .3; }
       #graph g.trace-open > rect { stroke: var(--managed) !important; stroke-width: 2.5 !important; }
@@ -773,8 +810,12 @@
       #panel.dragging #panel-tabs { cursor: grabbing; }
       #panel.collapsed #panel-tabs { border-bottom: none; border-radius: calc(var(--r-shell) - 1px); }
       #panel.collapsed #panel-body { display: none; }
-      #panel-tabs button[data-tab] { flex: 1; background: none; border: none; border-radius: var(--r-ctl);
-        color: var(--muted); font: var(--t-caption)/1 var(--font-ui); padding: var(--s2) 0; cursor: pointer; }
+      /* behold#1308: tabs come and go (Policy, Terragucci, Trunk...), so they sit in a grid of equal cells that
+         adds a row rather than packing labels until they touch. ⌘K and the chevron stay at the strip's right. */
+      #panel-tablist { flex: 1; min-width: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(66px, 1fr)); gap: 2px; }
+      #panel-tabs button[data-tab] { min-width: 0; overflow: hidden; text-overflow: ellipsis; background: none; border: none; border-radius: var(--r-ctl);
+        color: var(--muted); font: var(--t-caption)/1 var(--font-ui); padding: var(--s2) 2px; cursor: pointer; white-space: nowrap; }
+      #panel-tabs button[data-tab]:not(.active):hover { background: color-mix(in srgb, var(--active) 45%, transparent); }
       #panel-tabs button[data-tab]:hover { color: var(--fg); }
       #panel-tabs button[data-tab].active { color: var(--fg); background: var(--active); font-weight: 600; }
       /* #476: framed in a host pane. Deploying and the theme are the host's
@@ -825,8 +866,8 @@
       .k-pop-change { color: var(--pending); }
       .k-pop-same { color: var(--muted); }
       .k-root::before { content: ""; display: inline-block; width: 0.6em; height: 0.6em; border-radius: 50%; background: var(--k-root); margin: 0 0.3em 0.1em 0.05em; vertical-align: middle; }
-      #panel-tabs #hintk { flex: none; align-self: center; padding: 2px var(--s2); margin-left: 2px; }
-      #panel-collapse { flex: none; align-self: center; background: none; border: none; color: var(--muted);
+      #panel-tabs #hintk { flex: none; align-self: flex-start; margin-top: 3px; padding: 2px var(--s2); margin-left: 2px; }
+      #panel-collapse { flex: none; align-self: flex-start; margin-top: 3px; background: none; border: none; color: var(--muted);
         font-size: var(--t-body); cursor: pointer; line-height: 1; padding: 2px var(--s1); }
       #panel-collapse:hover { color: var(--fg); }
       #panel-body { overflow-y: auto; max-height: min(62vh, 540px); padding: var(--s3) var(--s4);
@@ -1331,11 +1372,13 @@
            the ⌘K pill + collapse chevron. Collapse hides only the body: the
            panel collapses TO the strip. -->
       <div id="panel-tabs" title="Drag to move — snaps to edges and corners. Double-click to collapse.">
-        <button data-tab="view" class="active">View</button>
-        <button data-tab="scope">Scope</button>
-        <button data-tab="substrates">Substrates</button>
-        <button data-tab="model">Model</button>
-        <button data-tab="deploy">Deploy</button>
+        <div id="panel-tablist">
+          <button data-tab="view" class="active">View</button>
+          <button data-tab="scope">Scope</button>
+          <button data-tab="substrates">Substrates</button>
+          <button data-tab="model">Model</button>
+          <button data-tab="deploy">Deploy</button>
+        </div>
         <span id="hintk" title="Command palette — deploy, apply, reset, bring up, lens/zoom, env/stack/tier, export… (⌘K / Ctrl+K)">⌘K</span>
         <button id="panel-collapse" title="Collapse">▾</button>
       </div>

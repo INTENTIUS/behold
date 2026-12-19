@@ -71,6 +71,7 @@ describe("policyBlock", () => {
     expect(b.warningsHeading).toBe(WARNINGS_HEADING);
     expect(WARNINGS_HEADING).toBe("Warnings (these do not refuse the plan)");
     expect(b.header).toBe("envs/prod/vpc · engine conftest · 1 denial · 2 warnings");
+    expect(b).toMatchObject({ status: "denied", root: "envs/prod/vpc", engine: "conftest", counts: { denials: 1, warnings: 2 } });
     expect(b.source).toBe("from the tf-apply report of wave 2 at commit 1a2b3c4d5e6f, 3h ago");
   });
 
@@ -99,6 +100,7 @@ describe("policyBlock", () => {
   it("says engine not recorded when the source does not name one", () => {
     const b = policyBlock(fromReport({ result: "denied", denials: ["a.b: no"], warnings: [], rules: ["r"] }, null), NOW);
     expect(b.header).toBe("envs/prod/vpc · engine not recorded · 1 denial · 0 warnings");
+    expect(b.engine).toBeNull();
   });
 
   it("gives a root that passed with warnings its own block, in the neutral tone, with no override line", () => {
@@ -107,6 +109,7 @@ describe("policyBlock", () => {
     expect(b.title).toBe("envs/prod/vpc: passed, 2 warnings");
     expect(blockTitle(view)).toBe(b.title);
     expect(b.tone).toBe("neutral");
+    expect(b.status).toBe("passed");
     expect(b.overrideLine).toBeNull();
     expect(b.denials).toEqual([]);
   });

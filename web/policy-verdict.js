@@ -102,6 +102,9 @@ export function blockTitle(view) {
   return view.warnings.length ? `${view.root}: passed, ${plural(view.warnings.length, "warning")}` : `${view.root}: passed`;
 }
 
+/** The status a block's title starts with. */
+export const STATUS_WORDS = { denied: "denied", passed: "passed", error: "could not run" };
+
 /**
  * One root's block: everything the verdict says, drawn once. Engine and override state are said once for the block,
  * never per finding. Warnings are their own list, in the neutral tone. A command shows only where an override counts.
@@ -110,6 +113,11 @@ export function policyBlock(view, now = new Date()) {
   const unpaired = view.source.kind === "report" && view.rules.length > 1;
   return {
     title: blockTitle(view),
+    // The title's parts, for a block drawn as a status, a name and counts.
+    status: STATUS_WORDS[view.result] || view.result,
+    root: view.root,
+    engine: view.engine || null,
+    counts: { denials: view.denials.length, warnings: view.warnings.length },
     tone: view.result === "passed" ? "neutral" : "failed",
     header: `${view.root} · ${view.engine ? `engine ${view.engine}` : "engine not recorded"} · ${plural(view.denials.length, "denial")} · ${plural(view.warnings.length, "warning")}`,
     source: sourceLine(view.source, now),

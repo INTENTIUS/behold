@@ -141,8 +141,10 @@ export function addPanelTab(id, label, title) {
   b.textContent = label;
   if (title) b.title = title;
   b.addEventListener("click", () => setPanelTab(id));
-  // Before the ⌘K pill + collapse chevron, which are not tabs.
-  document.getElementById("panel-tabs").insertBefore(b, document.getElementById("hintk"));
+  // behold#1308: in the tab grid, which wraps; an older page with no grid takes it before ⌘K.
+  const list = document.getElementById("panel-tablist");
+  if (list) list.appendChild(b);
+  else document.getElementById("panel-tabs").insertBefore(b, document.getElementById("hintk"));
   const section = document.createElement("section");
   section.dataset.tab = id;
   document.getElementById("panel-body").appendChild(section);

@@ -38,91 +38,147 @@ export function checkUrl(plan, policy) {
   return `/api/policy/check?${q}`;
 }
 
-/** What the tab says when it has nothing to show. */
-export const EMPTY = "No policy verdict yet. A terragucci report with policy on shows one per root, and Check runs the project's TypeScript policies over a saved plan.";
+/** What the tab says when it has nothing to show: with the form, nothing more is needed. */
+export const EMPTY = "No policy verdict in the reports.";
 
-export const CHECK_HELP = "Save a plan in the project with terraform show -json p > plans/dev.json (or tofu show -json), then check it with the policies in policy/.";
+/** Shown under the form until the first check. */
+export const CHECK_HELP = "Save one with terraform show -json p > plans/dev.json";
 
-/** One block as DOM. `ui` is {button, copy, link}. */
-export function blockElement(view, now, ui) {
+const el = (tag, cls, text) => {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text !== undefined) e.textContent = text;
+  return e;
+};
+const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
+
+/**
+ * One finding as a row: the message first, then its rule and resource as labels. `kind` is `denial` or `warning`.
+ * `place` is where it is on the graph ({node} or {why}); with a node the row is a button that shows it there. The
+ * Inspect pane draws a card's findings with the same function, with `engine` in the labels.
+ */
+export function findingElement(f, kind, { place = null, engine = null, onFinding = null } = {}) {
+  const row = el("div", `policy-finding policy-${kind}`);
+  row.appendChild(el("div", "policy-message", f.message));
+  const meta = el("div", "policy-meta");
+  if (f.rule) {
+    const r = el("span", "policy-rule", f.rule);
+    r.title = `rule ${f.ruleTitle || f.rule}`;
+    meta.appendChild(r);
+  }
+  if (f.resource) {
+    const r = el("span", "policy-resource", f.resource);
+    r.title = "resource";
+    meta.appendChild(r);
+  }
+  if (engine) meta.appendChild(el("span", "policy-engine", `engine ${engine}`));
+  if (place && place.why) {
+    const off = el("span", "policy-off", "not on graph");
+    off.title = place.why;
+    meta.appendChild(off);
+  }
+  if (meta.childNodes.length) row.appendChild(meta);
+  if (place && place.node && onFinding) {
+    row.classList.add("on-graph");
+    row.tabIndex = 0;
+    row.setAttribute("role", "button");
+    row.title = "Show on the graph";
+    const go = () => onFinding(place.node);
+    row.addEventListener("click", go);
+    row.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        go();
+      }
+    });
+  }
+  return row;
+}
+
+/** One block as DOM. `ui` is {button, copy, link, reportHref?, onFinding?, onClear?}; `place` is the view's places on the graph. */
+export function blockElement(view, now, ui, place = null) {
   const b = policyBlock(view, now);
-  const box = document.createElement("div");
-  box.className = `ws-gate policy-block policy-${b.tone}`;
+  const box = el("div", `ws-gate policy-block policy-${b.tone}`);
   box.id = blockId(view.root);
-  const add = (cls, text, title) => {
-    const el = document.createElement("div");
-    el.className = cls;
-    el.textContent = text;
-    if (title) el.title = title;
-    box.appendChild(el);
-    return el;
-  };
-  add("ws-gate-title", b.title);
-  add("ws-gate-facts", b.header);
-  const src = add("ws-gate-note", b.source);
-  if (view.source.kind === "report" && ui.reportHref) src.append(" · ", ui.link("report", ui.reportHref(view.source.report)));
-  if (b.rules) add("ws-gate-note", `${b.rulesLine} Rules: ${b.rules.map((r) => r.text).join(", ")}`);
-  if (b.error) add("policy-error", b.error);
-  const finding = (f) => {
-    const row = document.createElement("div");
-    row.className = "policy-finding";
-    const meta = [f.rule ? `rule ${f.rule}` : "", f.resource || ""].filter(Boolean).join(" · ");
-    if (meta) {
-      const m = document.createElement("div");
-      m.className = "policy-meta";
-      m.textContent = meta;
-      if (f.ruleTitle) m.title = f.ruleTitle;
-      row.appendChild(m);
-    }
-    const msg = document.createElement("div");
-    msg.className = "policy-message";
-    msg.textContent = f.message;
-    row.appendChild(msg);
-    return row;
-  };
-  for (const f of b.denials) box.appendChild(finding(f));
+  // The head: a status pill, the root, and the counts as pills.
+  const head = el("div", "policy-head");
+  const status = el("span", `policy-status policy-status-${view.result}`, b.status);
+  status.title = b.title;
+  const root = el("span", "policy-root", b.root);
+  root.title = b.title;
+  head.append(status, root);
+  if (view.source.kind === "local" && ui.onClear) {
+    const clear = ui.button("×", "policy-clear", () => ui.onClear(view.root));
+    clear.title = "Clear this check and its marks";
+    clear.setAttribute("aria-label", "Clear this check");
+    head.appendChild(clear);
+  }
+  box.appendChild(head);
+  const counts = el("div", "policy-counts");
+  if (b.counts.denials) counts.appendChild(el("span", "policy-pill policy-pill-failed", plural(b.counts.denials, "denial")));
+  if (b.counts.warnings) counts.appendChild(el("span", "policy-pill policy-pill-warning", plural(b.counts.warnings, "warning")));
+  const engine = el("span", "policy-pill", b.engine ? b.engine : "engine not recorded");
+  engine.title = b.header;
+  counts.appendChild(engine);
+  box.appendChild(counts);
+  if (b.error) box.appendChild(el("div", "policy-error", b.error));
+  if (b.rules) {
+    const r = el("div", "policy-rules", `rules ${b.rules.map((x) => x.text).join(", ")}`);
+    r.title = b.rulesLine;
+    box.appendChild(r);
+  }
+  const at = (kind, i) => (place ? place[kind][i] : null);
+  b.denials.forEach((f, i) => box.appendChild(findingElement(f, "denial", { place: at("denials", i), onFinding: ui.onFinding })));
   if (b.warnings.length) {
-    const w = document.createElement("div");
-    w.className = "policy-warnings";
-    const h = document.createElement("div");
-    h.className = "policy-meta";
-    h.textContent = b.warningsHeading;
+    const w = el("div", "policy-warnings");
+    const h = el("div", "policy-group", "Warnings");
+    h.title = b.warningsHeading;
     w.appendChild(h);
-    for (const f of b.warnings) w.appendChild(finding(f));
+    b.warnings.forEach((f, i) => w.appendChild(findingElement(f, "warning", { place: at("warnings", i), onFinding: ui.onFinding })));
     box.appendChild(w);
   }
-  if (b.overrideLine) add("ws-gate-note", b.overrideLine);
+  if (b.overrideLine) box.appendChild(el("div", "policy-override", b.overrideLine));
   if (b.command) {
-    const cmd = document.createElement("code");
-    cmd.className = "tg-command";
-    cmd.textContent = b.command;
+    const line = el("div", "policy-command");
+    const cmd = el("code", "tg-command", b.command);
     const copy = ui.button("Copy", "", () => ui.copy(b.command, copy));
     copy.title = "Copy the line. Run it at your shell with a reason: the override is yours, in git.";
-    box.append(cmd, copy);
+    line.append(cmd, copy);
+    box.appendChild(line);
   }
-  if (b.footnote) add("ws-gate-note policy-footnote", b.footnote);
+  const foot = el("div", "policy-foot");
+  const src = el("span", "", b.source);
+  foot.appendChild(src);
+  if (view.source.kind === "report" && ui.reportHref) foot.append(" · ", ui.link("report", ui.reportHref(view.source.report)));
+  if (b.footnote) {
+    foot.append(" · ");
+    const note = el("span", "policy-footnote", "sensitive values replaced");
+    note.title = b.footnote;
+    foot.appendChild(note);
+  }
+  box.appendChild(foot);
   return box;
 }
 
 /**
  * The whole tab. `state` is {answer, lane, checks, refusal, checking, plan, policy}; `ui` adds {onCheck(plan, policy),
- * canCheck}. The form is drawn only where behold may run the check (not a static export, a public view or an embed).
+ * canCheck, places(views)?, legend?}. The form is drawn only where behold may run the check (not a static export, a
+ * public view or an embed). `ui.places` answers each view's places on the graph (web/policy-marks.js), `ui.legend` the
+ * marks' legend rows.
  */
 export function renderPolicyPanel(host, state, now, ui) {
   host.replaceChildren();
   if (ui.canCheck) {
-    const form = document.createElement("form");
-    form.className = "policy-form";
+    const form = el("form", "policy-form");
     const field = (name, label, value, placeholder) => {
-      const l = document.createElement("label");
-      l.textContent = label;
+      const l = el("label", "", label);
       const i = document.createElement("input");
       i.name = name;
       i.value = value;
       i.placeholder = placeholder;
       i.spellcheck = false;
-      l.appendChild(i);
-      form.appendChild(l);
+      form.append(l, i);
+      l.htmlFor = i.id = `policy-${name}`;
       return i;
     };
     const plan = field("plan", "Plan", state.plan || "", "plans/dev.json");
@@ -136,26 +192,27 @@ export function renderPolicyPanel(host, state, now, ui) {
       ui.onCheck(plan.value, policy.value);
     });
     host.appendChild(form);
-    const help = document.createElement("div");
-    help.className = "tg-legend";
-    help.textContent = CHECK_HELP;
-    host.appendChild(help);
+    if (!(state.checks || []).length && !state.refusal) host.appendChild(el("div", "tg-legend policy-help", CHECK_HELP));
   }
   if (state.refusal) {
-    const err = document.createElement("div");
-    err.className = "tg-refusal";
-    err.textContent = state.refusal.error;
-    const fix = document.createElement("div");
-    fix.className = "tg-legend";
-    fix.textContent = state.refusal.remedy || "";
-    host.append(err, fix);
+    const err = el("div", "policy-refusal");
+    err.appendChild(el("div", "tg-refusal", state.refusal.error));
+    if (state.refusal.remedy) err.appendChild(el("div", "tg-legend", state.refusal.remedy));
+    host.appendChild(err);
   }
   const views = policyViews(state.answer, state.lane, state.checks);
-  if (!views.length) {
-    const none = document.createElement("div");
-    none.className = "tg-legend";
-    none.textContent = EMPTY;
-    host.appendChild(none);
+  if (!views.length && !ui.canCheck) host.appendChild(el("div", "tg-legend", EMPTY));
+  const places = ui.places ? ui.places(views) : null;
+  const legend = ui.legend ? ui.legend() : [];
+  if (legend.length) {
+    const row = el("div", "policy-legend");
+    row.title = "The cards these findings name are marked on the graph.";
+    row.appendChild(el("span", "", "On graph:"));
+    for (const r of legend) {
+      const k = el("span", `policy-key policy-key-${r.tone}`, r.label);
+      row.appendChild(k);
+    }
+    host.appendChild(row);
   }
-  for (const v of views) host.appendChild(blockElement(v, now, ui));
+  views.forEach((v, i) => host.appendChild(blockElement(v, now, ui, places ? places[i] : null)));
 }
