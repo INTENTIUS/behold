@@ -60,7 +60,7 @@
     "@aws-sdk/credential-providers": "^3.1189.0",
     "@cdktn/hcl2json": "^0.24.0",
     "@hono/node-server": "^2.0.5",
-    "@intentius/chant": "^0.124.128",
+    "@intentius/chant": "^0.124.129",
     "@intentius/chant-lexicon-k8s": "0.126.0",
     "@intentius/chant-lexicon-otel": "0.124.102",
     "@intentius/chant-lexicon-prometheus": "0.124.101",
