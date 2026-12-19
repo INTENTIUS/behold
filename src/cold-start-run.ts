@@ -89,7 +89,8 @@ import type { Context, Hono } from "hono";
 import { hostedFindings, rootsOf } from "./cold-start.ts";
 import { KEPT_MARK, keptValueEdits, generatedBlocks, maskSecretImportIds, addValueImport, retireValueImports, valueSites, solveTemplate, siteWords, secretId, valueImportsFile } from "./cold-start-values.ts";
 import { valueProvider } from "./cold-start-backend.ts";
-import { applyBackendEdit, applyRemoteStateEdit, backendEdit, editSha, findBackendBlock, hostedJsonFile, lineDiff, ignoreChangesEdit, argumentValueEdit, ignoredNow, removeIgnoreEdit, unfinishedOps, commonStem, oldServiceHits, outputNames, outsideResources, moduleCalls, localModuleDirs, setAsideEdit, keepReadersPlan, instanceAsideEdit, instanceReaders, readsOnlyForOrder, dropDependsOnEdit, putBackEdit, SET_ASIDE_MARK, sensitiveVariables, tfvarsSetting, planSecrets, type OldServiceHit, moduleCopyTargets, moduleSubdir, moduleSourceEdit, registryName, remoteModules, valuesEdit, versionNotes, writeFileEdit, type FileEdit, cloudWorkspaceName, deploymentHint, findCloudBlock, localStatePath, planSummary, readPlanJson, remoteReads, sensitiveChanged, SENSITIVE_CHANGED, SENSITIVE_MASK, remoteStateEdit, stateKey, supportsLockfile, updatesFromText, upstreamCandidates, type StatePlace, type PlanValues } from "./cold-start-backend.ts";
+import { applyBackendEdit, applyRemoteStateEdit, backendEdit, editSha, findBackendBlock, hostedJsonFile, lineDiff, ignoreChangesEdit, argumentValueEdit, ignoredNow, removeIgnoreEdit, unfinishedOps, commonStem, oldServiceHits, outputNames, outsideResources, moduleCalls, localModuleDirs, setAsideEdit, keepReadersPlan, instanceAsideEdit, instanceReaders, readsOnlyForOrder, dropDependsOnEdit, putBackEdit, SET_ASIDE_MARK, sensitiveVariables, tfvarsSetting, planSecrets, type OldServiceHit, moduleCopyTargets, moduleSubdir, moduleSourceEdit, registryName, remoteModules, valuesEdit, versionNotes, writeFileEdit, type FileEdit, cloudWorkspaceName, deploymentHint, findCloudBlock, localStatePath, planSummary, readPlanJson, remoteReads, SENSITIVE_CHANGED, SENSITIVE_MASK, remoteStateEdit, stateKey, supportsLockfile, updatesFromText, upstreamCandidates, type StatePlace, type PlanValues } from "./cold-start-backend.ts";
+import { maskBy, redactPlanJson } from "./plan-redact.ts";
 // @ts-expect-error plain browser ESM: the old backend's follow-ups, the same words the guide says
 import { bucketObjects, CASE_BLIND_IDS, LOCK_CREATED_BY, LOCK_REWRITTEN_BY, chdirLine, everyRunOnly, oldBackendSteps, ownershipOf } from "../web/cold-start-steps.js";
 import { applyEstateOutputsEdit, enginePlanRead, estateOutputsEdit, publishedOutputs, publishedValues } from "./cold-start-outputs.ts";
@@ -6540,67 +6541,8 @@ export interface Advice {
 
 const MASKED = SENSITIVE_MASK;
 
-/** A value with each part its sensitivity mark calls true replaced. */
-function maskBy(value: unknown, mark: unknown): unknown {
-  if (mark === true) return value === null || value === undefined ? value : MASKED;
-  if (Array.isArray(value) && Array.isArray(mark)) return value.map((v, i) => maskBy(v, mark[i]));
-  if (value && typeof value === "object" && mark && typeof mark === "object" && !Array.isArray(value)) return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, maskBy(v, (mark as Record<string, unknown>)[k])]));
-  return value;
-}
-
-/** Two sensitivity marks as one: a part marked on either side is marked. */
-function unionMarks(x: unknown, y: unknown): unknown {
-  if (x === true || y === true) return true;
-  if (Array.isArray(x) || Array.isArray(y)) {
-    const a = Array.isArray(x) ? x : [];
-    const b = Array.isArray(y) ? y : [];
-    return Array.from({ length: Math.max(a.length, b.length) }, (_, i) => unionMarks(a[i], b[i]));
-  }
-  if ((x && typeof x === "object") || (y && typeof y === "object")) {
-    const a = (x && typeof x === "object" ? x : {}) as Record<string, unknown>;
-    const b = (y && typeof y === "object" ? y : {}) as Record<string, unknown>;
-    return Object.fromEntries([...new Set([...Object.keys(a), ...Object.keys(b)])].map((k) => [k, unionMarks(a[k], b[k])]));
-  }
-  return false;
-}
-
-/** A plan's JSON with every sensitive value masked: by the plan's own marks, by the configuration's sensitive variables, and by `secretNames`. */
-export function redactPlanJson(doc: unknown, secretNames: readonly string[] = []): unknown {
-  if (!doc || typeof doc !== "object") return doc;
-  const d = JSON.parse(JSON.stringify(doc)) as Record<string, any>;
-  const sensitiveVars = new Set<string>(secretNames);
-  for (const [k, v] of Object.entries((d.configuration?.root_module?.variables ?? {}) as Record<string, { sensitive?: boolean }>)) if (v?.sensitive) sensitiveVars.add(k);
-  for (const k of Object.keys(d.variables ?? {})) if (sensitiveVars.has(k) && d.variables[k] && "value" in d.variables[k]) d.variables[k].value = MASKED;
-  for (const rc of d.resource_drift ?? []) {
-    if (!rc?.change) continue;
-    rc.change.before = maskBy(rc.change.before, rc.change.before_sensitive);
-    rc.change.after = maskBy(rc.change.after, rc.change.after_sensitive);
-  }
-  for (const rc of d.resource_changes ?? []) {
-    if (!rc?.change) continue;
-    // Which secrets the apply changes is known only before the values are masked: kept as names, never values.
-    rc.change[SENSITIVE_CHANGED] = sensitiveChanged(rc.change);
-    // A value marked sensitive on either side is masked on both: the side left bare would hold the secret,
-    // and would differ from the masked side though the value is the same.
-    const both = unionMarks(rc.change.before_sensitive, rc.change.after_sensitive);
-    rc.change.before = maskBy(rc.change.before, both);
-    rc.change.after = maskBy(rc.change.after, both);
-  }
-  const walk = (m: any) => {
-    if (!m) return;
-    for (const r of m.resources ?? []) if (r) r.values = maskBy(r.values, r.sensitive_values);
-    for (const c of m.child_modules ?? []) walk(c);
-  };
-  walk(d.planned_values?.root_module);
-  walk(d.prior_state?.values?.root_module);
-  // An output is kept in clear only when the plan says it is not sensitive; the prior state's outputs are values too.
-  for (const outs of [d.planned_values?.outputs, d.prior_state?.values?.outputs]) {
-    if (!outs || typeof outs !== "object") continue;
-    for (const [k, o] of Object.entries(outs as Record<string, { sensitive?: boolean; value?: unknown }>)) if (o && typeof o === "object" && o.sensitive !== false && "value" in o) outs[k] = { ...o, value: MASKED };
-  }
-  for (const [k, o] of Object.entries((d.output_changes ?? {}) as Record<string, any>)) if (o) d.output_changes[k] = { ...o, before: maskBy(o.before, unionMarks(o.before_sensitive, o.after_sensitive)), after: maskBy(o.after, unionMarks(o.before_sensitive, o.after_sensitive)) };
-  return d;
-}
+// redactPlanJson and maskBy live in src/plan-redact.ts (behold#1308), shared with the policy check.
+export { redactPlanJson };
 
 /** The arguments of a planned or prior resource the later steps read: its id, its arn and its tags. */
 const KEPT_RESOURCE_VALUES = ["id", "arn", "tags", "tags_all"] as const;
