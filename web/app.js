@@ -19,7 +19,9 @@ import { waveListKey, waveListOf } from "./kiosk-wave-list.js";
 import { shiftInto } from "./float-place.js"; // behold#764
 import { cssString, hoverCss, hoverFromMessage, hoverLinks, hoverMessage, isLightBg, rootPaint, rootText } from "./kiosk-roots.js";
 import { gateCards } from "./workspace-gates.js";
-import { cornerOf, doraLine, estateLine, hrefOf as tgHref, legend as tgLegend, markLine, recentRows as tgRecentRows, rootRows as tgRootRows, waveCards } from "./terragucci.js";
+import { cornerOf, doraLine, estateLine, hrefOf as tgHref, legend as tgLegend, markLine, recentRows as tgRecentRows, refusedWaveCards, rootRows as tgRootRows, waveCards } from "./terragucci.js";
+import { blockId as policyBlockId, checkUrl as policyCheckUrl, findingElement as policyFindingEl, policyViews, renderPolicyPanel } from "./policy-panel.js";
+import { markLegend as policyLegend, markTag as policyTag, markTitle as policyTitle, policyMarks } from "./policy-marks.js";
 import { laneElement as tgLane, rootOfCard as tgRootOfCard, historyElement as tgHistoryLane } from "./terragucci-timeline.js";
 import { gateCardElement, renderLane } from "./terragucci-lifecycle.js";
 import { renderReleases } from "./releases.js";
@@ -1318,6 +1320,18 @@ function inspect(node) {
     h.textContent = csInspectHeading(csAnswer);
     panel.appendChild(h);
     for (const e of csEntries) panel.appendChild(csEntryEl(e));
+  }
+  // behold#1308: what policy found on this card, drawn as the Policy tab draws a finding.
+  const pm = policyMarksNow().nodes[node.id];
+  if (pm) {
+    const h = document.createElement("h3");
+    h.textContent = "policy";
+    panel.appendChild(h);
+    const box = document.createElement("div");
+    box.className = "policy-inspect";
+    for (const f of pm.denials) box.appendChild(policyFindingEl(f, "denial", { engine: f.engine }));
+    for (const f of pm.warnings) box.appendChild(policyFindingEl(f, "warning", { engine: f.engine }));
+    panel.appendChild(box);
   }
   // #683: the feature flags of this card's member, in the environment the Flags tab draws.
   const flRows = flAnswer && flOn ? flFlagsFor(flAnswer, nodeMember(node.id), flEnv) : [];
@@ -3426,6 +3440,14 @@ function paintWorkspaceGates() {
       note.className = "ws-gate-note";
       note.textContent = c.note;
       box.appendChild(note);
+    }
+    // behold#1308: an override card says the ledger holds the rules, not the messages, and links the run that has them.
+    if (c.recorded) {
+      const rec = document.createElement("div");
+      rec.className = "ws-gate-note";
+      rec.textContent = c.recorded;
+      if (c.run) rec.append(" · ", tgLink("run", c.run));
+      box.appendChild(rec);
     }
     if (c.button && !previewMode && !staticMode) {
       const b = button(c.button.label, "approve", () => approveWorkspaceGate(c.key, b));
@@ -7285,6 +7307,8 @@ function tgLink(text, href) {
   return a;
 }
 function renderTerragucciPanel() {
+  // behold#1308: the Policy tab reads the same answer and lane.
+  renderPolicyTab();
   if (!tgHost) {
     // behold#1228: another product's report store (plywood's) gets a tab named for what it holds.
     const other = tgAnswer && tgAnswer.product && tgAnswer.product !== "terragucci" ? tgAnswer.product : null;
@@ -7383,6 +7407,55 @@ function renderTerragucciPanel() {
     box.append(note, links);
     host.appendChild(box);
   }
+  // behold#1308: a wave terragucci refused for policy, from its report: each root's first messages, and no command
+  // where the denial cannot be overridden.
+  for (const w of refusedWaveCards(a, now)) {
+    const box = document.createElement("div");
+    box.className = "ws-gate tg-failed";
+    const title = document.createElement("div");
+    title.className = "ws-gate-title";
+    title.textContent = w.title;
+    const facts = document.createElement("div");
+    facts.className = "ws-gate-facts";
+    facts.textContent = w.facts;
+    box.append(title, facts);
+    for (const r of w.roots) {
+      const head = document.createElement("div");
+      head.className = "tg-path";
+      head.textContent = r.title;
+      box.appendChild(head);
+      for (const f of r.rows) {
+        const row = document.createElement("div");
+        row.className = "ws-gate-note";
+        row.textContent = f.resource ? `${f.resource}: ${f.message}` : f.message;
+        if (f.rule) row.title = `rule ${f.rule}`;
+        box.appendChild(row);
+      }
+      if (r.more) {
+        const more = document.createElement("div");
+        more.className = "ws-gate-note";
+        more.appendChild(policyOpenLink(r.more.text, r.more.root));
+        box.appendChild(more);
+      }
+      if (r.warnings) {
+        const w2 = document.createElement("div");
+        w2.className = "ws-gate-note";
+        w2.textContent = r.warnings;
+        box.appendChild(w2);
+      }
+      if (r.overrideLine) {
+        const line = document.createElement("div");
+        line.className = "ws-gate-note";
+        line.textContent = r.overrideLine;
+        box.appendChild(line);
+      }
+    }
+    const links = document.createElement("div");
+    links.className = "ws-gate-note";
+    links.appendChild(tgLink("report", w.report));
+    box.appendChild(links);
+    host.appendChild(box);
+  }
   for (const r of tgRootRows(a, now)) {
     const row = document.createElement("div");
     row.className = "tg-root";
@@ -7399,6 +7472,14 @@ function renderTerragucciPanel() {
       if (r[k].href) span.appendChild(tgLink(r[k].text, r[k].href));
       else span.textContent = r[k].text;
       if (r[k].title) span.title = r[k].title;
+      cells.appendChild(span);
+    }
+    // behold#1308: the root's policy verdict, a link to its block in the Policy tab.
+    if (r.policy) {
+      const span = document.createElement("span");
+      span.className = `tg-${r.policy.tone}`;
+      span.dataset.stage = "policy";
+      span.appendChild(policyOpenLink(r.policy.text.replace(/^policy: /, ""), r.policy.root));
       cells.appendChild(span);
     }
     row.append(path, cells);
@@ -7433,6 +7514,124 @@ function renderTerragucciPanel() {
   }
 }
 initTerragucci();
+
+// --- behold#1308: the Policy tab ----------------------------------------------
+// One block per root from terragucci's reports (/api/terragucci's policies,
+// joined to the lane's ledger lines), and one for each check this page asked
+// for. Check runs GET /api/policy/check, only when the person clicks it.
+// var: renderTerragucciPanel may run before this line is reached.
+var policyState = { checks: [], refusal: null, checking: false, plan: "", policy: "policy" };
+var policyHost = null;
+const policyCanCheck = () => !staticMode && !publicMode && !embedOpts.embed;
+function ensurePolicyTab() {
+  if (policyHost) return policyHost;
+  policyHost = addPanelTab("policy", "Policy", "What policy found in each root's plan: terragucci's reports, and checks of a saved plan you run here. Not live.");
+  if (policyHost) policyHost.id = "tab-policy";
+  return policyHost;
+}
+function renderPolicyTab() {
+  if (!policyState) return;
+  const reported = tgAnswer && !tgAnswer.error && ((tgAnswer.policies || []).length || (tgAnswer.refusedByPolicy || []).length);
+  if (!policyHost && !reported && !policyCanCheck()) return;
+  const host = ensurePolicyTab();
+  if (!host) return;
+  const marks = policyMarksNow();
+  renderPolicyPanel(host, { ...policyState, answer: tgAnswer, lane: tgLifecycle }, new Date(), {
+    button,
+    copy: copyToClipboard,
+    link: tgLink,
+    reportHref: tgAnswer && !tgAnswer.error ? (key) => tgHref(tgAnswer, key) : null,
+    canCheck: policyCanCheck(),
+    onCheck: (plan, policy) => void runPolicyCheck(plan, policy),
+    places: () => marks.places,
+    legend: () => policyLegend(marks),
+    onFinding: (id) => {
+      selectNode(id);
+      revealNode(id);
+    },
+    onClear: (root) => {
+      policyState.checks = policyState.checks.filter((v) => v.root !== root);
+      renderPolicyTab();
+    },
+  });
+  markPolicyCards(marks);
+}
+/** The views the Policy tab draws, placed on the graph drawn now (web/policy-marks.js). */
+function policyMarksNow() {
+  if (!policyState) return { nodes: {}, places: [] };
+  const views = policyViews(tgAnswer, tgLifecycle, policyState.checks);
+  const roots = tgAnswer && !tgAnswer.error && Array.isArray(tgAnswer.roots) ? tgAnswer.roots : [];
+  return policyMarks(views, { nodes: lastGraphIr ? lastGraphIr.nodes : [], tgRoots: roots, drawn: drawnNodeIds() });
+}
+/**
+ * A ring and a count on each card a verdict names: the failed tone where a denial is, the warning tone where only
+ * warnings are. Drawn from the views the tab holds now, so a cleared or rerun check takes its marks with it.
+ */
+var policyMarked = ""; // the marks last drawn, so the Inspect pane follows a change
+function markPolicyCards(marks = policyMarksNow()) {
+  const svg = document.querySelector("#graph svg");
+  if (!svg) return;
+  for (const old of svg.querySelectorAll("[data-policy-mark]")) {
+    if (old.hasAttribute("data-node-id")) old.removeAttribute("data-policy-mark");
+    else old.remove();
+  }
+  for (const [id, m] of Object.entries(marks.nodes)) {
+    const g = svg.querySelector('[data-node-id="' + CSS.escape(id) + '"]');
+    if (!g) continue;
+    g.setAttribute("data-policy-mark", m.tone);
+    const rect = g.querySelector("rect");
+    const box = rect && rect.getBBox ? rect.getBBox() : { x: 0, y: 0, width: 150, height: 60 };
+    const color = m.tone === "failed" ? "var(--degraded)" : "var(--foreign)";
+    const svgEl = (tag, mark, attrs) => {
+      const e = document.createElementNS("http://www.w3.org/2000/svg", tag);
+      e.setAttribute("data-policy-mark", mark);
+      for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, String(v));
+      return e;
+    };
+    const ring = svgEl("rect", "ring", { x: box.x - 5, y: box.y - 5, width: box.width + 10, height: box.height + 10, rx: 8, fill: "none", stroke: color, "stroke-width": 3, ...(m.tone === "failed" ? {} : { "stroke-dasharray": "6 4" }), "pointer-events": "none" });
+    const words = policyTag(m);
+    const w = words.length * 6.4 + 14;
+    const pill = svgEl("rect", "pill", { x: box.x + box.width - w, y: box.y - 22, width: w, height: 16, rx: 3, fill: color, "pointer-events": "none" });
+    const tag = svgEl("text", "tag", { x: box.x + box.width - 7, y: box.y - 10.5, "text-anchor": "end", "font-size": 11, "font-weight": 700, fill: "var(--bg)", "pointer-events": "none" });
+    tag.textContent = words;
+    const title = svgEl("title", "title", {});
+    title.textContent = `${policyTitle(m)}\n(policy: click the card for the findings)`;
+    g.append(ring, pill, tag, title);
+  }
+  // The Inspect pane shows a card's findings; when they change, it is drawn again.
+  const key = JSON.stringify(marks.nodes);
+  if (key !== policyMarked) {
+    policyMarked = key;
+    const shown = document.getElementById("inspect-body")?.dataset.node;
+    const node = shown && lastGraphIr && lastGraphIr.nodes.find((n) => n.id === shown);
+    if (node) inspect(node);
+  }
+}
+async function runPolicyCheck(plan, policy) {
+  Object.assign(policyState, { plan, policy, checking: true, refusal: null });
+  renderPolicyTab();
+  const body = await apiFetch(policyCheckUrl(plan, policy))
+    .then((r) => r.json())
+    .catch((e) => ({ error: String(e), code: "policy-check", remedy: "" }));
+  policyState.checking = false;
+  if (body && body.view) policyState.checks = [body.view, ...policyState.checks.filter((v) => v.root !== body.view.root)];
+  else policyState.refusal = { error: (body && body.error) || "the check answered nothing", remedy: (body && body.remedy) || "" };
+  renderPolicyTab();
+}
+/** A link that opens the Policy tab at a root's block. */
+function policyOpenLink(text, root) {
+  const a = document.createElement("a");
+  a.textContent = text;
+  a.href = `#${policyBlockId(root)}`;
+  a.addEventListener("click", (e) => {
+    e.preventDefault();
+    renderPolicyTab();
+    setPanelTab("policy");
+    document.getElementById(policyBlockId(root))?.scrollIntoView({ block: "start" });
+  });
+  return a;
+}
+renderPolicyTab();
 // #525: each environment's newest release from the release ledger on
 // chant/lifecycle, with a cell whose schema the environment before it does
 // not hold marked. Dated and read-only; a static export carries its snapshot.
@@ -10546,6 +10745,7 @@ function render(ir, svg, m) {
   markTerragucciCards(); // #490: and what terragucci's reports found, dated
   markYodelCards(); // #526: and SQL Yodeler's drift, dated
   if (csAnswer) markChangeSetCards(); // #681: and the change set a gate binds, as a preview
+  markPolicyCards(); // behold#1308: and the cards a policy verdict names
   if (flAnswer) markFlagCards(); // #683: and the feature flags of each flagged member
   if (coAnswer) markCollisionCards(); // #684: and the nodes two in-flight work items touch
   markColdCards(); // behold#1273: and each card's and folder's place in the recovery, while Cold Start is on

@@ -23,6 +23,7 @@
  * checks the fields it reads and the schema id, and refuses anything else,
  * structurally, the way carve refuses a report it can't read.
  */
+import { fromReportRoot, type PolicyView } from "./policy-view.ts";
 import { readFileSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join, resolve } from "node:path";
@@ -209,6 +210,34 @@ export interface ReportRoot {
   plan?: { text?: string; json?: string };
   /** minor 20: on a tf-apply wave, the state file its backend holds afterwards. */
   state?: unknown;
+  /** The root's plan digest; null when it failed to plan (behold#1308). */
+  plan_digest?: string | null;
+  /** minor 6 (behold#1308): what the policy found in the root's plan. Each denial and warning is `"<resource>: <message>"`, redacted by terragucci. */
+  policy?: ReportRootPolicy;
+}
+
+/** behold#1308: `roots[].policy`. `rules` are the rules that denied (minor 10); `hard_mandatory` those among them no override can pass (minor 46). */
+export interface ReportRootPolicy {
+  result: "passed" | "denied" | "error";
+  denials: string[];
+  warnings: string[];
+  rules?: string[];
+  hard_mandatory?: string[];
+  error?: string;
+  override?: { by: string; at: string; rules: string[]; reason: string; plan_digest: string; digest: string; sealed: boolean };
+  overriders?: string[];
+}
+
+/** behold#1308: the run's `policy` (minor 6); `engine` takes chant and choudoufu from minor 53. */
+export interface ReportPolicy {
+  engine: "conftest" | "opa" | "chant" | "choudoufu";
+  input?: string;
+  namespace?: string;
+  from?: string;
+  denied: string[];
+  warnings: number;
+  overridden?: string[];
+  overriders?: string[];
 }
 
 /** A wave's or a run's monthly cost (minor 12 and 19, #568). Null where the estimator gave no figure. */
@@ -260,6 +289,8 @@ export interface ReportWave {
   blocked?: { root: string; blocked_by: string }[];
   /** behold#741: each root's own apply outcome, the other shape asked of terragucci#1164 (see {@link waveOutcomes}). */
   outcomes?: ReportRootOutcome[];
+  /** minor 11 (behold#1308): why a tf-apply wave applied nothing; with reason policy, `hard_mandatory` from minor 46. */
+  refused?: { reason: "approval" | "review" | "override" | "policy"; approved?: string; by?: string; roots: string[]; hard_mandatory?: string[] };
 }
 
 /** behold#741: a root's own apply outcome in its wave, with its error when it failed. */
@@ -348,6 +379,8 @@ export interface Report {
   blast?: ReportBlast;
   /** #568 step 3, minor 38 (INTENTIUS/terragucci#1013). */
   compose?: ReportCompose;
+  /** minor 6 (behold#1308): the run's policy check, when policy is on. */
+  policy?: ReportPolicy;
 }
 
 export interface EstateWaiting {
@@ -519,6 +552,24 @@ export interface RootRun {
   /** A tf-apply wave's gate, from its index row. */
   approval?: IndexRow["approval"];
   applied?: string;
+  /** behold#1308: the root's plan digest in this run, null when the report gives none. */
+  planDigest: string | null;
+  /** behold#1308: what the policy found in this run, when the run checked policy. */
+  policy?: PolicyView;
+}
+
+/** behold#1308: a tf-apply wave terragucci refused for policy, from its newest report. */
+export interface RefusedByPolicy {
+  wave: number;
+  commit: string;
+  finished: string;
+  roots: string[];
+  /** The hard-mandatory rules among those that denied (minor 46). */
+  hardMandatory: string[];
+  /** The run's report.html, as a key under the source. */
+  report: string;
+  /** Each refused root's policy, from the same report, by root path. */
+  policies: Record<string, PolicyView>;
 }
 
 export interface WaitingWave {
@@ -747,6 +798,8 @@ export interface TerragucciRead {
    * newest report. Absent when no report carries a wave's `state`.
    */
   results?: Record<string, WaveResult[]>;
+  /** behold#1308: the waves of the newest tf-apply commit that terragucci refused for policy; absent when none. */
+  refusedByPolicy?: RefusedByPolicy[];
 }
 
 export interface ReadOptions {
@@ -932,6 +985,11 @@ export async function readTerragucci(source: TerragucciSource, opts: ReadOptions
           })),
           ...(stage === "tf-apply" && row.approval ? { approval: row.approval } : {}),
           ...(stage === "tf-apply" && row.applied ? { applied: row.applied } : {}),
+          planDigest: typeof r.plan_digest === "string" ? r.plan_digest : null,
+          ...((): { policy?: PolicyView } => {
+            const policy = fromReportRoot(r, doc, under(row.path, "report.html"));
+            return policy ? { policy } : {};
+          })(),
         };
         if (entry[key]) entry.wrote = built;
         else entry[key] = built;
@@ -1025,6 +1083,32 @@ export async function readTerragucci(source: TerragucciSource, opts: ReadOptions
     if (commit && Object.keys(own).length) outcomes = { commit, roots: own };
   }
 
+  // behold#1308: the waves of the newest tf-apply commit that terragucci refused for policy, each wave by its newest
+  // report. A denial terragucci holds hard-mandatory never reaches the override ledger, so the report is its only record.
+  const refusedByPolicy: RefusedByPolicy[] = [];
+  {
+    const applies = rows.filter((r) => r.stage === "tf-apply" && r.wave !== undefined);
+    const commit = applies[0]?.commit;
+    const seen = new Set<number>();
+    for (const r of applies.filter((a) => a.commit === commit)) {
+      if (seen.has(r.wave!)) continue;
+      seen.add(r.wave!);
+      const doc = await report(r);
+      const wave = doc?.waves.find((w) => w.number === r.wave) ?? doc?.waves[0];
+      const refused = wave?.refused;
+      if (!doc || refused?.reason !== "policy") continue;
+      const key = under(r.path, "report.html");
+      const policies: Record<string, PolicyView> = {};
+      for (const root of doc.roots) {
+        if (!refused.roots.includes(root.path)) continue;
+        const view = fromReportRoot(root, doc, key);
+        if (view) policies[root.path] = view;
+      }
+      refusedByPolicy.push({ wave: r.wave!, commit: doc.run.commit, finished: doc.run.finished, roots: [...refused.roots], hardMandatory: [...(refused.hard_mandatory ?? [])].sort(), report: key, policies });
+    }
+    refusedByPolicy.sort((a, b) => a.wave - b.wave);
+  }
+
   // behold#751: each wave's result by its report, for the newest tf-apply commits (a fix's apply, and the change's before it),
   // each wave by its newest report: a wave's words follow what it did ("applied 6, 6 blocked by cluster-a"), not its job's
   // exit, which terragucci fails while roots are blocked.
@@ -1081,6 +1165,7 @@ export async function readTerragucci(source: TerragucciSource, opts: ReadOptions
     ...(blocked ? { blocked } : {}),
     ...(outcomes ? { outcomes } : {}),
     ...(Object.keys(results).length ? { results } : {}),
+    ...(refusedByPolicy.length ? { refusedByPolicy } : {}),
   };
 }
 

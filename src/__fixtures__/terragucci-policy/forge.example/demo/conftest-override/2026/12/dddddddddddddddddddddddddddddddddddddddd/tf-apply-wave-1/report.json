@@ -1,0 +1,118 @@
+{
+ "schema": "terragucci.report/v1",
+ "minor": 53,
+ "run": {
+  "project": "forge.example/demo/conftest-override",
+  "commit": "dddddddddddddddddddddddddddddddddddddddd",
+  "stage": "tf-apply",
+  "wave": 1,
+  "binary": "tofu",
+  "runtime": "node 22",
+  "started": "2026-12-18T11:00:10.000Z",
+  "finished": "2026-12-18T11:00:40.000Z",
+  "terragucci": "0.4.67",
+  "commit_url": "https://forge.example/demo/conftest-override/commit/dddddddddddddddddddddddddddddddddddddddd",
+  "job_url": "https://forge.example/demo/conftest-override/actions/runs/7"
+ },
+ "change_set": "jcs1-sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+ "unit": "member",
+ "units": 1,
+ "totals": {
+  "create": 5,
+  "update": 1,
+  "replace": 0,
+  "delete": 0,
+  "read": 0,
+  "no-op": 3,
+  "forget": 0
+ },
+ "totals_roots": 3,
+ "groups": [],
+ "roots": [
+  {
+   "path": "envs/prod/vpc",
+   "status": "failed",
+   "plan_digest": "jcs1-sha256:2222222222222222222222222222222222222222222222222222222222222222",
+   "counts": {
+    "create": 1,
+    "no-op": 1
+   },
+   "plan": {
+    "json": "roots/network/plan.json"
+   },
+   "changes": [
+    {
+     "address": "terraform_data.subnet",
+     "type": "terraform_data",
+     "action": "create",
+     "attributes": [
+      {
+       "path": "input",
+       "after": "10.0.2.0/24"
+      },
+      {
+       "path": "output",
+       "unknown": true
+      }
+     ],
+     "fold": "open"
+    }
+   ],
+   "highlights": [],
+   "fold": "open",
+   "why": [
+    "refused by policy"
+   ],
+   "policy": {
+    "result": "denied",
+    "denials": [
+     "aws_s3_bucket.logs: bucket aws_s3_bucket.logs is public",
+     "aws_s3_bucket.logs: bucket aws_s3_bucket.logs has no versioning"
+    ],
+    "rules": [
+     "s3.public",
+     "s3.versioning"
+    ],
+    "warnings": [],
+    "overriders": [
+     "platform-leads"
+    ]
+   }
+  }
+ ],
+ "waves": [
+  {
+   "number": 1,
+   "roots": [
+    "envs/prod/vpc"
+   ],
+   "set_digest": "jcs1-sha256:3333333333333333333333333333333333333333333333333333333333333333",
+   "approval": "not-required",
+   "state": "refused",
+   "refused": {
+    "roots": [
+     "envs/prod/vpc"
+    ],
+    "reason": "policy"
+   }
+  }
+ ],
+ "named": [],
+ "holes": [],
+ "redaction": {
+  "marker": "(sensitive, redacted by terragucci)",
+  "values": 0
+ },
+ "policy": {
+  "engine": "conftest",
+  "input": "plan",
+  "from": "base",
+  "denied": [
+   "envs/prod/vpc"
+  ],
+  "warnings": 0,
+  "overriders": [
+   "platform-leads"
+  ]
+ }
+}

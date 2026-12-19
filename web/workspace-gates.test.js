@@ -53,3 +53,26 @@ describe("who the approval is recorded as (#690)", () => {
     expect(cards[0].note).toBe("can't approve here: behold reads who you are from the x-forwarded-user header, and this request has none. Run chant approve ship approve-ship");
   });
 });
+
+// behold#1308: the override card says the ledger holds the rules, not their messages, and links the run when it can.
+describe("overrideCard: rules, not messages (behold#1308)", () => {
+  const g = (over = {}) => ({
+    key: "net/apply/policy-override",
+    member: "net",
+    override: { subject: "envs/prod/vpc", rules: ["s3.public"], plan: "sha256:abc", digest: "sha256:def", state: "waiting", spentAt: null, product: null, command: 'chant approve policy-override envs/prod/vpc --rule s3.public --reason "<why>"', source: "chant/lifecycle", ...over },
+  });
+
+  it("names the rules and says the messages are not on the ledger", async () => {
+    const { overrideCard, RULES_ONLY } = await import("./workspace-gates.js");
+    const card = overrideCard(g());
+    expect(card.facts).toContain("denied by s3.public");
+    expect(card.recorded).toBe("chant/lifecycle records the rules that denied, not their messages");
+    expect(RULES_ONLY).toBe(card.recorded);
+    expect(card.run).toBeUndefined();
+  });
+
+  it("links the run when the pending line names one", async () => {
+    const { overrideCard } = await import("./workspace-gates.js");
+    expect(overrideCard(g({ url: "https://forge.example/runs/7" })).run).toBe("https://forge.example/runs/7");
+  });
+});

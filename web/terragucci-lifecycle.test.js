@@ -121,3 +121,15 @@ describe("a day-2 action's gate card (behold#1037)", () => {
     expect(laneActionCards(lane({ found: false, actions: [waiting] }), NOW)).toEqual([]);
   });
 });
+
+// behold#1308: the ledger's planDigest is chant's override digest, a hash of the subject, the plan digest and the
+// rules, so it never equals a report's plan_digest. A lane card is not joined to a report: it shows the rules and no
+// message, rather than messages that might be another plan's.
+describe("a lane card refused by policy shows no messages (behold#1308)", () => {
+  it("lists each denial's rules, and no message text", () => {
+    const g = { gate: "wave-1", wave: 1, state: "refused-by-policy", records: [], source, denials: [{ member: "envs/prod/vpc", plan: D, rules: ["s3.public"], at: "2026-10-09T10:00:00Z", expiresAt: "2099-01-01T00:00:00Z", description: "envs/prod/vpc: bucket logs is public", refusals: [], command: 'npx terragucci override envs/prod/vpc --rule s3.public --reason "<why>"' }] };
+    const [card] = laneGateCards(lane({ gates: [g] }), NOW);
+    expect(card.overrides[0].text).toContain("denied by s3.public");
+    expect(JSON.stringify(card)).not.toContain("bucket logs is public");
+  });
+});

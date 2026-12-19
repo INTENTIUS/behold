@@ -1,0 +1,63 @@
+{
+ "schema": "terragucci.report-index/v1",
+ "reports": [
+  {
+   "project": "forge.example/demo/chant-hard",
+   "commit": "cccccccccccccccccccccccccccccccccccccccc",
+   "stage": "tf-apply",
+   "wave": 1,
+   "finished": "2026-12-18T11:00:40.000Z",
+   "path": "forge.example/demo/chant-hard/2026/12/cccccccccccccccccccccccccccccccccccccccc/tf-apply-wave-1",
+   "approval": "not-required",
+   "roots": 1,
+   "groups": 0,
+   "totals": {
+    "create": 1,
+    "update": 0,
+    "replace": 0,
+    "delete": 0
+   },
+   "refused": 1,
+   "destroys": []
+  },
+  {
+   "project": "forge.example/demo/conftest-override",
+   "commit": "dddddddddddddddddddddddddddddddddddddddd",
+   "stage": "tf-apply",
+   "wave": 1,
+   "finished": "2026-12-18T11:00:40.000Z",
+   "path": "forge.example/demo/conftest-override/2026/12/dddddddddddddddddddddddddddddddddddddddd/tf-apply-wave-1",
+   "approval": "not-required",
+   "roots": 1,
+   "groups": 0,
+   "totals": {
+    "create": 1,
+    "update": 0,
+    "replace": 0,
+    "delete": 0
+   },
+   "refused": 1,
+   "destroys": []
+  },
+  {
+   "project": "forge.example/demo/opa-overridden",
+   "commit": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+   "stage": "tf-apply",
+   "wave": 1,
+   "finished": "2026-12-18T11:00:40.000Z",
+   "path": "forge.example/demo/opa-overridden/2026/12/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee/tf-apply-wave-1",
+   "approval": "not-required",
+   "roots": 1,
+   "groups": 0,
+   "totals": {
+    "create": 1,
+    "update": 0,
+    "replace": 0,
+    "delete": 0
+   },
+   "refused": 0,
+   "destroys": [],
+   "applied": "2026-12-18T11:00:40.000Z"
+  }
+ ]
+}

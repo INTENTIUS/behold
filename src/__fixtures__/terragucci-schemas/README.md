@@ -46,3 +46,10 @@ INTENTIUS/terragucci#1310). It adds the kinds `unrecorded-write`, `agent-run`,
 `request`, `action-requested` and `action`, and the evidence source `state`
 with `location` and `version_id`. `../terragucci-audit.jsonl` holds one entry
 of each.
+
+behold#1308: `report.schema.json` refreshed, unchanged, from
+`@intentius/terragucci` 0.4.67's `dist/report.schema.json` (INTENTIUS/terragucci
+main at `161e392`, report schema minor 53). Minor 46 adds `hard_mandatory` to
+`roots[].policy` and `waves[].refused`; minor 53 adds `chant` and `choudoufu`
+to `policy.engine`. `../terragucci-policy/` holds three reports written
+against it.

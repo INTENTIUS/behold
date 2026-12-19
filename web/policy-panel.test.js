@@ -1,0 +1,198 @@
+// behold#1308: the Policy tab's views and the Check query. The DOM is app.js's; these are the pure parts.
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { blockElement, blockId, CHECK_HELP, checkUrl, findingElement, ledgerDenials, policyViews, renderPolicyPanel } from "./policy-panel.js";
+import { fromLocalCheck, fromReportRoot } from "../src/policy-view.ts";
+
+const run = { project: "p", commit: "c".repeat(40), stage: "tf-apply", wave: 1, finished: "2026-12-18T11:00:00.000Z" };
+const view = (policy, engine = "conftest") => fromReportRoot({ path: "envs/prod/vpc", status: "failed", changes: [], policy }, { run, policy: { engine, denied: [], warnings: 0 } }, "k/report.html");
+const lane = (denials) => ({ found: true, gates: [{ wave: 1, state: "refused-by-policy", denials }] });
+const CMD = 'npx terragucci override envs/prod/vpc --rule s3.public --reason "<why>"';
+
+describe("policyViews", () => {
+  it("draws the checks first, then each root's newest verdict from the reports", () => {
+    const check = fromLocalCheck({ plan: "plans/dev.json", policy: "policy", checkedAt: "2026-12-18T14:02:00.000Z", denials: [], warnings: [] });
+    const reported = view({ result: "denied", denials: ["a.b: no"], warnings: [], rules: ["s3.public"] });
+    expect(policyViews({ policies: [reported] }, null, [check]).map((v) => v.root)).toEqual(["plans/dev.json", "envs/prod/vpc"]);
+    expect(policyViews({ error: "unread" }, null, [check])).toEqual([check]);
+  });
+
+  it("gives an overridable denial the ledger line's command when it names the root and the rules", () => {
+    const reported = view({ result: "denied", denials: ["a.b: no"], warnings: [], rules: ["s3.public"] });
+    const [v] = policyViews({ policies: [reported] }, lane([{ member: "envs/prod/vpc", rules: ["s3.public"], command: CMD }]));
+    expect(v.override).toMatchObject({ state: "can", command: CMD });
+  });
+
+  it("gives a hard-mandatory denial no command, whatever the ledger holds", () => {
+    const hard = view({ result: "denied", denials: ["a.b: no"], warnings: [], rules: ["s3.public"], hard_mandatory: ["s3.public"] }, "chant");
+    const [v] = policyViews({ policies: [hard] }, lane([{ member: "envs/prod/vpc", rules: ["s3.public"], command: CMD }]));
+    expect(v.override.state).toBe("cannot");
+    expect(v.override.command).toBeUndefined();
+  });
+
+  it("reads no ledger from a lane that was not found", () => {
+    expect(ledgerDenials({ found: false, gates: [{ denials: [{ member: "x" }] }] })).toEqual([]);
+    expect(ledgerDenials(null)).toEqual([]);
+  });
+});
+
+describe("checkUrl and blockId", () => {
+  it("sends the plan and the policy path as query values", () => {
+    expect(checkUrl(" plans/dev.json ", "policy")).toBe("/api/policy/check?plan=plans%2Fdev.json&policy=policy");
+    expect(checkUrl("p.json", "")).toBe("/api/policy/check?plan=p.json");
+  });
+
+  it("makes an anchor id from a root path", () => {
+    expect(blockId("envs/prod/vpc")).toBe("policy-root-envs_prod_vpc");
+  });
+});
+
+// The renderer, over a stand-in document: enough DOM for what policy-panel.js builds (no jsdom in this repo).
+class FakeEl {
+  constructor(tag) {
+    this.tagName = tag.toUpperCase();
+    this.childNodes = [];
+    this.className = "";
+    this.attrs = {};
+    this.listeners = {};
+    this._text = "";
+  }
+  get classList() {
+    return { add: (...c) => (this.className = [...this.className.split(" ").filter(Boolean), ...c].join(" ")), contains: (c) => this.className.split(" ").includes(c) };
+  }
+  set textContent(t) {
+    this._text = String(t);
+    this.childNodes = [];
+  }
+  get textContent() {
+    return this._text + this.childNodes.map((c) => (typeof c === "string" ? c : c.textContent)).join("");
+  }
+  appendChild(c) {
+    this.childNodes.push(c);
+    return c;
+  }
+  append(...cs) {
+    this.childNodes.push(...cs);
+  }
+  replaceChildren() {
+    this.childNodes = [];
+  }
+  setAttribute(k, v) {
+    this.attrs[k] = String(v);
+  }
+  addEventListener(k, f) {
+    this.listeners[k] = f;
+  }
+  /** Every element below this one, depth first. */
+  all() {
+    return this.childNodes.filter((c) => typeof c !== "string").flatMap((c) => [c, ...c.all()]);
+  }
+  find(cls) {
+    return this.all().filter((e) => e.className.split(" ").includes(cls));
+  }
+}
+const ui = (over = {}) => ({
+  button: (label, cls, onClick) => {
+    const b = new FakeEl("button");
+    b.textContent = label;
+    b.className = cls;
+    b.addEventListener("click", onClick);
+    return b;
+  },
+  copy: () => {},
+  link: (text) => {
+    const a = new FakeEl("a");
+    a.textContent = text;
+    return a;
+  },
+  ...over,
+});
+const NOW = new Date("2026-12-18T14:05:00Z");
+const local = (denials, warnings = []) => fromLocalCheck({ plan: "plans/dev.json", policy: "policy", checkedAt: "2026-12-18T14:02:00.000Z", denials, warnings });
+
+describe("the Policy tab's blocks", () => {
+  beforeAll(() => {
+    globalThis.document = { createElement: (t) => new FakeEl(t) };
+  });
+  afterAll(() => {
+    delete globalThis.document;
+  });
+
+  it("heads a block with a status pill, the root and the counts as pills, not a sentence", () => {
+    const v = local([{ rule: "no-plain-password", resource: "local_sensitive_file.db", message: "writes (sensitive value)" }], [{ rule: "file-mode", resource: "local_file.readme", message: "world-readable" }]);
+    const box = blockElement(v, NOW, ui());
+    expect(box.find("policy-status")[0].textContent).toBe("denied");
+    expect(box.find("policy-status")[0].title).toBe("plans/dev.json: denied by policy");
+    expect(box.find("policy-root")[0].textContent).toBe("plans/dev.json");
+    expect(box.find("policy-pill").map((p) => p.textContent)).toEqual(["1 denial", "1 warning", "chant"]);
+    expect(box.find("policy-pill-failed")).toHaveLength(1);
+    expect(box.find("policy-pill-warning")).toHaveLength(1);
+  });
+
+  it("draws each finding with its message first, rule and resource as labels, denials and warnings in their own tones", () => {
+    const v = local([{ rule: "r", resource: "a.b", message: "no" }], [{ rule: "w", resource: "c.d", message: "careful" }]);
+    const box = blockElement(v, NOW, ui());
+    const [denial] = box.find("policy-denial");
+    expect(denial.childNodes[0].className).toBe("policy-message");
+    expect(denial.childNodes[0].textContent).toBe("no");
+    expect(denial.find("policy-rule")[0].textContent).toBe("r");
+    expect(denial.find("policy-resource")[0].textContent).toBe("a.b");
+    const group = box.find("policy-warnings")[0];
+    expect(group.find("policy-group")[0].textContent).toBe("Warnings");
+    expect(group.find("policy-group")[0].title).toBe("Warnings (these do not refuse the plan)");
+    expect(group.find("policy-warning")[0].find("policy-message")[0].textContent).toBe("careful");
+  });
+
+  it("sets the override line apart word for word, and the source and footnote at the foot", () => {
+    const box = blockElement(local([{ rule: "r", resource: "a.b", message: "no" }]), NOW, ui());
+    expect(box.find("policy-override")[0].textContent).toBe("Checked by behold, not by a pipeline: nothing records this denial, so there is nothing to override.");
+    const foot = box.find("policy-foot")[0];
+    expect(box.childNodes.at(-1)).toBe(foot);
+    expect(foot.textContent).toContain("checked by behold at 14:02 UTC over plans/dev.json with the policies in policy/");
+    expect(foot.find("policy-footnote")[0].title).toBe("Values the plan marks sensitive are replaced. A value a policy derived from one, such as a substring or a hash, is shown as the policy wrote it.");
+  });
+
+  it("makes a finding on the graph a button that shows its card, and says quietly when it is not on the graph", () => {
+    const shown = [];
+    const v = local([
+      { rule: "r", resource: "a.b", message: "on" },
+      { rule: "r", resource: "x.y", message: "off" },
+    ]);
+    const place = { denials: [{ node: "m/r/a.b" }, { why: "no card on the graph is this resource" }], warnings: [] };
+    const box = blockElement(v, NOW, ui({ onFinding: (id) => shown.push(id) }), place);
+    const [on, off] = box.find("policy-denial");
+    expect(on.classList.contains("on-graph")).toBe(true);
+    on.listeners.click();
+    expect(shown).toEqual(["m/r/a.b"]);
+    expect(off.classList.contains("on-graph")).toBe(false);
+    expect(off.listeners.click).toBeUndefined();
+    expect(off.find("policy-off")[0].textContent).toBe("not on graph");
+    expect(off.find("policy-off")[0].title).toBe("no card on the graph is this resource");
+  });
+
+  it("gives a local check a clear button, and a report's block none", () => {
+    const cleared = [];
+    const box = blockElement(local([]), NOW, ui({ onClear: (r) => cleared.push(r) }));
+    const clear = box.find("policy-clear")[0];
+    clear.listeners.click();
+    expect(cleared).toEqual(["plans/dev.json"]);
+    const reported = view({ result: "denied", denials: ["a.b: no"], warnings: [], rules: ["s3.public"] });
+    expect(blockElement(reported, NOW, ui({ onClear: () => {} })).find("policy-clear")).toHaveLength(0);
+  });
+
+  it("draws the Inspect pane's findings with the engine among the labels", () => {
+    const row = findingElement({ message: "no", rule: "r", resource: "a.b" }, "denial", { engine: "chant" });
+    expect(row.find("policy-engine")[0].textContent).toBe("engine chant");
+    expect(row.classList.contains("on-graph")).toBe(false);
+  });
+
+  it("shows the help line only before the first check, and the legend only with marks", () => {
+    const host = new FakeEl("div");
+    const base = { canCheck: true, onCheck: () => {} };
+    renderPolicyPanel(host, { checks: [] }, NOW, ui(base));
+    expect(host.find("policy-help")[0].textContent).toBe(CHECK_HELP);
+    expect(host.find("policy-legend")).toHaveLength(0);
+    renderPolicyPanel(host, { checks: [local([{ rule: "r", resource: "a.b", message: "no" }])] }, NOW, ui({ ...base, legend: () => [{ tone: "failed", label: "denied" }] }));
+    expect(host.find("policy-help")).toHaveLength(0);
+    expect(host.find("policy-key-failed")[0].textContent).toBe("denied");
+  });
+});

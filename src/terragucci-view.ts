@@ -38,7 +38,8 @@ import type { GraphIR } from "@intentius/chant";
 import { composeEstate, estateMembers } from "./estate.ts";
 import { checkoutRootDirs } from "./terraform-member.ts";
 import { terragucciConfig } from "./terragucci-repo.ts";
-import { readTerragucci, terragucciValidator, TerragucciReadError, type TerragucciRead } from "./terragucci-reports.ts";
+import { readTerragucci, terragucciValidator, TerragucciReadError, type RefusedByPolicy, type RootRun, type TerragucciRead } from "./terragucci-reports.ts";
+import type { PolicyView } from "./policy-view.ts";
 import { joinTerragucci, type CheckoutRoot } from "./terragucci-overlay.ts";
 import { terragucciSource, type AwsRun } from "./terragucci-source.ts";
 import { auditValidator, terragucciTimelineRoute, type RootRecords } from "./terragucci-timeline.ts";
@@ -189,6 +190,20 @@ export function isFileKey(key: string): boolean {
 const TYPES: Record<string, string> = { html: "text/html; charset=utf-8", json: "application/json", txt: "text/plain; charset=utf-8", md: "text/plain; charset=utf-8" };
 
 /** Register the routes. `dirs()` is asked per request, since a project switch changes what is served. */
+/**
+ * behold#1308: each root's policy verdict from its newest run that checked policy (a plan, a drift check or an apply
+ * wave, by when it finished), and the waves the newest apply refused for policy. Absent when no report carries one.
+ */
+export function policyAnswer(r: Pick<TerragucciRead, "roots" | "refusedByPolicy">): { policies?: PolicyView[]; refusedByPolicy?: RefusedByPolicy[] } {
+  const policies: PolicyView[] = [];
+  for (const path of Object.keys(r.roots).sort()) {
+    const runs = Object.values(r.roots[path]!).filter((x): x is RootRun => !!x?.policy);
+    const newest = runs.sort((a, b) => (a.finished < b.finished ? 1 : a.finished > b.finished ? -1 : 0))[0];
+    if (newest?.policy) policies.push(newest.policy);
+  }
+  return { ...(policies.length ? { policies } : {}), ...(r.refusedByPolicy?.length ? { refusedByPolicy: r.refusedByPolicy } : {}) };
+}
+
 export function terragucciRoutes(app: Hono, opts: TerragucciOptions, dirs: () => string[]): void {
   const source = terragucciSource(opts.source, { ...(opts.aws ? { aws: opts.aws } : {}), ...(opts.fetch ? { fetch: opts.fetch } : {}) });
   let cached: { at: number; key: string; read: Promise<TerragucciRead> } | undefined;
@@ -280,6 +295,8 @@ export function terragucciRoutes(app: Hono, opts: TerragucciOptions, dirs: () =>
       // behold#751: each wave's result by its own report, for the newest tf-apply commits; absent when no report says one.
       ...(r.results ? { results: r.results } : {}),
       ...(r.binaries ? { binaries: r.binaries } : {}),
+      // behold#1308: each root's newest policy verdict, and the waves the newest apply refused for policy.
+      ...policyAnswer(r),
       ...marks,
     });
   });

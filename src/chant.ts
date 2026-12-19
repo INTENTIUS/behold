@@ -352,6 +352,16 @@ export interface ChantRun {
   code: number;
   stdout: string;
   stderr: string;
+  /** behold#1308: set when stdout passed the run's `maxStdout` and the process was killed; `stdout` is then empty. */
+  overflow?: true;
+}
+
+/** behold#1308: what one run sends chant on stdin, and the most stdout it keeps. */
+export interface ChantRunOptions {
+  /** Written to chant's stdin, then stdin is closed. Without it stdin is closed from the start. */
+  input?: string;
+  /** The most bytes of stdout kept. Past it the process (its group, for a read) is killed and the run is marked `overflow`. */
+  maxStdout?: number;
 }
 
 /** Run the chant bin, capturing stdout/stderr and the exit code. Never rejects on
@@ -369,6 +379,7 @@ export function isScheduledRead(args: string[]): boolean {
     (args[0] === "helm" && ["renders", "diff"].includes(args[1])) ||
     (args[0] === "run" && args[1] === "status") ||
     (args[0] === "operator" && ["status", "log"].includes(args[1])) ||
+    isPlanPolicyRead(args) ||
     isIntentRead(args) ||
     isSearchRead(args);
 }
@@ -379,6 +390,12 @@ export function isScheduledRead(args: string[]): boolean {
  * goes away, like every other read. */
 export function isSearchRead(args: readonly string[]): boolean {
   return args[0] === "search" || (args[0] === "workspace" && args[1] === "search");
+}
+
+/** behold#1308: `chant plan policy <path>`, the policy check over a saved plan. Scheduled like any other read, and never
+ * shared: its stdin is a plan, which the argv does not show, so two checks are two processes. */
+export function isPlanPolicyRead(args: readonly string[]): boolean {
+  return args[0] === "plan" && args[1] === "policy";
 }
 
 /** #471: `chant workspace graph --intent`, the why read. Scheduled like any
@@ -401,9 +418,10 @@ export function runChantRaw(
   args: string[],
   projectDir?: string,
   envOverride?: Record<string, string>,
+  options: ChantRunOptions = {},
 ): Promise<ChantRun> {
   const chant = resolveChant(projectDir);
-  if (!isScheduledRead(args)) return spawnChant(chant.bin, args, projectDir, envOverride);
+  if (!isScheduledRead(args)) return spawnChant(chant.bin, args, projectDir, envOverride, undefined, options);
   const dir = resolve(projectDir ?? process.cwd());
   // A why read answers from git history as well as the files, which no mtime
   // stamp sees, and stamping a large workspace root walks every file on the
@@ -412,7 +430,8 @@ export function runChantRaw(
   // shares anyway: it never caches a finished read.
   // A search at a workspace root would walk the whole workspace the same way,
   // so it is keyed the same way (behold#978).
-  const stamp = isIntentRead(args) ? "intent" : isSearchRead(args) ? "search" : memberSourceStamp(dir);
+  // A plan policy read is never shared (behold#1308): no stamp, so its key is unique.
+  const stamp = isPlanPolicyRead(args) ? undefined : isIntentRead(args) ? "intent" : isSearchRead(args) ? "search" : memberSourceStamp(dir);
   const effectiveEnv = { ...process.env, ...envOverride };
   const environment = Object.entries(effectiveEnv).sort(([a], [b]) => a.localeCompare(b));
   // Include the resolved compiler, exact argv (namespace/lens/env included),
@@ -422,7 +441,7 @@ export function runChantRaw(
   ])).digest("hex");
   // The label rides beside the key, never into it (#420): what a read is called
   // must not change who it shares a spawn with. See src/read-stats.ts.
-  return reads.read(key, (signal) => spawnChant(chant.bin, args, projectDir, effectiveEnv, signal), currentReadSignal(), labelRead(args, dir))
+  return reads.read(key, (signal) => spawnChant(chant.bin, args, projectDir, effectiveEnv, signal, options), currentReadSignal(), labelRead(args, dir))
     .then((result) => ({ ...result })); // callers own their result; JSON is parsed separately
 }
 
@@ -454,6 +473,7 @@ function spawnChant(
   projectDir?: string,
   envOverride?: NodeJS.ProcessEnv,
   signal?: AbortSignal,
+  options: ChantRunOptions = {},
 ): Promise<ChantRun> {
   if (signal?.aborted) return Promise.reject(signal.reason);
   return new Promise((resolvePromise, reject) => {
@@ -468,9 +488,16 @@ function spawnChant(
       ...(projectDir ? { cwd: projectDir } : {}),
       ...(script ? { env: { ...(baseEnv ?? process.env), ELECTRON_RUN_AS_NODE: "1" } } : baseEnv ? { env: baseEnv } : {}),
       ...(grouped ? { detached: true } : {}),
-      stdio: ["ignore", "pipe", "pipe"],
+      stdio: [options.input !== undefined ? "pipe" : "ignore", "pipe", "pipe"],
     });
+    if (options.input !== undefined && proc.stdin) {
+      // A chant that exits before reading all of stdin closes the pipe; its exit says what happened.
+      proc.stdin.on("error", () => {});
+      proc.stdin.end(options.input);
+    }
     const outChunks: Buffer[] = [];
+    let outBytes = 0;
+    let overflow = false;
     const errChunks: Buffer[] = [];
     let escalation: ReturnType<typeof setTimeout> | undefined;
     const kill = (name: NodeJS.Signals): void => {
@@ -493,13 +520,24 @@ function spawnChant(
       // group before releasing its budget, even if its pipes already closed.
       if (signal?.aborted && grouped) kill("SIGKILL");
     };
-    // Decode once: a UTF-8 character can straddle stdout chunks.
-    proc.stdout.on("data", (d: Buffer) => outChunks.push(d));
-    proc.stderr.on("data", (d: Buffer) => errChunks.push(d));
+    // Decode once: a UTF-8 character can straddle stdout chunks. Both are pipes whatever stdin is.
+    proc.stdout!.on("data", (d: Buffer) => {
+      if (overflow) return;
+      outBytes += d.length;
+      if (options.maxStdout !== undefined && outBytes > options.maxStdout) {
+        overflow = true;
+        outChunks.length = 0;
+        kill("SIGKILL");
+        return;
+      }
+      outChunks.push(d);
+    });
+    proc.stderr!.on("data", (d: Buffer) => errChunks.push(d));
     proc.on("error", (error) => { cleanup(); reject(error); });
     proc.on("close", (code) => {
       cleanup();
       if (signal?.aborted) { reject(signal.reason); return; }
+      if (overflow) { resolvePromise({ code: code ?? 1, stdout: "", stderr: Buffer.concat(errChunks).toString("utf8"), overflow: true }); return; }
       resolvePromise({ code: code ?? 1, stdout: Buffer.concat(outChunks).toString("utf8"), stderr: Buffer.concat(errChunks).toString("utf8") });
     });
   });

@@ -945,3 +945,71 @@ describe("withLoaderPath", () => {
     expect(withLoaderPath(once)).toBe(once);
   });
 });
+
+// behold#1308: the policy check sends the plan on stdin. These run a real process (a fake chant script), so the
+// mocked spawn hands through to the real one.
+describe("runChantRaw with input (plan policy)", () => {
+  let realSpawn: typeof spawnMock;
+  beforeEach(async () => {
+    realSpawn = (await vi.importActual<typeof import("node:child_process")>("node:child_process")).spawn;
+    vi.mocked(spawnMock).mockReset();
+    vi.mocked(spawnMock).mockImplementation(((...a: Parameters<typeof spawnMock>) => realSpawn(...a)) as typeof spawnMock);
+  });
+  afterEach(() => {
+    delete process.env.BEHOLD_CHANT_BIN;
+    delete process.env.BEHOLD_READ_TIMEOUT_MS;
+  });
+  const fakeChant = (body: string): string => {
+    const root = mkdtempSync(join(tmpdir(), "behold-chant-stdin-"));
+    writeFileSync(join(root, "package.json"), JSON.stringify({ name: "@intentius/chant", version: "0.124.129" }));
+    writeFileSync(join(root, "chant.js"), body);
+    return join(root, "chant.js");
+  };
+
+  it("is a scheduled read, and two at once are two processes", async () => {
+    const { isScheduledRead } = await import("./chant.ts");
+    expect(isScheduledRead(["plan", "policy", "/p/policy"])).toBe(true);
+    process.env.BEHOLD_CHANT_BIN = fakeChant(`let s="";process.stdin.on("data",d=>s+=d).on("end",()=>process.stdout.write(String(process.pid)+":"+s));`);
+    const [a, b] = await Promise.all([
+      runChantRaw(["plan", "policy", "policy"], tmpdir(), undefined, { input: "same" }),
+      runChantRaw(["plan", "policy", "policy"], tmpdir(), undefined, { input: "same" }),
+    ]);
+    expect(a.stdout.split(":")[1]).toBe("same");
+    expect(a.stdout.split(":")[0]).not.toBe(b.stdout.split(":")[0]);
+  });
+
+  it("writes the input to the fake chant's stdin, which echoes it", async () => {
+    process.env.BEHOLD_CHANT_BIN = fakeChant(`let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{process.stdout.write(JSON.stringify({argv:process.argv.slice(2),stdin:s}));});`);
+    const plan = JSON.stringify({ format_version: "1.2", planned_values: {}, big: "x".repeat(300_000) });
+    const r = await runChantRaw(["plan", "policy", "/p/policy"], tmpdir(), undefined, { input: plan });
+    expect(r.code).toBe(0);
+    const echoed = JSON.parse(r.stdout) as { argv: string[]; stdin: string };
+    expect(echoed.argv).toEqual(["plan", "policy", "/p/policy"]);
+    expect(echoed.stdin).toBe(plan);
+  });
+
+  it("closes stdin when no input is given, as before", async () => {
+    process.env.BEHOLD_CHANT_BIN = fakeChant(`let s="";process.stdin.on("data",d=>s+=d).on("end",()=>process.stdout.write("["+s+"]"));`);
+    const r = await runChantRaw(["graph", "src"], tmpdir());
+    expect(r.stdout).toBe("[]");
+  });
+
+  it("kills a chant that prints past maxStdout and marks the run", async () => {
+    process.env.BEHOLD_CHANT_BIN = fakeChant(`process.stdin.resume();setInterval(()=>process.stdout.write("x".repeat(65536)),1);`);
+    const r = await runChantRaw(["plan", "policy", "p"], tmpdir(), undefined, { input: "{}", maxStdout: 1024 * 1024 });
+    expect(r.overflow).toBe(true);
+    expect(r.stdout).toBe("");
+  });
+
+  it("kills a hung chant at the read deadline", async () => {
+    process.env.BEHOLD_READ_TIMEOUT_MS = "300";
+    const marker = join(mkdtempSync(join(tmpdir(), "behold-chant-hung-")), "alive");
+    // Never reads stdin to its end and never exits; a child it starts writes a marker unless the group is killed.
+    process.env.BEHOLD_CHANT_BIN = fakeChant(`const {spawn}=require("node:child_process");spawn(process.execPath,["-e","setTimeout(()=>require('node:fs').writeFileSync('${marker}','x'),1500)"],{stdio:"ignore"});setInterval(()=>{},1000);`);
+    const started = Date.now();
+    await expect(runChantRaw(["plan", "policy", "p"], tmpdir(), undefined, { input: "{}" })).rejects.toThrow(/Chant read exceeded 300ms/);
+    expect(Date.now() - started).toBeLessThan(5000);
+    await new Promise((r) => setTimeout(r, 2000));
+    expect(existsSync(marker)).toBe(false);
+  }, 10_000);
+});

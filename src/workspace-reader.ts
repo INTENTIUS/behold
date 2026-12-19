@@ -25,7 +25,8 @@
 import { decodeDriftLine, type DriftLine } from "./drift-tone.ts";
 import { spawn } from "node:child_process";
 import { resolve } from "node:path";
-import { pipeLines, resolveChant, runChantRaw } from "./chant.ts";
+import { pipeLines, resolveChant, runChantRaw, stripAnsi } from "./chant.ts";
+import { redactText } from "./plan-redact.ts";
 import { healthProblems, HEALTH_SCHEMA, type HealthDocument } from "./runtime-health.ts";
 
 /** The read contract version behold reads (chant's `reference/workspace-read-contract`). */
@@ -101,8 +102,11 @@ export interface TransportRun {
 
 /** How the reader reaches chant. Shaped like the conformance suite's `ChantTransport`. */
 export interface ChantTransport {
-  /** `dir`, when given, is a member's directory relative to the workspace root, for a read chant answers per member. */
-  run(argv: string[], options?: { dir?: string }): Promise<TransportRun>;
+  /**
+   * `dir`, when given, is a member's directory relative to the workspace root, for a read chant answers per member.
+   * `input`, when given, is written to chant's stdin (behold#1308: the plan for `plan policy`), never into the argv.
+   */
+  run(argv: string[], options?: { dir?: string; input?: string }): Promise<TransportRun>;
 }
 
 export type WorkspaceDocument = Record<string, unknown>;
@@ -213,6 +217,117 @@ export function ledgerRunsArgv(where: readonly string[]): string[] {
   return [...LEDGER_RUNS_READ.split(" "), ...where.flatMap((w) => ["--where", w]), "--json"];
 }
 
+/**
+ * behold#1308: the policy check over a saved plan, `chant plan policy <path>`, with the plan's `show -json` document
+ * on stdin (chant#5654, run in its sandbox from chant#5659). It prints `{"denials":[...],"warnings":[...]}` and exits
+ * 0 when the policies ran, denying or not; it exits 1 with the reason on stderr and nothing on stdout when they could
+ * not run. Not a contract document: checked by {@link planPolicyVerdictOf}. chant's conformance suite does not list
+ * it; its floor is `PLAN_POLICY_CHANT_FLOOR`.
+ */
+export const PLAN_POLICY_READ = "plan policy";
+
+/** The most of chant's stdout the policy check keeps: 16 MiB. Past it the read is killed and refused. */
+export const PLAN_POLICY_STDOUT_CAP = 16 * 1024 * 1024;
+
+/** The most characters of a message, or of chant's stderr, behold shows. */
+export const PLAN_POLICY_TEXT_CAP = 2000;
+
+/** The argv the policy check runs: `plan policy <path>`. The plan goes on stdin. */
+export function planPolicyArgv(policyPath: string): string[] {
+  return [...PLAN_POLICY_READ.split(" "), policyPath];
+}
+
+/** One finding of `chant plan policy`, as it printed it. */
+export interface PlanPolicyFinding {
+  rule: string;
+  resource: string;
+  message: string;
+}
+
+export interface PlanPolicyVerdict {
+  denials: PlanPolicyFinding[];
+  warnings: PlanPolicyFinding[];
+}
+
+/** `text` cut at `cap` characters, the cut saying how many were left out. */
+export function cutText(text: string, cap: number = PLAN_POLICY_TEXT_CAP): string {
+  return text.length > cap ? `${text.slice(0, cap)}… (${text.length - cap} more characters)` : text;
+}
+
+/** Whether a JSON text names one key twice in an object. JSON.parse keeps the last, which would hide the first. */
+export function hasDuplicateKeys(text: string): boolean {
+  const stack: (Set<string> | null)[] = [];
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (c === "{") stack.push(new Set());
+    else if (c === "[") stack.push(null);
+    else if (c === "}" || c === "]") stack.pop();
+    else if (c === '"') {
+      let j = i + 1;
+      while (j < text.length && text[j] !== '"') j += text[j] === "\\" ? 2 : 1;
+      const raw = text.slice(i, j + 1);
+      i = j;
+      let k = j + 1;
+      while (k < text.length && /\s/.test(text[k])) k++;
+      const top = stack[stack.length - 1];
+      if (text[k] === ":" && top) {
+        let key: string;
+        try {
+          key = JSON.parse(raw) as string;
+        } catch {
+          return true;
+        }
+        if (top.has(key)) return true;
+        top.add(key);
+      }
+    }
+  }
+  return false;
+}
+
+const FINDING_KEYS = ["message", "resource", "rule"];
+
+function findingsOf(v: unknown): PlanPolicyFinding[] | undefined {
+  if (!Array.isArray(v)) return undefined;
+  const out: PlanPolicyFinding[] = [];
+  for (const f of v) {
+    if (!isRecord(f)) return undefined;
+    if (Object.keys(f).sort().join(",") !== FINDING_KEYS.join(",")) return undefined;
+    if (typeof f.rule !== "string" || typeof f.resource !== "string" || typeof f.message !== "string") return undefined;
+    out.push({ rule: f.rule, resource: f.resource, message: f.message });
+  }
+  return out;
+}
+
+/**
+ * Check what the policy check printed. Exit 0 with exactly `{"denials":[...],"warnings":[...]}`, each finding exactly
+ * `rule`, `resource` and `message` as strings, and no key twice, is a verdict. Exit 1 is
+ * `plan-policy-failed`, with chant's stderr, its colour stripped, every text in `sensitive` replaced, and cut at
+ * 2,000 characters. Anything else is `plan-policy-unreadable`. No case is read as a pass.
+ */
+export function planPolicyVerdictOf(run: TransportRun, sensitive: readonly string[] = []): PlanPolicyVerdict {
+  const remedy = "Run `chant plan policy <policy path> < <plan>` in the project to see what it says.";
+  if (run.status === 1) {
+    const said = cutText(redactText(stripAnsi(run.stderr).trim(), sensitive));
+    throw new WorkspaceReadError({ error: `chant plan policy could not run the policies.${said ? `\n${said}` : ""}`, code: "plan-policy-failed", remedy });
+  }
+  const unreadable = (why: string): WorkspaceReadError => new WorkspaceReadError({ error: `chant plan policy ${why}; behold reads no verdict from it.`, code: "plan-policy-unreadable", remedy });
+  if (run.status !== 0) throw unreadable(`exited ${run.status ?? "killed"}`);
+  if (!run.stdout.trim()) throw unreadable("printed nothing");
+  let doc: unknown;
+  try {
+    doc = JSON.parse(run.stdout);
+  } catch {
+    throw unreadable("printed something that is not JSON");
+  }
+  if (hasDuplicateKeys(run.stdout)) throw unreadable("printed a key twice");
+  if (!isRecord(doc) || Object.keys(doc).sort().join(",") !== "denials,warnings") throw unreadable("printed a document that is not {denials, warnings}");
+  const denials = findingsOf(doc.denials);
+  const warnings = findingsOf(doc.warnings);
+  if (!denials || !warnings) throw unreadable("printed a finding that is not exactly {rule, resource, message} as strings");
+  return { denials, warnings };
+}
+
 /** The reads named outside `chant workspace`, for a refusal's wording. */
 const OUTSIDE_WORKSPACE: readonly string[] = [...TRUNK_READS, CHANGE_SET_READ, CI_RUNS_READ, LEDGER_RUNS_READ];
 
@@ -244,6 +359,11 @@ export interface WorkspaceReader {
   readPromoteReport(member: string, state: string): Promise<WorkspaceDocument>;
   /** behold#1010: the Op run ledger's runs matching every `where` filter, as chant printed them. A refused filter exits 1 and still prints the document, which is returned. */
   readLedgerRuns(where: string[]): Promise<WorkspaceDocument>;
+  /**
+   * behold#1308: `chant plan policy <policyPath>` with `plan` on stdin, checked by {@link planPolicyVerdictOf}.
+   * `sensitive` is the texts replaced in chant's stderr when it could not run the policies.
+   */
+  readPlanPolicy(policyPath: string, plan: string, sensitive?: readonly string[]): Promise<PlanPolicyVerdict>;
 }
 
 const isRecord = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === "object" && !Array.isArray(v);
@@ -425,6 +545,9 @@ export function workspaceReader(chant: ChantTransport): WorkspaceReader {
       const argv = ledgerRunsArgv(where);
       return documentOf(await chant.run(argv), `chant ${argv.join(" ")}`, "ledger-runs", LEDGER_RUNS_READ);
     },
+    async readPlanPolicy(policyPath, plan, sensitive = []) {
+      return planPolicyVerdictOf(await chant.run(planPolicyArgv(policyPath), { input: plan }), sensitive);
+    },
   };
 }
 
@@ -436,8 +559,10 @@ export function workspaceReader(chant: ChantTransport): WorkspaceReader {
 export function rootTransport(root: string, env?: Record<string, string>): ChantTransport {
   return {
     async run(argv, options) {
-      const r = await runChantRaw(argv, options?.dir !== undefined ? resolve(root, options.dir) : root, env);
-      return { status: r.code, stdout: r.stdout, stderr: r.stderr };
+      // behold#1308: a run with stdin is the policy check; its stdout is capped, and a run past the cap reads as killed.
+      const io = options?.input !== undefined ? { input: options.input, maxStdout: PLAN_POLICY_STDOUT_CAP } : {};
+      const r = await runChantRaw(argv, options?.dir !== undefined ? resolve(root, options.dir) : root, env, io);
+      return { status: r.overflow ? null : r.code, stdout: r.stdout, stderr: r.stderr };
     },
   };
 }

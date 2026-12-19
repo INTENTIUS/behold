@@ -106,6 +106,8 @@ const REFUSED_READS: Array<[RegExp, string]> = [
   // behold#1035: the catalog read runs terragucci, and a request's state reads the forge with the operator's login.
   [/^\/api\/templates(\/|$)/, "it runs terragucci against the repo, and a request is followed with the operator's forge login"],
   [/^\/api\/capabilities$/, "it runs chant, and the public view doesn't read the capability catalog"],
+  // behold#1308: the check runs the project's own policies in chant's sandbox, which leaves the network open to them.
+  [/^\/api\/policy\/check$/, "it runs the project's policies with chant on this machine"],
 ];
 
 /** Query parameters that turn a source-graph read into a live one, or re-point it. */

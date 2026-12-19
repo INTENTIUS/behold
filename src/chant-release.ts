@@ -41,8 +41,10 @@
 // 0.124.128 is core with the listings a recovery reads: service-linked roles marked as the platform's, Google coverage per searchable type,
 // credential-named values masked in a stored listing, IAM OIDC providers, Azure custom role definitions, and a Terraform type for every
 // default listed AWS type.
+// 0.124.129 is core with `chant plan policy` running TypeScript policies over a saved plan in a sandbox (chant#5659, chant#5660), the
+// check behold's Policy tab runs (behold#1308).
 export const CHANT_RELEASE = {
-  version: "0.124.128",
+  version: "0.124.129",
   released: true,
   lexicons: {
     "@intentius/chant-lexicon-k8s": "0.126.0",

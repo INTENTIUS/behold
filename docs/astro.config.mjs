@@ -91,6 +91,7 @@ export default defineConfig({
 						{ label: 'The trunk lane', slug: 'using/trunk' },
 						{ label: 'Pipeline stages', slug: 'using/stages' },
 						{ label: 'Where state lives', slug: 'using/state-locations' },
+						{ label: 'Check a plan against your policies', slug: 'using/policy' },
 						{ label: 'Running a CI job locally', slug: 'using/local-run' },
 						{ label: 'A change set on the graph', slug: 'using/change-set' },
 						{ label: 'Feature flags on the graph', slug: 'using/flags' },

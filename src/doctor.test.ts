@@ -159,6 +159,25 @@ describe("diagnose", () => {
     expect(ok.checks.filter((c) => c.name === "floor").every((c) => c.status === "pass")).toBe(true);
   });
 
+  // behold#1308: the policy check's row. 0.124.128 has no sandboxed `plan policy`; 0.124.129 does.
+  it("lists the policy check over a saved plan, met at 0.124.129 and not at 0.124.128", async () => {
+    const at = async (version: string) => {
+      const dir = fixture({
+        "chant.config.ts": `export default { lexicons: ["aws"], environments: ["prod"], sourceDir: "src" };`,
+        "package.json": JSON.stringify({ name: "p", dependencies: { "@intentius/chant": version } }),
+        "src/main.ts": "",
+        ...installed("@intentius/chant", version, "bin/chant"),
+      });
+      const report = await diagnose(dir, probes({ detectSubstrates: async () => up }));
+      return report.checks.find((c) => c.name === "floor" && c.detail.startsWith("a policy check over a saved plan:"))!;
+    };
+    const old = await at("0.124.128");
+    expect(old.status).toBe("warn");
+    expect(old.detail).toContain("needs chant 0.124.129 (chant plan policy in its sandbox (chant#5659, chant#5660))");
+    expect(old.detail).toMatch(/not met$/);
+    expect((await at("0.124.129")).status).toBe("pass");
+  });
+
   it("fails with one line, and the fix, for a directory that is no project at all (#193's dead end)", async () => {
     const report = await diagnose(fixture({ "notes.txt": "hello" }), probes());
 
