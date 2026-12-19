@@ -22,6 +22,8 @@
 // block card, else nowhere. Nothing is guessed: an address that does not
 // parse, or a root that is not drawn, marks no card.
 
+import { findingExtras } from "./policy-verdict.js";
+
 /** One address split into its module calls and its resource, keys kept. Null when it is not an address. */
 export function parseAddress(address) {
   if (typeof address !== "string" || !address || /\s/.test(address)) return null;
@@ -80,13 +82,25 @@ export function rootPrefixes(nodes) {
   return [...out].sort();
 }
 
-/** Why a finding marks no card, in the words its row shows. */
+/**
+ * Why a finding marks no card (behold#1313): `label` is the few words its row shows, `why` the reason, `fix` what to
+ * do about it, in a short line under the row.
+ */
 export const OFF_GRAPH = {
-  noResource: "the finding names no resource",
-  notCard: "no card on the graph is this resource",
-  rootNotDrawn: "its root is not on the graph",
-  rootUnknown: "the plan's root could not be told from the roots on the graph",
+  noResource: { label: "no resource", why: "the finding names no resource" },
+  notCard: { label: "no card", why: "no card on the graph is this resource", fix: "Zoom to resources, or save the plan again from the source drawn now." },
+  rootNotDrawn: { label: "root not drawn", why: "its root is not on the graph", fix: "Serve the directory that holds the plan's root." },
+  rootUnknown: { label: "root unclear", why: "the plan's root could not be told from the roots on the graph", fix: "Serve only the plan's root, or check a plan saved from a root on the graph." },
 };
+
+/**
+ * The plan's root is a directory behold's scan skipped (src/policy-check.ts `skippedRootOf`): say so with the scan's
+ * own reason, which the graph's note carries too.
+ */
+export function skippedOff(skipped) {
+  const dir = !skipped.dir || skipped.dir === "." ? "project root" : skipped.dir;
+  return { label: "root not drawn", why: `behold skipped ${dir}: ${skipped.why}`, fix: `${dir}: ${skipped.why}` };
+}
 
 /**
  * The card prefix a view's findings are placed under, or why there is none. `ctx` is {nodes, tgRoots}: the graph's
@@ -99,6 +113,14 @@ export function viewPrefix(view, ctx) {
     const prefix = `${r.member}/${r.name}/`;
     return rootPrefixes(ctx.nodes).includes(prefix) ? { prefix } : { prefix: null, why: OFF_GRAPH.rootNotDrawn };
   }
+  const placed = localPrefix(view, ctx);
+  // behold#1313: a root behold skipped says why, in the scan's words.
+  const skipped = view.source && view.source.skippedRoot;
+  return placed.prefix === null && skipped && typeof skipped.why === "string" ? { prefix: null, why: skippedOff(skipped) } : placed;
+}
+
+/** A local check's prefix: the one drawn root that holds the plan's declared resources. */
+function localPrefix(view, ctx) {
   const all = rootPrefixes(ctx.nodes);
   if (!all.length) return { prefix: null, why: OFF_GRAPH.rootNotDrawn };
   const declared = view.source && Array.isArray(view.source.declared) ? view.source.declared : [];
@@ -137,7 +159,7 @@ export function policyMarks(views, ctx) {
       const p = placeFinding(f, place, drawn);
       if (p.node) {
         const m = (nodes[p.node] ??= { tone: "warning", denials: [], warnings: [] });
-        m[kind].push({ message: f.message, rule: f.rule || null, resource: f.resource, engine: view.engine || null, root: view.root });
+        m[kind].push({ message: f.message, rule: f.rule || null, resource: f.resource, engine: view.engine || null, root: view.root, ...findingExtras(view, f) });
         if (kind === "denials") m.tone = "failed";
       }
       return p;

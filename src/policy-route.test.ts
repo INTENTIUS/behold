@@ -142,3 +142,78 @@ describe("a public view refuses the check (behold#1308)", () => {
     expect(publicReadRefusal("/api/policy/check", new URLSearchParams("plan=plans/dev.json"))).toBe("it runs the project's policies with chant on this machine");
   });
 });
+
+// behold#1313: the saved plans to pick, the change and rule file a finding carries, and the watch that reruns a check.
+describe("GET /api/policy/plans (behold#1313)", () => {
+  it("lists the fixture's plan by path and time only, and fills the policy path", async () => {
+    const dir = repo();
+    const before = tree(dir);
+    const res = await app(dir).request("/api/policy/plans");
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { plans: { path: string; modified: string }[]; policy: string | null };
+    expect(body.plans.map((p) => p.path)).toEqual(["plans/dev.json"]);
+    expect(Object.keys(body.plans[0]!).sort()).toEqual(["modified", "path"]);
+    expect(body.policy).toBe("policy");
+    const text = JSON.stringify(body);
+    for (const v of [SECRET, "format_version", "resource_changes", "hello"]) expect(text).not.toContain(v);
+    expect(tree(dir)).toEqual(before);
+  });
+
+  it("is listed in GET /api, and a public view refuses it as it refuses the check", async () => {
+    const res = await app(repo()).request("/api");
+    const routes = ((await res.json()) as { routes: { method: string; path: string }[] }).routes;
+    expect(routes).toContainEqual(expect.objectContaining({ method: "GET", path: "/api/policy/plans" }));
+    const { publicReadRefusal } = await import("./public-mode.ts");
+    expect(publicReadRefusal("/api/policy/plans", new URLSearchParams())).toBe("it lists the project's saved plans, for a check a public view does not run");
+  });
+});
+
+describe("a finding's change and rule file (behold#1313)", () => {
+  it("carries the redacted change of each resource with a finding, the rule's file, and no value the plan marks sensitive", async () => {
+    const dir = repo();
+    process.env.BEHOLD_CHANT_BIN = fakeChant();
+    const res = await app(dir).request("/api/policy/check?plan=plans/dev.json&policy=policy");
+    const body = (await res.json()) as { view: Record<string, any> };
+    const src = body.view.source;
+    expect(Object.keys(src.changes)).toEqual(["local_sensitive_file.db"]);
+    expect(src.changes["local_sensitive_file.db"].action).toBe("create");
+    expect(src.changes["local_sensitive_file.db"].attrs).toContainEqual({ name: "content", after: "(sensitive value)" });
+    expect(src.changes["local_sensitive_file.db"].attrs).toContainEqual({ name: "content_md5", after: "(known after apply)" });
+    expect(src.ruleFiles).toEqual({ "no-plain-password": "policy/no-plain-password.ts" });
+    // The resource without a finding is not sent, nor anything the plan marks sensitive.
+    const text = JSON.stringify(body);
+    for (const v of [SECRET, "password=hunter2", "./out/readme.txt", "0777"]) expect(text).not.toContain(v);
+  });
+});
+
+describe("rerunning a check when its inputs change (behold#1313)", () => {
+  it("sends a policy-input event naming the plan when the plan file is saved again", async () => {
+    const dir = repo();
+    process.env.BEHOLD_CHANT_BIN = fakeChant();
+    const broadcaster = new Broadcaster();
+    const seen: string[] = [];
+    broadcaster.subscribe((type, data) => {
+      if (type === "policy-input") seen.push(data);
+    });
+    const a = createApp({ projectDir: dir, port: 0 }, broadcaster, new FrameBuffer(), new OpRunner({ projectDir: dir, broadcaster, onDone: () => {} }));
+    expect((await a.request("/api/policy/check?plan=plans/dev.json")).status).toBe(200);
+    await new Promise((r) => setTimeout(r, 300));
+    writeFileSync(join(dir, "plans", "dev.json"), readFileSync(join(dir, "plans", "dev.json"), "utf8"));
+    for (let i = 0; i < 40 && !seen.length; i++) await new Promise((r) => setTimeout(r, 100));
+    expect(seen.map((d) => JSON.parse(d))).toContainEqual({ paths: ["plans/dev.json"] });
+  });
+
+  it("watches nothing for a path outside the project", async () => {
+    const dir = repo();
+    process.env.BEHOLD_CHANT_BIN = fakeChant();
+    const broadcaster = new Broadcaster();
+    const seen: string[] = [];
+    broadcaster.subscribe((type, data) => type === "policy-input" && seen.push(data));
+    const a = createApp({ projectDir: dir, port: 0 }, broadcaster, new FrameBuffer(), new OpRunner({ projectDir: dir, broadcaster, onDone: () => {} }));
+    expect((await a.request("/api/policy/check?plan=../x.json")).status).toBe(422);
+    writeFileSync(join(dir, "..", "x.json"), "{}");
+    made.push(join(dir, "..", "x.json"));
+    await new Promise((r) => setTimeout(r, 600));
+    expect(seen).toEqual([]);
+  });
+});

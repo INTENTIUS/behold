@@ -18,6 +18,7 @@
  */
 import type { Report, ReportRoot, Stage } from "./terragucci-reports.ts";
 import type { PolicyCheckResult } from "./policy-check.ts";
+import type { ResourceChangeView } from "./policy-change.ts";
 import { cannotLine, OVERRIDE_LINES, PLAN_ENGINES } from "../web/policy-verdict.js";
 
 export { OVERRIDE_LINES };
@@ -39,7 +40,19 @@ export type OverrideState = "can" | "cannot" | "overridden" | "unknown" | "local
 
 export type PolicySource =
   | { kind: "report"; stage: Stage; wave?: number; commit: string; finished: string; report: string }
-  | { kind: "local"; plan: string; policy: string; checkedAt: string; declared: string[] };
+  | {
+      kind: "local";
+      plan: string;
+      policy: string;
+      checkedAt: string;
+      declared: string[];
+      /** behold#1313: what the plan changes on each resource a finding names, redacted. */
+      changes?: Record<string, ResourceChangeView>;
+      /** behold#1313: the policy file each rule came from, where certain. */
+      ruleFiles?: Record<string, string>;
+      /** behold#1313: the directory nearest the plan that behold's scan skipped as a root, and why. */
+      skippedRoot?: { dir: string; why: string };
+    };
 
 export interface PolicyView {
   /** The root's path, or the plan's path for a local check. */
@@ -115,7 +128,16 @@ export function fromLocalCheck(r: PolicyCheckResult): PolicyView {
   return {
     root: r.plan,
     engine: "chant",
-    source: { kind: "local", plan: r.plan, policy: r.policy, checkedAt: r.checkedAt, declared: r.declared ?? [] },
+    source: {
+      kind: "local",
+      plan: r.plan,
+      policy: r.policy,
+      checkedAt: r.checkedAt,
+      declared: r.declared ?? [],
+      ...(r.changes ? { changes: r.changes } : {}),
+      ...(r.ruleFiles ? { ruleFiles: r.ruleFiles } : {}),
+      ...(r.skippedRoot ? { skippedRoot: r.skippedRoot } : {}),
+    },
     result: denials.length ? "denied" : "passed",
     denials,
     warnings: r.warnings.map(finding),

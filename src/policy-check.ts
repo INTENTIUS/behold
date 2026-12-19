@@ -14,12 +14,14 @@
  * writes nothing in the project or its cache and logs nothing of the plan.
  * It does not run `terraform plan` or `show`, and does not read a binary plan.
  */
-import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
-import { isAbsolute, relative, resolve } from "node:path";
+import { closeSync, existsSync, openSync, readFileSync, readSync, readdirSync, realpathSync, statSync } from "node:fs";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { resolveChant } from "./chant.ts";
 import { PLAN_POLICY_CHANT_FLOOR } from "./chant-floors.ts";
 import { meetsFloor } from "./floor.ts";
 import { redactText, sensitiveTexts } from "./plan-redact.ts";
+import { resourceChanges, type ResourceChangeView } from "./policy-change.ts";
+import { discoverTerraformRoots } from "./terraform-member.ts";
 import { rootTransport, workspaceReader, WorkspaceReadError, type ChantTransport, type PlanPolicyFinding } from "./workspace-reader.ts";
 
 /** The largest plan file behold reads: 64 MiB. */
@@ -59,6 +61,15 @@ export interface PolicyCheckResult {
    * only, no values.
    */
   declared: string[];
+  /**
+   * behold#1313: what the plan changes on each resource a finding names, keyed by the finding's resource, every value
+   * the plan marks sensitive replaced (src/policy-change.ts).
+   */
+  changes?: Record<string, ResourceChangeView>;
+  /** behold#1313: the policy file each rule came from, relative to the project, only where that is certain ({@link ruleFilesOf}). */
+  ruleFiles?: Record<string, string>;
+  /** behold#1313: the directory of `.tf` files nearest the plan, when behold's scan skipped it as a root, and why. */
+  skippedRoot?: { dir: string; why: string };
 }
 
 export type PolicyCheckAnswer = { ok: true; result: PolicyCheckResult } | { ok: false; refusal: PolicyCheckRefusal };
@@ -105,6 +116,77 @@ export function declaredResources(doc: unknown): string[] {
   const config = (doc as { configuration?: { root_module?: ConfigModule } } | null)?.configuration;
   walk(config?.root_module, "", 0);
   return [...out].sort();
+}
+
+const POLICY_FILE = /\.m?[jt]s$/;
+const LEFT_OUT = /(\.d\.(m|c)?ts|\.(test|spec)\.(m|c)?[jt]s)$/;
+
+/** Does the file's head hold a default export? Read only its first 256 KiB. */
+function hasDefaultExport(file: string): boolean {
+  let fd: number | undefined;
+  try {
+    fd = openSync(file, "r");
+    const buf = Buffer.alloc(256 * 1024);
+    const n = readSync(fd, buf, 0, buf.length, 0);
+    return /\bexport\s+default\b/.test(buf.subarray(0, n).toString("utf8"));
+  } catch {
+    return false;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
+/**
+ * behold#1313: the policy file each rule came from, where that is certain. chant names a finding's rule after the
+ * policy's own name, else its export's name, else, for an unnamed default export, the file's base name without its
+ * extension (chant's `planPolicyFileRule`); a finding may also name a rule of its own. So a rule maps to a file only
+ * when exactly one file chant runs from `policyAt` (the file itself, or the `.ts`, `.mts`, `.js` and `.mjs` files
+ * directly in the directory, tests and declarations left out, links not followed) has the rule as its base name and a
+ * default export. Anything else maps to nothing.
+ */
+export function ruleFilesOf(root: string, policyAt: string, rules: readonly string[]): Record<string, string> {
+  let files: string[];
+  try {
+    if (statSync(policyAt).isDirectory()) {
+      files = readdirSync(policyAt, { withFileTypes: true })
+        .filter((e) => e.isFile() && POLICY_FILE.test(e.name) && !LEFT_OUT.test(e.name))
+        .map((e) => join(policyAt, e.name));
+    } else files = POLICY_FILE.test(policyAt) && !LEFT_OUT.test(policyAt) ? [policyAt] : [];
+  } catch {
+    return {};
+  }
+  const out: Record<string, string> = {};
+  for (const rule of new Set(rules)) {
+    if (!rule) continue;
+    const named = files.filter((f) => basename(f).replace(/\.m?[jt]s$/, "") === rule);
+    if (named.length !== 1 || !hasDefaultExport(named[0]!)) continue;
+    const rel = relative(root, named[0]!);
+    if (!rel || rel.startsWith("..") || isAbsolute(rel)) continue;
+    out[rule] = rel.split(sep).join("/");
+  }
+  return out;
+}
+
+/**
+ * behold#1313: the directory of `.tf` files nearest the plan (its own, then each parent up to the project), when
+ * behold's root scan skipped it, with the scan's reason. Undefined when that directory is a root, or none is found.
+ */
+export function skippedRootOf(root: string, planAt: string): { dir: string; why: string } | undefined {
+  let dir = dirname(planAt);
+  const hasTf = (d: string): boolean => {
+    try {
+      return readdirSync(d).some((f) => f.endsWith(".tf"));
+    } catch {
+      return false;
+    }
+  };
+  while (inside(root, dir) && !hasTf(dir)) {
+    if (dir === root) return undefined;
+    dir = dirname(dir);
+  }
+  if (!inside(root, dir)) return undefined;
+  const rel = relative(root, dir).split(sep).join("/") || ".";
+  return discoverTerraformRoots(root).skipped.find((s) => s.dir === rel);
 }
 
 /** Run the policy check over the plan file and the policy path the person named in `projectDir`. */
@@ -156,6 +238,9 @@ export async function checkPlanPolicy(projectDir: string, ask: PolicyCheckAsk, d
     throw e;
   }
   const clean = (f: PlanPolicyFinding): PlanPolicyFinding => ({ rule: redactText(f.rule, texts), resource: redactText(f.resource, texts), message: redactText(f.message, texts) });
+  const findings = [...verdict.denials, ...verdict.warnings];
+  const ruleFiles = Object.fromEntries(Object.entries(ruleFilesOf(root, policy.at, findings.map((f) => f.rule))).map(([rule, file]) => [redactText(rule, texts), redactText(file, texts)]));
+  const skippedRoot = skippedRootOf(root, plan.at);
   return {
     ok: true,
     result: {
@@ -165,6 +250,9 @@ export async function checkPlanPolicy(projectDir: string, ask: PolicyCheckAsk, d
       denials: verdict.denials.map(clean),
       warnings: verdict.warnings.map(clean),
       declared: declaredResources(doc).map((a) => redactText(a, texts)),
+      changes: resourceChanges(doc, findings.map((f) => f.resource), texts),
+      ruleFiles,
+      ...(skippedRoot ? { skippedRoot: { dir: redactText(skippedRoot.dir, texts), why: skippedRoot.why } } : {}),
     },
   };
 }

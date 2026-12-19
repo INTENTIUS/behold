@@ -164,7 +164,7 @@ describe("a local check on a graph with several roots (behold#1311)", () => {
     const m = policyMarks([check([at("local_file.key")], [], declared)], ctx([...DOT, ...twin]));
     expect(m.nodes).toEqual({});
     expect(m.places[0].denials).toEqual([{ why: OFF_GRAPH.rootUnknown }]);
-    expect(OFF_GRAPH.rootUnknown).toBe("the plan's root could not be told from the roots on the graph");
+    expect(OFF_GRAPH.rootUnknown).toMatchObject({ label: "root unclear", why: "the plan's root could not be told from the roots on the graph" });
   });
 
   it("never places by one matching name: a root with local_file.key but not the rest is not the plan's", () => {
@@ -201,3 +201,27 @@ describe("a local check on a graph with several roots (behold#1311)", () => {
     expect(m.places[0].denials).toEqual([{ why: OFF_GRAPH.rootUnknown }]);
   });
 });
+
+// behold#1313
+describe("why a local check's findings are off the graph, and what they carry", () => {
+  const nodes = [{ id: "m/aws/aws_vpc.v", attrs: { root: "aws" } }];
+  const view = (source) => ({ root: "p.json", engine: "chant", source: { kind: "local", plan: "p.json", policy: "policy", checkedAt: "", declared: ["local_file.key"], ...source }, result: "denied", denials: [{ rule: "r", resource: "local_file.key", message: "no" }], warnings: [] });
+
+  it("gives behold's own reason when the plan's root is a directory the scan skipped", () => {
+    const skipped = { dir: ".", why: "no `terraform` or `provider` block — a root states the providers it needs" };
+    const m = policyMarks([view({ skippedRoot: skipped })], { nodes, drawn: ["m/aws/aws_vpc.v"] });
+    expect(m.places[0].denials[0].why).toEqual({ label: "root not drawn", why: `behold skipped project root: ${skipped.why}`, fix: `project root: ${skipped.why}` });
+    expect(m.nodes).toEqual({});
+    expect(policyMarks([view({})], { nodes, drawn: ["m/aws/aws_vpc.v"] }).places[0].denials[0]).toEqual({ why: OFF_GRAPH.rootUnknown });
+  });
+
+  it("puts each finding's change and rule file on the card for the Inspect pane, and a passing check marks nothing", () => {
+    const drawnNodes = [{ id: "m/demo/local_file.key", attrs: { root: "demo" } }];
+    const change = { action: "create", attrs: [], more: 0 };
+    const m = policyMarks([view({ changes: { "local_file.key": change }, ruleFiles: { r: "policy/r.ts" } })], { nodes: drawnNodes, drawn: ["m/demo/local_file.key"] });
+    expect(m.nodes["m/demo/local_file.key"].denials[0]).toMatchObject({ change, ruleFile: "policy/r.ts" });
+    const passed = { ...view({}), result: "passed", denials: [] };
+    expect(policyMarks([passed], { nodes: drawnNodes, drawn: ["m/demo/local_file.key"] }).nodes).toEqual({});
+  });
+});
+

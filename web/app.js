@@ -22,6 +22,7 @@ import { gateCards } from "./workspace-gates.js";
 import { cornerOf, doraLine, estateLine, hrefOf as tgHref, legend as tgLegend, markLine, recentRows as tgRecentRows, refusedWaveCards, rootRows as tgRootRows, waveCards } from "./terragucci.js";
 import { blockId as policyBlockId, checkUrl as policyCheckUrl, findingElement as policyFindingEl, policyViews, renderPolicyPanel } from "./policy-panel.js";
 import { markLegend as policyLegend, markTag as policyTag, markTitle as policyTitle, policyMarks } from "./policy-marks.js";
+import { checkKey as policyCheckKey, checksOf as policyChecksOf, createRechecker as createPolicyRechecker, inputPaths as policyInputPaths, readCheckQuery, refusedView as policyRefusedView, touchedChecks as policyTouched, writeCheckQuery } from "./policy-address.js";
 import { laneElement as tgLane, rootOfCard as tgRootOfCard, historyElement as tgHistoryLane } from "./terragucci-timeline.js";
 import { gateCardElement, renderLane } from "./terragucci-lifecycle.js";
 import { renderReleases } from "./releases.js";
@@ -7518,9 +7519,11 @@ initTerragucci();
 // --- behold#1308: the Policy tab ----------------------------------------------
 // One block per root from terragucci's reports (/api/terragucci's policies,
 // joined to the lane's ledger lines), and one for each check this page asked
-// for. Check runs GET /api/policy/check, only when the person clicks it.
+// for. Check runs GET /api/policy/check when the person clicks it or picks a
+// saved plan (behold#1313), when the page's address names the check, and again
+// when a `policy-input` event says its plan file or policy path changed.
 // var: renderTerragucciPanel may run before this line is reached.
-var policyState = { checks: [], refusal: null, checking: false, plan: "", policy: "policy" };
+var policyState = { checks: [], refusal: null, checking: false, plan: "", policy: "policy", plans: [], policyTyped: false };
 var policyHost = null;
 const policyCanCheck = () => !staticMode && !publicMode && !embedOpts.embed;
 function ensurePolicyTab() {
@@ -7529,6 +7532,16 @@ function ensurePolicyTab() {
   if (policyHost) policyHost.id = "tab-policy";
   return policyHost;
 }
+/** behold#1313: a rule's policy file, as a link that opens it in the editor. Only a path the server named inside the project. */
+function policyFileHref(rel) {
+  const dir = projectInfo && projectInfo.projectDir;
+  if (!dir || typeof rel !== "string" || !rel || rel.startsWith("/") || rel.split("/").includes("..")) return null;
+  return `vscode://file${encodeURI(`${dir.replace(/\/+$/, "")}/${rel}`)}`;
+}
+var policyPlacesDrawn = "[]"; // the places the tab's rows last said
+function policyPlacesChanged() {
+  return policyHost && JSON.stringify(policyMarksNow().places) !== policyPlacesDrawn;
+}
 function renderPolicyTab() {
   if (!policyState) return;
   const reported = tgAnswer && !tgAnswer.error && ((tgAnswer.policies || []).length || (tgAnswer.refusedByPolicy || []).length);
@@ -7536,6 +7549,7 @@ function renderPolicyTab() {
   const host = ensurePolicyTab();
   if (!host) return;
   const marks = policyMarksNow();
+  policyPlacesDrawn = JSON.stringify(marks.places);
   renderPolicyPanel(host, { ...policyState, answer: tgAnswer, lane: tgLifecycle }, new Date(), {
     button,
     copy: copyToClipboard,
@@ -7543,6 +7557,8 @@ function renderPolicyTab() {
     reportHref: tgAnswer && !tgAnswer.error ? (key) => tgHref(tgAnswer, key) : null,
     canCheck: policyCanCheck(),
     onCheck: (plan, policy) => void runPolicyCheck(plan, policy),
+    onPlanFocus: () => void loadPolicyPlans(),
+    fileHref: policyFileHref,
     places: () => marks.places,
     legend: () => policyLegend(marks),
     onFinding: (id) => {
@@ -7550,11 +7566,36 @@ function renderPolicyTab() {
       revealNode(id);
     },
     onClear: (root) => {
+      for (const c of policyChecksOf(policyState.checks.filter((v) => v.root === root))) policyRechecks.forget(policyCheckKey(c.plan, c.policy));
       policyState.checks = policyState.checks.filter((v) => v.root !== root);
+      writePolicyAddress();
       renderPolicyTab();
     },
   });
   markPolicyCards(marks);
+}
+/** behold#1313: the page's address carries the checks shown, by their paths only. */
+function writePolicyAddress() {
+  if (!policyCanCheck()) return;
+  const next = location.pathname + writeCheckQuery(location.search, policyChecksOf(policyState.checks)) + location.hash;
+  if (next === location.pathname + location.search + location.hash) return;
+  try {
+    history.replaceState(history.state, "", next);
+  } catch {
+    /* a sandboxed frame may refuse; the check still shows */
+  }
+}
+/** behold#1313: the saved plans the project holds, for the form to offer. The policy field is filled when policy/ exists, until the person types in it. */
+async function loadPolicyPlans() {
+  if (!policyCanCheck()) return;
+  const body = await apiFetch("/api/policy/plans")
+    .then((r) => (r.ok ? r.json() : null))
+    .catch(() => null);
+  if (!body || !Array.isArray(body.plans)) return;
+  const before = JSON.stringify([policyState.plans, policyState.policy]);
+  policyState.plans = body.plans;
+  if (!policyState.policyTyped && !policyState.checks.length) policyState.policy = body.policy || "";
+  if (JSON.stringify([policyState.plans, policyState.policy]) !== before && !policyState.checking) renderPolicyTab();
 }
 /** The views the Policy tab draws, placed on the graph drawn now (web/policy-marks.js). */
 function policyMarksNow() {
@@ -7607,16 +7648,51 @@ function markPolicyCards(marks = policyMarksNow()) {
     if (node) inspect(node);
   }
 }
-async function runPolicyCheck(plan, policy) {
-  Object.assign(policyState, { plan, policy, checking: true, refusal: null });
-  renderPolicyTab();
-  const body = await apiFetch(policyCheckUrl(plan, policy))
+async function fetchPolicyCheck(plan, policy) {
+  return apiFetch(policyCheckUrl(plan, policy))
     .then((r) => r.json())
     .catch((e) => ({ error: String(e), code: "policy-check", remedy: "" }));
+}
+async function runPolicyCheck(plan, policy) {
+  if (!policyCanCheck()) return;
+  if (policy !== policyState.policy) policyState.policyTyped = true;
+  Object.assign(policyState, { plan, policy, checking: true, refusal: null });
+  renderPolicyTab();
+  const body = await fetchPolicyCheck(plan, policy);
   policyState.checking = false;
   if (body && body.view) policyState.checks = [body.view, ...policyState.checks.filter((v) => v.root !== body.view.root)];
   else policyState.refusal = { error: (body && body.error) || "the check answered nothing", remedy: (body && body.remedy) || "" };
+  writePolicyAddress();
   renderPolicyTab();
+  void loadPolicyPlans();
+}
+/**
+ * behold#1313: run a check that is shown again, in place. A passing check clears the marks its earlier verdict made; a
+ * check that cannot run now (the plan gone or unreadable) says so in its block and marks nothing.
+ */
+async function recheckPolicy(key) {
+  const find = () => policyState.checks.find((v) => v.source && v.source.kind === "local" && policyCheckKey(v.source.plan, v.source.policy) === key);
+  const was = find();
+  if (!was || !policyCanCheck()) return;
+  policyState.checks = policyState.checks.map((v) => (v === was ? { ...v, pending: true } : v));
+  renderPolicyTab();
+  const body = await fetchPolicyCheck(was.source.plan, was.source.policy);
+  const now = find();
+  if (!now) return; // cleared while it ran
+  const next = body && body.view ? body.view : policyRefusedView(was, body || {});
+  policyState.checks = policyState.checks.map((v) => (v === now ? next : v));
+  renderPolicyTab();
+}
+var policyRechecks = createPolicyRechecker({ run: recheckPolicy, delay: 300 });
+/** behold#1313: the checks the page's address names, run once at load, oldest first so the newest ends on top. */
+function runAddressChecks() {
+  if (!policyCanCheck()) return;
+  const asked = readCheckQuery(location.search);
+  if (!asked.length) return;
+  policyState.policyTyped = true;
+  void (async () => {
+    for (const c of [...asked].reverse()) await runPolicyCheck(c.plan, c.policy);
+  })();
 }
 /** A link that opens the Policy tab at a root's block. */
 function policyOpenLink(text, root) {
@@ -7632,6 +7708,8 @@ function policyOpenLink(text, root) {
   return a;
 }
 renderPolicyTab();
+runAddressChecks();
+void loadPolicyPlans();
 // #525: each environment's newest release from the release ledger on
 // chant/lifecycle, with a cell whose schema the environment before it does
 // not hold marked. Dated and read-only; a static export carries its snapshot.
@@ -10745,7 +10823,10 @@ function render(ir, svg, m) {
   markTerragucciCards(); // #490: and what terragucci's reports found, dated
   markYodelCards(); // #526: and SQL Yodeler's drift, dated
   if (csAnswer) markChangeSetCards(); // #681: and the change set a gate binds, as a preview
-  markPolicyCards(); // behold#1308: and the cards a policy verdict names
+  // behold#1308: and the cards a policy verdict names. behold#1313: the tab's rows say where each finding is on the
+  // graph drawn now, so when a place changed (a check that ran before the graph was drawn) the tab is drawn again.
+  if (policyPlacesChanged()) renderPolicyTab();
+  else markPolicyCards();
   if (flAnswer) markFlagCards(); // #683: and the feature flags of each flagged member
   if (coAnswer) markCollisionCards(); // #684: and the nodes two in-flight work items touch
   markColdCards(); // behold#1273: and each card's and folder's place in the recovery, while Cold Start is on
@@ -12352,6 +12433,12 @@ events.addEventListener("drift", (e) => {
 
 // #914: an agent's POST /api/view.
 events.addEventListener("view", (e) => agentMove(e.data));
+
+// behold#1313: a checked plan file or policy path changed: run each check it touches again.
+events.addEventListener("policy-input", (e) => {
+  if (!policyCanCheck()) return;
+  for (const c of policyTouched(policyState.checks, policyInputPaths(e.data))) policyRechecks.request(policyCheckKey(c.plan, c.policy));
+});
 
 events.addEventListener("changed", () => {
   queryAnswer = null; // #913: the source or the estate moved: the next paint asks again
