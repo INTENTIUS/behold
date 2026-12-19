@@ -28,18 +28,36 @@ behold runs your TypeScript plan policies over a plan you saved. It needs
 
    `tofu show -json` works the same way.
 
-2. Open the **Policy** tab. Type the plan's path, `plans/dev.json`, and the
-   policy path. The default is `policy`.
+2. Open the **Policy** tab. Click one of the **Saved plans**, or type the
+   plan's path, `plans/dev.json`, and the policy path. The default is
+   `policy`.
 3. Click **Check**.
 
+The tab lists the `show -json` plans it finds in the project, newest first.
+It fills the policy field when the project has `policy/`.
+
 To clear a check and its marks, click **×** on its block.
+
+### Watch a fix clear the denial
+
+Once a check has run, behold runs it again when you save its plan file or
+change a file under its policy path. Fix the root, save the plan again, and
+the block turns to **passed** and its marks go. If the plan file goes away,
+the block says so and marks nothing.
+
+### Share a check
+
+The page's address carries each check's plan and policy paths, as
+`?check=plans/dev.json`. Opening the address runs the check. A public view, a
+static export and an embed ignore it.
 
 behold runs `chant plan policy <policy>` with the plan on stdin. chant runs
 each policy file in its sandbox. The block appears at the top of the tab.
 [Plan policies in TypeScript](https://intentius.io/chant/guide/plan-policies/)
 says how to write one.
 
-The same check is `GET /api/policy/check?plan=plans/dev.json&policy=policy`.
+The same check is `GET /api/policy/check?plan=plans/dev.json&policy=policy`,
+and `GET /api/policy/plans` lists the saved plans.
 
 behold does not run `plan` or `show`. It does not read a binary plan file. It
 refuses a plan terragucci stored beside a report, because that plan is already
@@ -65,7 +83,8 @@ No refusal is read as a pass.
 
 ## What is redacted
 
-A policy can quote any value in the plan. behold replaces every value the
+A policy can quote any value in the plan, and a finding can show what the
+plan changes on its resource. behold replaces every value the
 plan marks sensitive with `(sensitive value)`. That covers sensitive
 attributes, sensitive outputs and variables declared `sensitive`.
 
@@ -112,11 +131,28 @@ denial. A dashed ring means warnings only. The tab's legend says the same.
 
 A finding marks the card of its resource. An indexed address such as
 `module.a.aws_s3_bucket.b[0]` marks its instance card, or its block's card
-when the instance has none. A finding whose resource has no card says
-"not on graph". When the graph has more than one Terraform root, a check's
-findings go to the one root whose cards hold every resource the plan's
+when the instance has none. When the graph has more than one Terraform root, a
+check's findings go to the one root whose cards hold every resource the plan's
 configuration declares. If no root or more than one root holds them all, the
 check marks nothing.
+
+A finding that marks no card says why, with what to do on the line below:
+
+| Label | Why |
+|---|---|
+| root not drawn | behold skipped the plan's root. The line gives behold's reason, such as no `terraform` or `provider` block. |
+| root unclear | The plan's resources are not all drawn under one root. |
+| no card | No card on the graph is this resource. |
+
+## What the plan changes
+
+Open the action pill under a finding, such as **create**, to see what the plan
+changes on its resource: each attribute it sets or changes, before and after.
+Unknown values read `(known after apply)`. A long list is cut, and the rest is
+counted. The **Inspect** pane shows the same under **Policy**.
+
+When a rule comes from one file in the policy path, its name links to that
+file.
 
 The marks go when the verdict goes: clear the check, or run it again.
 
