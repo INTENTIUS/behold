@@ -273,3 +273,71 @@ describe("an attribute's values, for the kiosk's popover (behold#571)", () => {
     for (const root of Object.values(r.roots)) for (const run of Object.values(root)) for (const c of run!.changes) for (const a of c.attributes ?? []) expect(a).not.toHaveProperty("sensitive");
   });
 });
+
+// behold#1308: each root's policy, and the waves terragucci refused for policy, as one PolicyView each.
+describe("policy in terragucci 0.4.67's reports (behold#1308)", () => {
+  const POLICY = join(import.meta.dirname, "__fixtures__", "terragucci-policy");
+  /** @intentius/terragucci 0.4.67 installed, with its report schema (minor 53). */
+  function with0467(): string {
+    const d = scratch();
+    const pkg = join(d, "node_modules", "@intentius", "terragucci");
+    mkdirSync(join(pkg, "dist"), { recursive: true });
+    writeFileSync(join(pkg, "package.json"), JSON.stringify({ name: "@intentius/terragucci", version: "0.4.67", exports: { "./report.schema.json": "./dist/report.schema.json" } }));
+    for (const f of ["report.schema.json", "report-index.schema.json", "estate.schema.json"]) cpSync(join(SCHEMAS, f), join(pkg, "dist", f));
+    return d;
+  }
+  const read = (project: string) => readTerragucci(terragucciSource(POLICY), { project, roots: ["envs/prod/vpc"], validator: terragucciValidator([with0467()]) });
+
+  it("engine chant: the wave refused, every denial hard-mandatory, no override, one rule paired with its messages", async () => {
+    const r = await read("forge.example/demo/chant-hard");
+    expect(r.validation).toEqual({ by: "schema", terragucci: "0.4.67" });
+    const apply = r.roots["envs/prod/vpc"]!.apply!;
+    expect(apply.planDigest).toBe(`jcs1-sha256:${"2".repeat(64)}`);
+    expect(apply.policy).toMatchObject({
+      root: "envs/prod/vpc",
+      engine: "chant",
+      result: "denied",
+      rules: ["no-public-subnets"],
+      hardMandatory: ["no-public-subnets"],
+      source: { kind: "report", stage: "tf-apply", wave: 1, commit: "c".repeat(40) },
+      override: { state: "cannot" },
+    });
+    expect(apply.policy!.override.command).toBeUndefined();
+    // One rule: every denial is that rule's.
+    expect(apply.policy!.denials).toEqual([
+      { rule: "no-public-subnets", resource: "aws_subnet.public", message: "subnet aws_subnet.public maps public IPs" },
+      { rule: "no-public-subnets", resource: "aws_subnet.edge", message: "subnet aws_subnet.edge maps public IPs" },
+    ]);
+    // A warning's rule is never named: the report's rules are the ones that denied.
+    expect(apply.policy!.warnings).toEqual([{ rule: null, resource: "aws_vpc.main", message: "flow logs are off" }]);
+    expect(r.refusedByPolicy).toEqual([
+      expect.objectContaining({ wave: 1, commit: "c".repeat(40), roots: ["envs/prod/vpc"], hardMandatory: ["no-public-subnets"], report: expect.stringMatching(/tf-apply-wave-1\/report\.html$/) }),
+    ]);
+    expect(r.refusedByPolicy![0]!.policies["envs/prod/vpc"]).toEqual(apply.policy);
+  });
+
+  it("engine conftest: the wave refused, overridable, and two rules left unpaired", async () => {
+    const r = await read("forge.example/demo/conftest-override");
+    const policy = r.roots["envs/prod/vpc"]!.apply!.policy!;
+    expect(policy).toMatchObject({ engine: "conftest", result: "denied", rules: ["s3.public", "s3.versioning"], hardMandatory: [], override: { state: "unknown" } });
+    // Two rules: the report does not say which message is whose, so no denial names one.
+    expect(policy.denials).toEqual([
+      { rule: null, resource: "aws_s3_bucket.logs", message: "bucket aws_s3_bucket.logs is public" },
+      { rule: null, resource: "aws_s3_bucket.logs", message: "bucket aws_s3_bucket.logs has no versioning" },
+    ]);
+    expect(r.refusedByPolicy).toEqual([expect.objectContaining({ wave: 1, hardMandatory: [] })]);
+  });
+
+  it("engine opa: an override stands, and no wave was refused", async () => {
+    const r = await read("forge.example/demo/opa-overridden");
+    const policy = r.roots["envs/prod/vpc"]!.apply!.policy!;
+    expect(policy).toMatchObject({ engine: "opa", result: "denied", rules: ["sg.ssh"], override: { state: "overridden", line: "Overridden by dana. The override is bound to this plan and these rules." } });
+    expect(r.refusedByPolicy).toBeUndefined();
+  });
+
+  it("a report with no policy gives a root no policy", async () => {
+    const r = await readTerragucci(terragucciSource(BUCKET), { roots: ROOTS, validator: terragucciValidator([withTerragucci()]) });
+    expect(Object.values(r.roots).some((x) => x.plan?.policy || x.apply?.policy || x.drift?.policy)).toBe(false);
+    expect(r.refusedByPolicy).toBeUndefined();
+  });
+});

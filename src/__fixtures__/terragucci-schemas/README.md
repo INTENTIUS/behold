@@ -51,4 +51,5 @@ behold#1308: `report.schema.json` refreshed, unchanged, from
 `@intentius/terragucci` 0.4.67's `dist/report.schema.json` (INTENTIUS/terragucci
 main at `161e392`, report schema minor 53). Minor 46 adds `hard_mandatory` to
 `roots[].policy` and `waves[].refused`; minor 53 adds `chant` and `choudoufu`
-to `policy.engine`.
+to `policy.engine`. `../terragucci-policy/` holds three reports written
+against it.
