@@ -1,6 +1,7 @@
 // behold#1308: the Policy tab's views and the Check query. The DOM is app.js's; these are the pure parts.
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { blockElement, blockId, CHECK_HELP, checkUrl, findingElement, ledgerDenials, policyViews, renderPolicyPanel } from "./policy-panel.js";
+import { blockElement, blockId, changeElement, CHECK_HELP, checkUrl, findingElement, ledgerDenials, PICKS_MAX, policyViews, renderPolicyPanel } from "./policy-panel.js";
+import { OFF_GRAPH, skippedOff } from "./policy-marks.js";
 import { fromLocalCheck, fromReportRoot } from "../src/policy-view.ts";
 
 const run = { project: "p", commit: "c".repeat(40), stage: "tf-apply", wave: 1, finished: "2026-12-18T11:00:00.000Z" };
@@ -196,3 +197,89 @@ describe("the Policy tab's blocks", () => {
     expect(host.find("policy-key-failed")[0].textContent).toBe("denied");
   });
 });
+
+// behold#1313
+describe("the Policy tab for a demo", () => {
+  beforeAll(() => {
+    globalThis.document = { createElement: (t) => new FakeEl(t) };
+  });
+  afterAll(() => {
+    delete globalThis.document;
+  });
+  const plans = Array.from({ length: PICKS_MAX + 2 }, (_, i) => ({ path: `p${i}.json`, modified: "2026-12-18T14:00:00.000Z" }));
+
+  it("offers the saved plans as picks before the first check, and in the plan field's list after", () => {
+    const host = new FakeEl("div");
+    const ran = [];
+    renderPolicyPanel(host, { checks: [], plans, policy: "policy" }, NOW, ui({ canCheck: true, onCheck: (p, pol) => ran.push([p, pol]) }));
+    const picks = host.find("policy-pick");
+    expect(picks.map((b) => b.textContent)).toEqual(["p0.json", "p1.json", "p2.json", "p3.json"]);
+    expect(host.find("policy-picks-more")[0].textContent).toBe("+2 in the list");
+    expect(host.find("policy-help")).toHaveLength(0);
+    picks[1].listeners.click();
+    expect(ran).toEqual([["p1.json", "policy"]]);
+    const list = host.all().find((e) => e.tagName === "DATALIST");
+    expect(list.childNodes.map((o) => o.value)).toEqual(plans.map((p) => p.path));
+    renderPolicyPanel(host, { checks: [local([])], plans }, NOW, ui({ canCheck: true, onCheck: () => {} }));
+    expect(host.find("policy-pick")).toHaveLength(0);
+    expect(host.all().some((e) => e.tagName === "DATALIST")).toBe(true);
+  });
+
+  it("draws no form, no picks and no list where behold may not check", () => {
+    const host = new FakeEl("div");
+    renderPolicyPanel(host, { checks: [], plans }, NOW, ui({ canCheck: false }));
+    expect(host.find("policy-pick")).toHaveLength(0);
+    expect(host.all().some((e) => e.tagName === "FORM" || e.tagName === "DATALIST")).toBe(false);
+  });
+
+  it("says in a label why a finding is not on the graph, with the fix on a short line and the reason in the tooltip", () => {
+    const row = findingElement({ message: "no", resource: "local_file.key" }, "denial", { place: { why: skippedOff({ dir: ".", why: "no `terraform` or `provider` block — a root states the providers it needs" }) } });
+    expect(row.find("policy-off")[0].textContent).toBe("root not drawn");
+    expect(row.find("policy-off-fix")[0].textContent).toBe("project root: no `terraform` or `provider` block — a root states the providers it needs");
+    const unclear = findingElement({ message: "no", resource: "a.b" }, "denial", { place: { why: OFF_GRAPH.rootUnknown } });
+    expect(unclear.find("policy-off")[0].textContent).toBe("root unclear");
+    expect(unclear.find("policy-off")[0].title).toContain("the plan's root could not be told");
+    const card = findingElement({ message: "no", resource: "a.b" }, "denial", { place: { why: OFF_GRAPH.notCard } });
+    expect(card.find("policy-off")[0].textContent).toBe("no card");
+    expect(card.find("policy-off-fix")[0].textContent).toBe(OFF_GRAPH.notCard.fix);
+  });
+
+  it("puts a finding's change under it, collapsed, with masked values set apart and the rest counted", () => {
+    const change = { action: "create", attrs: [{ name: "content", after: "(sensitive value)" }, { name: "mode", after: "0644" }, { name: "id", after: "(known after apply)" }], more: 2 };
+    const row = findingElement({ message: "no", resource: "a.b", change }, "denial", {});
+    const box = row.find("policy-change")[0];
+    expect(box.tagName).toBe("DETAILS");
+    expect(box.attrs.open).toBeUndefined();
+    expect(box.find("policy-action")[0].textContent).toBe("create");
+    expect(box.find("policy-change-count")[0].textContent).toBe("5 attributes");
+    expect(box.find("policy-attr-name").map((e) => e.textContent)).toEqual(["content", "mode", "id"]);
+    expect(box.find("policy-attr-mask").map((e) => e.textContent)).toEqual(["(sensitive value)", "(known after apply)"]);
+    expect(box.find("policy-attrs-more")[0].textContent).toBe("+2 more");
+    const upd = changeElement({ action: "update", attrs: [{ name: "size", before: "10", after: "20" }], more: 0 });
+    expect(upd.find("policy-attr-vals")[0].textContent).toBe("10→20");
+  });
+
+  it("links a rule to its file only when the check named one", () => {
+    const fileHref = (rel) => `vscode://file/p/${rel}`;
+    const linked = findingElement({ message: "no", rule: "r", ruleFile: "policy/r.ts" }, "denial", { fileHref });
+    expect(linked.find("policy-rule")[0].tagName).toBe("A");
+    expect(linked.find("policy-rule")[0].href).toBe("vscode://file/p/policy/r.ts");
+    const plain = findingElement({ message: "no", rule: "file-mode" }, "denial", { fileHref });
+    expect(plain.find("policy-rule")[0].tagName).toBe("SPAN");
+  });
+
+  it("carries a local check's change and rule file into its block's findings", () => {
+    const v = fromLocalCheck({ plan: "p.json", policy: "policy", checkedAt: "2026-12-18T14:02:00.000Z", denials: [{ rule: "r", resource: "a.b", message: "no" }], warnings: [], declared: [], changes: { "a.b": { action: "delete", attrs: [{ name: "id", before: "x" }], more: 0 } }, ruleFiles: { r: "policy/r.ts" } });
+    const box = blockElement(v, NOW, ui({ fileHref: (rel) => `vscode://file/p/${rel}` }));
+    expect(box.find("policy-action")[0].textContent).toBe("delete");
+    expect(box.find("policy-rule")[0].href).toBe("vscode://file/p/policy/r.ts");
+  });
+
+  it("shows a check running again as a pill, and a passing one with no findings", () => {
+    const box = blockElement({ ...local([]), pending: true }, NOW, ui());
+    expect(box.find("policy-pending")[0].textContent).toBe("rechecking");
+    expect(box.find("policy-status")[0].textContent).toBe("passed");
+    expect(box.find("policy-finding")).toHaveLength(0);
+  });
+});
+

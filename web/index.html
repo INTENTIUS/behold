@@ -418,6 +418,11 @@
       #tab-policy .policy-form input { font: var(--t-caption) var(--font-mono); min-width: 0; padding: 3px var(--s1); background: var(--bg); color: var(--fg); border: 1px solid var(--line); border-radius: var(--r-ctl); }
       #tab-policy .policy-form input[name="plan"] { grid-column: 2 / 4; }
       #tab-policy .policy-help { font-family: var(--font-mono); font-size: 0.95em; overflow-wrap: anywhere; }
+      /* behold#1313: the saved plans to pick before the first check. */
+      #tab-policy .policy-picks { display: flex; flex-wrap: wrap; gap: var(--s1); align-items: center; }
+      #tab-policy .policy-picks-label, #tab-policy .policy-picks-more { color: var(--muted); }
+      #tab-policy .policy-pick { font: var(--t-caption) var(--font-mono); padding: 1px var(--s2); border-radius: 999px; }
+      #tab-policy .policy-pending { border-style: dashed; }
       #tab-policy .policy-block { background: var(--panel); border: 1px solid var(--line); border-radius: var(--r-ctl); padding: var(--s2) var(--s3); display: flex; flex-direction: column; gap: var(--s2); }
       #tab-policy .policy-block.policy-failed { --bar: var(--bar-degraded); }
       #tab-policy .policy-head { display: flex; align-items: center; gap: var(--s2); min-width: 0; }
@@ -443,6 +448,24 @@
       .policy-resource { font-family: var(--font-mono); overflow-wrap: anywhere; }
       .policy-rule { overflow-wrap: anywhere; }
       .policy-off { font-style: italic; }
+      /* behold#1313: why a finding is not on the graph, and what to do, in one short line. */
+      .policy-off-fix { color: var(--muted); font-size: 0.92em; overflow-wrap: anywhere; }
+      /* behold#1313: what the plan changes on the finding's resource, collapsed. */
+      .policy-change { font-size: 0.92em; }
+      .policy-change-sum { cursor: pointer; display: flex; align-items: center; gap: var(--s1); color: var(--muted); list-style: none; }
+      .policy-change-sum::-webkit-details-marker { display: none; }
+      .policy-change-sum::before { content: "▸"; width: 0.8em; }
+      .policy-change[open] > .policy-change-sum::before { content: "▾"; }
+      .policy-action { font-family: var(--font-mono); font-size: 0.95em; padding: 0 var(--s1); border-radius: var(--r-ctl); border: 1px solid var(--line); color: var(--fg); }
+      .policy-action-delete, .policy-action-replace { color: var(--degraded); border-color: var(--degraded); }
+      .policy-attrs { display: grid; grid-template-columns: fit-content(50%) minmax(0, 1fr); gap: 1px var(--s2); margin: var(--s1) 0 0 var(--s3); font-family: var(--font-mono); }
+      .policy-attr-name { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .policy-attr-mask { color: var(--muted); font-style: italic; }
+      .policy-attr-vals { overflow-wrap: anywhere; min-width: 0; }
+      .policy-attr-before { color: var(--muted); text-decoration: line-through; }
+      .policy-attr-to { color: var(--muted); margin: 0 var(--s1); }
+      .policy-attrs-more { color: var(--muted); margin-left: var(--s3); }
+      a.policy-rule { color: inherit; text-decoration: underline dotted; }
       #tab-policy .policy-warnings { display: flex; flex-direction: column; gap: var(--s1); }
       #tab-policy .policy-group { color: var(--muted); font-weight: 600; text-transform: uppercase; letter-spacing: .04em; font-size: 0.85em; }
       #tab-policy .policy-override { color: var(--ink2); background: var(--well); border-radius: var(--r-ctl); padding: var(--s1) var(--s2); overflow-wrap: anywhere; }

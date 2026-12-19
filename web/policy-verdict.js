@@ -85,13 +85,26 @@ export function sourceLine(source, now = new Date()) {
   return `from the ${source.stage} report${wave} at commit ${String(source.commit).slice(0, 12)}, ${agoWords(source.finished, now)}`;
 }
 
-/** One finding as a block shows it: the message as the policy wrote it, cut, with its rule and resource above when known. */
-function findingRow(f) {
+/** behold#1313: what a local check adds to a finding: the plan's change to its resource, and its rule's file. */
+export function findingExtras(view, f) {
+  const src = view && view.source;
+  if (!src || src.kind !== "local") return {};
+  const change = f.resource && src.changes && Object.prototype.hasOwnProperty.call(src.changes, f.resource) ? src.changes[f.resource] : null;
+  const ruleFile = f.rule && src.ruleFiles && Object.prototype.hasOwnProperty.call(src.ruleFiles, f.rule) ? src.ruleFiles[f.rule] : null;
+  return { ...(change ? { change } : {}), ...(ruleFile ? { ruleFile } : {}) };
+}
+
+/**
+ * One finding as a block shows it: the message as the policy wrote it, cut, with its rule and resource above when
+ * known, and (behold#1313) a local check's change to its resource and its rule's file.
+ */
+function findingRow(f, view = null) {
   const rule = f.rule ? decodeRule(f.rule) : null;
   return {
     message: cutMessage(f.message),
     ...(rule ? { rule: rule.text, ...(rule.title !== rule.text ? { ruleTitle: rule.title } : {}) } : {}),
     ...(f.resource ? { resource: f.resource } : {}),
+    ...(view ? findingExtras(view, f) : {}),
   };
 }
 
@@ -122,8 +135,8 @@ export function policyBlock(view, now = new Date()) {
     header: `${view.root} · ${view.engine ? `engine ${view.engine}` : "engine not recorded"} · ${plural(view.denials.length, "denial")} · ${plural(view.warnings.length, "warning")}`,
     source: sourceLine(view.source, now),
     ...(unpaired ? { rules: view.rules.map(decodeRule), rulesLine: "The report does not say which rule gave which message." } : {}),
-    denials: view.denials.map(findingRow),
-    warnings: view.warnings.map(findingRow),
+    denials: view.denials.map((f) => findingRow(f, view)),
+    warnings: view.warnings.map((f) => findingRow(f, view)),
     warningsHeading: WARNINGS_HEADING,
     ...(view.error ? { error: cutMessage(view.error) } : {}),
     overrideLine: view.override.line || null,
@@ -137,7 +150,7 @@ export function policyBlock(view, now = new Date()) {
  * block, and the count of warnings, never their text.
  */
 export function waveDenialRows(view, max = 3) {
-  const rows = view.denials.slice(0, max).map(findingRow);
+  const rows = view.denials.slice(0, max).map((f) => findingRow(f));
   const rest = view.denials.length - rows.length;
   return {
     root: view.root,
