@@ -123,3 +123,10 @@ describe("GET /api/policy/check (behold#1308)", () => {
     expect(routes).toContainEqual(expect.objectContaining({ method: "GET", path: "/api/policy/check" }));
   });
 });
+
+describe("a public view refuses the check (behold#1308)", () => {
+  it("names why: it runs the project's policies on this machine", async () => {
+    const { publicReadRefusal } = await import("./public-mode.ts");
+    expect(publicReadRefusal("/api/policy/check", new URLSearchParams("plan=plans/dev.json"))).toBe("it runs the project's policies with chant on this machine");
+  });
+});

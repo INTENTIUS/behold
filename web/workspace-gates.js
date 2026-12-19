@@ -81,6 +81,9 @@ export function approveAffordance(g, answer) {
   return { button: { label: `Approve as ${who}`, title: `behold runs ${g.approve}. chant records ${who}, ${from}.` } };
 }
 
+/** behold#1308: what an override card can and cannot show. */
+export const RULES_ONLY = "chant/lifecycle records the rules that denied, not their messages";
+
 /**
  * #519: a policy denial. chant's override needs the denied rules and a
  * person's reason, so the card shows them and the command to run, and never a
@@ -96,6 +99,9 @@ export function overrideCard(g) {
   if (g.recordedAt) facts.push(`denied ${g.recordedAt}`);
   if (o.source) facts.push(`from ${o.source}`);
   const card = { key: g.key, member: g.member, facts: facts.join(" · "), command: o.command, override: o.state };
+  // behold#1308: the ledger holds the rules, not the messages; the run that recorded the denial has them.
+  card.recorded = RULES_ONLY;
+  if (o.url) card.run = o.url;
   if (o.state === "spent") {
     card.title = `${g.member}: the override of ${o.subject} is spent`;
     card.note = `a run applied under it${o.spentAt ? ` at ${o.spentAt}` : ""}; a new denial needs a new override`;

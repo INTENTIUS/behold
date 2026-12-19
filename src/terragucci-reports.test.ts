@@ -335,6 +335,15 @@ describe("policy in terragucci 0.4.67's reports (behold#1308)", () => {
     expect(r.refusedByPolicy).toBeUndefined();
   });
 
+  it("/api/terragucci's policies: each root's newest verdict, and the refused waves", async () => {
+    const { policyAnswer } = await import("./terragucci-view.ts");
+    const r = await read("forge.example/demo/chant-hard");
+    const a = policyAnswer(r);
+    expect(a.policies).toEqual([r.roots["envs/prod/vpc"]!.apply!.policy]);
+    expect(a.refusedByPolicy).toEqual(r.refusedByPolicy);
+    expect(policyAnswer({ roots: {} })).toEqual({});
+  });
+
   it("a report with no policy gives a root no policy", async () => {
     const r = await readTerragucci(terragucciSource(BUCKET), { roots: ROOTS, validator: terragucciValidator([withTerragucci()]) });
     expect(Object.values(r.roots).some((x) => x.plan?.policy || x.apply?.policy || x.drift?.policy)).toBe(false);

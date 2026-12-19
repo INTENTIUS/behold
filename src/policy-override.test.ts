@@ -32,3 +32,11 @@ describe("policyOverride (#519)", () => {
     expect(o.command).toContain("--rule <id>");
   });
 });
+
+// behold#1308: the run that recorded the denial, for the card's link. Its messages stay in the run.
+describe("policyOverride's run link (behold#1308)", () => {
+  it("carries the pending line's url, and nothing when it has none", () => {
+    expect(policyOverride(gate, { ledger: pending({ url: "https://forge.example/runs/7" }), applied: "", source: null }, null).url).toBe("https://forge.example/runs/7");
+    expect(policyOverride(gate, { ledger: pending(), applied: "", source: null }, null)).not.toHaveProperty("url");
+  });
+});

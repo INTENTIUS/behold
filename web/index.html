@@ -405,6 +405,24 @@
       #tab-terragucci .tg-none, #tab-terragucci .tg-ok { color: var(--muted); }
       #tab-terragucci a { color: inherit; }
       /* #506: the audit record's lane, in the tab and in a card's inspect pane. */
+      /* behold#1308: the Policy tab. Rule and resource in small type above each message; warnings in the neutral tone. */
+      #panel-body #tab-policy.active { display: flex; flex-direction: column; gap: var(--s3); font-size: var(--t-caption); }
+      #tab-policy .tg-legend { color: var(--muted); }
+      #tab-policy .tg-refusal { color: var(--degraded); font-weight: 600; }
+      #tab-policy .ws-gate { background: var(--panel); border: 1px solid var(--rule); border-radius: var(--r-ctl); padding: var(--s2) var(--s3); display: flex; flex-direction: column; gap: 3px; }
+      #tab-policy .policy-failed { border-color: var(--degraded); }
+      #tab-policy .ws-gate-title { font-weight: 600; }
+      #tab-policy .ws-gate-facts, #tab-policy .ws-gate-note, #tab-policy .policy-meta { color: var(--muted); overflow-wrap: anywhere; }
+      #tab-policy .policy-meta { font-size: 0.9em; }
+      #tab-policy .policy-finding { border-top: 1px solid var(--rule); padding-top: var(--s1); }
+      #tab-policy .policy-message { overflow-wrap: anywhere; white-space: pre-wrap; }
+      #tab-policy .policy-warnings { color: var(--muted); }
+      #tab-policy .policy-error { color: var(--degraded); overflow-wrap: anywhere; white-space: pre-wrap; }
+      #tab-policy .tg-command { font-family: var(--font-mono); overflow-wrap: anywhere; }
+      #tab-policy .policy-form { display: flex; flex-wrap: wrap; gap: var(--s2); align-items: end; }
+      #tab-policy .policy-form label { display: flex; flex-direction: column; gap: 2px; color: var(--muted); }
+      #tab-policy .policy-form input { font-family: var(--font-mono); }
+      #tab-policy a { color: inherit; }
       #tab-terragucci .tg-timeline-title { font-weight: 600; border-top: 1px solid var(--rule); padding-top: var(--s2); }
       .tg-timeline { display: flex; flex-direction: column; gap: 3px; font-size: var(--t-caption); }
       /* #680: the trunk lane. */

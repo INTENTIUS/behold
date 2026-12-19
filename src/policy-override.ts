@@ -60,6 +60,8 @@ export interface PolicyOverride {
   command: string;
   /** Where the rules and plan were read, or null when they weren't. */
   source: string | null;
+  /** behold#1308: the run that recorded the denial, when its pending line names one. */
+  url?: string;
 }
 
 interface PendingLine {
@@ -68,6 +70,7 @@ interface PendingLine {
   planDigest?: string;
   plan?: string;
   rules?: string[];
+  url?: string;
 }
 
 interface AppliedLine {
@@ -86,6 +89,7 @@ export function newestDenial(ledger: string, subject: string): PendingLine | und
     ...(d.planDigest ? { planDigest: d.planDigest } : {}),
     ...(d.plan ? { plan: d.plan } : {}),
     rules: d.rules,
+    ...(typeof d.url === "string" && d.url ? { url: d.url } : {}),
   };
 }
 
@@ -159,6 +163,7 @@ export function policyOverride(
     product,
     command: overrideCommand({ subject: g.gate, rules, digest, env: g.env, signed: g.signed, product }),
     source: matches && texts.source ? texts.source : null,
+    ...(matches && denial!.url ? { url: denial!.url } : {}),
   };
 }
 

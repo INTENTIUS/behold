@@ -8,6 +8,8 @@
 // left as it is, which is not the same as fine. A waiting wave offers only the
 // line a person runs at their shell; behold has no approve button for it.
 
+import { blockTitle, waveDenialRows } from "./policy-verdict.js";
+
 /** "4h ago", "3d ago", "just now". */
 export function ago(iso, now = new Date()) {
   const s = Math.max(0, Math.round((now.getTime() - Date.parse(iso)) / 1000));
@@ -138,7 +140,38 @@ export function rootRows(answer, now = new Date()) {
       drift: { ...stageCell(r.drift, "tf-drift", now), ...(r.drift ? { href: hrefOf(answer, r.drift.run.report) } : {}) },
       plan: { ...stageCell(r.plan, "tf-plan", now), ...(r.plan ? { href: hrefOf(answer, r.plan.run.report) } : {}) },
       apply: { ...stageCell(r.apply, "tf-apply", now), ...(r.apply ? { href: hrefOf(answer, r.apply.run.report) } : {}) },
+      ...policyLink(answer, r.path),
     }));
+}
+
+/** behold#1308: a root row's link to its block in the Policy tab, when a report holds the root's policy verdict. */
+function policyLink(answer, path) {
+  const v = (answer.policies || []).find((p) => p.root === path);
+  if (!v) return {};
+  const words = v.result === "denied" ? "policy: denied" : v.result === "error" ? "policy: could not run" : v.warnings.length ? `policy: passed, ${v.warnings.length} warning${v.warnings.length === 1 ? "" : "s"}` : "policy: passed";
+  return { policy: { text: words, root: path, tone: v.result === "passed" ? "ok" : "failed" } };
+}
+
+/**
+ * behold#1308: a tf-apply wave terragucci refused for policy, as a card read from its report. Each root shows at most
+ * three messages and then a link to its block, and the count of its warnings. A wave whose denials are hard-mandatory,
+ * or whose override nothing records, offers no command: its line says why.
+ */
+export function refusedWaveCards(answer, now = new Date()) {
+  return (answer.refusedByPolicy || []).map((w) => {
+    const roots = w.roots.map((root) => {
+      const view = w.policies && w.policies[root];
+      if (!view) return { root, title: `${root}: denied by policy`, rows: [], more: { text: "the report holds no policy for this root", root }, warnings: null, overrideLine: null };
+      return { ...waveDenialRows(view), title: blockTitle(view), overrideLine: view.override.line || null };
+    });
+    return {
+      title: `wave ${w.wave} refused by policy`,
+      tone: "failed",
+      facts: [`commit ${String(w.commit).slice(0, 12)}`, `${clock(w.finished, now)}, ${ago(w.finished, now)}`, w.hardMandatory.length ? `hard-mandatory: ${w.hardMandatory.join(", ")}` : null].filter(Boolean).join(" · "),
+      roots,
+      report: hrefOf(answer, w.report),
+    };
+  });
 }
 
 /** A waiting wave as a gate card: what it holds and destroys, how long it has waited, and the line to run. No button. */

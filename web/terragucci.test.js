@@ -101,3 +101,50 @@ describe("a waiting wave is a gate card with a line to copy, never a button (#49
     );
   });
 });
+
+// behold#1308: a wave terragucci refused for policy, read from its report.
+describe("refusedWaveCards (behold#1308)", () => {
+  const view = (over = {}) => ({
+    root: "envs/prod/vpc",
+    engine: "chant",
+    source: { kind: "report", stage: "tf-apply", wave: 1, commit: "c".repeat(40), finished: "2026-10-08T09:04:12.000Z", report: "k/report.html" },
+    result: "denied",
+    denials: ["a", "b", "c", "d"].map((x) => ({ rule: "no-public-subnets", resource: `aws_subnet.${x}`, message: `subnet ${x} maps public IPs` })),
+    warnings: [{ rule: null, resource: "aws_vpc.main", message: "flow logs are off" }],
+    rules: ["no-public-subnets"],
+    hardMandatory: ["no-public-subnets"],
+    override: { state: "cannot", line: "No override: every denial from engine chant is hard-mandatory, since its verdict carries no enforcement level. Change the plan or the policy, then plan again." },
+    ...over,
+  });
+  const answer = (v) => ({ files: "/api/terragucci/file?key=", refusedByPolicy: [{ wave: 1, commit: "c".repeat(40), finished: "2026-10-08T09:04:12.000Z", roots: ["envs/prod/vpc"], hardMandatory: ["no-public-subnets"], report: "k/report.html", policies: { "envs/prod/vpc": v } }] });
+
+  it("shows a hard-mandatory wave with three messages, the rest as a link, the warning count, and no command or Copy", async () => {
+    const { refusedWaveCards } = await import("./terragucci.js");
+    const [card] = refusedWaveCards(answer(view()), NOW);
+    expect(card.title).toBe("wave 1 refused by policy");
+    expect(card.tone).toBe("failed");
+    expect(card.facts).toContain("hard-mandatory: no-public-subnets");
+    const [root] = card.roots;
+    expect(root.title).toBe("envs/prod/vpc: denied by policy, cannot be overridden");
+    expect(root.rows.map((r) => r.message)).toEqual(["subnet a maps public IPs", "subnet b maps public IPs", "subnet c maps public IPs"]);
+    expect(root.more).toEqual({ text: "and 1 more on the root", root: "envs/prod/vpc" });
+    expect(root.warnings).toBe("1 warning on envs/prod/vpc");
+    expect(root.overrideLine).toMatch(/^No override: every denial from engine chant is hard-mandatory/);
+    expect(JSON.stringify(card)).not.toContain("flow logs");
+    expect(card).not.toHaveProperty("command");
+    expect(root).not.toHaveProperty("command");
+    expect(card.report).toBe("/api/terragucci/file?key=k%2Freport.html");
+  });
+
+  it("gives no cards when no wave was refused for policy", async () => {
+    const { refusedWaveCards } = await import("./terragucci.js");
+    expect(refusedWaveCards({}, NOW)).toEqual([]);
+  });
+
+  it("links a root row to its block in the Policy tab when a report holds its verdict", async () => {
+    const { rootRows } = await import("./terragucci.js");
+    const rows = rootRows({ roots: [{ path: "envs/prod/vpc", name: "vpc", member: "prod" }], policies: [view()] }, NOW);
+    expect(rows[0].policy).toEqual({ text: "policy: denied", root: "envs/prod/vpc", tone: "failed" });
+    expect(rootRows({ roots: [{ path: "envs/dev/vpc", name: "vpc", member: "dev" }] }, NOW)[0].policy).toBeUndefined();
+  });
+});
