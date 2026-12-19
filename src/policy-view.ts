@@ -39,7 +39,7 @@ export type OverrideState = "can" | "cannot" | "overridden" | "unknown" | "local
 
 export type PolicySource =
   | { kind: "report"; stage: Stage; wave?: number; commit: string; finished: string; report: string }
-  | { kind: "local"; plan: string; policy: string; checkedAt: string };
+  | { kind: "local"; plan: string; policy: string; checkedAt: string; declared: string[] };
 
 export interface PolicyView {
   /** The root's path, or the plan's path for a local check. */
@@ -115,7 +115,7 @@ export function fromLocalCheck(r: PolicyCheckResult): PolicyView {
   return {
     root: r.plan,
     engine: "chant",
-    source: { kind: "local", plan: r.plan, policy: r.policy, checkedAt: r.checkedAt },
+    source: { kind: "local", plan: r.plan, policy: r.policy, checkedAt: r.checkedAt, declared: r.declared ?? [] },
     result: denials.length ? "denied" : "passed",
     denials,
     warnings: r.warnings.map(finding),

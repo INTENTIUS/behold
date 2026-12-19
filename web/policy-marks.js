@@ -11,8 +11,12 @@
 //
 // - a report's root: the terragucci answer's root with that path, by member
 //   and name (src/terragucci-overlay.ts).
-// - behold's own check: the plan says no root, so only a graph with exactly
-//   one Terraform root places it. With several, nothing is marked.
+// - behold's own check: the plan names no root, but its configuration
+//   declares its managed resources (`source.declared`, behold#1311). With
+//   several roots drawn, the findings go to the one root whose drawn block
+//   cards hold every declared resource. None or more than one: nothing is
+//   marked. A single root places them unless the plan declares resources and
+//   none of them is drawn there.
 //
 // An address goes to its instance card when that card is drawn, else to its
 // block card, else nowhere. Nothing is guessed: an address that does not
@@ -81,7 +85,7 @@ export const OFF_GRAPH = {
   noResource: "the finding names no resource",
   notCard: "no card on the graph is this resource",
   rootNotDrawn: "its root is not on the graph",
-  rootUnknown: "the plan does not say which root it is, and the graph has more than one",
+  rootUnknown: "the plan's root could not be told from the roots on the graph",
 };
 
 /**
@@ -96,8 +100,17 @@ export function viewPrefix(view, ctx) {
     return rootPrefixes(ctx.nodes).includes(prefix) ? { prefix } : { prefix: null, why: OFF_GRAPH.rootNotDrawn };
   }
   const all = rootPrefixes(ctx.nodes);
-  if (all.length === 1) return { prefix: all[0] };
-  return { prefix: null, why: all.length ? OFF_GRAPH.rootUnknown : OFF_GRAPH.rootNotDrawn };
+  if (!all.length) return { prefix: null, why: OFF_GRAPH.rootNotDrawn };
+  const declared = view.source && Array.isArray(view.source.declared) ? view.source.declared : [];
+  const drawn = ctx.drawn instanceof Set ? ctx.drawn : new Set(ctx.drawn || []);
+  // A declared address's block card under a root: an unkeyed address has one card id.
+  const has = (prefix, address) => cardIdsFor(prefix, address).some((id) => drawn.has(id));
+  if (all.length === 1) {
+    const unknown = declared.length && !declared.some((a) => has(all[0], a));
+    return unknown ? { prefix: null, why: OFF_GRAPH.rootUnknown } : { prefix: all[0] };
+  }
+  const matches = declared.length ? all.filter((prefix) => declared.every((a) => has(prefix, a))) : [];
+  return matches.length === 1 ? { prefix: matches[0] } : { prefix: null, why: OFF_GRAPH.rootUnknown };
 }
 
 /** Where one finding is: `{node}` for its card, or `{why}` when it is not on the graph. `drawn` is the set of drawn card ids. */

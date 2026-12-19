@@ -53,6 +53,12 @@ export interface PolicyCheckResult {
   checkedAt: string;
   denials: PlanPolicyFinding[];
   warnings: PlanPolicyFinding[];
+  /**
+   * behold#1311: the managed resources the plan's configuration declares, as unkeyed addresses with module calls
+   * (`module.app.aws_eip.pool`), sorted. The page places the findings on the one root that draws them all. Addresses
+   * only, no values.
+   */
+  declared: string[];
 }
 
 export type PolicyCheckAnswer = { ok: true; result: PolicyCheckResult } | { ok: false; refusal: PolicyCheckRefusal };
@@ -78,6 +84,27 @@ function placeOf(root: string, rel: string): { at: string } | { outside: true } 
   if (!existsSync(lexical)) return inside(root, lexical) ? { missing: true } : { outside: true };
   const real = realpathSync(lexical);
   return inside(root, real) ? { at: real } : { outside: true };
+}
+
+type ConfigModule = { resources?: { mode?: unknown; type?: unknown; name?: unknown }[]; module_calls?: Record<string, { module?: ConfigModule }> };
+
+/**
+ * behold#1311: the managed resources a `show -json` plan's configuration declares, root module and child modules, as
+ * unkeyed addresses (`module.app.aws_eip.pool`), sorted. Empty when the plan carries no configuration.
+ */
+export function declaredResources(doc: unknown): string[] {
+  const out = new Set<string>();
+  const walk = (m: ConfigModule | undefined, path: string, depth: number): void => {
+    if (!m || typeof m !== "object" || depth > 64) return;
+    for (const r of Array.isArray(m.resources) ? m.resources : []) {
+      if (r && r.mode === "managed" && typeof r.type === "string" && typeof r.name === "string") out.add(`${path}${r.type}.${r.name}`);
+    }
+    const calls = m.module_calls && typeof m.module_calls === "object" ? m.module_calls : {};
+    for (const [name, call] of Object.entries(calls)) walk(call?.module, `${path}module.${name}.`, depth + 1);
+  };
+  const config = (doc as { configuration?: { root_module?: ConfigModule } } | null)?.configuration;
+  walk(config?.root_module, "", 0);
+  return [...out].sort();
 }
 
 /** Run the policy check over the plan file and the policy path the person named in `projectDir`. */
@@ -137,6 +164,7 @@ export async function checkPlanPolicy(projectDir: string, ask: PolicyCheckAsk, d
       checkedAt: (deps.now ?? (() => new Date()))().toISOString(),
       denials: verdict.denials.map(clean),
       warnings: verdict.warnings.map(clean),
+      declared: declaredResources(doc).map((a) => redactText(a, texts)),
     },
   };
 }

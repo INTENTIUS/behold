@@ -16,7 +16,7 @@ const ONE_ROOT = [
   tf("demo/demo/data.aws_caller_identity.me", "demo"),
 ];
 const ids = (nodes) => new Set(nodes.map((n) => n.id));
-const check = (denials, warnings = []) => fromLocalCheck({ plan: "plans/dev.json", policy: "policy", checkedAt: "2026-12-18T14:02:00.000Z", denials, warnings });
+const check = (denials, warnings = [], declared) => fromLocalCheck({ plan: "plans/dev.json", policy: "policy", checkedAt: "2026-12-18T14:02:00.000Z", denials, warnings, declared });
 const at = (resource) => ({ rule: "r", resource, message: `${resource} is wrong` });
 const run = { project: "p", commit: "c".repeat(40), stage: "tf-apply", wave: 1, finished: "2026-12-18T11:00:00.000Z" };
 const report = (path, denials, warnings = []) => fromReportRoot({ path, status: "failed", changes: [], policy: { result: "denied", denials, warnings, rules: ["r"] } }, { run, policy: { engine: "conftest", denied: [path], warnings: warnings.length } }, "k/report.html");
@@ -140,5 +140,64 @@ describe("policyMarks", () => {
     const m = policyMarks([check([at("aws_vpc.main")])], { nodes: ONE_ROOT, drawn: new Set(["demo/demo/aws_subnet.public"]) });
     expect(m.nodes).toEqual({});
     expect(m.places[0].denials).toEqual([{ why: OFF_GRAPH.notCard }]);
+  });
+});
+
+describe("a local check on a graph with several roots (behold#1311)", () => {
+  // Two roots as behold draws a project with a root at `.` and one in `aws/`.
+  const DOT = [tf("demo/demo/local_file.key", "demo"), tf("demo/demo/local_file.note", "demo"), tf("demo/demo/random_pet.name", "demo")];
+  const AWS = [tf("demo/aws/aws_s3_bucket.logs", "aws"), tf("demo/aws/local_file.key", "aws")];
+  const ctx = (nodes) => ({ nodes, drawn: ids(nodes) });
+  const declared = ["local_file.key", "local_file.note", "random_pet.name"];
+
+  it("places the findings on the one root that draws every resource the plan declares", () => {
+    const nodes = [...DOT, ...AWS];
+    const v = check([at("local_file.key")], [], declared);
+    expect(viewPrefix(v, ctx(nodes))).toEqual({ prefix: "demo/demo/" });
+    const m = policyMarks([v], ctx(nodes));
+    expect(Object.keys(m.nodes)).toEqual(["demo/demo/local_file.key"]);
+    expect(m.places[0].denials).toEqual([{ node: "demo/demo/local_file.key" }]);
+  });
+
+  it("marks nothing when two roots both draw the whole set", () => {
+    const twin = DOT.map((n) => tf(n.id.replace("demo/demo/", "demo/copy/"), "copy"));
+    const m = policyMarks([check([at("local_file.key")], [], declared)], ctx([...DOT, ...twin]));
+    expect(m.nodes).toEqual({});
+    expect(m.places[0].denials).toEqual([{ why: OFF_GRAPH.rootUnknown }]);
+    expect(OFF_GRAPH.rootUnknown).toBe("the plan's root could not be told from the roots on the graph");
+  });
+
+  it("never places by one matching name: a root with local_file.key but not the rest is not the plan's", () => {
+    const m = policyMarks([check([at("local_file.key")], [], declared)], ctx(AWS.concat(tf("other/x/aws_vpc.v", "x"))));
+    expect(m.nodes).toEqual({});
+    expect(m.places[0].denials).toEqual([{ why: OFF_GRAPH.rootUnknown }]);
+  });
+
+  it("places on a root that declares more than the plan when it is the only one holding the set", () => {
+    const more = [...DOT, tf("demo/demo/aws_vpc.extra", "demo")];
+    expect(viewPrefix(check([], [], declared), ctx([...more, ...AWS]))).toEqual({ prefix: "demo/demo/" });
+  });
+
+  it("matches module resources by module path, block cards included", () => {
+    const nodes = [...ONE_ROOT, tf("other/vpc/aws_vpc.main", "vpc"), tf("other/vpc/aws_s3_bucket.b", "vpc")];
+    const mods = ["aws_vpc.main", "module.a.aws_s3_bucket.b", "module.a.module.c.aws_iam_role.r"];
+    const v = check([at("module.a.aws_s3_bucket.b[0]")], [], mods);
+    expect(viewPrefix(v, ctx(nodes))).toEqual({ prefix: "demo/demo/" });
+    expect(Object.keys(policyMarks([v], ctx(nodes)).nodes)).toEqual(["demo/demo/module.a/aws_s3_bucket.b[0]"]);
+    // The same names outside the module are not the module's resources.
+    expect(viewPrefix(check([], [], ["aws_vpc.main", "module.z.aws_s3_bucket.b"]), ctx(nodes))).toEqual({ prefix: null, why: OFF_GRAPH.rootUnknown });
+  });
+
+  it("marks nothing when the plan declares no resources and several roots are drawn", () => {
+    expect(viewPrefix(check([], [], []), ctx([...DOT, ...AWS]))).toEqual({ prefix: null, why: OFF_GRAPH.rootUnknown });
+  });
+
+  it("on a single root, places as before unless the plan declares resources and none is there", () => {
+    expect(viewPrefix(check([]), ctx(DOT))).toEqual({ prefix: "demo/demo/" });
+    expect(viewPrefix(check([], [], declared), ctx(DOT))).toEqual({ prefix: "demo/demo/" });
+    expect(viewPrefix(check([], [], ["local_file.key", "aws_vpc.gone"]), ctx(DOT))).toEqual({ prefix: "demo/demo/" });
+    const m = policyMarks([check([at("local_file.key")], [], ["aws_s3_bucket.logs"])], ctx(DOT));
+    expect(m.nodes).toEqual({});
+    expect(m.places[0].denials).toEqual([{ why: OFF_GRAPH.rootUnknown }]);
   });
 });

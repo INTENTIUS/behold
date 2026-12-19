@@ -78,6 +78,18 @@ describe("GET /api/policy/check (behold#1308)", () => {
     expect(tree(dir)).toEqual(before);
   });
 
+  it("carries the configuration's resource addresses for the page to find the root, and no value from the plan (behold#1311)", async () => {
+    const dir = repo();
+    process.env.BEHOLD_CHANT_BIN = fakeChant();
+    const res = await app(dir).request("/api/policy/check?plan=plans/dev.json&policy=policy");
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { view: Record<string, any> };
+    expect(body.view.source.declared).toEqual(["local_file.readme", "local_sensitive_file.db", "random_pet.name"]);
+    const text = JSON.stringify(body);
+    // The plan's values and expressions stay out: the secret default, a constant, the configuration's other keys.
+    for (const v of [SECRET, "hello", "constant_value", "expressions", "planned_values", "configuration", "provider_config"]) expect(text).not.toContain(v);
+  });
+
   it("gives the refusal shape {error, code, remedy} with 422, and writes no file", async () => {
     const dir = repo();
     process.env.BEHOLD_CHANT_BIN = fakeChant();
