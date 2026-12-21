@@ -17,7 +17,8 @@
  *
  * behold#1319: it also bundles the policy view modules (src/policy-view.ts,
  * src/policy-change.ts, src/plan-redact.ts) the same way, so a Node import
- * creeping into any of them fails here.
+ * creeping into any of them fails here. behold#1323 adds src/policy-plan.ts,
+ * the plan checks the folder page's policy worker shares with serve.
  */
 import { builtinModules } from "node:module";
 import { writeFileSync } from "node:fs";
@@ -26,7 +27,7 @@ import { build, type Metafile, type Plugin } from "esbuild";
 
 const ENTRY = "src/render.ts";
 const GRAPH_DB_ENTRY = "src/graph-db/browser.ts";
-const POLICY_VIEW_ENTRIES = ["src/policy-view.ts", "src/policy-change.ts", "src/plan-redact.ts"];
+const POLICY_VIEW_ENTRIES = ["src/policy-view.ts", "src/policy-change.ts", "src/plan-redact.ts", "src/policy-plan.ts"];
 const BUILTIN = new Set(builtinModules.flatMap((m) => [m, `node:${m}`]));
 
 const argv = process.argv.slice(2);
