@@ -14,7 +14,7 @@ import { targetEnvOverrides, type SubstrateTarget } from "./targets.ts";
 import { existsSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
-import { delimiter, dirname, join, resolve } from "node:path";
+import { delimiter, dirname, join, resolve, sep } from "node:path";
 import type { GraphIR, Layout, ComponentStatusRow } from "@intentius/chant";
 import type { MemberKind } from "./member-kind.ts";
 import { detectProject } from "./project.ts";
@@ -320,6 +320,18 @@ function forcedChantPackage(bin: string): Partial<ChantPackage> {
     }
     if (dirname(dir) === dir) return {};
   }
+}
+
+/**
+ * behold#1328: the directory holding behold's own install: the parent of the `node_modules` its `@intentius/chant` sits in.
+ * Undefined when behold has no chant of its own, or that chant is not under a `node_modules`.
+ */
+export function beholdInstallDir(): string | undefined {
+  const root = chantPackageFrom(createRequire(import.meta.url))?.root;
+  if (!root) return undefined;
+  const parts = root.split(sep);
+  const at = parts.lastIndexOf("node_modules");
+  return at > 0 ? parts.slice(0, at).join(sep) || sep : undefined;
 }
 
 /** behold's declared `@intentius/chant` floor — the caret range in its own

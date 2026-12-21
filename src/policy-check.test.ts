@@ -63,6 +63,30 @@ const VERDICT = JSON.stringify({
 
 const deps = (transport: ChantTransport, version = "0.124.129"): PolicyCheckDeps => ({ transport, chantVersion: () => version, now: () => new Date("2026-12-18T14:02:00Z") });
 
+describe("--resolve-from (behold#1328)", () => {
+  const run = async (version: string | undefined, installDir: () => string | undefined): Promise<string[]> => {
+    const s = stub({ status: 0, stdout: VERDICT, stderr: "" });
+    await checkPlanPolicy(project(), { plan: "plans/dev.json" }, { ...deps(s.transport, version), chantVersion: () => version, installDir });
+    return s.calls[0]!.argv;
+  };
+
+  it("passes behold's install to a chant that takes the flag", async () => {
+    const argv = await run("0.124.136", () => "/opt/behold");
+    expect(argv.slice(0, 4)).toEqual(["plan", "policy", "--resolve-from", "/opt/behold"]);
+    expect(argv).toHaveLength(5);
+  });
+
+  it("leaves the flag out for an older chant, which would refuse it", async () => {
+    const argv = await run("0.124.135", () => "/opt/behold");
+    expect(argv).toHaveLength(3);
+    expect(argv).not.toContain("--resolve-from");
+  });
+
+  it("leaves the flag out when behold has no install of its own to offer", async () => {
+    expect(await run("0.124.136", () => undefined)).not.toContain("--resolve-from");
+  });
+});
+
 describe("declaredResources (behold#1311)", () => {
   it("lists the managed resources of the root module and every child module, by module path, unkeyed", () => {
     const doc = {
