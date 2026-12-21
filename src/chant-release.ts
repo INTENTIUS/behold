@@ -43,18 +43,20 @@
 // default listed AWS type.
 // 0.124.129 is core with `chant plan policy` running TypeScript policies over a saved plan in a sandbox (chant#5659, chant#5660), the
 // check behold's Policy tab runs (behold#1308).
+// 0.124.133 is core whose rendered release workflow retries tool installs and the publish, push and sign steps on a transient network error
+// (chant#5671); the k8s, pulumi, sql, terraform, aws and gcp lexicons are their newest releases.
 export const CHANT_RELEASE = {
-  version: "0.124.129",
+  version: "0.124.133",
   released: true,
   lexicons: {
-    "@intentius/chant-lexicon-k8s": "0.126.0",
-    "@intentius/chant-lexicon-aws": "0.124.109",
-    "@intentius/chant-lexicon-gcp": "0.126.0",
+    "@intentius/chant-lexicon-k8s": "0.126.1",
+    "@intentius/chant-lexicon-aws": "0.124.113",
+    "@intentius/chant-lexicon-gcp": "0.126.4",
     "@intentius/chant-lexicon-otel": "0.124.102",
     "@intentius/chant-lexicon-prometheus": "0.124.101",
-    "@intentius/chant-lexicon-pulumi": "0.124.105",
-    "@intentius/chant-lexicon-sql": "0.124.103",
-    "@intentius/chant-lexicon-terraform": "0.124.105",
+    "@intentius/chant-lexicon-pulumi": "0.124.106",
+    "@intentius/chant-lexicon-sql": "0.124.104",
+    "@intentius/chant-lexicon-terraform": "0.124.108",
     "@intentius/chant-k8s-client": "0.124.101",
   },
 } as const;

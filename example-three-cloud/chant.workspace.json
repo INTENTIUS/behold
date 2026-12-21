@@ -4,11 +4,11 @@
   "pins": [
     {
       "package": "@intentius/chant-lexicon-terraform",
-      "version": "0.124.105"
+      "version": "0.124.108"
     },
     {
       "package": "@intentius/chant-lexicon-pulumi",
-      "version": "0.124.105"
+      "version": "0.124.106"
     }
   ],
   "members": [
