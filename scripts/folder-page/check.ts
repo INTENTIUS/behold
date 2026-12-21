@@ -22,6 +22,10 @@
  *     compared with the golden from `behold serve`. Every request must be a
  *     GET for a file of the bundle, with no query and no body, answered 200;
  *     none may go to /api/. A page error or a policy violation fails it.
+ *  4. The Policy tab (behold#1323): a copy of src/__fixtures__/folder-policy
+ *     is picked, policy-sets.js is not requested until the saved plan
+ *     plans/dev.json is checked, and the check rings the denied card and
+ *     lists the findings serve's Policy tab gives (its golden).
  *
  * Exits 0 when every line passed, 1 when one failed, 2 when it could not run.
  */
@@ -34,8 +38,8 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { gzipSync } from "node:zlib";
 import { launchShotBrowser } from "../../src/shot.ts";
 import { resolvedPackage } from "../../src/terraform-member.ts";
-import { DEFAULT_OUT, FOLDER_JS, FOLDER_PAGE_CSP, HCL_PARSER, LIMITS, WASM_GZ, WRANGLER_VERSION, WRITE_APIS, bundleFolderJs } from "./bundle.ts";
-import { readGolden } from "./golden.ts";
+import { DEFAULT_OUT, FOLDER_JS, FOLDER_PAGE_CSP, HCL_PARSER, LIMITS, POLICY_SETS_JS, WASM_GZ, WRANGLER_VERSION, WRITE_APIS, bundleFolderJs, bundlePolicySetsJs } from "./bundle.ts";
+import { POLICY_GOLDEN, readGolden, readPolicyGolden, type Finding } from "./golden.ts";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
 export const FIXTURE = { name: "terraform-estate", dir: join(ROOT, "src", "__fixtures__", "terraform-estate") };
@@ -124,13 +128,26 @@ export async function checkBundle(dir: string): Promise<Verdict[]> {
   const text = js.toString("utf8");
   const writes = WRITE_APIS.filter((w) => text.includes(w));
   out.push(writes.length ? fail(`${FOLDER_JS} names a file-writing API: ${writes.join(", ")}`) : pass(`${FOLDER_JS} names none of ${WRITE_APIS.join(", ")}`));
+  // behold#1323: the policy worker, a file of its own.
+  const sets = readFileSync(join(dir, POLICY_SETS_JS));
+  const setsGz = gzipSync(sets, { level: 9 }).length;
+  out.push(
+    sets.length <= LIMITS.policySetsMinified && setsGz <= LIMITS.policySetsGzipped
+      ? pass(`${POLICY_SETS_JS} is ${kb(sets.length)} minified and ${kb(setsGz)} gzipped (at most ${kb(LIMITS.policySetsMinified)} and ${kb(LIMITS.policySetsGzipped)})`)
+      : fail(`${POLICY_SETS_JS} is ${kb(sets.length)} minified and ${kb(setsGz)} gzipped, over ${kb(LIMITS.policySetsMinified)} or ${kb(LIMITS.policySetsGzipped)}`),
+  );
+  const setsRebuilt = await bundlePolicySetsJs(ROOT);
+  out.push(setsRebuilt.nodeImports.length ? fail(`${POLICY_SETS_JS} imports Node built-ins:\n      ${setsRebuilt.nodeImports.join("\n      ")}`) : pass(`no Node built-in is left in ${POLICY_SETS_JS} (rebundled from src/folder-page/policy-worker.ts)`));
+  const setsText = sets.toString("utf8");
+  const setsWrites = [...WRITE_APIS, "eval(", "new Function"].filter((w) => setsText.includes(w));
+  out.push(setsWrites.length ? fail(`${POLICY_SETS_JS} names ${setsWrites.join(", ")}`) : pass(`${POLICY_SETS_JS} names no file-writing API, no eval( and no new Function`));
   return out;
 }
 
 /** Part 2: every file as served. With `dir`, the list and the bytes are the bundle's. */
 export async function checkFiles(base: string, dir: string | null): Promise<Verdict[]> {
   const out: Verdict[] = [];
-  const list = dir ? servedFiles(dir) : ["index.html", FOLDER_JS, "folder-flag.js", "folder-mode.js", "app.js", "wasm_exec.js", WASM_GZ];
+  const list = dir ? servedFiles(dir) : ["index.html", FOLDER_JS, POLICY_SETS_JS, "folder-flag.js", "folder-mode.js", "app.js", "wasm_exec.js", WASM_GZ];
   const bad: string[] = [];
   let headed = 0;
   for (const f of list) {
@@ -267,6 +284,86 @@ export async function checkPage(base: string, files: ReadonlySet<string> | null)
   return out;
 }
 
+/** behold#1323: the card the policy fixture's denial rings, and what the ring is. */
+export const DENIED_CARD = `${POLICY_GOLDEN.fixture}/${POLICY_GOLDEN.fixture}/aws_db_instance.public`;
+export const RINGED = `[...document.querySelectorAll('#graph [data-node-id][data-policy-mark="failed"]')].map((g) => g.getAttribute("data-node-id")).sort()`;
+/** The Policy tab's findings, as the golden keeps them. */
+export const TAB_FINDINGS = `(() => {
+  const rows = (kind) => [...document.querySelectorAll("#tab-policy .policy-block .policy-" + kind)].map((r) => ({
+    rule: r.querySelector(".policy-rule") ? r.querySelector(".policy-rule").textContent : null,
+    resource: r.querySelector(".policy-resource") ? r.querySelector(".policy-resource").textContent : null,
+    message: r.querySelector(".policy-message").textContent,
+  }));
+  return { denials: rows("denial"), warnings: rows("warning") };
+})()`;
+
+/** Open the Policy tab and click the saved plan `plan` among its picks. Waits for the pick to be offered. */
+export async function checkSavedPlan(page: Page, plan: string): Promise<void> {
+  const pick = `[...document.querySelectorAll("#tab-policy .policy-pick")].find((b) => b.textContent === ${JSON.stringify(plan)})`;
+  await until<boolean>(page, `!!(${pick})`, (x) => x, 30_000, `the saved plan ${plan} in the Policy tab`);
+  await page.evaluate(`(() => { const t = document.querySelector('#panel-tabs button[data-tab="policy"]'); if (t) t.click(); (${pick}).click(); })()`);
+}
+
+const isPolicySets = (url: string) => new URL(url).pathname === `/${POLICY_SETS_JS}`;
+
+/** Part 4: the Policy tab over a copy of the policy fixture. */
+export async function checkPolicyPage(base: string, files: ReadonlySet<string> | null): Promise<Verdict[]> {
+  const out: Verdict[] = [];
+  const golden = readPolicyGolden();
+  const parent = mkdtempSync(join(tmpdir(), "behold-folder-policy-check-"));
+  const copy = join(parent, POLICY_GOLDEN.fixture);
+  cpSync(POLICY_GOLDEN.dir, copy, { recursive: true });
+  const launched = await launchShotBrowser();
+  const browser = launched.browser as unknown as { newContext(o?: object): Promise<any>; close(): Promise<void> };
+  const origin = new URL(base).origin;
+  const seen: Seen[] = [];
+  const errors: string[] = [];
+  const violations: string[] = [];
+  try {
+    const context = await browser.newContext({ viewport: { width: 1400, height: 900 } });
+    context.on("request", (r: any) => seen.push({ method: r.method(), url: r.url(), body: r.postData() }));
+    context.on("response", (r: any) => {
+      const s = seen.find((x) => x.url === r.url() && x.status === undefined);
+      if (s) s.status = r.status();
+    });
+    const page = await context.newPage();
+    page.on("pageerror", (e: Error) => errors.push(e.message));
+    await page.addInitScript(() => {
+      const v: string[] = [];
+      (window as unknown as { __csp: string[] }).__csp = v;
+      addEventListener("securitypolicyviolation", (e) => v.push(`${e.violatedDirective} ${e.blockedURI}`));
+    });
+    await page.goto(base, { waitUntil: "domcontentloaded" });
+    await page.waitForSelector("#folder-input", { state: "attached", timeout: 30_000 });
+    await page.setInputFiles("#folder-input", copy);
+    await until<string[]>(page, CARDS, (c) => c.includes(DENIED_CARD), 60_000, "the policy fixture's cards");
+    const early = seen.filter((r) => isPolicySets(r.url)).length;
+    const t0 = Date.now();
+    await checkSavedPlan(page, POLICY_GOLDEN.plan);
+    const ringed = await until<string[]>(page, RINGED, (c) => c.length > 0, 60_000, "a ringed card");
+    const found = (await page.evaluate(TAB_FINDINGS)) as { denials: Finding[]; warnings: Finding[] };
+    const same = JSON.stringify(ringed) === JSON.stringify([DENIED_CARD]) && JSON.stringify(found) === JSON.stringify({ denials: golden.denials, warnings: golden.warnings });
+    out.push(
+      same
+        ? pass(`checking ${POLICY_GOLDEN.plan} rang ${DENIED_CARD} in ${((Date.now() - t0) / 1000).toFixed(1)} s, with the ${golden.denials.length} denial and ${golden.warnings.length} warnings serve's Policy tab gives`)
+        : fail(`checking ${POLICY_GOLDEN.plan} rang ${JSON.stringify(ringed)} and listed ${JSON.stringify(found).slice(0, 400)}, not serve's ${JSON.stringify({ denials: golden.denials, warnings: golden.warnings }).slice(0, 300)}`),
+    );
+    const after = seen.filter((r) => isPolicySets(r.url)).length;
+    out.push(early === 0 && after === 1 ? pass(`${POLICY_SETS_JS} was requested once, at the first check, not before`) : fail(`${POLICY_SETS_JS} was requested ${early} time(s) before the first check and ${after} in all`));
+    violations.push(...((await page.evaluate(() => (window as unknown as { __csp?: string[] }).__csp ?? [])) as string[]));
+    await context.close();
+  } catch (e) {
+    out.push(fail((e as Error).message));
+  } finally {
+    await browser.close();
+    rmSync(parent, { recursive: true, force: true });
+  }
+  const problems = requestProblems(seen, origin, files);
+  out.push(problems.length ? fail(`with a plan checked, ${problems.length} of ${seen.length} requests were not a plain GET of a bundle file: ${[...new Set(problems)].slice(0, 5).join("; ")}`) : pass(`with a plan checked, ${seen.length} requests, each a GET of a bundle file with no query and no body; none to /api/`));
+  out.push(errors.length || violations.length ? fail(`with a plan checked: ${errors.length} page error(s), ${violations.length} policy violation(s): ${[...errors, ...violations].slice(0, 3).join(" | ")}`) : pass("with a plan checked, no page errors and no content security policy violations"));
+  return out;
+}
+
 // --- Serving ---------------------------------------------------------------
 
 function freePort(): Promise<number> {
@@ -361,6 +458,7 @@ async function main(argv: string[]): Promise<number> {
     try {
       say(await checkFiles(base, dir));
       say(await checkPage(base, dir ? new Set(servedFiles(dir)) : null));
+      say(await checkPolicyPage(base, dir ? new Set(servedFiles(dir)) : null));
     } finally {
       served?.stop();
     }

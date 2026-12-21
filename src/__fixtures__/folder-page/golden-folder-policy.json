@@ -1,0 +1,9 @@
+{
+  "fixture": "folder-policy",
+  "detail": 2,
+  "nodes": [
+    "folder-policy/folder-policy/aws_db_instance.private",
+    "folder-policy/folder-policy/aws_db_instance.public"
+  ],
+  "edges": []
+}

@@ -13,6 +13,7 @@
  */
 import { folderProject, readFolderGraph } from "../folder-read.ts";
 import { setSnapshot } from "./fs-shim.ts";
+import { policyAnswer, policyInputs, takePolicyFiles } from "./policy.ts";
 import * as hcl2json from "./hcl2json-browser.ts";
 import { SNAPSHOT_MAX_BYTES, SNAPSHOT_MAX_FILES, folderNameOf, keepFile } from "./snapshot.ts";
 
@@ -42,6 +43,7 @@ export async function takeSnapshot(files: ArrayLike<File>): Promise<Snapshot> {
   const map = new Map<string, string>();
   for (const k of kept) map.set(`/${k.path}`, k.how === "read" ? await k.f.text() : "");
   setSnapshot(map);
+  takePolicyFiles(list.map((f) => ({ path: rel(f), file: f }))); // behold#1323: handles only, read when the Policy tab asks
   answers.clear();
   current = { name, read: kept.filter((k) => k.how === "read").length, named: kept.filter((k) => k.how === "name").length, left: list.length - kept.length, bytes };
   return current;
@@ -55,6 +57,7 @@ export function answer(path: string, search: string): Promise<{ status: number; 
   if (!current) return undefined;
   const q = new URLSearchParams(search);
   if (path === "/api/project") return Promise.resolve({ status: 200, body: folderProject(current.name) });
+  if (path.startsWith("/api/policy/")) return policyAnswer(path, search);
   if (path !== "/api/graph") return undefined;
   if ([...q.keys()].some((k) => !GRAPH_PARAMS.has(k))) return undefined;
   const detail = q.has("detail") ? Number(q.get("detail")) : undefined;
@@ -74,6 +77,9 @@ export function answer(path: string, search: string): Promise<{ status: number; 
   }
   return a;
 }
+
+/** behold#1323: the plan and policy paths checked so far, which the page rechecks after a new pick. */
+export { policyInputs };
 
 /** The picked folder's name, or undefined before a pick. */
 export function picked(): Snapshot | undefined {
