@@ -15,8 +15,11 @@
  *    as a `File`, to the policy worker (policy-sets.js), which reads it, runs
  *    the sets and answers with every sensitive value replaced.
  *
- * The pick's files are kept as `File` handles only; a file is read when a
- * route needs it. Nothing is sent, stored or written.
+ * The pick's files are kept as `File` handles only, or, for a folder opened
+ * with `showDirectoryPicker` (behold#1322), as the directory's file handles,
+ * whose `getFile()` gives the file as it is now; a file is read when a route
+ * needs it. Nothing is sent, stored or written. `policyWatches` names the
+ * files whose change, while the page follows the folder, rechecks.
  */
 import { fromLocalCheck } from "../policy-view.ts";
 import {
@@ -46,12 +49,17 @@ export const POLICY_FILE_READ_MAX = 64 * 1024;
 /** A picked file as this module uses it: a `File`, or a stub with the same reads. */
 export type PickedFile = Pick<File, "size" | "lastModified" | "slice" | "text">;
 
+/** A file of the folder: a `File` from the input, or a directory's file handle, read through `getFile()`. */
+export type PolicyFile = PickedFile | { getFile(): Promise<PickedFile> };
+
+const fileOf = (f: PolicyFile): Promise<PickedFile> => ("getFile" in f ? f.getFile() : Promise.resolve(f));
+
 /** Runs one ready-made check: in the page, the worker; in a test, src/folder-page/policy-run.ts directly. */
 export type PolicyRunner = (plan: PickedFile, planRel: string, files: ReadyMadeFile[]) => Promise<ReadyMadeAnswer>;
 
 type Answer = { status: number; body: unknown };
 
-let picked = new Map<string, PickedFile>();
+let picked = new Map<string, PolicyFile>();
 let plansListed: Promise<Answer> | undefined;
 let runner: PolicyRunner | undefined;
 /** The plan and policy paths of every check asked since the page loaded: a new pick rechecks them. */
@@ -60,8 +68,8 @@ const asked = new Set<string>();
 const skipped = (dir: string) => dir.startsWith(".") || PLAN_SKIP_DIRS.has(dir);
 
 /** Keep a handle to each picked file outside a skipped directory, by its path inside the folder. No file is read. */
-export function takePolicyFiles(files: ReadonlyArray<{ path: string; file: PickedFile }>): void {
-  const next = new Map<string, PickedFile>();
+export function takePolicyFiles(files: ReadonlyArray<{ path: string; file: PolicyFile }>): void {
+  const next = new Map<string, PolicyFile>();
   for (const { path, file } of files) {
     const parts = path.split("/").filter(Boolean).slice(1);
     if (!parts.length || parts.slice(0, -1).some(skipped)) continue;
@@ -79,6 +87,22 @@ export function setPolicyRunner(run: PolicyRunner | undefined): void {
 /** The plan and policy paths of the checks asked so far, which a new pick may have changed. */
 export function policyInputs(): string[] {
   return [...asked];
+}
+
+/**
+ * Whether a change to the file at `rel` (inside the folder) should recheck the policy while the page follows the
+ * folder: a `.json` file the plan listing reaches (`PLAN_SCAN_DEPTH`), the `policy` path, and each plan or policy
+ * path checked so far, or a file under one.
+ */
+export function policyWatches(rel: string): boolean {
+  const parts = rel.split("/");
+  if (parts.slice(0, -1).some(skipped)) return false;
+  if (rel.endsWith(".json") && parts.length <= PLAN_SCAN_DEPTH + 1) return true;
+  for (const given of [DEFAULT_POLICY_PATH, ...asked]) {
+    const p = relPath(given);
+    if (p && (rel === p || rel.startsWith(`${p}/`))) return true;
+  }
+  return false;
 }
 
 const json = (status: number, body: unknown): Answer => ({ status, body });
@@ -125,8 +149,8 @@ async function listPlans(): Promise<Answer> {
         continue;
       }
       heads++;
-      const f = picked.get(path)!;
-      if (f.size === 0 || f.size > PLAN_FILE_CAP) continue;
+      const f = await fileOf(picked.get(path)!).catch(() => undefined);
+      if (!f || f.size === 0 || f.size > PLAN_FILE_CAP) continue;
       const head = await f.slice(0, PLAN_HEAD_BYTES).text().catch(() => "");
       if (looksLikePlan(head)) found.push({ path, mtime: f.lastModified });
     }
@@ -164,7 +188,7 @@ async function policyOf(policyRel: string): Promise<{ files: ReadyMadeFile[] } |
     if ("error" in at) return { refusal: { error: `The policies could not be run.\n${at.error}`, code: "plan-policy-failed", remedy: SERVE_ONLY } };
     const files: ReadyMadeFile[] = [];
     for (const rel of at.files) {
-      const f = picked.get(rel)!;
+      const f = await fileOf(picked.get(rel)!);
       const made = f.size <= POLICY_FILE_READ_MAX ? readyMadeFile(rel, await f.text()) : undefined;
       if (!made) return { refusal: { error: `${rel} runs with \`behold serve\`. This page runs only the ready-made rule sets: ${RULE_SETS.join(", ")}.`, code: "policy-runs-with-serve", remedy: SERVE_ONLY } };
       files.push(made);
@@ -185,7 +209,9 @@ async function check(planRaw: string, policyRaw: string): Promise<Answer> {
   asked.add(policyGiven);
   const planRel = relPath(planGiven);
   if (planRel === undefined) return refusal({ error: `${planGiven} is not inside the project.`, code: "plan-outside", remedy: SAVE_PLAN_REMEDY });
-  const plan = picked.get(planRel);
+  const held = picked.get(planRel);
+  if (!held) return refusal({ error: `${planGiven} does not exist.`, code: "plan-missing", remedy: SAVE_PLAN_REMEDY });
+  const plan = await fileOf(held).catch(() => undefined); // a followed folder's file may have gone since the scan
   if (!plan) return refusal({ error: `${planGiven} does not exist.`, code: "plan-missing", remedy: SAVE_PLAN_REMEDY });
   const policyRel = relPath(policyGiven);
   if (policyRel === undefined) return refusal({ error: `${policyGiven} is not inside the project.`, code: "policy-outside", remedy: "Name a policy file or directory inside the project." });

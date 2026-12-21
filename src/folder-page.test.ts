@@ -14,9 +14,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CHANT_RELEASE } from "./chant-release.ts";
 import { NO_LINT_NOTE, readFolderGraph, unreadModules } from "./folder-read.ts";
+import { FOLLOW_MAX } from "./folder-page/folder-source.ts";
 import { keepFile } from "./folder-page/snapshot.ts";
 import { ALL_SETS, policyFilesAt, readyMadeFile, setsNamed } from "./folder-page/policy-files.ts";
-import { policyAnswer, policyInputs, setPolicyRunner, takePolicyFiles, type PickedFile } from "./folder-page/policy.ts";
+import { policyAnswer, policyInputs, policyWatches, setPolicyRunner, takePolicyFiles, type PickedFile } from "./folder-page/policy.ts";
 import { runReadyMade } from "./folder-page/policy-run.ts";
 import { PLAN_FILE_CAP } from "./policy-plan.ts";
 import { SENSITIVE_MASK } from "./sensitive-names.ts";
@@ -229,6 +230,42 @@ describe("the folder page's Policy tab, in Node (behold#1323)", () => {
     expect(policyAnswer("/api/policy/other", "")).toBeUndefined();
   });
 
+  it("reads a followed folder's files through their handles, each when a route names it (behold#1322)", async () => {
+    // A directory handle's files: `getFile()` gives the file as it is now, so a file saved again is read as saved.
+    const reads: string[] = [];
+    const handles = pickOf(POLICY_GOLDEN.dir, "folder-policy").map(({ path, file }) => ({
+      path,
+      file: {
+        getFile: () => {
+          reads.push(path);
+          return Promise.resolve(path.endsWith("plans/dev.json") ? (pickOf(POLICY_GOLDEN.dir, "folder-policy").find((f) => f.path.endsWith("plans/ok.json"))!.file as File) : (file as File));
+        },
+      },
+    }));
+    takePolicyFiles(handles);
+    expect(reads).toEqual([]);
+    expect((await ask("/api/policy/plans")).body.plans.map((p: { path: string }) => p.path).sort()).toEqual(["plans/dev.json", "plans/ok.json"]);
+    expect(reads.every((r) => r.endsWith(".json"))).toBe(true);
+    expect((await ask("/api/policy/check", { plan: "plans/dev.json", policy: "policy" })).body.view.result).toBe("passed");
+    // A file gone since the scan is a missing plan.
+    takePolicyFiles([{ path: "folder-policy/plans/gone.json", file: { getFile: () => Promise.reject(Object.assign(new Error("gone"), { name: "NotFoundError" })) } }]);
+    expect((await ask("/api/policy/check", { plan: "plans/gone.json", policy: "aws" })).body).toMatchObject({ code: "plan-missing" });
+  });
+
+  it("watches the saved plans the listing reaches and the policy paths, and no other file", () => {
+    expect(policyWatches("plans/dev.json")).toBe(true);
+    expect(policyWatches("a/b/c/d/plan.json")).toBe(true);
+    expect(policyWatches("a/b/c/d/e/plan.json")).toBe(false); // deeper than the listing walks
+    expect(policyWatches("node_modules/x/plan.json")).toBe(false);
+    expect(policyWatches(".terraform/plan.json")).toBe(false);
+    expect(policyWatches("policy/aws.ts")).toBe(true);
+    expect(policyWatches("policy")).toBe(true);
+    expect(policyWatches("README.md")).toBe(false);
+    expect(policyWatches("src/index.ts")).toBe(false);
+    // A path checked earlier is watched too: here, plans/dev.json and policy from the cases above, and a policy asked by name.
+    expect(policyWatches("policy-own/no-public.ts")).toBe(true);
+  });
+
   it("offers the four sets as the policy when the folder holds no policy path", async () => {
     takePolicyFiles(pickOf(POLICY_GOLDEN.dir, "folder-policy").filter((f) => !f.path.includes("/policy/")));
     expect((await ask("/api/policy/plans")).body.policy).toBe(ALL_SETS);
@@ -270,6 +307,13 @@ describe("the folder page bundle (behold#1319)", () => {
     expect(verdicts.filter((v) => !v.ok).map((v) => v.line)).toEqual([]);
     const js = readFileSync(join(out, "folder.js"), "utf8");
     for (const w of WRITE_APIS) expect(js.includes(w), w).toBe(false);
+    // The page's own script, which calls the directory picker, and every other script it serves, name none either, and none reads a test hook.
+    for (const f of [...servedFiles(out)].filter((f) => f.endsWith(".js"))) {
+      const text = readFileSync(join(out, f), "utf8");
+      for (const w of WRITE_APIS) expect(text.includes(w), `${f}: ${w}`).toBe(false);
+      for (const hook of ["__seed", "__put", "__calls", "__picks"]) expect(text.includes(hook), `${f}: ${hook}`).toBe(false);
+    }
+    expect(readFileSync(join(out, "folder-mode.js"), "utf8")).toContain('showDirectoryPicker({ mode: "read" })');
   });
 
   it("names the chant release the reader is from, and refuses a reader that is not it", () => {
@@ -320,6 +364,113 @@ const STORAGE = `(async () => {
   return out.join("\\n");
 })()`;
 
+/**
+ * The test's own setup for the directory picker (behold#1322); nothing in the shipped bundle reads it.
+ *
+ * Page scripts run after an init script, so this replaces `showDirectoryPicker` before the page can see
+ * the browser's. The replacement records its options and returns a directory of the Origin Private File
+ * System that `__seed` filled. Every call of a handle method that creates, writes, moves or removes is
+ * recorded on the prototypes, so the page's calls show; the setup's own writes use the methods saved
+ * here, which the recorders do not wrap. `__changed` counts the `changed` events the page raises.
+ */
+const OPFS_PICKER = () => {
+  /* eslint-disable @typescript-eslint/no-explicit-any */
+  const w = window as any;
+  const D = (window as any).FileSystemDirectoryHandle.prototype;
+  const F = (window as any).FileSystemFileHandle.prototype;
+  const H = (window as any).FileSystemHandle.prototype;
+  const own = { gfh: D.getFileHandle, gdh: D.getDirectoryHandle, cw: F.createWritable };
+  w.__calls = [];
+  w.__picks = [];
+  w.__permissions = [];
+  w.__changed = 0;
+  const record = (proto: any, name: string) => {
+    const orig = proto[name];
+    if (typeof orig !== "function") return;
+    proto[name] = function (this: unknown, ...a: unknown[]) {
+      w.__calls.push(`${name} ${JSON.stringify(a[a.length - 1] ?? null)}`);
+      return orig.apply(this, a);
+    };
+  };
+  record(D, "removeEntry");
+  record(F, "createWritable");
+  record(F, "createSyncAccessHandle");
+  record(H, "move");
+  for (const name of ["getFileHandle", "getDirectoryHandle"]) {
+    const orig = D[name];
+    D[name] = function (this: unknown, n: string, o?: { create?: boolean }) {
+      w.__calls.push(`${name} ${JSON.stringify(o ?? null)}`);
+      return orig.call(this, n, o);
+    };
+  }
+  const rp = H.requestPermission;
+  H.requestPermission = function (this: unknown, o: unknown) {
+    w.__permissions.push(JSON.stringify(o ?? null));
+    return rp.call(this, o);
+  };
+  w.showDirectoryPicker = async (o: unknown) => {
+    w.__picks.push(JSON.stringify(o ?? null));
+    return own.gdh.call(await navigator.storage.getDirectory(), w.__project);
+  };
+  const dispatch = EventTarget.prototype.dispatchEvent;
+  EventTarget.prototype.dispatchEvent = function (this: EventTarget, e: Event) {
+    if (e.type === "changed") w.__changed++;
+    return dispatch.call(this, e);
+  };
+  w.__put = async (path: string, text: string) => {
+    let d = await navigator.storage.getDirectory();
+    const parts = `${w.__project}/${path}`.split("/");
+    for (const p of parts.slice(0, -1)) d = await own.gdh.call(d, p, { create: true });
+    const f = await own.gfh.call(d, parts[parts.length - 1], { create: true });
+    const s = await own.cw.call(f);
+    await s.write(text);
+    await s.close();
+  };
+  w.__seed = async (name: string, files: Record<string, string>) => {
+    w.__project = name;
+    for (const [p, t] of Object.entries(files)) await w.__put(p, t);
+  };
+  /** Every file under the project with its size and modified time. */
+  w.__list = async () => {
+    const out: string[] = [];
+    const walk = async (d: any, prefix: string) => {
+      for await (const [n, h] of d.entries()) {
+        if (h.kind === "directory") {
+          out.push(`${prefix}${n}/`);
+          await walk(h, `${prefix}${n}/`);
+        } else {
+          const f = await h.getFile();
+          out.push(`${prefix}${n} ${f.size} ${f.lastModified}`);
+        }
+      }
+    };
+    await walk(await own.gdh.call(await navigator.storage.getDirectory(), w.__project), "");
+    return out.sort();
+  };
+};
+
+/** Every file of `dir` as path to text, for the page to seed its Origin Private File System copy with. */
+function filesOf(dir: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  const walk = (d: string, prefix: string) => {
+    for (const n of readdirSync(d)) {
+      const p = join(d, n);
+      if (statSync(p).isDirectory()) walk(p, `${prefix}${n}/`);
+      else out[`${prefix}${n}`] = readFileSync(p, "utf8");
+    }
+  };
+  walk(dir, "");
+  return out;
+}
+
+/** The handle store as the page keeps it: each record's key, name and the kind of handle it holds. */
+const HANDLE_STORE = `(async () => {
+  const db = await new Promise((ok, no) => { const r = indexedDB.open("behold-folder"); r.onsuccess = () => ok(r.result); r.onerror = () => no(r.error); });
+  const all = await new Promise((ok) => { const q = db.transaction("handles").objectStore("handles").getAll(); q.onsuccess = () => ok(q.result); });
+  db.close();
+  return all.map((r) => ({ keys: Object.keys(r).sort(), name: r.name, kind: r.handle && r.handle.kind, holdsText: typeof r.handle === "string" }));
+})()`;
+
 /** Visible buttons and links whose words would change something. */
 const WRITE_CONTROLS = `[...document.querySelectorAll("button, a, input[type=submit], [role=button]")]
   .filter((e) => e.offsetParent !== null || e.getClientRects().length)
@@ -331,7 +482,7 @@ let base = "";
 let files: Set<string> = new Set();
 let stop: (() => void) | null = null;
 
-async function open(opts: { noPicker?: boolean; query?: string } = {}): Promise<{ page: Page; seen: Seen[]; errors: string[]; violations: () => Promise<string[]>; close(): Promise<void> }> {
+async function open(opts: { noPicker?: boolean; query?: string; directoryPicker?: boolean; noObserver?: boolean } = {}): Promise<{ page: Page; seen: Seen[]; errors: string[]; violations: () => Promise<string[]>; close(): Promise<void> }> {
   const context = await browser!.newContext({ viewport: { width: 1400, height: 900 } });
   const seen: Seen[] = [];
   context.on("request", (r: any) => seen.push({ method: r.method(), url: r.url(), body: r.postData(), headers: JSON.stringify(r.headers()) }));
@@ -347,6 +498,10 @@ async function open(opts: { noPicker?: boolean; query?: string } = {}): Promise<
     (window as unknown as { __csp: string[] }).__csp = v;
     addEventListener("securitypolicyviolation", (e) => v.push(`${e.violatedDirective} ${e.blockedURI}`));
   });
+  // Phase 1's cases pick with the folder input, as Firefox and Safari do: the directory picker is deleted unless a case asks for it.
+  if (!opts.directoryPicker) await page.addInitScript(() => delete (window as unknown as { showDirectoryPicker?: unknown }).showDirectoryPicker);
+  else await page.addInitScript(OPFS_PICKER);
+  if (opts.noObserver) await page.addInitScript(() => delete (window as unknown as { FileSystemObserver?: unknown }).FileSystemObserver);
   if (opts.noPicker) await page.addInitScript(() => delete (HTMLInputElement.prototype as unknown as { webkitdirectory?: boolean }).webkitdirectory);
   await page.goto(base + (opts.query ?? ""), { waitUntil: "domcontentloaded" });
   await page.waitForSelector("#folder-page", { state: "attached", timeout: 30_000 });
@@ -638,6 +793,241 @@ describe("the folder page in a real browser (behold#1319)", () => {
       expect(await p.page.evaluate(RINGED)).toEqual([]);
       expect(await p.page.evaluate("document.title")).not.toBe("ran");
       expect(p.seen.filter((r) => r.url.endsWith(`/${POLICY_SETS_JS}`))).toEqual([]);
+    } finally {
+      await p.close();
+    }
+  });
+
+  /** Seed the page's Origin Private File System with a copy of `dir` named `name`, and pick it with the page's own button. */
+  async function pickHandle(page: Page, name: string, files: Record<string, string>): Promise<void> {
+    await page.evaluate(([n, f]: [string, Record<string, string>]) => (window as any).__seed(n, f), [name, files]);
+    await page.click("#folder-pick");
+  }
+  const HAS_OBSERVER = `typeof FileSystemObserver === "function"`;
+  const FOLLOW = `document.getElementById("folder-follow") ? document.getElementById("folder-follow").innerText : ""`;
+  const WRITES = `(window.__calls || []).filter((c) => !/^get(File|Directory)Handle null$/.test(c))`;
+
+  for (const mode of ["observer", "poll"] as const) {
+    it(`follows an edit in the folder with no pick, through ${mode === "observer" ? "FileSystemObserver" : "the poll of the listing"}, and leaves the folder as it was`, { timeout: 180_000 }, async (ctx) => {
+      if (!browser) return ctx.skip();
+      const p = await open({ directoryPicker: true, noObserver: mode === "poll" });
+      try {
+        if (mode === "observer" && !(await p.page.evaluate(HAS_OBSERVER))) {
+          console.warn("folder-page: this browser has no FileSystemObserver, so the observer path was not driven");
+          return ctx.skip();
+        }
+        const planted = { ...filesOf(FIXTURE), "baseline/planted.tf": `# ${SENTINEL}\nvariable "planted" {\n  type      = string\n  sensitive = true\n  default   = "${SECRET}"\n}\n` };
+        await pickHandle(p.page, "terraform-estate", planted);
+        await settled(p.page);
+        await new Promise((r) => setTimeout(r, 500));
+        const golden = readGolden("terraform-estate");
+        expect(await p.page.evaluate(CARDS)).toEqual(golden.nodes);
+        expect(await p.page.evaluate(EDGES)).toEqual(golden.edges);
+        expect(await p.page.evaluate(FOLLOW)).toBe("Following edits.");
+        expect(await p.page.evaluate(`document.getElementById("folder-follow").dataset.mode`)).toBe(mode);
+        expect(await p.page.evaluate(`document.getElementById("folder-pick").innerText`)).toBe("Pick again");
+        const listed = (await p.page.evaluate("window.__list()")) as string[];
+
+        // An edit in the editor: a new resource in a Terraform file, drawn within 2 s, with no pick.
+        const edited = readFileSync(join(FIXTURE, "envs", "prod", "s3_bucket.artifacts.tf"), "utf8") + '\nresource "aws_sns_topic" "added" {\n  name = "added"\n}\n';
+        const changed0 = (await p.page.evaluate("window.__changed")) as number;
+        const t0 = Date.now();
+        await p.page.evaluate(([f, t]: [string, string]) => (window as any).__put(f, t), ["envs/prod/s3_bucket.artifacts.tf", edited]);
+        await until<string[]>(p.page, CARDS, (c) => c.includes("terraform-estate/prod/aws_sns_topic.added"), 2_000, "the added card within 2 s");
+        console.log(`folder-page: ${mode} drew the edit in ${Date.now() - t0} ms`);
+        expect(await p.page.evaluate(CARDS)).toEqual([...golden.nodes, "terraform-estate/prod/aws_sns_topic.added"].sort());
+        expect(await p.page.evaluate("window.__changed")).toBeGreaterThan(changed0);
+
+        // Changes the reader does not use redraw nothing: a README, a plan file, a Terraform file under a skipped directory.
+        await new Promise((r) => setTimeout(r, 1_500));
+        const settledAt = (await p.page.evaluate("window.__changed")) as number;
+        await p.page.evaluate(() => (window as any).__put("README.md", "# edited\n"));
+        await p.page.evaluate(() => (window as any).__put("plans/dev.json", "{}"));
+        await p.page.evaluate(() => (window as any).__put("node_modules/m/main.tf", 'resource "aws_sns_topic" "ignored" {}\n'));
+        await p.page.evaluate(() => (window as any).__put(".git/config", "x"));
+        await new Promise((r) => setTimeout(r, 3_000));
+        expect(await p.page.evaluate("window.__changed")).toBe(settledAt);
+        expect(await p.page.evaluate(CARDS)).toEqual([...golden.nodes, "terraform-estate/prod/aws_sns_topic.added"].sort());
+
+        // Read-only: the picker was asked for `read`, and no call created, wrote, moved or removed.
+        expect(await p.page.evaluate("window.__picks")).toEqual(['{"mode":"read"}']);
+        expect(await p.page.evaluate(WRITES)).toEqual([]);
+        expect(await p.page.evaluate(`window.__calls.filter((c) => /create/.test(c))`)).toEqual([]);
+        // The folder holds what the test put there and nothing more: the listing of the first draw, plus the test's own writes.
+        const after = (await p.page.evaluate("window.__list()")) as string[];
+        const own = ["README.md", "plans/", "plans/dev.json", "node_modules/", "node_modules/m/", "node_modules/m/main.tf", ".git/", ".git/config", "envs/prod/s3_bucket.artifacts.tf"];
+        const strip = (l: string[]) => l.filter((x) => !own.some((o) => x === o || x.startsWith(`${o} `)));
+        expect(strip(after)).toEqual(strip(listed));
+        expect(after.length).toBe(listed.length + own.length - 1);
+
+        const stored: string = await p.page.evaluate(STORAGE);
+        expect(stored.includes(SENTINEL)).toBe(false);
+        expect(p.seen.filter((r) => r.url.includes(SENTINEL) || (r.body ?? "").includes(SENTINEL) || (r.headers ?? "").includes(SENTINEL))).toEqual([]);
+        expect(requestProblems(p.seen, new URL(base).origin, files)).toEqual([]);
+        expect(p.seen.filter((r) => new URL(r.url).pathname.startsWith("/api/"))).toEqual([]);
+        expect(await p.violations()).toEqual([]);
+        expect(p.errors).toEqual([]);
+      } finally {
+        await p.close();
+      }
+    });
+  }
+
+  it("offers to open the last folder again after a reload, draws nothing until the click, and keeps a handle and no file text", { timeout: 180_000 }, async (ctx) => {
+    if (!browser) return ctx.skip();
+    const p = await open({ directoryPicker: true });
+    try {
+      const planted = { ...filesOf(FIXTURE), "baseline/planted.tf": `# ${SENTINEL}\nvariable "planted" {\n  type      = string\n  sensitive = true\n  default   = "${SECRET}"\n}\n` };
+      expect(await p.page.evaluate(`document.getElementById("folder-reopen")`)).toBeNull();
+      await pickHandle(p.page, "terraform-estate", planted);
+      await settled(p.page);
+      await new Promise((r) => setTimeout(r, 500));
+      const golden = readGolden("terraform-estate");
+      const first = (await p.page.evaluate(CARDS)) as string[];
+      expect(first).toEqual(golden.nodes);
+      // The handle is stored once the page drew; wait for it, then reload.
+      await until<unknown[]>(p.page, HANDLE_STORE, (r) => r.length === 1, 10_000, "the handle in IndexedDB");
+
+      await p.page.goto(base, { waitUntil: "domcontentloaded" }); // a reload, to the address the page was opened at
+      await p.page.waitForSelector("#folder-reopen", { state: "visible", timeout: 30_000 });
+      expect(await p.page.evaluate(`document.getElementById("folder-reopen").innerText`)).toBe("Open terraform-estate again");
+      // Offered, not done: no permission asked, no card drawn.
+      await new Promise((r) => setTimeout(r, 1_000));
+      expect(await p.page.evaluate("window.__permissions")).toEqual([]);
+      expect(await p.page.evaluate(CARDS)).toEqual([]);
+
+      await p.page.click("#folder-reopen");
+      await until<string[]>(p.page, CARDS, (c) => c.length >= first.length, 30_000, "the reopened folder's cards");
+      await new Promise((r) => setTimeout(r, 500));
+      expect(await p.page.evaluate(CARDS)).toEqual(first);
+      expect(await p.page.evaluate(EDGES)).toEqual(golden.edges);
+      expect(await p.page.evaluate("window.__permissions")).toEqual(['{"mode":"read"}']);
+      expect(await p.page.evaluate(`document.getElementById("folder-follow").innerText`)).toBe("Following edits.");
+      expect(await p.page.evaluate(`document.getElementById("folder-reopen").hidden`)).toBe(true);
+
+      // What is kept: one handle, with its name and nothing else, and no file text anywhere.
+      expect(await p.page.evaluate(HANDLE_STORE)).toEqual([{ keys: ["handle", "name"], name: "terraform-estate", kind: "directory", holdsText: false }]);
+      const stored: string = await p.page.evaluate(STORAGE);
+      expect(stored.includes(SENTINEL)).toBe(false);
+      expect(stored).toContain("behold-folder/handles=");
+      expect(await p.page.evaluate(WRITES)).toEqual([]);
+      expect(requestProblems(p.seen, new URL(base).origin, files)).toEqual([]);
+      expect(await p.violations()).toEqual([]);
+      expect(p.errors).toEqual([]);
+    } finally {
+      await p.close();
+    }
+  });
+
+  it("draws a folder over the cap once, says it is not following, and offers Pick again", { timeout: 180_000 }, async (ctx) => {
+    if (!browser) return ctx.skip();
+    const p = await open({ directoryPicker: true });
+    try {
+      const many: Record<string, string> = { "main.tf": `${TF_ROOT}resource "aws_s3_bucket" "b" {}\n` };
+      for (let i = 0; i < FOLLOW_MAX; i++) many[`extra/f${i}.tf`] = `# ${i}\n`;
+      await pickHandle(p.page, "big", many);
+      await until<string>(p.page, FOLLOW, (t) => t.length > 0, 120_000, "the follow note");
+      expect(await p.page.evaluate(FOLLOW)).toBe(`Not following edits: the folder holds more than ${FOLLOW_MAX} Terraform, plan and policy files. Pick again to redraw.`);
+      expect(await p.page.evaluate(`document.getElementById("folder-follow").dataset.mode`)).toBe("capped");
+      expect(await p.page.evaluate(`document.getElementById("folder-pick").innerText`)).toBe("Pick again");
+      expect(await p.page.evaluate("window.__picks")).toEqual(['{"mode":"read"}']);
+      expect(await p.page.evaluate(WRITES)).toEqual([]);
+      expect(p.errors).toEqual([]);
+    } finally {
+      await p.close();
+    }
+  });
+
+  it("stops following, and says so, when a folder grows past the cap", { timeout: 180_000 }, async (ctx) => {
+    if (!browser) return ctx.skip();
+    const p = await open({ directoryPicker: true, noObserver: true });
+    try {
+      await pickHandle(p.page, "grows", { "main.tf": `${TF_ROOT}resource "aws_s3_bucket" "b" {}\n` });
+      await until<string>(p.page, FOLLOW, (t) => t === "Following edits.", 30_000, "following");
+      await p.page.evaluate(async (n: number) => {
+        for (let i = 0; i <= n; i++) await (window as any).__put(`more/f${i}.tf`, `# ${i}\n`);
+      }, FOLLOW_MAX);
+      await until<string>(p.page, FOLLOW, (t) => t.startsWith("Not following edits"), 30_000, "the follow to stop");
+      expect(await p.page.evaluate(FOLLOW)).toBe(`Not following edits: the folder now holds more than ${FOLLOW_MAX} Terraform, plan and policy files. Pick again to redraw.`);
+    } finally {
+      await p.close();
+    }
+  });
+
+  // --- behold#1322 with behold#1323: the Policy tab follows the folder --------
+
+  const OFFERED = `[...document.querySelectorAll("#tab-policy .policy-pick")].map((b) => b.textContent).sort()`;
+  /** The saved plans the Plan field offers once a check is shown. */
+  const LISTED = `[...document.querySelectorAll("#tab-policy #policy-plans option")].map((o) => o.value).sort()`;
+
+  for (const mode of ["observer", "poll"] as const) {
+    it(`rechecks a saved plan when it is saved again, and lists a new plan, with no pick, through ${mode === "observer" ? "FileSystemObserver" : "the poll of the listing"}`, { timeout: 180_000 }, async (ctx) => {
+      if (!browser) return ctx.skip();
+      const p = await open({ directoryPicker: true, noObserver: mode === "poll" });
+      try {
+        if (mode === "observer" && !(await p.page.evaluate(HAS_OBSERVER))) {
+          console.warn("folder-page: this browser has no FileSystemObserver, so the observer path was not driven");
+          return ctx.skip();
+        }
+        const seeded = filesOf(policyCopy());
+        await pickHandle(p.page, POLICY_GOLDEN.fixture, seeded);
+        await until<string[]>(p.page, CARDS, (c) => c.includes(DENIED_CARD), 60_000, "the policy fixture's cards");
+        expect(await p.page.evaluate(CARDS)).toEqual(readGolden(POLICY_GOLDEN.fixture).nodes);
+        expect(await p.page.evaluate(FOLLOW)).toBe("Following edits.");
+        expect(await until<string[]>(p.page, OFFERED, (o) => o.length > 0, 30_000, "the saved plans")).toEqual(["plans/dev.json", "plans/ok.json"]);
+        expect(p.seen.filter((r) => r.url.endsWith(`/${POLICY_SETS_JS}`))).toEqual([]);
+
+        // The check, through the directory's file handles.
+        await checkSavedPlan(p.page, POLICY_GOLDEN.plan);
+        expect(await until<string[]>(p.page, RINGED, (c) => c.length > 0, 60_000, "the ring")).toEqual([DENIED_CARD]);
+        const golden = readPolicyGolden();
+        expect(await p.page.evaluate(TAB_FINDINGS)).toEqual({ denials: golden.denials, warnings: golden.warnings });
+        await new Promise((r) => setTimeout(r, 1_500));
+        const changed0 = (await p.page.evaluate("window.__changed")) as number;
+
+        // (a) The plan saved again, now one that passes: the ring clears with no pick, and the graph is not redrawn.
+        await p.page.evaluate(([f, t]: [string, string]) => (window as any).__put(f, t), ["plans/dev.json", seeded["plans/ok.json"]!]);
+        await until<string[]>(p.page, RINGED, (c) => c.length === 0, 10_000, "the ring to clear");
+        await until<boolean>(p.page, `!!document.querySelector("#tab-policy .policy-status-passed")`, (x) => x, 10_000, "the passed block");
+        expect(await p.page.evaluate("window.__changed")).toBe(changed0);
+
+        // (b) A new plan saved beside it: listed with no pick.
+        await p.page.evaluate(([f, t]: [string, string]) => (window as any).__put(f, t), ["plans/staging.json", seeded["plans/dev.json"]!]);
+        expect(await until<string[]>(p.page, LISTED, (o) => o.includes("plans/staging.json"), 10_000, "the new plan in the list")).toEqual(["plans/dev.json", "plans/ok.json", "plans/staging.json"]);
+        expect(await p.page.evaluate("window.__changed")).toBe(changed0);
+
+        // One pick, read-only; the sets were loaded once; nothing sent, stored or shown of the sensitive value.
+        expect(await p.page.evaluate("window.__picks")).toEqual(['{"mode":"read"}']);
+        expect(await p.page.evaluate(WRITES)).toEqual([]);
+        expect(await p.page.evaluate(`window.__calls.filter((c) => /create/.test(c))`)).toEqual([]);
+        expect(p.seen.filter((r) => r.url.endsWith(`/${POLICY_SETS_JS}`)).length).toBe(1);
+        const dom: string = await p.page.evaluate(`document.body.innerText + "\\n" + document.documentElement.outerHTML + "\\n" + location.href`);
+        expect(dom.includes(SECRET)).toBe(false);
+        expect(((await p.page.evaluate(STORAGE)) as string).includes(SENTINEL)).toBe(false);
+        expect(p.seen.filter((r) => r.url.includes(SENTINEL) || (r.body ?? "").includes(SENTINEL) || (r.headers ?? "").includes(SENTINEL))).toEqual([]);
+        expect(requestProblems(p.seen, new URL(base).origin, files)).toEqual([]);
+        expect(p.seen.filter((r) => new URL(r.url).pathname.startsWith("/api/"))).toEqual([]);
+        expect(await p.violations()).toEqual([]);
+        expect(p.errors).toEqual([]);
+      } finally {
+        await p.close();
+      }
+    });
+  }
+
+  it("keeps the phase 1 page where there is no directory picker: the input, Pick again, no handle store", { timeout: 120_000 }, async (ctx) => {
+    if (!browser) return ctx.skip();
+    const p = await open();
+    try {
+      expect(await p.page.evaluate(`typeof showDirectoryPicker`)).toBe("undefined");
+      expect(await p.page.evaluate(`document.getElementById("folder-pick").tagName`)).toBe("LABEL");
+      expect(await p.page.evaluate(`document.getElementById("folder-reopen")`)).toBeNull();
+      await pick(p.page, copyOf(FIXTURE, "terraform-estate"));
+      await settled(p.page);
+      expect(await p.page.evaluate(`document.getElementById("folder-pick").innerText`)).toBe("Pick again");
+      expect(await p.page.evaluate(FOLLOW)).toBe("Pick again to see edits.");
+      expect(await p.page.evaluate(`indexedDB.databases().then((d) => d.map((x) => x.name))`)).toEqual([]);
+      expect(p.errors).toEqual([]);
     } finally {
       await p.close();
     }
