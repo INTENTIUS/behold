@@ -81,8 +81,15 @@ describe("terraform fetch in the image", () => {
       env: { PATH: dirname(process.execPath), HOME: tmpdir(), TERRAFORM_VERSION: "1.9.8", HTTPS_PROXY: `http://127.0.0.1:${port}` },
       stdio: "ignore",
     });
-    const code = await new Promise<number | null>((ok) => child.on("exit", ok));
-    expect(code).toBe(1);
+    // chant's installCiTool tries a failed download again (chant#5671), so the child no longer exits at once:
+    // the proxy's refusal is its first try. Wait for the CONNECT, then stop the child.
+    const exited = new Promise<void>((ok) => child.on("exit", () => ok()));
+    const deadline = Date.now() + 20_000;
+    while (!seen.includes("CONNECT releases.hashicorp.com:443") && child.exitCode === null && Date.now() < deadline) {
+      await new Promise((ok) => setTimeout(ok, 50));
+    }
+    child.kill();
+    await exited;
     expect(seen).toContain("CONNECT releases.hashicorp.com:443");
   }, 30_000);
 });
