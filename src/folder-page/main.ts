@@ -13,8 +13,9 @@
  */
 import { folderProject, readFolderGraph } from "../folder-read.ts";
 import { setSnapshot } from "./fs-shim.ts";
-import { policyAnswer, policyInputs, takePolicyFiles } from "./policy.ts";
+import { policyAnswer, policyInputs, policyWatches, takePolicyFiles, type PolicyFile } from "./policy.ts";
 import * as hcl2json from "./hcl2json-browser.ts";
+import { FOLLOW_MAX, followFolder, lastHandle, rememberHandle, scanFolder, type Following, type FollowEvent, type Scan } from "./folder-source.ts";
 import { SNAPSHOT_MAX_BYTES, SNAPSHOT_MAX_FILES, folderNameOf, keepFile } from "./snapshot.ts";
 
 export interface Snapshot {
@@ -36,18 +37,62 @@ export async function takeSnapshot(files: ArrayLike<File>): Promise<Snapshot> {
   const rel = (f: File) => (f as File & { webkitRelativePath?: string }).webkitRelativePath || f.name;
   const name = folderNameOf(list.map(rel));
   if (!name) throw new Error("the pick holds no folder");
-  const kept = list.map((f) => ({ f, path: rel(f), how: keepFile(rel(f)) })).filter((k) => k.how);
+  return keep(name, list.map((f) => ({ f, path: rel(f), how: keepFile(rel(f)) })), list.length, list.map((f) => ({ path: rel(f), file: f })));
+}
+
+/**
+ * Hold the kept files of `all` (`seen` files were listed) as the snapshot every read sees, and hand the Policy tab
+ * `files`, every file of the folder as a `File` or a handle, read only when the tab names one (behold#1323).
+ */
+async function keep(name: string, all: { f: File; path: string; how: "read" | "name" | null }[], seen: number, files: ReadonlyArray<{ path: string; file: PolicyFile }>): Promise<Snapshot> {
+  const kept = all.filter((k) => k.how);
   if (kept.length > SNAPSHOT_MAX_FILES) throw new Error(`the folder holds ${kept.length} Terraform files, more than this page reads (${SNAPSHOT_MAX_FILES}); pick a smaller folder`);
   const bytes = kept.filter((k) => k.how === "read").reduce((n, k) => n + k.f.size, 0);
   if (bytes > SNAPSHOT_MAX_BYTES) throw new Error(`the folder's Terraform files are ${Math.round(bytes / 1024 / 1024)} MiB, more than this page reads (${SNAPSHOT_MAX_BYTES / 1024 / 1024} MiB); pick a smaller folder`);
   const map = new Map<string, string>();
   for (const k of kept) map.set(`/${k.path}`, k.how === "read" ? await k.f.text() : "");
   setSnapshot(map);
-  takePolicyFiles(list.map((f) => ({ path: rel(f), file: f }))); // behold#1323: handles only, read when the Policy tab asks
+  takePolicyFiles(files); // behold#1323: handles only, read when the Policy tab asks
   answers.clear();
-  current = { name, read: kept.filter((k) => k.how === "read").length, named: kept.filter((k) => k.how === "name").length, left: list.length - kept.length, bytes };
+  current = { name, read: kept.filter((k) => k.how === "read").length, named: kept.filter((k) => k.how === "name").length, left: seen - kept.length, bytes };
   return current;
 }
+
+const fromScan = (scan: Scan): Promise<Snapshot> => keep(scan.name, scan.entries.map((e) => ({ f: e.file, path: e.path, how: e.how })), scan.seen, scan.files);
+
+/** A change only the Policy tab reads: its files are taken again, and the snapshot drawn stays. */
+const policyOnly = async (scan: Scan): Promise<Snapshot | undefined> => {
+  takePolicyFiles(scan.files);
+  return current;
+};
+
+interface Opened {
+  signature: string;
+  policySignature: string;
+  /** The files followed: the kept ones and the plan and policy files watched. */
+  files: number;
+}
+
+/** Read a directory handle (`showDirectoryPicker`'s) into the snapshot. Read-only: it is listed and each kept file read once. */
+export async function openHandle(handle: FileSystemDirectoryHandle): Promise<Snapshot & Opened> {
+  const scan = await scanFolder(handle, policyWatches);
+  const snap = await fromScan(scan);
+  return { ...snap, signature: scan.signature, policySignature: scan.policySignature, files: scan.entries.length + scan.watched };
+}
+
+export interface FollowState {
+  /** "observer" or "poll" while following, "capped" for a folder past the cap, undefined when it could not be watched. */
+  mode: Following["mode"] | "capped";
+  stop(): void;
+}
+
+/** Follow `handle` after `openHandle` drew it: `on` hears each re-read snapshot and the end of following. */
+export async function follow(handle: FileSystemDirectoryHandle, opened: Opened, on: (e: FollowEvent) => void): Promise<FollowState> {
+  if (opened.files > FOLLOW_MAX) return { mode: "capped", stop() {} };
+  return followFolder(handle, opened, (scan, graph) => (graph ? fromScan(scan) : policyOnly(scan)), on, { watch: policyWatches });
+}
+
+export { FOLLOW_MAX, lastHandle, rememberHandle };
 
 /** The query keys `/api/graph` answers here; anything else on the graph route is not in this view. */
 const GRAPH_PARAMS = new Set(["detail", "alike", "collapse", "radial"]);
