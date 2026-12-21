@@ -8,6 +8,7 @@
 // floating control panel's chrome (panel.js — drag/snap/collapse/tabs, persisted
 // position), and the theme picker into the panel's View-tab slot (a stable element
 // renderPanelView never rewrites, so the select mounts once and survives re-renders).
+import "./folder-mode.js"; // behold#1319: first, so a folder page answers its own reads before any is made
 import "./view-repo.js"; // behold#571: first, so every read carries the page's ?repo=
 import { createRefreshQueue } from "./refresh-queue.js";
 import { indexCompositeMembers } from "./composite-members.js";
@@ -7525,7 +7526,8 @@ initTerragucci();
 // var: renderTerragucciPanel may run before this line is reached.
 var policyState = { checks: [], refusal: null, checking: false, plan: "", policy: "policy", plans: [], policyTyped: false };
 var policyHost = null;
-const policyCanCheck = () => !staticMode && !publicMode && !embedOpts.embed;
+// behold#1323: the folder page answers the check in the page, from the picked folder (web/folder-mode.js).
+const policyCanCheck = () => (!!window.__BEHOLD_FOLDER__ && !embedOpts.embed) || (!staticMode && !publicMode && !embedOpts.embed);
 function ensurePolicyTab() {
   if (policyHost) return policyHost;
   policyHost = addPanelTab("policy", "Policy", "What policy found in each root's plan: terragucci's reports, and checks of a saved plan you run here. Not live.");
@@ -12437,6 +12439,7 @@ events.addEventListener("view", (e) => agentMove(e.data));
 // behold#1313: a checked plan file or policy path changed: run each check it touches again.
 events.addEventListener("policy-input", (e) => {
   if (!policyCanCheck()) return;
+  void loadPolicyPlans(); // a saved plan may have come or gone (on the folder page, a new pick)
   for (const c of policyTouched(policyState.checks, policyInputPaths(e.data))) policyRechecks.request(policyCheckKey(c.plan, c.policy));
 });
 

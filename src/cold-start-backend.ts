@@ -16,6 +16,7 @@
  * change, 0 to destroy`) and, after the person's apply, that there is nothing
  * left to do (`No changes.`).
  */
+import { SENSITIVE_CHANGED, SENSITIVE_MASK, marked, sensitiveChanged } from "./sensitive-names.ts";
 import { createHash } from "node:crypto";
 import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
@@ -953,33 +954,7 @@ function refersTo(expr: unknown, target: string): boolean {
 
 const configAddress = (address: string) => address.replace(/\[[^\]]*\]/g, "");
 
-/** What redactPlanJson puts on a change, worked out before it masks: the sensitive attributes whose value the apply changes. */
-export const SENSITIVE_CHANGED = "behold_sensitive_changed";
-
-/** The mask redactPlanJson writes for a sensitive value. */
-export const SENSITIVE_MASK = "(sensitive value)";
-
-const marked = (mark: unknown): boolean => mark === true || (isRec(mark) && Object.values(mark).some(marked)) || (Array.isArray(mark) && mark.some(marked));
-
-/**
- * The top-level attributes of a change that a sensitivity mark covers and
- * whose value the apply sets anew: different before and after, unknown after,
- * or masked on both sides with nothing to tell them apart (then it is taken
- * to change).
- */
-export function sensitiveChanged(change: unknown): string[] {
-  if (!isRec(change)) return [];
-  if (Array.isArray(change[SENSITIVE_CHANGED])) return (change[SENSITIVE_CHANGED] as unknown[]).filter((x): x is string => typeof x === "string").sort();
-  const b = isRec(change.before) ? change.before : {};
-  const a = isRec(change.after) ? change.after : {};
-  const u = isRec(change.after_unknown) ? change.after_unknown : {};
-  const bs = isRec(change.before_sensitive) ? change.before_sensitive : {};
-  const as = isRec(change.after_sensitive) ? change.after_sensitive : {};
-  const keys = new Set([...Object.keys(bs), ...Object.keys(as)].filter((k) => marked(bs[k]) || marked(as[k])));
-  return [...keys]
-    .filter((k) => marked(u[k]) || JSON.stringify(b[k] ?? null) !== JSON.stringify(a[k] ?? null) || (b[k] === SENSITIVE_MASK && a[k] === SENSITIVE_MASK))
-    .sort();
-}
+export { SENSITIVE_CHANGED, SENSITIVE_MASK, sensitiveChanged };
 
 /** The top-level attributes whose sensitivity mark differs between before and after: a change of how state marks them, whatever their values. */
 export function marksChanged(change: unknown): string[] {

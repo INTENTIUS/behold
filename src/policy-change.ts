@@ -13,7 +13,7 @@
  * Only resources with findings are answered, and nothing else from the plan.
  * Pure: no file, no process.
  */
-import { SENSITIVE_CHANGED } from "./cold-start-backend.ts";
+import { SENSITIVE_CHANGED } from "./sensitive-names.ts";
 import { redactPlanJson, redactText } from "./plan-redact.ts";
 
 /** The most attributes shown for one resource. */

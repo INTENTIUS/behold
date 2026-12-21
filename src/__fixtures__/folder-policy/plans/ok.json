@@ -1,0 +1,107 @@
+{
+  "format_version": "1.2",
+  "terraform_version": "1.15.8",
+  "variables": {
+    "db_password": {
+      "value": "behold-folder-policy-sentinel-5e1c"
+    }
+  },
+  "planned_values": {
+    "root_module": {
+      "resources": [
+        {
+          "address": "aws_db_instance.private",
+          "mode": "managed",
+          "type": "aws_db_instance",
+          "name": "private",
+          "provider_name": "registry.terraform.io/hashicorp/aws",
+          "schema_version": 2,
+          "values": {
+            "engine": "postgres",
+            "instance_class": "db.t3.micro",
+            "publicly_accessible": false,
+            "password": "behold-folder-policy-sentinel-5e1c",
+            "deletion_protection": true
+          },
+          "sensitive_values": {
+            "password": true
+          }
+        }
+      ]
+    }
+  },
+  "resource_changes": [
+    {
+      "address": "aws_db_instance.private",
+      "mode": "managed",
+      "type": "aws_db_instance",
+      "name": "private",
+      "provider_name": "registry.terraform.io/hashicorp/aws",
+      "change": {
+        "actions": [
+          "create"
+        ],
+        "before": null,
+        "after": {
+          "engine": "postgres",
+          "instance_class": "db.t3.micro",
+          "publicly_accessible": false,
+          "password": "behold-folder-policy-sentinel-5e1c",
+          "deletion_protection": true
+        },
+        "after_unknown": {
+          "id": true
+        },
+        "before_sensitive": false,
+        "after_sensitive": {
+          "password": true
+        }
+      }
+    }
+  ],
+  "configuration": {
+    "provider_config": {
+      "aws": {
+        "name": "aws",
+        "full_name": "registry.terraform.io/hashicorp/aws"
+      }
+    },
+    "root_module": {
+      "resources": [
+        {
+          "address": "aws_db_instance.private",
+          "mode": "managed",
+          "type": "aws_db_instance",
+          "name": "private",
+          "provider_config_key": "aws",
+          "expressions": {
+            "engine": {
+              "constant_value": "postgres"
+            },
+            "instance_class": {
+              "constant_value": "db.t3.micro"
+            },
+            "publicly_accessible": {
+              "constant_value": false
+            },
+            "password": {
+              "references": [
+                "var.db_password"
+              ]
+            },
+            "deletion_protection": {
+              "constant_value": true
+            }
+          },
+          "schema_version": 2
+        }
+      ],
+      "variables": {
+        "db_password": {
+          "default": "behold-folder-policy-sentinel-5e1c",
+          "sensitive": true
+        }
+      }
+    }
+  }
+}

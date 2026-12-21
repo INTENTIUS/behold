@@ -14,6 +14,11 @@
  * page's database, built to graph-db-wasm.js) the same way, and fails when
  * the painter's bundle holds that module or `@ladybugdb/wasm-core`: the
  * WebAssembly build loads only on the pages that ask Cypher.
+ *
+ * behold#1319: it also bundles the policy view modules (src/policy-view.ts,
+ * src/policy-change.ts, src/plan-redact.ts) the same way, so a Node import
+ * creeping into any of them fails here. behold#1323 adds src/policy-plan.ts,
+ * the plan checks the folder page's policy worker shares with serve.
  */
 import { builtinModules } from "node:module";
 import { writeFileSync } from "node:fs";
@@ -22,6 +27,7 @@ import { build, type Metafile, type Plugin } from "esbuild";
 
 const ENTRY = "src/render.ts";
 const GRAPH_DB_ENTRY = "src/graph-db/browser.ts";
+const POLICY_VIEW_ENTRIES = ["src/policy-view.ts", "src/policy-change.ts", "src/plan-redact.ts", "src/policy-plan.ts"];
 const BUILTIN = new Set(builtinModules.flatMap((m) => [m, `node:${m}`]));
 
 const argv = process.argv.slice(2);
@@ -95,6 +101,14 @@ if (found.length) {
   for (const f of found) console.error(`  ${f.path}  via  ${f.importer}`);
   process.exit(1);
 }
+found.length = 0;
+const policyView = await build({ entryPoints: POLICY_VIEW_ENTRIES, bundle: true, platform: "browser", format: "esm", minify: true, write: false, logLevel: "error", outdir: "policy-view.browser", plugins: [noNode] });
+if (found.length) {
+  console.error(`browser bundle: the policy view modules import Node built-ins (${found.length}):`);
+  for (const f of found) console.error(`  ${f.path}  via  ${f.importer}`);
+  process.exit(1);
+}
+const policyViewBytes = policyView.outputFiles.reduce((n, f) => n + f.contents.length, 0);
 const graphDbBytes = graphDb.outputFiles[0].contents.length;
 
 const code = result.outputFiles[0].contents;
@@ -108,6 +122,7 @@ const top = Object.entries(inputs)
   .slice(0, 8);
 for (const [file, { bytesInOutput }] of top) console.log(`  ${kb(bytesInOutput).padStart(9)}  ${file}`);
 console.log(`browser bundle: ${GRAPH_DB_ENTRY}, no Node built-ins, minified ${kb(graphDbBytes)}; @ladybugdb/wasm-core loads beside it, not in it`);
+console.log(`browser bundle: ${POLICY_VIEW_ENTRIES.join(", ")}, no Node built-ins, minified ${kb(policyViewBytes)}`);
 if (out) {
   writeFileSync(out, code);
   console.log(`browser bundle: wrote ${out}`);

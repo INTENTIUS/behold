@@ -30,3 +30,4 @@ dist-carve/
 
 # The ask demo page's bundle (behold#1163, `just ask-demo-bundle`)
 dist-ask-demo/
+dist-folder-page/

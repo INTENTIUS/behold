@@ -104,23 +104,14 @@ import type { GraphIR } from "@intentius/chant";
 import type { GraphOptions } from "./chant.ts";
 import type { MemberVia } from "./member-ir.ts";
 import type { MemberKindSpec, MemberPasses } from "./member-kind.ts";
-// The three passes themselves do not move (#427) — only their caller does.
-// src/terraform-lens.ts imports chant types and src/carve-lens.ts's `tfTypeOf`
-// and nothing from the read path, so this adds no cycle.
-import {
-  filterTerraformCards,
-  groupTerraformByRoot,
-  hasTerraformEntities,
-  normalizeTerraformNodes,
-  terraformElisionNote,
-  terraformElisionNoteShort,
-} from "./terraform-lens.ts";
-import { isChoudoufuEstate } from "./choudoufu-member.ts";
+// The passes themselves do not move (#427) — only their caller does. behold#1319
+// put them in src/terraform-render-pass.ts, which the folder page bundles.
+import { applyTerraformRender, terraformRenderNote } from "./terraform-render-pass.ts";
+import { estateRootsOf, isChoudoufuEstate, noTerraformRootError, scanTerraformRoots, WORKSPACE_NAME, type TerraformRootScan } from "./terraform-roots.ts";
 import { SCRATCH_PREFIX, assertScratch } from "./scratch.ts";
-import { attachLintFindings, terraformLintNote } from "./terraform-lint.ts";
+import { attachLintFindings } from "./terraform-lint.ts";
 import { redactSensitiveSources } from "./terraform-redact.ts";
-import { addInstanceCards } from "./instance-cards.ts";
-import { addUnparsedRootCards, parseUnparsedRoots, unparsedNote, unparsedRootCards, type UnparsedRoot } from "./terraform-unparsed.ts";
+import { addUnparsedRootCards, parseUnparsedRoots, type UnparsedRoot } from "./terraform-unparsed.ts";
 import { GRAPH_LINT_REPORT_CHANT_FLOOR } from "./chant-floors.ts";
 import { meetsFloor } from "./floor.ts";
 import {
@@ -145,132 +136,30 @@ export const TERRAFORM_LEXICON_PKG = "@intentius/chant-lexicon-terraform";
  * and refused together. */
 export const HCL_PARSER_PKG = "@cdktn/hcl2json";
 
-/** How far below the served directory a root may sit. water park's roots are
- * two levels down (`envs/prod`, `satellites/waterpark-runner`); three is one
- * more than the estate this was measured against needs, and it bounds the walk
- * on a repository that is mostly not Terraform. */
-export const ROOT_SCAN_DEPTH = 3;
-
-/** Directories the walk never enters: build output, installed packages, and
- * Terraform's own working directory (`.terraform` holds a copy of every module
- * it fetched, which would read as a tree of roots). */
-const SKIP_DIRS = new Set([".terraform", "node_modules", ".git", "dist", ".chant", "cdk.out"]);
-
-/** What a root states about itself: the providers it requires, its backend, or
- * a provider configuration. Line-anchored, like the choudoufu probe's `live {`
- * — a regex over the file, never a parse. */
-const ROOT_BLOCK = /^(terraform\s*\{|provider\s+")/m;
-
-/** Something to draw: #382's estate tier, in HCL. A directory of backend
- * fragments has none. */
-const ESTATE_BLOCK = /^(resource|data|module)\s+"/m;
-
-/** Terraform's standard module structure puts called modules here. */
-const MODULES_SEGMENT = "modules";
-
-// ---------------------------------------------------------------------------
-// Root discovery.
-// ---------------------------------------------------------------------------
-
-/** One discovered root: the name it is keyed and boxed under, and its path
- * relative to the served directory (`.` when the served directory is itself a
- * root). */
-export interface TerraformRoot {
-  name: string;
-  /** Relative to the estate, POSIX-separated. `.` for the estate itself. */
-  dir: string;
-  /** behold#571: a Terragrunt unit's own directory, when `dir` is the module
-   * its source names (the directory chant reads its resources from). */
-  unit?: string;
-}
-
-/** A directory holding `.tf` files that is not a root, and why — so a missing
- * root is visible rather than silently absent (#384). */
-export interface TerraformSkip {
-  dir: string;
-  why: string;
-}
-
-export interface TerraformRootScan {
-  roots: TerraformRoot[];
-  skipped: TerraformSkip[];
-}
-
-/** Why this directory of `.tf` files is not a root, or undefined when it is. */
-function notARoot(rel: string, sources: string[]): string | undefined {
-  if (rel.split("/").slice(0, -1).includes(MODULES_SEGMENT)) return "called as a module, never applied on its own";
-  if (!sources.some((s) => ROOT_BLOCK.test(s))) return "no `terraform` or `provider` block — a root states the providers it needs";
-  if (!sources.some((s) => ESTATE_BLOCK.test(s))) return "no resource, data or module block — nothing to draw";
-  return undefined;
-}
-
-/** A directory's own `*.tf` files, read whole. Unreadable files are not
- * evidence either way, exactly as `hasLiveBlock` treats them. */
-function tfSources(dir: string): string[] {
-  let names: string[];
-  try {
-    names = readdirSync(dir).filter((f) => f.endsWith(".tf")).sort();
-  } catch {
-    return [];
-  }
-  const out: string[] = [];
-  for (const name of names) {
-    try {
-      out.push(readFileSync(join(dir, name), "utf8"));
-    } catch {
-      // unreadable: skip it
-    }
-  }
-  return out;
-}
+// behold#1319: the probe lives in src/terraform-roots.ts, which the folder page
+// bundles; everything it exports is this module's too.
+export {
+  ROOT_SCAN_DEPTH,
+  SKIP_DIRS,
+  bareFolderMemberName,
+  declarationName,
+  estateRootsNote,
+  terraformRootsNote,
+  terraformRootsNoteShort,
+  WORKSPACE_NAME,
+  type TerraformRoot,
+  type TerraformRootScan,
+  type TerraformSkip,
+} from "./terraform-roots.ts";
 
 /**
  * The roots under `estate`, and every other directory of `.tf` files with the
- * reason it is not one. Sync, read-only, no HCL parsed and no code run — the
- * contract a member kind's probe is held to (AGENTS.md, "Adding a member
- * kind").
- *
- * Names are the root directory's own basename (`envs/prod` → `prod`), which is
- * what an operator calls it and what the box is titled. Two roots whose
- * basenames collide both take their full relative path with `/` → `-`, so a
- * name is never quietly given to one of them.
+ * reason it is not one (src/terraform-roots.ts `scanTerraformRoots`). With
+ * `withoutEstateRoots`, a root that carries a choudoufu estate is left out:
+ * it is its own member when the directory is served whole (behold#1272).
  */
 export function discoverTerraformRoots(estate: string, opts: { withoutEstateRoots?: boolean } = {}): TerraformRootScan {
-  const root = resolve(estate);
-  const found: { rel: string; skip?: string }[] = [];
-  const walk = (dir: string, depth: number): void => {
-    const rel = relative(root, dir).split(sep).join("/") || ".";
-    const sources = tfSources(dir);
-    if (sources.length) found.push({ rel, skip: notARoot(rel, sources) });
-    let entries;
-    try {
-      entries = readdirSync(dir, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : 1));
-    } catch {
-      return;
-    }
-    for (const e of entries) {
-      if (!e.isDirectory() || SKIP_DIRS.has(e.name) || e.name.startsWith(".")) continue;
-      if (depth >= ROOT_SCAN_DEPTH) {
-        // behold#1272: not entered, and said so when it holds Terraform of its own (a module directory is never a root, so it is not named).
-        const childRel = rel === "." ? e.name : `${rel}/${e.name}`;
-        if (!childRel.split("/").includes(MODULES_SEGMENT) && tfSources(join(dir, e.name)).length) found.push({ rel: childRel, skip: `not entered: more than ${ROOT_SCAN_DEPTH} levels below the served directory; serve it by name to read it` });
-        continue;
-      }
-      walk(join(dir, e.name), depth + 1);
-    }
-  };
-  walk(root, 0);
-
-  // behold#1272: a root with an estate file or a `live` block is its own choudoufu member; the terraform member leaves it out.
-  const claimed = opts.withoutEstateRoots ? new Set(estateRootsIn(root)) : new Set<string>();
-  const rootRels = found.filter((f) => !f.skip && !claimed.has(f.rel)).map((f) => f.rel);
-  const shortOf = (rel: string): string => (rel === "." ? basename(root) : rel.slice(rel.lastIndexOf("/") + 1));
-  const counts = new Map<string, number>();
-  for (const rel of rootRels) counts.set(shortOf(rel), (counts.get(shortOf(rel)) ?? 0) + 1);
-  return {
-    roots: rootRels.map((rel) => ({ name: counts.get(shortOf(rel))! > 1 ? rel.split("/").join("-") : shortOf(rel), dir: rel })),
-    skipped: found.filter((f) => !!f.skip).map((f) => ({ dir: f.rel, why: f.skip! })),
-  };
+  return scanTerraformRoots(estate, opts.withoutEstateRoots ? estateRootsOf : undefined);
 }
 
 /**
@@ -284,11 +173,6 @@ export function estateRootsIn(dir: string): string[] {
   return discoverTerraformRoots(root)
     .roots.filter((r) => r.dir !== "." && !r.unit && isChoudoufuEstate(join(root, r.dir)))
     .map((r) => r.dir);
-}
-
-/** `2 roots read through the engine, 1 from files alone`: what a served repository's note says of its estate roots. */
-export function estateRootsNote(engine: number, files: number): string {
-  return `${engine} root${engine === 1 ? "" : "s"} read through the engine, ${files} from files alone`;
 }
 
 /** Does `dir` hold at least one Terraform root? */
@@ -328,31 +212,6 @@ export function checkoutRootDirs(dir: string): { name: string; dir: string }[] {
   const tg = terragruntOf(dir);
   if (tg) return [...tg.units.map((u) => ({ name: u.dir, dir: u.dir })), ...tg.declaredOnly.map((d) => ({ name: d.name, dir: d.dir }))];
   return discoverTerraformRoots(dir).roots.map((r) => ({ name: r.name, dir: r.dir }));
-}
-
-/**
- * What discovery found, as one clause for the graph's note — the roots drawn
- * and the directories that hold `.tf` and are not roots, the way
- * `terraformElisionNote` says what a zoom left out. At most three skips are
- * named; the rest are counted, because a note is a line and not a report.
- */
-export function terraformRootsNote(scan: TerraformRootScan): string | undefined {
-  if (!scan.roots.length) return undefined;
-  const roots = `${scan.roots.length} root${scan.roots.length === 1 ? "" : "s"} — ${scan.roots.map((r) => r.name).join(", ")}`;
-  if (!scan.skipped.length) return roots;
-  const named = scan.skipped.slice(0, 3).map((s) => `${s.dir} (${s.why})`);
-  const more = scan.skipped.length > 3 ? `, +${scan.skipped.length - 3} more` : "";
-  return `${roots}; skipped ${named.join(", ")}${more}`;
-}
-
-/** The same scan as a chip (#393) — `5 roots · 2 skipped`. The statusbar note
- * sits in a 260px panel and the sentence above is ~60 words of it, repeated at
- * every zoom; the full text stays on the strip's tooltip and in the Model tab,
- * and this is what the strip itself carries. */
-export function terraformRootsNoteShort(scan: TerraformRootScan): string | undefined {
-  if (!scan.roots.length) return undefined;
-  const roots = `${scan.roots.length} root${scan.roots.length === 1 ? "" : "s"}`;
-  return scan.skipped.length ? `${roots} · ${scan.skipped.length} skipped` : roots;
 }
 
 // ---------------------------------------------------------------------------
@@ -698,32 +557,6 @@ export function terraformMemberProject(dir: string): { project: string; componen
 // and `at` is null.
 // ---------------------------------------------------------------------------
 
-/** The name grammar chant's declaration gives a workspace and its members. */
-export const WORKSPACE_NAME = /^[a-z0-9][a-z0-9-]{0,39}$/;
-
-/** A declaration name: lowercase letters, digits and hyphens, starting with one of the first two, 40 at most. */
-export function declarationName(raw: string): string {
-  const folded = raw
-    .toLowerCase()
-    .replace(/[^a-z0-9-]+/g, "-")
-    .replace(/^-+|-+$/g, "")
-    .slice(0, 40)
-    .replace(/-+$/, "");
-  return folded || "member";
-}
-
-/**
- * behold#927: the name a bare Terraform folder served alone is drawn under.
- * It is also the member of the scratch workspace it is searched at (#925),
- * so it has to be one chant's declaration accepts. A folder name that already
- * is one is kept as it is, so its ids and saved links do not move; any other
- * is folded once by {@link declarationName} (`MyInfra` -> `myinfra`,
- * `terraform_ec2` -> `terraform-ec2`, cut to 40).
- */
-export function bareFolderMemberName(folder: string): string {
-  return WORKSPACE_NAME.test(folder) ? folder : declarationName(folder);
-}
-
 /** The declaration the scratch workspace holds. Pure and deterministic. Exported for testing. */
 export function terraformScratchDeclaration(member: string): string {
   return `${JSON.stringify(
@@ -824,7 +657,7 @@ export async function readTerraformMember(dir: string, opts: GraphOptions, state
   if (!scan.roots.length) {
     throw new TerraformReadError(
       {
-        error: `${dir} holds no Terraform root — no directory under it declares a \`terraform\` or \`provider\` block beside a resource, data or module block.`,
+        error: noTerraformRootError(dir),
         code: "terraform-lexicon",
         remedy: "Point behold at the directory that holds the roots (or at one root), then reload.",
       },
@@ -879,15 +712,8 @@ export async function readTerraformMember(dir: string, opts: GraphOptions, state
  */
 const terraformPasses: MemberPasses = {
   apply(ir, { detail }) {
-    // #919: before the elision, so a finding on a block this zoom does not draw is still named.
-    attachLintFindings(ir);
-    const lint = terraformLintNote(ir);
-    const unparsed = unparsedRootCards(ir);
-    const elision = hasTerraformEntities(ir) || unparsed.length
-      ? (groupTerraformByRoot(normalizeTerraformNodes(ir)), filterTerraformCards(ir, detail))
-      : { dropped: {}, total: 0 };
-    // #996: chant's instance nodes (C4), tied to their block card. A no-op until chant emits them.
-    if (hasTerraformEntities(ir)) addInstanceCards(ir);
+    // behold#1319: the pass itself is src/terraform-render-pass.ts, which the folder page runs too.
+    const run = applyTerraformRender(ir, detail);
     return {
       // The roots half is membership-driven and survives an empty elision: a
       // served member says which roots it found and which directories of `.tf`
@@ -895,15 +721,13 @@ const terraformPasses: MemberPasses = {
       // note, which is about the same estate's zoom — what is drawn, then what
       // is not.
       note(dirs) {
-        const scans = dirs.map((d) => discoverTerraformRoots(d, { withoutEstateRoots: true }));
-        const engine = dirs.map((d) => estateRootsIn(d).length);
+        const scans = dirs.map((d) => ({ scan: discoverTerraformRoots(d, { withoutEstateRoots: true }), engine: estateRootsIn(d).length }));
         // behold#571: a Terragrunt repo says which units it drew, and from what.
-        const units = dirs.map((d) => terragruntOf(d)).filter((p): p is TerragruntPicture => !!p);
-        const unitShort = (p: TerragruntPicture) => `${p.units.length} unit${p.units.length === 1 ? "" : "s"}`;
-        const bad = unparsedNote(unparsed, scans.reduce((n, sc) => n + sc.roots.length, 0));
-        const note = [...scans.map((sc, i) => [engine[i]! ? estateRootsNote(engine[i]!, sc.roots.length) : undefined, terraformRootsNote(sc)].filter(Boolean).join("; ")), bad.note, ...units.map(terragruntNote), terraformElisionNote(elision, detail), lint.note].filter(Boolean).join("; ");
-        const short = [...scans.map((sc, i) => [engine[i]! ? `${engine[i]} via engine` : undefined, terraformRootsNoteShort(sc)].filter(Boolean).join(" · ")), bad.noteShort, ...units.map(unitShort), terraformElisionNoteShort(elision), lint.noteShort].filter(Boolean).join(" · ");
-        return note ? { note, ...(short && short !== note ? { noteShort: short } : {}) } : {};
+        const units = dirs
+          .map((d) => terragruntOf(d))
+          .filter((p): p is TerragruntPicture => !!p)
+          .map((p) => ({ note: terragruntNote(p), short: `${p.units.length} unit${p.units.length === 1 ? "" : "s"}` }));
+        return terraformRenderNote(run, scans, units);
       },
     };
   },
