@@ -19,6 +19,10 @@
  *   folder.js                       src/folder-page/main.ts and what it imports,
  *                                   bundled: chant's Terraform reader and graph IR,
  *                                   behold's root probe, passes and painter
+ *   policy-sets.js                  the Policy tab's worker (src/folder-page/policy-worker.ts):
+ *                                   the terraform lexicon's four ready-made rule sets,
+ *                                   chant's plan-policy evaluator and behold's redaction,
+ *                                   requested at the first check (behold#1323)
  *   wasm_exec.js, main.wasm.gz      the HCL parser, as @cdktn/hcl2json ships it
  *   LICENSE, THIRD_PARTY.md, licenses/, wrangler.jsonc, .assetsignore
  *   _headers                        the content security policy every file is
@@ -46,12 +50,15 @@ import { resolvedPackage } from "../../src/terraform-member.ts";
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
 const WEB = join(ROOT, "web");
 const ENTRY = "src/folder-page/main.ts";
+const POLICY_ENTRY = "src/folder-page/policy-worker.ts";
 
 export const DEFAULT_OUT = "dist-folder-page";
 export const WORKER_NAME = "behold-folder";
 /** The wrangler the check serves the bundle with and the deploy recipe runs, pinned (the ask demo's). */
 export const WRANGLER_VERSION = "4.156.2";
 export const FOLDER_JS = "folder.js";
+/** behold#1323: the policy worker, a file of its own (src/folder-page/policy.ts names it too). */
+export const POLICY_SETS_JS = "policy-sets.js";
 export const FLAG_JS = "folder-flag.js";
 export const WASM_EXEC_JS = "wasm_exec.js";
 export const WASM_GZ = "main.wasm.gz";
@@ -62,6 +69,9 @@ export const HCL_PARSER = "@cdktn/hcl2json";
 export const LIMITS = {
   folderJsMinified: 1.2 * 1000 * 1000,
   folderJsGzipped: 320 * 1000,
+  /** behold#1323: the four sets with the evaluator and the redaction measured 189.6 KB minified and 44.5 KB gzipped; #1319 caps the file at 60 KB gzipped. */
+  policySetsMinified: 240 * 1000,
+  policySetsGzipped: 60 * 1000,
   wasm: 2.5 * 1000 * 1000,
   directory: 10 * 1000 * 1000,
   /** Cloudflare's limit on one static asset. */
@@ -155,8 +165,8 @@ export function aliases(root = ROOT): Array<{ filter: RegExp; to: string }> {
   ];
 }
 
-/** Bundle folder.js. Returns the code, the metafile, and every Node built-in left in it with its chain. */
-export async function bundleFolderJs(root = ROOT): Promise<{ code: string; meta: Metafile; nodeImports: string[] }> {
+/** Bundle one entry for the browser, with the aliases. Returns the code, the metafile, and every Node built-in left in it with its chain. */
+async function bundleEntry(root: string, entry: string, outfile: string, format: "esm" | "iife"): Promise<{ code: string; meta: Metafile; nodeImports: string[] }> {
   const found: Array<{ path: string; importer: string }> = [];
   const plugin: Plugin = {
     name: "folder-page-aliases",
@@ -170,10 +180,10 @@ export async function bundleFolderJs(root = ROOT): Promise<{ code: string; meta:
     },
   };
   const r = await build({
-    entryPoints: [join(root, ENTRY)],
+    entryPoints: [join(root, entry)],
     absWorkingDir: root,
     bundle: true,
-    format: "esm",
+    format,
     platform: "browser",
     target: "es2022",
     minify: true,
@@ -181,14 +191,24 @@ export async function bundleFolderJs(root = ROOT): Promise<{ code: string; meta:
     metafile: true,
     legalComments: "none",
     logLevel: "error",
-    outfile: FOLDER_JS,
+    outfile,
     plugins: [plugin],
     define: { "process.env": "{}" },
   });
   const cwd = `${root}/`;
   const rel = (p: string) => (p.startsWith(cwd) ? p.slice(cwd.length) : p);
-  const nodeImports = found.map((f) => `${f.path}  via  ${chainTo(r.metafile, ENTRY, rel(f.importer)).join(" > ")}`);
+  const nodeImports = found.map((f) => `${f.path}  via  ${chainTo(r.metafile, entry, rel(f.importer)).join(" > ")}`);
   return { code: r.outputFiles[0]!.text, meta: r.metafile, nodeImports };
+}
+
+/** Bundle folder.js. Returns the code, the metafile, and every Node built-in left in it with its chain. */
+export async function bundleFolderJs(root = ROOT): Promise<{ code: string; meta: Metafile; nodeImports: string[] }> {
+  return bundleEntry(root, ENTRY, FOLDER_JS, "esm");
+}
+
+/** behold#1323: bundle policy-sets.js, the policy worker, as a classic worker script. */
+export async function bundlePolicySetsJs(root = ROOT): Promise<{ code: string; meta: Metafile; nodeImports: string[] }> {
+  return bundleEntry(root, POLICY_ENTRY, POLICY_SETS_JS, "iife");
 }
 
 function filesUnder(dir: string): string[] {
@@ -216,6 +236,7 @@ export interface BundleResult {
   files: Array<{ path: string; bytes: number }>;
   versions: ReaderVersions;
   folderJs: { bytes: number };
+  policySetsJs: { bytes: number };
 }
 
 export async function buildFolderPageBundle(o: { out: string; root?: string }): Promise<BundleResult> {
@@ -225,6 +246,10 @@ export async function buildFolderPageBundle(o: { out: string; root?: string }): 
   if (js.nodeImports.length) throw new BundleRefusal(`${ENTRY} imports Node built-ins (${js.nodeImports.length}):\n  ${js.nodeImports.join("\n  ")}`);
   const writes = WRITE_APIS.filter((w) => js.code.includes(w));
   if (writes.length) throw new BundleRefusal(`${FOLDER_JS} names a file-writing API: ${writes.join(", ")}`);
+  const sets = await bundlePolicySetsJs(root);
+  if (sets.nodeImports.length) throw new BundleRefusal(`${POLICY_ENTRY} imports Node built-ins (${sets.nodeImports.length}):\n  ${sets.nodeImports.join("\n  ")}`);
+  const setWrites = WRITE_APIS.filter((w) => sets.code.includes(w));
+  if (setWrites.length) throw new BundleRefusal(`${POLICY_SETS_JS} names a file-writing API: ${setWrites.join(", ")}`);
 
   const out = resolve(o.out);
   mkdirSync(out, { recursive: true });
@@ -236,6 +261,7 @@ export async function buildFolderPageBundle(o: { out: string; root?: string }): 
   writeFileSync(join(out, "index.html"), html);
   writeFileSync(join(out, FLAG_JS), flagScript(versions));
   writeFileSync(join(out, FOLDER_JS), js.code);
+  writeFileSync(join(out, POLICY_SETS_JS), sets.code);
   const parser = resolvedPackage(HCL_PARSER, join(root, "src"))!;
   copyFileSync(join(parser.dir, "wasm", "wasm_exec.js"), join(out, WASM_EXEC_JS));
   copyFileSync(join(parser.dir, WASM_GZ), join(out, WASM_GZ));
@@ -247,7 +273,7 @@ export async function buildFolderPageBundle(o: { out: string; root?: string }): 
   const files = filesUnder(out).map((path) => ({ path, bytes: statSync(join(out, path)).size }));
   const big = files.filter((f) => f.bytes > LIMITS.asset);
   if (big.length) throw new BundleRefusal(`over Cloudflare's 25 MiB for one asset: ${big.map((f) => `${f.path} (${f.bytes} bytes)`).join(", ")}`);
-  return { out, files, versions, folderJs: { bytes: Buffer.byteLength(js.code) } };
+  return { out, files, versions, folderJs: { bytes: Buffer.byteLength(js.code) }, policySetsJs: { bytes: Buffer.byteLength(sets.code) } };
 }
 
 async function main(argv: string[]): Promise<number> {
@@ -259,7 +285,7 @@ async function main(argv: string[]): Promise<number> {
   const near = relative(process.cwd(), out);
   const at = near && !near.startsWith("..") ? near : out;
   process.stdout.write(
-    `folder-page bundle → ${out}\n  ${r.files.length} files, ${mib(total)}; ${FOLDER_JS} ${(r.folderJs.bytes / 1024).toFixed(1)} KiB minified\n` +
+    `folder-page bundle → ${out}\n  ${r.files.length} files, ${mib(total)}; ${FOLDER_JS} ${(r.folderJs.bytes / 1024).toFixed(1)} KiB minified, ${POLICY_SETS_JS} ${(r.policySetsJs.bytes / 1024).toFixed(1)} KiB\n` +
       `  reader: @intentius/chant ${r.versions.chant}, ${TERRAFORM_LEXICON} ${r.versions.terraform}, ${HCL_PARSER} ${r.versions.parser}\n` +
       `  Check:  just folder-page-check ${at}\n` +
       `  Serve:  node scripts/serve-static.mjs ${at} 4714\n`,

@@ -1,0 +1,13 @@
+{
+  "fixture": "folder-policy",
+  "plan": "plans/dev.json",
+  "policy": "policy/aws.ts",
+  "denials": [
+    {
+      "rule": "TF200",
+      "resource": "aws_db_instance.public",
+      "message": "aws_db_instance.public plans `publicly_accessible = true`, so the instance gets a public address reachable from the internet. Set it to `false`."
+    }
+  ],
+  "warnings": []
+}

@@ -14,20 +14,9 @@
  */
 import { closeSync, existsSync, openSync, readSync, readdirSync, realpathSync, statSync, type Dirent } from "node:fs";
 import { join, relative, sep } from "node:path";
-import { DEFAULT_POLICY_PATH, PLAN_FILE_CAP } from "./policy-check.ts";
+import { DEFAULT_POLICY_PATH, PLAN_FILE_CAP, PLAN_HEAD_BYTES, PLAN_SCAN_DEPTH, PLAN_SCAN_DIRS, PLAN_SCAN_FILES, PLAN_SCAN_MAX, PLAN_SKIP_DIRS as SKIP_DIRS, looksLikePlan } from "./policy-plan.ts";
 
-/** How deep below the project the walk goes. */
-export const PLAN_SCAN_DEPTH = 4;
-/** The most directories the walk opens. */
-export const PLAN_SCAN_DIRS = 400;
-/** The most `.json` files whose head is read. */
-export const PLAN_SCAN_FILES = 200;
-/** The most candidates answered. */
-export const PLAN_SCAN_MAX = 20;
-/** How much of a file is read to tell whether it is a plan. */
-export const PLAN_HEAD_BYTES = 64 * 1024;
-
-const SKIP_DIRS = new Set(["node_modules", ".terraform", ".terragrunt-cache", ".git", "dist", "cdk.out"]);
+export { PLAN_HEAD_BYTES, PLAN_SCAN_DEPTH, PLAN_SCAN_DIRS, PLAN_SCAN_FILES, PLAN_SCAN_MAX, looksLikePlan } from "./policy-plan.ts";
 
 export interface SavedPlan {
   /** Relative to the project, POSIX-separated. */
@@ -57,15 +46,6 @@ function head(file: string, bytes = PLAN_HEAD_BYTES): string {
   } finally {
     if (fd !== undefined) closeSync(fd);
   }
-}
-
-/**
- * Does this head start like a `show -json` plan? An object whose text holds the keys `format_version` and
- * `planned_values`. `terraform show -json` writes `format_version` first and `planned_values` after the variables,
- * so a plan with very large variables may not be told from its head: it can still be typed.
- */
-export function looksLikePlan(text: string): boolean {
-  return /^\uFEFF?\s*\{/.test(text) && /"format_version"\s*:/.test(text) && /"planned_values"\s*:/.test(text);
 }
 
 /** The saved plans inside `projectDir`, newest first, and whether a `policy` path is there to pre-fill. */

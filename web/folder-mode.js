@@ -7,7 +7,9 @@
 // server behind /api/:
 //
 //  - GET /api/project and GET /api/graph are answered in the page, from the
-//    picked folder held in memory (folder.js, src/folder-page/main.ts).
+//    picked folder held in memory (folder.js, src/folder-page/main.ts), and
+//    the Policy tab's /api/policy/plans and /api/policy/check
+//    (src/folder-page/policy.ts, behold#1323).
 //  - Every other /api/ path answers 404 `{error: "not in this view"}`, and
 //    every method but GET answers 405, without a request.
 //  - An EventSource on /api/ opens no connection; a new pick raises `changed`
@@ -96,7 +98,7 @@ export function startFolderMode(win, load = () => import("./folder.js")) {
     const method = String((init && init.method) || (input && input.method) || "GET").toUpperCase();
     if (method !== "GET" && method !== "HEAD") return json({ error: "this page is read-only", code: "folder-page", remedy: "" }, 405);
     // The page's first reads wait for the first pick: what the folder is decides the zoom and the panels.
-    if ((api.path === "/api/project" || api.path === "/api/graph") && !picked) await firstPick;
+    if ((api.path === "/api/project" || api.path === "/api/graph" || api.path === "/api/policy/check") && !picked) await firstPick;
     const a = reader && reader.answer(api.path, api.search);
     if (!a) return json(NOT_HERE, 404);
     const { status, body } = await a;
@@ -200,6 +202,9 @@ export function startFolderMode(win, load = () => import("./folder.js")) {
       } else {
         for (const s of [...sources]) s.dispatchEvent(new win.MessageEvent("changed", { data: "" }));
       }
+      // behold#1323: the Policy tab lists the pick's plans, and checks again what it checked.
+      const paths = reader.policyInputs ? reader.policyInputs() : [];
+      for (const s of [...sources]) s.dispatchEvent(new win.MessageEvent("policy-input", { data: JSON.stringify({ paths }) }));
     });
   }
 

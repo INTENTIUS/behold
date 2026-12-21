@@ -12,6 +12,8 @@ import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import { checkPlanPolicy } from "./policy-check.ts";
+import { POLICY_GOLDEN, policyGoldenOf, readPolicyGolden } from "../scripts/folder-page/golden.ts";
+import { fromLocalCheck } from "./policy-view.ts";
 
 const CHANT = process.env.BEHOLD_TEST_CHANT_BIN;
 const FIXTURE = join(import.meta.dirname, "__fixtures__", "plan-policy");
@@ -51,6 +53,16 @@ describe.skipIf(!CHANT || !existsSync(CHANT))("the policy check, through chant p
     expect(answer.result.warnings).toEqual([{ rule: "file-mode", resource: "local_file.readme", message: "local_file.readme is world-readable" }]);
     expect(JSON.stringify(answer)).not.toContain(SECRET);
     expect(tree(FIXTURE)).toEqual(before);
+  }, 120_000);
+
+  it("gives the folder page's Policy tab golden for src/__fixtures__/folder-policy (behold#1323)", async () => {
+    const before = tree(POLICY_GOLDEN.dir);
+    const answer = await checkPlanPolicy(POLICY_GOLDEN.dir, { plan: POLICY_GOLDEN.plan, policy: POLICY_GOLDEN.policy });
+    expect(answer.ok ? undefined : answer.refusal).toBeUndefined();
+    if (!answer.ok) return;
+    expect(policyGoldenOf(POLICY_GOLDEN.plan, POLICY_GOLDEN.policy, fromLocalCheck(answer.result))).toEqual(readPolicyGolden());
+    expect(JSON.stringify(answer)).not.toContain("behold-folder-policy-sentinel-5e1c");
+    expect(tree(POLICY_GOLDEN.dir)).toEqual(before);
   }, 120_000);
 
   it("gives exit 1 as plan-policy-failed when the policy directory is not there for chant", async () => {
