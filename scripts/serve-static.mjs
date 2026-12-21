@@ -5,6 +5,12 @@
 // behold#1164: it serves a Worker bundle as Cloudflare does, so far as a
 // check needs. The headers a `_headers` file gives for `/*` go on every
 // answer, and `_headers` and the names in `.assetsignore` are not served.
+// behold#1324: a rule for one exact path applies after `/*`, as Cloudflare
+// applies rules in byte order of their patterns; in it `! Name` removes a
+// header an earlier rule set, and a name set twice is joined with a comma.
+// As Cloudflare's default HTML handling does, `/name` serves `name.html`.
+// (Cloudflare also answers `/name.html` with a 307 to `/name`; this server
+// serves it as it is.)
 //
 //   node scripts/serve-static.mjs <dir> [port]
 import { createServer } from "node:http";
@@ -15,23 +21,37 @@ const dir = resolve(process.argv[2] || ".");
 const port = Number(process.argv[3] || 4712);
 const TYPES = { ".html": "text/html; charset=utf-8", ".js": "text/javascript", ".css": "text/css", ".json": "application/json", ".gz": "application/gzip", ".png": "image/png", ".svg": "image/svg+xml" };
 
-/** The `/*` block of a Cloudflare `_headers` file, as header pairs. */
-function allPathHeaders(text) {
-  const out = {};
-  let inAll = false;
+/** The rules of a Cloudflare `_headers` file: each pattern (`/*` or an exact path) with its lines, `[name, value]` or `["!", name]`. */
+function headerRules(text) {
+  const rules = [];
   for (const line of text.split(/\r?\n/)) {
     if (!line.trim() || line.trim().startsWith("#")) continue;
     if (!/^\s/.test(line)) {
-      inAll = line.trim() === "/*";
+      rules.push({ pattern: line.trim(), lines: [] });
       continue;
     }
-    const i = line.indexOf(":");
-    if (inAll && i > 0) out[line.slice(0, i).trim().toLowerCase()] = line.slice(i + 1).trim();
+    const t = line.trim();
+    const rule = rules[rules.length - 1];
+    if (!rule) continue;
+    if (t.startsWith("! ")) rule.lines.push(["!", t.slice(2).trim().toLowerCase()]);
+    else if (t.indexOf(":") > 0) rule.lines.push([t.slice(0, t.indexOf(":")).trim().toLowerCase(), t.slice(t.indexOf(":") + 1).trim()]);
+  }
+  return rules.sort((a, b) => (Buffer.from(a.pattern) < Buffer.from(b.pattern) ? -1 : 1));
+}
+/** The headers the rules give `path`. */
+function headersFor(rules, path) {
+  const out = {};
+  for (const r of rules) {
+    if (r.pattern !== "/*" && r.pattern !== path) continue;
+    for (const [a, b] of r.lines) {
+      if (a === "!") delete out[b];
+      else out[a] = out[a] === undefined ? b : `${out[a]}, ${b}`;
+    }
   }
   return out;
 }
 const read = (f) => (existsSync(join(dir, f)) ? readFileSync(join(dir, f), "utf8") : "");
-const extra = allPathHeaders(read("_headers"));
+const rules = headerRules(read("_headers"));
 const hidden = new Set(["_headers", ...read(".assetsignore").split(/\r?\n/).map((l) => l.trim()).filter(Boolean)]);
 
 createServer((req, res) => {
@@ -40,11 +60,13 @@ createServer((req, res) => {
     return;
   }
   const path = decodeURIComponent(new URL(req.url, "http://x").pathname);
+  const extra = headersFor(rules, path);
   let file = normalize(join(dir, path));
   if ((file !== dir && !file.startsWith(dir + sep)) || hidden.has(file.slice(dir.length + 1).split(sep)[0])) {
     res.writeHead(404).end();
     return;
   }
+  if (!existsSync(file) && existsSync(`${file}.html`)) file = `${file}.html`;
   try {
     if (statSync(file).isDirectory()) file = join(file, "index.html");
     const st = statSync(file);

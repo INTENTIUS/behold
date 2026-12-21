@@ -18,9 +18,16 @@
  * `plan-rules/aws`), its findings after masking. Serve reads that fixture in
  * place, so the policy's import resolves to behold's own lexicon; serve
  * writes nothing there.
+ *
+ * behold#1324: and the own-policy golden, golden-own-policy-folder-own-policy.json:
+ * serve's `GET /api/policy/check` over src/__fixtures__/folder-own-policy for
+ * each pair in OWN_POLICY_GOLDEN.cases, chant's own fixtures among them. A
+ * verdict keeps its findings after masking; a refusal keeps its code and
+ * chant's words, with serve's lead-in and the fixture's absolute path taken
+ * out, so the page's words for the same failure can be compared.
  */
 import { spawn } from "node:child_process";
-import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
@@ -63,6 +70,43 @@ export function readPolicyGolden(): PolicyGolden {
 export function policyGoldenOf(plan: string, policy: string, view: { denials: Finding[]; warnings: Finding[] }): PolicyGolden {
   const f = (x: Finding): Finding => ({ rule: x.rule, resource: x.resource, message: x.message });
   return { fixture: POLICY_GOLDEN.fixture, plan, policy, denials: view.denials.map(f), warnings: view.warnings.map(f) };
+}
+
+/** behold#1324: the own-policy fixture and the plan and policy pairs its golden holds. */
+export const OWN_POLICY_GOLDEN = {
+  fixture: "folder-own-policy",
+  dir: join(ROOT, "src", "__fixtures__", "folder-own-policy"),
+  cases: [
+    { plan: "plans/dev.json", policy: "policies/deny" },
+    { plan: "plans/dev.json", policy: "policies/empty" },
+    { plan: "plans/dev.json", policy: "policies/unknown" },
+    { plan: "plans/password.json", policy: "policies/password" },
+    { plan: "plans/dev.json", policy: "policies/sizes" },
+  ],
+} as const;
+
+/** One pair's answer: a verdict, or a refusal with chant's words. */
+export type OwnPolicyCase = { plan: string; policy: string } & ({ denials: Finding[]; warnings: Finding[] } | { code: string; said: string });
+
+export interface OwnPolicyGolden {
+  fixture: string;
+  cases: OwnPolicyCase[];
+}
+
+export const ownPolicyGoldenPath = () => join(GOLDEN_DIR, `golden-own-policy-${OWN_POLICY_GOLDEN.fixture}.json`);
+
+export function readOwnPolicyGolden(): OwnPolicyGolden {
+  return JSON.parse(readFileSync(ownPolicyGoldenPath(), "utf8")) as OwnPolicyGolden;
+}
+
+/** What serve's refusal says chant said: its lead-in and the project's path taken out. */
+export function serveSaid(error: string, root: string): string {
+  return error.replace(/^chant plan policy could not run the policies\.\n/, "").replace(/^chant plan policy: /, "").split(`${root}/`).join("");
+}
+
+/** What the page's refusal says the policies said: its lead-in taken out. */
+export function pageSaid(error: string): string {
+  return error.replace(/^The policies could not be run\.\n/, "");
 }
 
 export interface Golden {
@@ -152,6 +196,23 @@ export async function servePolicyGolden(env: NodeJS.ProcessEnv = process.env): P
   });
 }
 
+/** behold#1324: `behold serve`'s check of each own-policy pair, read in place, as a golden. */
+export async function serveOwnPolicyGolden(env: NodeJS.ProcessEnv = process.env): Promise<OwnPolicyGolden> {
+  const g = OWN_POLICY_GOLDEN;
+  const root = realpathSync(g.dir);
+  return withServe(g.dir, env, async (base) => {
+    const cases: OwnPolicyCase[] = [];
+    for (const c of g.cases) {
+      const res = await fetch(`${base}/api/policy/check?${new URLSearchParams({ plan: c.plan, policy: c.policy })}`);
+      const body = (await res.json()) as { view?: { denials: Finding[]; warnings: Finding[] }; error?: string; code?: string };
+      if (body.view) cases.push({ ...policyGoldenOf(c.plan, c.policy, body.view), plan: c.plan, policy: c.policy });
+      else if (body.code && body.error) cases.push({ plan: c.plan, policy: c.policy, code: body.code, said: serveSaid(body.error, root) });
+      else throw new Error(`GET /api/policy/check for ${c.policy} answered ${res.status} with neither a view nor a refusal`);
+    }
+    return { fixture: g.fixture, cases: cases.map((c) => ("said" in c ? c : { plan: c.plan, policy: c.policy, denials: c.denials, warnings: c.warnings })) };
+  });
+}
+
 async function main(argv: string[]): Promise<number> {
   const check = argv.includes("--check");
   let failed = 0;
@@ -176,6 +237,16 @@ async function main(argv: string[]): Promise<number> {
   } else {
     writeFileSync(policyGoldenPath(), ptext);
     process.stdout.write(`wrote ${policyGoldenPath()}: ${pg.denials.length} denials, ${pg.warnings.length} warnings\n`);
+  }
+  const og = await serveOwnPolicyGolden();
+  const otext = `${JSON.stringify(og, null, 2)}\n`;
+  if (check) {
+    const same = existsSync(ownPolicyGoldenPath()) && readFileSync(ownPolicyGoldenPath(), "utf8") === otext;
+    process.stdout.write(`${same ? "ok  " : "FAIL"}  ${basename(ownPolicyGoldenPath())}: ${og.cases.length} pairs${same ? "" : ", not what serve's Policy tab answers"}\n`);
+    if (!same) failed++;
+  } else {
+    writeFileSync(ownPolicyGoldenPath(), otext);
+    process.stdout.write(`wrote ${ownPolicyGoldenPath()}: ${og.cases.length} pairs\n`);
   }
   return failed ? 1 : 0;
 }
