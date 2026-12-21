@@ -9,7 +9,8 @@
 // change.
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createHash } from "node:crypto";
-import { existsSync, readdirSync, readFileSync, realpathSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { checkPlanPolicy } from "./policy-check.ts";
 import { POLICY_GOLDEN, policyGoldenOf, readPolicyGolden } from "../scripts/folder-page/golden.ts";
@@ -30,6 +31,29 @@ function tree(dir: string): Record<string, string> {
   };
   walk(dir);
   return out;
+}
+
+const TEMPS: string[] = [];
+
+/**
+ * behold#1328: a bare folder in the system temp directory: `main.tf`, the fixture's plan and a policy that imports the
+ * terraform lexicon's `plan-policy`. No `node_modules` sits at or above it, so only chant's `--resolve-from` can find the lexicon.
+ */
+function bareFolder(): string {
+  const dir = mkdtempSync(join(tmpdir(), "behold-policy-bare-"));
+  TEMPS.push(dir);
+  cpSync(join(FIXTURE, "main.tf"), join(dir, "main.tf"));
+  cpSync(join(FIXTURE, "plans"), join(dir, "plans"), { recursive: true });
+  mkdirSync(join(dir, "policy"));
+  writeFileSync(
+    join(dir, "policy", "x.ts"),
+    [
+      'import { deny, policy } from "@intentius/chant-lexicon-terraform/plan-policy";',
+      'export default policy("x", (plan) => plan.resources("local_sensitive_file").map((r) => deny(`${r.address} is written`, r.address)));',
+      "",
+    ].join("\n"),
+  );
+  return dir;
 }
 
 let saved: string | undefined;
@@ -72,5 +96,28 @@ describe.skipIf(!CHANT || !existsSync(CHANT))("the policy check, through chant p
     if (answer.ok) return;
     expect(answer.refusal.code).toBe("plan-policy-failed");
     expect(answer.refusal.error.startsWith("chant plan policy could not run the policies.")).toBe(true);
+  }, 120_000);
+
+  it("checks a bare folder with behold's own install, and leaves the folder as it was (behold#1328)", async () => {
+    const dir = bareFolder();
+    const before = tree(dir);
+    const answer = await checkPlanPolicy(dir, { plan: "plans/dev.json", policy: "policy" });
+    expect(answer.ok ? undefined : answer.refusal).toBeUndefined();
+    if (!answer.ok) return;
+    expect(answer.result.denials.map((d) => d.resource)).toEqual(["local_sensitive_file.db"]);
+    expect(tree(dir)).toEqual(before);
+  }, 120_000);
+
+  it("uses the project's own copy of a package when it has one (behold#1328)", async () => {
+    const dir = bareFolder();
+    const pkg = join(dir, "node_modules", "@intentius", "chant-lexicon-terraform");
+    mkdirSync(pkg, { recursive: true });
+    writeFileSync(join(pkg, "package.json"), JSON.stringify({ name: "@intentius/chant-lexicon-terraform", version: "0.0.0", type: "module", exports: { "./plan-policy": "./plan-policy.js" } }));
+    writeFileSync(join(pkg, "plan-policy.js"), 'throw new Error("the project\'s own copy ran");\n');
+    const answer = await checkPlanPolicy(dir, { plan: "plans/dev.json", policy: "policy" });
+    expect(answer.ok).toBe(false);
+    if (answer.ok) return;
+    expect(answer.refusal.code).toBe("plan-policy-failed");
+    expect(answer.refusal.error).toContain("the project's own copy ran");
   }, 120_000);
 });

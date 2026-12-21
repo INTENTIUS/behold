@@ -16,8 +16,8 @@
  */
 import { closeSync, existsSync, openSync, readFileSync, readSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { resolveChant } from "./chant.ts";
-import { PLAN_POLICY_CHANT_FLOOR } from "./chant-floors.ts";
+import { beholdInstallDir, resolveChant } from "./chant.ts";
+import { PLAN_POLICY_CHANT_FLOOR, PLAN_POLICY_RESOLVE_FROM_CHANT_FLOOR } from "./chant-floors.ts";
 import { meetsFloor } from "./floor.ts";
 import { redactText, sensitiveTexts } from "./plan-redact.ts";
 import { resourceChanges, type ResourceChangeView } from "./policy-change.ts";
@@ -67,6 +67,8 @@ export interface PolicyCheckDeps {
   chantVersion?: () => string | undefined;
   /** How chant is run. Defaults to the project's own chant from the project root. */
   transport?: ChantTransport;
+  /** behold's own install directory, passed as `--resolve-from` when the chant that runs takes the flag. Defaults to {@link beholdInstallDir}. */
+  installDir?: () => string | undefined;
   now?: () => Date;
 }
 
@@ -185,11 +187,15 @@ export async function checkPlanPolicy(projectDir: string, ask: PolicyCheckAsk, d
     return refuse("chant-too-old", `A policy check over a saved plan needs chant ${PLAN_POLICY_CHANT_FLOOR} or newer. This project has chant ${version ?? "(unknown version)"}.`, `Install @intentius/chant ${PLAN_POLICY_CHANT_FLOOR} or newer in the project.`);
   }
 
+  // behold#1328: behold's own install is offered to chant for the policy's `@intentius/chant*` imports, which chant takes only
+  // where the project holds none. A chant older than the flag would refuse the argument, so it is left out there and a policy
+  // resolves from the project alone, as before.
+  const resolveFrom = meetsFloor(version, PLAN_POLICY_RESOLVE_FROM_CHANT_FLOOR) ? (deps.installDir ?? beholdInstallDir)() : undefined;
   const texts = sensitiveTexts(doc);
   const reader = workspaceReader(deps.transport ?? rootTransport(root));
   let verdict;
   try {
-    verdict = await reader.readPlanPolicy(policy.at, text, texts);
+    verdict = await reader.readPlanPolicy(policy.at, text, texts, resolveFrom);
   } catch (e) {
     if (e instanceof WorkspaceReadError) return { ok: false, refusal: e.refusal as PolicyCheckRefusal };
     if ((e as NodeJS.ErrnoException)?.code === "ENOENT") return refuse("chant-missing", "chant could not be started.", `Install @intentius/chant ${PLAN_POLICY_CHANT_FLOOR} or newer in the project.`);

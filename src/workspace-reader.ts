@@ -232,9 +232,9 @@ export const PLAN_POLICY_STDOUT_CAP = 16 * 1024 * 1024;
 /** The most characters of a message, or of chant's stderr, behold shows. */
 export const PLAN_POLICY_TEXT_CAP = 2000;
 
-/** The argv the policy check runs: `plan policy <path>`. The plan goes on stdin. */
-export function planPolicyArgv(policyPath: string): string[] {
-  return [...PLAN_POLICY_READ.split(" "), policyPath];
+/** The argv the policy check runs: `plan policy [--resolve-from <dir>] <path>`. The plan goes on stdin. */
+export function planPolicyArgv(policyPath: string, resolveFrom?: string): string[] {
+  return [...PLAN_POLICY_READ.split(" "), ...(resolveFrom ? ["--resolve-from", resolveFrom] : []), policyPath];
 }
 
 /** One finding of `chant plan policy`, as it printed it. */
@@ -361,9 +361,11 @@ export interface WorkspaceReader {
   readLedgerRuns(where: string[]): Promise<WorkspaceDocument>;
   /**
    * behold#1308: `chant plan policy <policyPath>` with `plan` on stdin, checked by {@link planPolicyVerdictOf}.
-   * `sensitive` is the texts replaced in chant's stderr when it could not run the policies.
+   * `sensitive` is the texts replaced in chant's stderr when it could not run the policies. `resolveFrom`, a directory whose
+   * `node_modules` chant may resolve its own packages from (behold#1328), is passed as `--resolve-from`; the caller has checked
+   * that the chant that runs takes the flag.
    */
-  readPlanPolicy(policyPath: string, plan: string, sensitive?: readonly string[]): Promise<PlanPolicyVerdict>;
+  readPlanPolicy(policyPath: string, plan: string, sensitive?: readonly string[], resolveFrom?: string): Promise<PlanPolicyVerdict>;
 }
 
 const isRecord = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === "object" && !Array.isArray(v);
@@ -545,8 +547,8 @@ export function workspaceReader(chant: ChantTransport): WorkspaceReader {
       const argv = ledgerRunsArgv(where);
       return documentOf(await chant.run(argv), `chant ${argv.join(" ")}`, "ledger-runs", LEDGER_RUNS_READ);
     },
-    async readPlanPolicy(policyPath, plan, sensitive = []) {
-      return planPolicyVerdictOf(await chant.run(planPolicyArgv(policyPath), { input: plan }), sensitive);
+    async readPlanPolicy(policyPath, plan, sensitive = [], resolveFrom) {
+      return planPolicyVerdictOf(await chant.run(planPolicyArgv(policyPath, resolveFrom), { input: plan }), sensitive);
     },
   };
 }

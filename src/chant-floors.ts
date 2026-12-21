@@ -306,6 +306,12 @@ export const AWS_RUNTIME_TASKS_CHANT_FLOOR = "0.124.118";
  * when the version is unknown, the Policy tab's check is refused before anything runs. */
 export const PLAN_POLICY_CHANT_FLOOR = "0.124.129";
 
+/** The first chant whose `chant plan policy` takes `--resolve-from <dir>` and resolves `@intentius/chant` and `@intentius/chant-*` from
+ * the `node_modules` at or above it when the walk up from the policy file finds none (INTENTIUS/chant#5698, chant#5699). behold passes
+ * its own install, so a folder with no install of its own is checked. Below it behold leaves the flag out, and a policy there resolves
+ * only from the project (behold#1328). */
+export const PLAN_POLICY_RESOLVE_FROM_CHANT_FLOOR = "0.124.136";
+
 export interface ChantFloor {
   /** The read, in words: `the why of a member or a card`. */
   read: string;
@@ -364,6 +370,7 @@ export const CHANT_FLOORS: readonly ChantFloor[] = [
   { read: "state locations", floor: WORKSPACE_STATE_LOCATIONS_CHANT_FLOOR, adds: "chant workspace state --json, where each member's state lives per environment, with its lock and reach (chant#5456)" },
   { read: "ECS tasks under their service", floor: AWS_RUNTIME_TASKS_CHANT_FLOOR, adds: "the aws live read returns an ECS service's running tasks as runtime nodes owned by the service, by its node id on a named stack (chant#5448, chant#5490)", degraded: "an AWS estate is not offered the runtime view, and an ECS task is not drawn under its service" },
   { read: "a policy check over a saved plan", floor: PLAN_POLICY_CHANT_FLOOR, adds: "chant plan policy in its sandbox (chant#5659, chant#5660)" },
+  { read: "a policy check on a folder with no install", floor: PLAN_POLICY_RESOLVE_FROM_CHANT_FLOOR, adds: "chant plan policy --resolve-from, behold's own install for a policy that imports chant packages (chant#5699, behold#1328)", degraded: "a policy check needs the policy's imports to resolve from the project" },
   { read: "decision points", floor: DECISION_POINTS_CHANT_FLOOR, adds: "a gate that asks a decision point, read with chant workspace points --open (chant#3170)", degraded: "the gate strip draws no open decision points, and says which chant adds them" },
 ];
 

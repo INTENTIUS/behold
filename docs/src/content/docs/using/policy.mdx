@@ -19,8 +19,11 @@ empty directory.
 
 ## Check a saved plan
 
-behold runs your TypeScript plan policies over a plan you saved. It needs
-`@intentius/chant` 0.124.129 or newer installed in the project.
+behold runs your TypeScript plan policies over a plan you saved, with the
+project's `@intentius/chant` (0.124.129 or newer) or, if it has none, behold's
+own. A policy's `@intentius/chant` and `@intentius/chant-*` imports resolve from
+the project, or from behold's install when the project has none. That needs
+chant 0.124.136 or newer.
 
 1. Save the plan inside the project:
 
