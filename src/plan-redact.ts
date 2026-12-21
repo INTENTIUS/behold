@@ -10,7 +10,7 @@
  * and chant's stderr. A value a policy derived from a sensitive one, such as
  * a substring or a hash, is not found and is shown as the policy wrote it.
  */
-import { SENSITIVE_CHANGED, SENSITIVE_MASK, sensitiveChanged } from "./cold-start-backend.ts";
+import { SENSITIVE_CHANGED, SENSITIVE_MASK, sensitiveChanged } from "./sensitive-names.ts";
 
 const MASKED = SENSITIVE_MASK;
 
