@@ -187,8 +187,8 @@ function tfFiles(dir: string): string[] {
 }
 
 // behold#1319: the estate probe is in src/terraform-roots.ts, which the folder page bundles.
-export { ESTATE_SIDECAR, isChoudoufuEstate } from "./terraform-roots.ts";
-import { ESTATE_SIDECAR, isChoudoufuEstate } from "./terraform-roots.ts";
+export { ESTATE_SIDECAR, isChoudoufuEstate } from "./terraform-roots-node.ts";
+import { ESTATE_SIDECAR, isChoudoufuEstate } from "./terraform-roots-node.ts";
 
 /** A `record_store "<kind>" {` block, at the start of a line (so a `#` comment is not one). */
 const RECORD_STORE = /^\s*record_store\s+"([A-Za-z0-9_-]+)"\s*\{/m;

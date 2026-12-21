@@ -11,8 +11,10 @@
  * Nothing is sent anywhere: the snapshot lives in this module until the next
  * pick replaces it, and no storage is written.
  */
-import { folderProject, readFolderGraph } from "../folder-read.ts";
-import { setSnapshot } from "./fs-shim.ts";
+import * as posixPath from "@intentius/chant/posix-path";
+import { memoryFs, type ReadOnlyFs } from "@intentius/chant-lexicon-terraform/browser";
+import { folderProject, readFolderGraphIn } from "../folder-read-core.ts";
+import { posixBasename } from "../terraform-roots.ts";
 import * as hcl2json from "./hcl2json-browser.ts";
 import { SNAPSHOT_MAX_BYTES, SNAPSHOT_MAX_FILES, folderNameOf, keepFile } from "./snapshot.ts";
 
@@ -27,6 +29,8 @@ export interface Snapshot {
 }
 
 let current: Snapshot | undefined;
+/** The picked files as the reader's read-only file system (chant's `memoryFs`). */
+let fs: ReadOnlyFs = memoryFs({});
 const answers = new Map<string, Promise<{ status: number; body: unknown }>>();
 
 /** Read the kept files of a pick into memory. Throws, saying why, when the pick is too large. */
@@ -41,7 +45,7 @@ export async function takeSnapshot(files: ArrayLike<File>): Promise<Snapshot> {
   if (bytes > SNAPSHOT_MAX_BYTES) throw new Error(`the folder's Terraform files are ${Math.round(bytes / 1024 / 1024)} MiB, more than this page reads (${SNAPSHOT_MAX_BYTES / 1024 / 1024} MiB); pick a smaller folder`);
   const map = new Map<string, string>();
   for (const k of kept) map.set(`/${k.path}`, k.how === "read" ? await k.f.text() : "");
-  setSnapshot(map);
+  fs = memoryFs(map);
   answers.clear();
   current = { name, read: kept.filter((k) => k.how === "read").length, named: kept.filter((k) => k.how === "name").length, left: list.length - kept.length, bytes };
   return current;
@@ -61,11 +65,10 @@ export function answer(path: string, search: string): Promise<{ status: number; 
   const key = `${detail ?? ""}|${q.get("alike") ?? ""}|${q.get("collapse") ?? ""}`;
   let a = answers.get(key);
   if (!a) {
-    a = readFolderGraph(`/${current.name}`, {
+    a = readFolderGraphIn({ fs, path: { ...posixPath, basename: posixBasename, sep: "/" }, hcl2json }, `/${current.name}`, {
       ...(detail !== undefined && Number.isInteger(detail) && detail >= 0 && detail <= 3 ? { detail } : {}),
       alike: q.get("alike") !== "0",
       collapse: q.get("collapse") === "1",
-      hcl2json,
     }).then(
       (r) => (r.ok ? { status: 200, body: { ...r.graph, folder: r.notes } } : { status: 422, body: r.refusal }),
       (e: unknown) => ({ status: 500, body: { error: `The folder could not be read: ${e instanceof Error ? e.message : String(e)}`, code: "folder-read", remedy: "Pick the folder again." } }),

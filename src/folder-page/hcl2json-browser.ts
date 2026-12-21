@@ -4,9 +4,8 @@
  * bridge loads its WebAssembly parser with `fs-extra`, `zlib` and Node's Go
  * glue; this one runs the same `main.wasm.gz` in the page.
  *
- * scripts/folder-page/bundle.ts aliases the package's bare name to this
- * module, so chant's `loadHcl2json` (which the reader's edge pass calls
- * itself) gets it too. The parser's two halves are files of the bundle,
+ * src/folder-page/main.ts hands this module to chant's browser entry as the
+ * reader's parser; the bundle never loads the package's own bridge. The parser's two halves are files of the bundle,
  * fetched from the page's own origin when the first file is parsed:
  * `wasm_exec.js`, Go's browser glue from the package, and `main.wasm.gz`,
  * the package's parser, inflated with `DecompressionStream`. Nothing else is

@@ -8,8 +8,28 @@
  * Nothing here writes, spawns or parses HCL: a regex per directory, as the
  * member kind probe contract asks (AGENTS.md, "Adding a member kind").
  */
-import { existsSync, readFileSync, readdirSync } from "node:fs";
-import { basename, join, relative, resolve, sep } from "node:path";
+import type { ReadOnlyFs } from "@intentius/chant-lexicon-terraform/browser";
+
+/** The path operations the probe makes: `node:path`'s on a disk, chant's `posix-path` plus {@link posixBasename} in the page. */
+export interface RootsPath {
+  join(...paths: string[]): string;
+  relative(from: string, to: string): string;
+  resolve(...paths: string[]): string;
+  basename(path: string): string;
+  sep: string;
+}
+
+/** What the probe reads through: a read-only file system and the path operations. Src/terraform-roots-node.ts binds Node's; the folder page binds its snapshot's. */
+export interface RootsHost {
+  fs: ReadOnlyFs;
+  path: RootsPath;
+}
+
+/** `basename` of a POSIX path. */
+export function posixBasename(path: string): string {
+  const trimmed = path.replace(/\/+$/, "");
+  return trimmed.slice(trimmed.lastIndexOf("/") + 1);
+}
 
 /** How far below the served directory a root may sit. water park's roots are
  * two levels down (`envs/prod`, `satellites/waterpark-runner`); three is one
@@ -74,17 +94,17 @@ function notARoot(rel: string, sources: string[]): string | undefined {
 
 /** A directory's own `*.tf` files, read whole. Unreadable files are not
  * evidence either way, exactly as `hasLiveBlock` treats them. */
-function tfSources(dir: string): string[] {
+function tfSources({ fs, path: { join } }: RootsHost, dir: string): string[] {
   let names: string[];
   try {
-    names = readdirSync(dir).filter((f) => f.endsWith(".tf")).sort();
+    names = fs.readdirSync(dir).filter((f) => f.endsWith(".tf")).sort();
   } catch {
     return [];
   }
   const out: string[] = [];
   for (const name of names) {
     try {
-      out.push(readFileSync(join(dir, name), "utf8"));
+      out.push(fs.readFileSync(join(dir, name), "utf-8"));
     } catch {
       // unreadable: skip it
     }
@@ -105,16 +125,20 @@ function tfSources(dir: string): string[] {
  * member and are left out here: src/terraform-member.ts passes the roots that
  * carry a choudoufu estate (behold#1272).
  */
-export function scanTerraformRoots(estate: string, claimed: (root: string, found: readonly string[]) => ReadonlySet<string> = () => new Set()): TerraformRootScan {
+export function scanTerraformRootsIn(host: RootsHost, estate: string, claimed: (root: string, found: readonly string[]) => ReadonlySet<string> = () => new Set()): TerraformRootScan {
+  const { fs, path: { basename, join, relative, resolve, sep } } = host;
   const root = resolve(estate);
   const found: { rel: string; skip?: string }[] = [];
   const walk = (dir: string, depth: number): void => {
     const rel = relative(root, dir).split(sep).join("/") || ".";
-    const sources = tfSources(dir);
+    const sources = tfSources(host, dir);
     if (sources.length) found.push({ rel, skip: notARoot(rel, sources) });
     let entries;
     try {
-      entries = readdirSync(dir, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : 1));
+      entries = fs
+        .readdirSync(dir)
+        .sort()
+        .map((name) => ({ name, isDirectory: () => fs.statSync(join(dir, name)).isDirectory() }));
     } catch {
       return;
     }
@@ -123,7 +147,7 @@ export function scanTerraformRoots(estate: string, claimed: (root: string, found
       if (depth >= ROOT_SCAN_DEPTH) {
         // behold#1272: not entered, and said so when it holds Terraform of its own (a module directory is never a root, so it is not named).
         const childRel = rel === "." ? e.name : `${rel}/${e.name}`;
-        if (!childRel.split("/").includes(MODULES_SEGMENT) && tfSources(join(dir, e.name)).length) found.push({ rel: childRel, skip: `not entered: more than ${ROOT_SCAN_DEPTH} levels below the served directory; serve it by name to read it` });
+        if (!childRel.split("/").includes(MODULES_SEGMENT) && tfSources(host, join(dir, e.name)).length) found.push({ rel: childRel, skip: `not entered: more than ${ROOT_SCAN_DEPTH} levels below the served directory; serve it by name to read it` });
         continue;
       }
       walk(join(dir, e.name), depth + 1);
@@ -153,17 +177,17 @@ const LIVE_BLOCK = /^\s*live\s*\{/m;
  * the directory, or a root `*.tf` with a `live { … }` block. The sidecar half
  * is the file's presence, nothing read; the `live` half is a regex, not a
  * parse. src/choudoufu-member.ts says more. */
-export function isChoudoufuEstate(dir: string): boolean {
-  if (existsSync(join(dir, ESTATE_SIDECAR))) return true;
+export function isChoudoufuEstateIn({ fs, path: { join } }: RootsHost, dir: string): boolean {
+  if (fs.existsSync(join(dir, ESTATE_SIDECAR))) return true;
   let names: string[];
   try {
-    names = readdirSync(dir).filter((f) => f.endsWith(".tf"));
+    names = fs.readdirSync(dir).filter((f) => f.endsWith(".tf"));
   } catch {
     return false;
   }
   for (const f of names) {
     try {
-      if (LIVE_BLOCK.test(readFileSync(join(dir, f), "utf8"))) return true;
+      if (LIVE_BLOCK.test(fs.readFileSync(join(dir, f), "utf-8"))) return true;
     } catch {
       // unreadable file: not evidence either way
     }
@@ -172,8 +196,8 @@ export function isChoudoufuEstate(dir: string): boolean {
 }
 
 /** The found roots of `root` (relative) that carry a choudoufu estate, the served directory itself never among them. */
-export function estateRootsOf(root: string, found: readonly string[]): Set<string> {
-  return new Set(found.filter((rel) => rel !== "." && isChoudoufuEstate(join(root, rel))));
+export function estateRootsOfIn(host: RootsHost, root: string, found: readonly string[]): Set<string> {
+  return new Set(found.filter((rel) => rel !== "." && isChoudoufuEstateIn(host, host.path.join(root, rel))));
 }
 
 /**
