@@ -232,6 +232,8 @@ export async function checkPage(base: string, files: ReadonlySet<string> | null)
     page.on("console", (m: { text(): string }) => {
       if (/content security policy/i.test(m.text())) violations.push(m.text());
     });
+    // This check drives the phase 1 input; the directory picker is driven in src/folder-page.test.ts.
+    await page.addInitScript(() => delete (window as unknown as { showDirectoryPicker?: unknown }).showDirectoryPicker);
     await page.addInitScript(() => {
       const v: string[] = [];
       (window as unknown as { __csp: string[] }).__csp = v;

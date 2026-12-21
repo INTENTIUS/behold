@@ -14,6 +14,7 @@
 import { folderProject, readFolderGraph } from "../folder-read.ts";
 import { setSnapshot } from "./fs-shim.ts";
 import * as hcl2json from "./hcl2json-browser.ts";
+import { FOLLOW_MAX, followFolder, lastHandle, rememberHandle, scanFolder, type Following, type FollowEvent, type Scan } from "./folder-source.ts";
 import { SNAPSHOT_MAX_BYTES, SNAPSHOT_MAX_FILES, folderNameOf, keepFile } from "./snapshot.ts";
 
 export interface Snapshot {
@@ -35,7 +36,12 @@ export async function takeSnapshot(files: ArrayLike<File>): Promise<Snapshot> {
   const rel = (f: File) => (f as File & { webkitRelativePath?: string }).webkitRelativePath || f.name;
   const name = folderNameOf(list.map(rel));
   if (!name) throw new Error("the pick holds no folder");
-  const kept = list.map((f) => ({ f, path: rel(f), how: keepFile(rel(f)) })).filter((k) => k.how);
+  return keep(name, list.map((f) => ({ f, path: rel(f), how: keepFile(rel(f)) })), list.length);
+}
+
+/** Hold the kept files of `all` (`seen` files were listed) as the snapshot every read sees. */
+async function keep(name: string, all: { f: File; path: string; how: "read" | "name" | null }[], seen: number): Promise<Snapshot> {
+  const kept = all.filter((k) => k.how);
   if (kept.length > SNAPSHOT_MAX_FILES) throw new Error(`the folder holds ${kept.length} Terraform files, more than this page reads (${SNAPSHOT_MAX_FILES}); pick a smaller folder`);
   const bytes = kept.filter((k) => k.how === "read").reduce((n, k) => n + k.f.size, 0);
   if (bytes > SNAPSHOT_MAX_BYTES) throw new Error(`the folder's Terraform files are ${Math.round(bytes / 1024 / 1024)} MiB, more than this page reads (${SNAPSHOT_MAX_BYTES / 1024 / 1024} MiB); pick a smaller folder`);
@@ -43,9 +49,32 @@ export async function takeSnapshot(files: ArrayLike<File>): Promise<Snapshot> {
   for (const k of kept) map.set(`/${k.path}`, k.how === "read" ? await k.f.text() : "");
   setSnapshot(map);
   answers.clear();
-  current = { name, read: kept.filter((k) => k.how === "read").length, named: kept.filter((k) => k.how === "name").length, left: list.length - kept.length, bytes };
+  current = { name, read: kept.filter((k) => k.how === "read").length, named: kept.filter((k) => k.how === "name").length, left: seen - kept.length, bytes };
   return current;
 }
+
+const fromScan = (scan: Scan): Promise<Snapshot> => keep(scan.name, scan.entries.map((e) => ({ f: e.file, path: e.path, how: e.how })), scan.seen);
+
+/** Read a directory handle (`showDirectoryPicker`'s) into the snapshot. Read-only: it is listed and each kept file read once. */
+export async function openHandle(handle: FileSystemDirectoryHandle): Promise<Snapshot & { signature: string; files: number }> {
+  const scan = await scanFolder(handle);
+  const snap = await fromScan(scan);
+  return { ...snap, signature: scan.signature, files: scan.entries.length };
+}
+
+export interface FollowState {
+  /** "observer" or "poll" while following, "capped" for a folder past the cap, undefined when it could not be watched. */
+  mode: Following["mode"] | "capped";
+  stop(): void;
+}
+
+/** Follow `handle` after `openHandle` drew it: `on` hears each re-read snapshot and the end of following. */
+export async function follow(handle: FileSystemDirectoryHandle, opened: { signature: string; files: number }, on: (e: FollowEvent) => void): Promise<FollowState> {
+  if (opened.files > FOLLOW_MAX) return { mode: "capped", stop() {} };
+  return followFolder(handle, opened.signature, fromScan, on);
+}
+
+export { FOLLOW_MAX, lastHandle, rememberHandle };
 
 /** The query keys `/api/graph` answers here; anything else on the graph route is not in this view. */
 const GRAPH_PARAMS = new Set(["detail", "alike", "collapse", "radial"]);

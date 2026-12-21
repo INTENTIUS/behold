@@ -13,8 +13,12 @@
 //  - An EventSource on /api/ opens no connection; a new pick raises `changed`
 //    on it, which redraws the graph.
 //
-// The folder is picked with `<input type="file" webkitdirectory>`. Only the
-// files folder.js keeps are read, in the page; nothing is sent or stored.
+// The folder is picked with `<input type="file" webkitdirectory>`, or, where
+// the browser has `showDirectoryPicker` (Chrome, Edge), with that, read-only
+// (behold#1322): the page then follows edits (src/folder-page/folder-source.ts)
+// and keeps the directory handle in IndexedDB so the folder can be reopened
+// after a reload. Only the files folder.js keeps are read, in the page;
+// nothing is sent, and no file text is stored.
 
 const API = "/api/";
 const NOT_HERE = { error: "not in this view", code: "folder-page", remedy: "`behold serve` answers it." };
@@ -27,6 +31,9 @@ export const WORDS = {
   upload: "Your browser may call the pick an upload. No file leaves this page.",
   open: "Open a folder",
   again: "Pick again",
+  following: "Following edits.",
+  needsPick: "Pick again to see edits.",
+  reopen: (name) => `Open ${name} again`,
   noPicker: `This page needs a browser that can open a folder: ${BROWSERS}.`,
   reading: "reading…",
 };
@@ -34,7 +41,12 @@ export const WORDS = {
 /** Whether this browser's file input can pick a folder. */
 export function canPickFolder(win) {
   const I = win && win.HTMLInputElement;
-  return !!I && "webkitdirectory" in I.prototype;
+  return hasDirectoryPicker(win) || (!!I && "webkitdirectory" in I.prototype);
+}
+
+/** Whether this browser can hand the page a directory it can follow (Chrome, Edge). */
+export function hasDirectoryPicker(win) {
+  return !!win && typeof win.showDirectoryPicker === "function";
 }
 
 /** A JSON answer, as the server would give it. */
@@ -116,6 +128,9 @@ export function startFolderMode(win, load = () => import("./folder.js")) {
     #folder-page p { margin: 4px 0; }
     #folder-page .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
     #folder-page label.pick { cursor: pointer; padding: 4px 10px; border-radius: var(--r-ctl, 3px); background: var(--pending, #0969da); color: #fff; }
+    #folder-page button.pick { border: 0; font: inherit; cursor: pointer; margin-right: 6px; }
+    #folder-page button.pick:focus-visible { outline: 2px solid var(--focus, #52709b); }
+    #folder-follow { display: block; }
     #folder-page label.pick:focus-within { outline: 2px solid var(--focus, #52709b); }
     #folder-page input[type=file] { position: absolute; width: 1px; height: 1px; opacity: 0; }
     #folder-page .muted, #folder-page footer { color: var(--muted, #696b6c); font-size: var(--t-caption, 11.5px); }
@@ -155,52 +170,149 @@ export function startFolderMode(win, load = () => import("./folder.js")) {
     no.textContent = WORDS.noPicker;
     row.appendChild(no);
   } else {
-    const label = doc.createElement("label");
+    const direct = hasDirectoryPicker(win);
+    const label = doc.createElement(direct ? "button" : "label");
     label.className = "pick";
     label.id = "folder-pick";
     const text = doc.createElement("span");
     text.textContent = WORDS.open;
-    const input = doc.createElement("input");
-    input.type = "file";
-    input.id = "folder-input";
-    input.webkitdirectory = true;
-    input.multiple = true;
-    label.append(text, input);
+    let input = null;
+    if (direct) {
+      label.type = "button";
+    } else {
+      input = doc.createElement("input");
+      input.type = "file";
+      input.id = "folder-input";
+      input.webkitdirectory = true;
+      input.multiple = true;
+    }
+    label.append(text);
+    if (input) label.append(input);
     const upload = doc.createElement("span");
     upload.className = "muted";
     upload.id = "folder-upload-note";
     upload.textContent = WORDS.upload;
+    const follow = doc.createElement("span");
+    follow.id = "folder-follow";
+    follow.className = "muted";
     row.append(label, status);
     box.insertBefore(upload, notes);
-    input.addEventListener("click", () => {
-      input.value = ""; // the same folder picked again is a change
-    });
-    input.addEventListener("change", async () => {
-      const files = input.files;
-      if (!files || !files.length) return;
-      status.textContent = WORDS.reading;
-      try {
-        reader = reader || (await load());
-        picked = await reader.takeSnapshot(files);
-      } catch (e) {
-        status.textContent = "";
-        setNotes([{ text: String((e && e.message) || e), refusal: true }]);
-        return;
-      }
+    box.insertBefore(follow, notes);
+
+    /** The page has the folder's first snapshot: show it, and wake the reads that waited. */
+    function drawn(snap) {
+      picked = snap;
       text.textContent = WORDS.again;
       box.classList.remove("empty");
       doc.documentElement.classList.remove("folder-empty");
-      h.textContent = picked.name;
+      h.textContent = snap.name;
       lead.hidden = true;
       upload.hidden = true;
-      status.textContent = `${picked.read} file${picked.read === 1 ? "" : "s"} read`;
+      if (reopen) reopen.hidden = true;
+      counted(snap);
       if (wake) {
         wake();
         wake = null;
       } else {
-        for (const s of [...sources]) s.dispatchEvent(new win.MessageEvent("changed", { data: "" }));
+        raiseChanged();
       }
-    });
+    }
+    const counted = (snap) => {
+      status.textContent = `${snap.read} file${snap.read === 1 ? "" : "s"} read`;
+    };
+    const raiseChanged = () => {
+      for (const s of [...sources]) s.dispatchEvent(new win.MessageEvent("changed", { data: "" }));
+    };
+
+    if (input) {
+      input.addEventListener("click", () => {
+        input.value = ""; // the same folder picked again is a change
+      });
+      input.addEventListener("change", async () => {
+        const files = input.files;
+        if (!files || !files.length) return;
+        status.textContent = WORDS.reading;
+        try {
+          reader = reader || (await load());
+          drawn(await reader.takeSnapshot(files));
+          follow.textContent = WORDS.needsPick;
+        } catch (e) {
+          status.textContent = "";
+          setNotes([{ text: String((e && e.message) || e), refusal: true }]);
+        }
+      });
+    }
+
+    // --- A directory handle: follow it, and keep it for the next visit ------
+    let following = null;
+    let reopen = null;
+    async function openHandle(handle) {
+      status.textContent = WORDS.reading;
+      try {
+        reader = reader || (await load());
+        if (following) following.stop();
+        following = null;
+        const opened = await reader.openHandle(handle);
+        drawn(opened);
+        follow.textContent = "";
+        reader.rememberHandle(handle).catch(() => {});
+        const f = await reader.follow(handle, opened, (e) => {
+          if (e.kind === "changed") {
+            picked = e.snapshot;
+            counted(e.snapshot);
+            raiseChanged();
+          } else {
+            follow.textContent = `Not following edits: ${e.why}. ${WORDS.again} to redraw.`;
+          }
+        });
+        following = f;
+        follow.dataset.mode = f.mode;
+        follow.textContent = f.mode === "capped" ? `Not following edits: the folder holds more than ${reader.FOLLOW_MAX} Terraform files. ${WORDS.again} to redraw.` : WORDS.following;
+      } catch (e) {
+        status.textContent = "";
+        setNotes([{ text: String((e && e.message) || e), refusal: true }]);
+      }
+    }
+    if (direct) {
+      label.addEventListener("click", async () => {
+        let handle;
+        try {
+          handle = await win.showDirectoryPicker({ mode: "read" });
+        } catch {
+          return; // the person closed the picker
+        }
+        await openHandle(handle);
+      });
+      // After a reload: offer the last folder. One click, with the browser's own permission prompt.
+      (async () => {
+        try {
+          reader = reader || (await load());
+          const last = await reader.lastHandle();
+          if (!last || picked) return;
+          reopen = doc.createElement("button");
+          reopen.type = "button";
+          reopen.className = "pick";
+          reopen.id = "folder-reopen";
+          reopen.textContent = WORDS.reopen(last.name);
+          reopen.addEventListener("click", async () => {
+            let ok = false;
+            try {
+              ok = (await last.handle.requestPermission({ mode: "read" })) === "granted";
+            } catch {
+              ok = false;
+            }
+            if (!ok) {
+              setNotes([{ text: `${last.name} could not be opened again. ${WORDS.open} to choose it.`, refusal: true }]);
+              return;
+            }
+            await openHandle(last.handle);
+          });
+          row.insertBefore(reopen, status);
+        } catch {
+          // no stored folder to offer
+        }
+      })();
+    }
   }
 
   function setNotes(items) {
