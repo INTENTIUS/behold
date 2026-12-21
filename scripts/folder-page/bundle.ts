@@ -1,0 +1,278 @@
+/**
+ * behold#1319: the folder page as a static bundle, ready for
+ * `npx wrangler deploy` as the assets-only Worker `behold-folder`.
+ *
+ *   just folder-page-bundle                   into dist-folder-page/
+ *   npx tsx scripts/folder-page/bundle.ts [--out <dir>]
+ *
+ * A person opens the page, picks a folder of Terraform or OpenTofu files
+ * with the browser's folder picker, and the page draws the graph `behold
+ * serve` draws for that folder, read in the page. The Worker serves files
+ * and runs no code; no request carries a file.
+ *
+ * The bundle:
+ *
+ *   index.html, *.js, icons/, ...   the SPA (web/), as `behold export` copies it,
+ *                                   with folder-flag.js loaded ahead of the app
+ *   folder-flag.js                  turns on folder mode (web/folder-mode.js) and
+ *                                   names the chant release the reader is from
+ *   folder.js                       src/folder-page/main.ts and what it imports,
+ *                                   bundled: chant's Terraform reader and graph IR,
+ *                                   behold's root probe, passes and painter
+ *   wasm_exec.js, main.wasm.gz      the HCL parser, as @cdktn/hcl2json ships it
+ *   LICENSE, THIRD_PARTY.md, licenses/, wrangler.jsonc, .assetsignore
+ *   _headers                        the content security policy every file is
+ *                                   served with (FOLDER_PAGE_CSP)
+ *
+ * folder.js is built from chant's published modules by subpath, with
+ * build-time aliases for the Node modules they import: `fs` to a read-only
+ * map of the picked folder (src/folder-page/fs-shim.ts), `path` to `pathe`,
+ * and `@cdktn/hcl2json` to a browser parser over the same WebAssembly
+ * (src/folder-page/hcl2json-browser.ts). Any other Node built-in fails the
+ * build, naming the import chain.
+ *
+ * Refused when the installed chant or terraform lexicon is not the release
+ * src/chant-release.ts names, so the footer's versions are the reader's.
+ */
+import { builtinModules, createRequire } from "node:module";
+import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { dirname, join, relative, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { build, type Metafile, type Plugin } from "esbuild";
+import { CHANT_RELEASE } from "../../src/chant-release.ts";
+import { GRAPHDB_WEB_FILES, copyNotices } from "../../src/export.ts";
+import { resolvedPackage } from "../../src/terraform-member.ts";
+
+const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
+const WEB = join(ROOT, "web");
+const ENTRY = "src/folder-page/main.ts";
+
+export const DEFAULT_OUT = "dist-folder-page";
+export const WORKER_NAME = "behold-folder";
+/** The wrangler the check serves the bundle with and the deploy recipe runs, pinned (the ask demo's). */
+export const WRANGLER_VERSION = "4.156.2";
+export const FOLDER_JS = "folder.js";
+export const FLAG_JS = "folder-flag.js";
+export const WASM_EXEC_JS = "wasm_exec.js";
+export const WASM_GZ = "main.wasm.gz";
+export const TERRAFORM_LEXICON = "@intentius/chant-lexicon-terraform";
+export const HCL_PARSER = "@cdktn/hcl2json";
+
+/** Ceilings `just folder-page-check` holds the bundle to. */
+export const LIMITS = {
+  folderJsMinified: 1.2 * 1000 * 1000,
+  folderJsGzipped: 320 * 1000,
+  wasm: 2.5 * 1000 * 1000,
+  directory: 10 * 1000 * 1000,
+  /** Cloudflare's limit on one static asset. */
+  asset: 25 * 1024 * 1024,
+} as const;
+
+/** Names that would let the page write a file. folder.js holds none of them. */
+export const WRITE_APIS = ["showSaveFilePicker", "createWritable", "removeEntry", "createSyncAccessHandle", '"readwrite"'] as const;
+
+/**
+ * The policy every file is served with. Nothing loads from outside the
+ * bundle; the HCL parser compiles WebAssembly ('wasm-unsafe-eval') and needs
+ * no eval; every script is a file of the bundle. Inline styles stay: the
+ * painter's SVG carries them.
+ */
+export const FOLDER_PAGE_CSP = [
+  "default-src 'self'",
+  "script-src 'self' 'wasm-unsafe-eval'",
+  "worker-src 'self'",
+  "style-src 'self' 'unsafe-inline'",
+  "img-src 'self' data:",
+  "connect-src 'self'",
+  "object-src 'none'",
+  "base-uri 'none'",
+  "form-action 'none'",
+  "frame-ancestors 'none'",
+].join("; ");
+
+/** Cloudflare's `_headers` file: every path gets the policy. Wrangler reads it and does not serve it. */
+export function headersFile(): string {
+  return `/*\n  Content-Security-Policy: ${FOLDER_PAGE_CSP}\n  X-Content-Type-Options: nosniff\n  Referrer-Policy: no-referrer\n`;
+}
+
+export class BundleRefusal extends Error {}
+
+/** The versions the reader is built from, read from the installed packages. */
+export interface ReaderVersions {
+  chant: string;
+  terraform: string;
+  parser: string;
+}
+
+/** The installed chant and terraform lexicon, refused unless they are the release src/chant-release.ts names. */
+export function readerVersions(from = join(ROOT, "src")): ReaderVersions {
+  const chant = resolvedPackage("@intentius/chant", from)?.version;
+  const terraform = resolvedPackage(TERRAFORM_LEXICON, from)?.version;
+  const parser = resolvedPackage(HCL_PARSER, from)?.version;
+  const want = { chant: CHANT_RELEASE.version, terraform: CHANT_RELEASE.lexicons[TERRAFORM_LEXICON] };
+  const wrong = [
+    chant !== want.chant ? `@intentius/chant is ${chant ?? "not installed"}, not ${want.chant}` : undefined,
+    terraform !== want.terraform ? `${TERRAFORM_LEXICON} is ${terraform ?? "not installed"}, not ${want.terraform}` : undefined,
+    parser === undefined ? `${HCL_PARSER} is not installed` : undefined,
+  ].filter(Boolean);
+  if (wrong.length) throw new BundleRefusal(`the installed reader is not the release src/chant-release.ts names (${wrong.join("; ")}); run npm ci`);
+  return { chant: chant!, terraform: terraform!, parser: parser! };
+}
+
+/** The flag script: folder mode on, the page read-only, and the versions the footer names. */
+export function flagScript(v: ReaderVersions): string {
+  return `window.__BEHOLD_FOLDER__ = ${JSON.stringify({ chant: v.chant, terraform: v.terraform, parser: v.parser })};\nwindow.__BEHOLD_PUBLIC__ = true;\n`;
+}
+
+const BUILTIN = new Set(builtinModules.flatMap((m) => [m, `node:${m}`]));
+
+/** The import chain from the entry to `file`, through the metafile's inputs. */
+export function chainTo(meta: Metafile, entry: string, file: string): string[] {
+  const parent = new Map<string, string>();
+  const queue = [entry];
+  const seen = new Set(queue);
+  while (queue.length) {
+    const f = queue.shift()!;
+    for (const i of meta.inputs[f]?.imports ?? []) {
+      if (seen.has(i.path)) continue;
+      seen.add(i.path);
+      parent.set(i.path, f);
+      queue.push(i.path);
+    }
+  }
+  const chain = [file];
+  while (parent.has(chain[0]!)) chain.unshift(parent.get(chain[0]!)!);
+  return chain;
+}
+
+/** The build-time aliases: which module each Node import becomes in folder.js. */
+export function aliases(root = ROOT): Array<{ filter: RegExp; to: string }> {
+  const req = createRequire(join(root, "package.json"));
+  return [
+    { filter: /^(node:)?fs(\/promises)?$|^fs-extra$/, to: join(root, "src", "folder-page", "fs-shim.ts") },
+    { filter: /^(node:)?path(\/posix)?$/, to: req.resolve("pathe") },
+    { filter: /^@cdktn\/hcl2json$/, to: join(root, "src", "folder-page", "hcl2json-browser.ts") },
+  ];
+}
+
+/** Bundle folder.js. Returns the code, the metafile, and every Node built-in left in it with its chain. */
+export async function bundleFolderJs(root = ROOT): Promise<{ code: string; meta: Metafile; nodeImports: string[] }> {
+  const found: Array<{ path: string; importer: string }> = [];
+  const plugin: Plugin = {
+    name: "folder-page-aliases",
+    setup(b) {
+      for (const a of aliases(root)) b.onResolve({ filter: a.filter }, () => ({ path: a.to }));
+      b.onResolve({ filter: /.*/ }, (args) => {
+        if (!BUILTIN.has(args.path)) return undefined;
+        found.push({ path: args.path, importer: args.importer });
+        return { path: args.path, external: true };
+      });
+    },
+  };
+  const r = await build({
+    entryPoints: [join(root, ENTRY)],
+    absWorkingDir: root,
+    bundle: true,
+    format: "esm",
+    platform: "browser",
+    target: "es2022",
+    minify: true,
+    write: false,
+    metafile: true,
+    legalComments: "none",
+    logLevel: "error",
+    outfile: FOLDER_JS,
+    plugins: [plugin],
+    define: { "process.env": "{}" },
+  });
+  const cwd = `${root}/`;
+  const rel = (p: string) => (p.startsWith(cwd) ? p.slice(cwd.length) : p);
+  const nodeImports = found.map((f) => `${f.path}  via  ${chainTo(r.metafile, ENTRY, rel(f.importer)).join(" > ")}`);
+  return { code: r.outputFiles[0]!.text, meta: r.metafile, nodeImports };
+}
+
+function filesUnder(dir: string): string[] {
+  const out: string[] = [];
+  const walk = (d: string) => {
+    for (const f of readdirSync(d)) {
+      const p = join(d, f);
+      if (statSync(p).isDirectory()) walk(p);
+      else out.push(relative(dir, p));
+    }
+  };
+  walk(dir);
+  return out.sort();
+}
+
+/** Whether a web/ entry is part of the page: no tests, no type declarations, no fixtures, no graph-database pane. */
+export function servesWebFile(name: string): boolean {
+  if (name === "index.html" || name === "__fixtures__") return false;
+  if (name.endsWith(".test.js") || name.endsWith(".d.ts")) return false;
+  return !(GRAPHDB_WEB_FILES as readonly string[]).includes(name);
+}
+
+export interface BundleResult {
+  out: string;
+  files: Array<{ path: string; bytes: number }>;
+  versions: ReaderVersions;
+  folderJs: { bytes: number };
+}
+
+export async function buildFolderPageBundle(o: { out: string; root?: string }): Promise<BundleResult> {
+  const root = o.root ?? ROOT;
+  const versions = readerVersions(join(root, "src"));
+  const js = await bundleFolderJs(root);
+  if (js.nodeImports.length) throw new BundleRefusal(`${ENTRY} imports Node built-ins (${js.nodeImports.length}):\n  ${js.nodeImports.join("\n  ")}`);
+  const writes = WRITE_APIS.filter((w) => js.code.includes(w));
+  if (writes.length) throw new BundleRefusal(`${FOLDER_JS} names a file-writing API: ${writes.join(", ")}`);
+
+  const out = resolve(o.out);
+  mkdirSync(out, { recursive: true });
+  for (const f of readdirSync(WEB)) {
+    if (servesWebFile(f)) cpSync(join(WEB, f), join(out, f), { recursive: true });
+  }
+  // The flag is a file the page loads ahead of the app's module, as `behold export`'s static.js is: script-src 'self' runs it.
+  const html = readFileSync(join(WEB, "index.html"), "utf8").replace(/<\/head>/i, `  <script src="./${FLAG_JS}"></script>\n  </head>`);
+  writeFileSync(join(out, "index.html"), html);
+  writeFileSync(join(out, FLAG_JS), flagScript(versions));
+  writeFileSync(join(out, FOLDER_JS), js.code);
+  const parser = resolvedPackage(HCL_PARSER, join(root, "src"))!;
+  copyFileSync(join(parser.dir, "wasm", "wasm_exec.js"), join(out, WASM_EXEC_JS));
+  copyFileSync(join(parser.dir, WASM_GZ), join(out, WASM_GZ));
+  copyNotices(out, root);
+  writeFileSync(join(out, "wrangler.jsonc"), `${JSON.stringify({ $schema: "node_modules/wrangler/config-schema.json", name: WORKER_NAME, compatibility_date: "2025-06-01", assets: { directory: "." } }, null, 2)}\n`);
+  writeFileSync(join(out, ".assetsignore"), ".wrangler\n.assetsignore\nwrangler.jsonc\n");
+  writeFileSync(join(out, "_headers"), headersFile());
+
+  const files = filesUnder(out).map((path) => ({ path, bytes: statSync(join(out, path)).size }));
+  const big = files.filter((f) => f.bytes > LIMITS.asset);
+  if (big.length) throw new BundleRefusal(`over Cloudflare's 25 MiB for one asset: ${big.map((f) => `${f.path} (${f.bytes} bytes)`).join(", ")}`);
+  return { out, files, versions, folderJs: { bytes: Buffer.byteLength(js.code) } };
+}
+
+async function main(argv: string[]): Promise<number> {
+  const i = argv.indexOf("--out");
+  const out = resolve(i >= 0 && argv[i + 1] ? argv[i + 1]! : join(ROOT, DEFAULT_OUT));
+  const r = await buildFolderPageBundle({ out });
+  const mib = (n: number) => `${(n / 1024 / 1024).toFixed(2)} MiB`;
+  const total = r.files.reduce((s, f) => s + f.bytes, 0);
+  const near = relative(process.cwd(), out);
+  const at = near && !near.startsWith("..") ? near : out;
+  process.stdout.write(
+    `folder-page bundle → ${out}\n  ${r.files.length} files, ${mib(total)}; ${FOLDER_JS} ${(r.folderJs.bytes / 1024).toFixed(1)} KiB minified\n` +
+      `  reader: @intentius/chant ${r.versions.chant}, ${TERRAFORM_LEXICON} ${r.versions.terraform}, ${HCL_PARSER} ${r.versions.parser}\n` +
+      `  Check:  just folder-page-check ${at}\n` +
+      `  Serve:  node scripts/serve-static.mjs ${at} 4714\n`,
+  );
+  return 0;
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+  main(process.argv.slice(2)).then(
+    (code) => process.exit(code),
+    (e) => {
+      process.stderr.write(`folder-page bundle: ${e instanceof BundleRefusal ? e.message : ((e as Error).stack ?? String(e))}\n`);
+      process.exit(e instanceof BundleRefusal ? 2 : 1);
+    },
+  );
+}

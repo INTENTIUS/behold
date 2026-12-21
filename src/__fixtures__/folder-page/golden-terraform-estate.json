@@ -1,0 +1,11 @@
+{
+  "fixture": "terraform-estate",
+  "detail": 2,
+  "nodes": [
+    "terraform-estate/baseline/aws_iam_policy.boundary",
+    "terraform-estate/prod/aws_s3_bucket.artifacts",
+    "terraform-estate/prod/module.desk_operator",
+    "terraform-estate/prod/module.desk_operator/aws_iam_role.this"
+  ],
+  "edges": []
+}

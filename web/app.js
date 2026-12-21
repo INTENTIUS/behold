@@ -8,6 +8,7 @@
 // floating control panel's chrome (panel.js — drag/snap/collapse/tabs, persisted
 // position), and the theme picker into the panel's View-tab slot (a stable element
 // renderPanelView never rewrites, so the select mounts once and survives re-renders).
+import "./folder-mode.js"; // behold#1319: first, so a folder page answers its own reads before any is made
 import "./view-repo.js"; // behold#571: first, so every read carries the page's ?repo=
 import { createRefreshQueue } from "./refresh-queue.js";
 import { indexCompositeMembers } from "./composite-members.js";

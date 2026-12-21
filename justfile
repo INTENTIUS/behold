@@ -268,6 +268,29 @@ ask-demo-deploy:
     npx tsx scripts/ask-demo/bundle.ts --out dist-ask-demo
     cd dist-ask-demo && npx --yes wrangler@4.156.2 deploy
 
+# behold#1319: the folder page as a static bundle in dist-folder-page/ (or the
+# folder given): the SPA in folder mode, folder.js (chant's Terraform reader,
+# behold's passes and painter, bundled for the browser), the HCL parser's
+# WebAssembly, and the _headers its content security policy is served with.
+folder-page-bundle out="dist-folder-page":
+    npx tsx scripts/folder-page/bundle.ts --out {{out}}
+
+# behold#1319: check the folder page bundle. Without --url it serves
+# dist-folder-page/ (or the folder given) with scripts/serve-static.mjs, or
+# `--serve wrangler`, checks the sizes, the files and their headers, then picks
+# src/__fixtures__/terraform-estate in headless Chrome and checks the graph and
+# every request. `--offline` stops after the files. After a deploy:
+#   just folder-page-check --url https://behold-folder.intentius.workers.dev
+folder-page-check *args:
+    npx tsx scripts/folder-page/check.ts {{args}}
+
+# behold#1319: build the folder page and deploy it as the behold-folder Worker
+# (https://behold-folder.intentius.workers.dev). A person runs this, logged in
+# to Cloudflare with `npx wrangler login`.
+folder-page-deploy:
+    npx tsx scripts/folder-page/bundle.ts --out dist-folder-page
+    cd dist-folder-page && npx --yes wrangler@4.156.2 deploy
+
 # behold#490: terragucci's example painted from example-terragucci-reports,
 # through the real server and the real Terraform read. Needs TERRAGUCCI (a
 # terragucci checkout) and the terraform lexicon beside behold; skips without.

@@ -300,25 +300,9 @@ const firstLine = (e: unknown): string => {
   return (m ? m[1] : msg).split("\n")[0].trim().slice(0, 160);
 };
 
-/**
- * `composeStacks`, with each node's `component` (chant#5403, the Pulumi
- * component that registered it) put under its member's name too: pinhole
- * namespaces ids and `compositeInstance`, and `component` passes through its
- * spread as the member's own id. Only an id the composed estate has is
- * rewritten. Composition builds new nodes, so the members' cached IRs are
- * untouched (behold#1227).
- */
-export function composeMembers(stacks: Parameters<typeof composeStacks>[0]): GraphIR {
-  const ir = composeStacks(stacks);
-  const ids = new Set(ir.nodes.map((n) => n.id));
-  const names = stacks.map((s) => s.name);
-  for (const n of ir.nodes as Array<{ id: string; component?: string }>) {
-    if (typeof n.component !== "string") continue;
-    const name = names.find((m) => n.id.startsWith(`${m}/`));
-    if (name && ids.has(`${name}/${n.component}`)) n.component = `${name}/${n.component}`;
-  }
-  return ir;
-}
+// behold#1319: in src/compose-members.ts, which the folder page bundles.
+export { composeMembers } from "./compose-members.ts";
+import { composeMembers } from "./compose-members.ts";
 
 /**
  * pinhole's `composeStacks` namespaces node ids (`<stack>/<id>`) and
