@@ -1,6 +1,6 @@
 // behold#1308: the Policy tab's views and the Check query. The DOM is app.js's; these are the pure parts.
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { blockElement, blockId, changeElement, CHECK_HELP, checkUrl, findingElement, ledgerDenials, PICKS_MAX, policyViews, renderPolicyPanel } from "./policy-panel.js";
+import { blockElement, blockId, changeElement, CHECK_HELP, checkUrl, findingElement, ledgerDenials, NO_PLAN_CHOSEN, PICKS_MAX, policyViews, renderPolicyPanel } from "./policy-panel.js";
 import { OFF_GRAPH, skippedOff } from "./policy-marks.js";
 import { FakeEl } from "../src/__fixtures__/fake-el.js";
 import { fromLocalCheck, fromReportRoot } from "../src/policy-view.ts";
@@ -250,10 +250,15 @@ describe("the Policy tab for a demo", () => {
     expect(box.find("policy-rule")[0].href).toBe("vscode://file/p/policy/r.ts");
   });
 
+  it("asks for one of the saved plans when none is chosen", () => {
+    expect(NO_PLAN_CHOSEN).toMatchObject({ error: "No plan is chosen.", pick: true });
+  });
+
   it("shows a check running again as a pill, and a passing one with no findings", () => {
     const box = blockElement({ ...local([]), pending: true }, NOW, ui());
     expect(box.find("policy-pending")[0].textContent).toBe("rechecking");
-    expect(box.find("policy-status")[0].textContent).toBe("passed");
+    expect(box.find("policy-status")[0].textContent).toBe("allowed");
+    expect(box.find("policy-pill-passed")[0].textContent).toBe("0 denials · 0 warnings");
     expect(box.find("policy-finding")).toHaveLength(0);
   });
 });

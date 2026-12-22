@@ -37,8 +37,9 @@ function saveState() {
 }
 
 // #186: no fixed chrome above the graph any more — top snap is the plain margin.
+// The folder page's bar takes the top of the window; it says how much in --top-bar.
 function topEdge() {
-  return MARGIN;
+  return MARGIN + (parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--top-bar")) || 0);
 }
 
 function applyPosition() {

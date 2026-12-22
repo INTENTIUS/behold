@@ -8,6 +8,10 @@
  *                  "dir": "example-...",
  *                  "check": { "plan": "plans/prod.json", "policy": "policy" } } ] }
  *
+ * `fixed` names the demo that is this one repaired, and that one names this in
+ * `broken`. The page links each to the other, and lists only the first on its
+ * first screen.
+ *
  * `check` is optional: the saved plan and the policy path the page's Policy
  * tab runs once the demo is drawn, relative to `dir`.
  *
@@ -43,6 +47,9 @@ export interface Demo {
   description: string;
   dir: string;
   check?: { plan: string; policy: string };
+  /** The same demo repaired, and the one a repaired demo was made from. Each names the other. */
+  fixed?: string;
+  broken?: string;
 }
 export interface DemoFile {
   path: string;
@@ -107,6 +114,10 @@ export function readDemos(root: string, file = join(root, DEMOS_FILE)): ReadDemo
   }
   if (!Array.isArray(listed)) throw new DemoRefusal(`${file} has no "demos" list`);
   const seen = new Set<string>();
+  for (const d of listed as Demo[])
+    for (const [to, back] of [["fixed", "broken"], ["broken", "fixed"]] as const)
+      if (d?.[to] !== undefined && !(listed as Demo[]).some((o) => o?.name === d[to] && o[back] === d.name))
+        throw new DemoRefusal(`the demo ${JSON.stringify(d.name)} is not usable: its "${to}" is not a listed demo that names it as "${back}"`);
   return listed.map((d: Demo): ReadDemo => {
     const refuse = (why: string): never => {
       throw new DemoRefusal(`the demo ${JSON.stringify(d?.name)} is not usable: ${why}`);

@@ -667,6 +667,8 @@ export async function checkGraphPage(base: string, files: ReadonlySet<string> | 
     await page.click("#folder-ask");
     const pane = await graphReady(page);
     out.push(pane.error ? fail(`the graph database pane said: ${pane.error}`) : pass(`the pane opened in ${((Date.now() - t0) / 1000).toFixed(1)} s with ${pane.engine} over ${pane.counts}`));
+    // The questions about a resource wait for one to be picked: a VPC, which others depend on.
+    await page.evaluate(`(() => { const s = document.getElementById("folder-graph-node"); s.selectedIndex = Math.max(1, [...s.options].findIndex((o) => /aws_vpc\\./.test(o.value))); s.dispatchEvent(new Event("change")); })()`);
     await page.click('#folder-graph [data-question="dependents-all"]');
     const answer = await until<GraphPaneSeen>(page, GRAPH_PANE, (g) => !!g.error || g.rows.length > 0, 30_000, "the question's answer");
     out.push(answer.rows.length ? pass(`"${answer.asked}" answered ${answer.rows.length} rows`) : fail(`the question answered no rows: ${answer.error}`));

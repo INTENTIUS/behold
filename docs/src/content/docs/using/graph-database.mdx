@@ -162,7 +162,7 @@ Check a saved plan in the **Policy** tab, or with `GET /api/policy/check`, and t
 | `no-findings` | The resources with no finding on them or on what they depend on, in the Terraform roots that findings were placed in. |
 | `findings-by-rule` | Each rule's count, and the resources it flags. |
 
-These are behold's own (`origin: "behold"`), listed while findings are loaded. They need no resource: `ask` takes `template` alone, and `GET /api/graphdb/template` takes `name` without `node`.
+These are behold's own (`origin: "behold"`), listed while findings are loaded. After a check that found nothing, only `findings-denied` is listed, and it answers that nothing is denied. They need no resource: `ask` takes `template` alone, and `GET /api/graphdb/template` takes `name` without `node`.
 
 ```json
 { "template": "denied-dependents" }

@@ -4,6 +4,8 @@ A small shop on AWS, written as a chant project in TypeScript with three
 planted faults. [`example-shop-terraform`](../example-shop-terraform) is the
 same shop in Terraform with the same faults. Open both and compare the two
 graphs and their findings.
+[`example-shop-chant-fixed`](../example-shop-chant-fixed) is this shop with the
+faults repaired.
 
 It is declared only: no cloud account and no Docker.
 

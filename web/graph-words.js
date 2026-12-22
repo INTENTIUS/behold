@@ -19,7 +19,7 @@ export const CAPTIONS = {
   findings: "Questions about what the checks found.",
   cypher: "Write your own query. It can only read. For example:",
   resolve: "Type a whole name, id, address or cloud id. Resolve lists the resources it matches, and the questions you can ask when there is one.",
-  answer: "Click a question or ask your own. The answer shows here as a picture and a table.",
+  answer: "Click a question or ask your own. The answer shows here as a table and a picture.",
   sources: "What was read to build this graph, and when.",
 };
 
@@ -29,6 +29,8 @@ export const EXAMPLE = { label: "findings and what they flag", cypher: "MATCH (f
 /** What to do when no finding is loaded, by where the pane runs. */
 export const NO_FINDINGS = {
   folder: "No findings are loaded. Check a plan in the Policy tab, or open the Audit tab, then ask again.",
+  checked: "Nothing is denied, and there are no warnings.",
+  clean: "Nothing is denied. chant's checks read the source and found nothing.",
   serve: "No findings are loaded. Check a plan in the estate view's Policy tab, then come back here.",
   bundle: "This export holds no findings. `behold export --graphdb --check <plan>` adds them.",
 };
@@ -64,7 +66,7 @@ export const QUESTIONS = {
       notOnGraph: "why the finding has no card; empty when it has one",
       finding: "the finding's id, which “What a finding affects” asks for",
     },
-    none: "Nothing is denied. “Findings by rule” lists the warnings.",
+    none: "Nothing is denied. If there are warnings, “Findings by rule” lists them.",
   },
   "finding-affects": {
     says: "The resource this finding flags, and everything that depends on it, nearest first.",
@@ -98,6 +100,7 @@ export const QUESTIONS = {
   ownership: {
     says: "Who owns this resource, and which other sources hold the same object.",
     columns: { key: "the resource, by its full key", ownership: "chant's verdict: owned or foreign; empty when it is not known", engineOwnership: "the engine's verdict: bound, unowned, pending or foreign", facts: "what the source recorded about it", observedAt: "when it was read live; empty for declared source", sameObject: "the same object in other sources" },
+    none: "Nothing here says who owns it. This graph was read from source files, and an owner is known only once live state or an engine's state is read.",
   },
   "same-object": {
     says: "The same cloud object in other sources, matched by its cloud id.",
@@ -112,6 +115,7 @@ export const QUESTIONS = {
   history: {
     says: "The version of this resource that is loaded, and what its record says of earlier ones.",
     columns: { key: "the resource, by its full key", facts: "what the source recorded about it", version: "the version loaded; empty for declared source", observedAt: "when it was read live; empty for declared source" },
+    none: "No version of it is recorded. This graph was read from source files, and a version comes with a live read.",
   },
 };
 

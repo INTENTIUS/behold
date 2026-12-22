@@ -98,6 +98,9 @@
       #inspect dt { color: var(--muted); font-size: var(--t-caption); margin-top: var(--s3); }
       #inspect dd { margin: 2px 0 0; font: var(--t-body)/1.45 var(--font-mono); overflow-wrap: anywhere; }
       #inspect p { font-size: var(--t-body); }
+      /* A card's own block of the file it is declared in. */
+      #inspect .source-at { font: var(--t-caption)/1.45 var(--font-mono); color: var(--muted); overflow-wrap: anywhere; }
+      #inspect .source-block { margin: var(--s1) 0 0; padding: var(--s2) var(--s3); background: var(--well); border-radius: var(--r-ctl); font: var(--t-caption)/1.5 var(--font-mono); white-space: pre; overflow-x: auto; user-select: text; }
       /* #192: the queried-address diagnosis line — a request path, so mono. */
       #inspect p.queried { color: var(--muted); font: var(--t-caption)/1.45 var(--font-mono);
         overflow-wrap: anywhere; margin-top: 2px; }
@@ -246,6 +249,8 @@
       #graph-legend .gl-row { display: flex; align-items: center; gap: 8px; }
       #graph-legend .gl-row .grow { flex: 1; }
       #graph-legend .gl-count { color: var(--muted); font-family: var(--font-mono); }
+      #graph-legend .gl-say { color: var(--muted); margin-bottom: 4px; }
+      #graph-legend.key .gl-row .grow { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
       #graph-legend .gl-sub { color: var(--muted); margin-top: 6px; }
       #graph-legend .gl-fills { display: inline-flex; gap: 2px; }
       #graph-legend .gl-fills i { width: 8px; height: 12px; border-radius: 2px; display: inline-block; }
@@ -411,6 +416,8 @@
          the warning tone (--foreign), on the left bar the other panels use (.ws-gate's inset bar, behold#571). */
       #panel-body #tab-policy.active { display: flex; flex-direction: column; gap: var(--s3); font-size: var(--t-caption); }
       #tab-policy .tg-legend { color: var(--muted); }
+      :is(#tab-policy, #tab-audit) .tab-about { margin: 0; color: var(--muted); line-height: 1.4; }
+      :is(#tab-policy) .policy-form input::placeholder { color: var(--muted); font-family: var(--font-ui); font-style: italic; }
       #panel-body #tab-audit.active { display: flex; flex-direction: column; gap: var(--s3); font-size: var(--t-caption); overflow-wrap: anywhere; }
       #tab-audit .tg-legend { color: var(--muted); }
       #tab-audit .tg-refusal { color: var(--degraded); font-weight: 600; }
@@ -430,15 +437,18 @@
       #tab-policy .policy-pending { border-style: dashed; }
       #tab-policy .policy-block { background: var(--panel); border: 1px solid var(--line); border-radius: var(--r-ctl); padding: var(--s2) var(--s3); display: flex; flex-direction: column; gap: var(--s2); }
       #tab-policy .policy-block.policy-failed { --bar: var(--bar-degraded); }
+      #tab-policy .policy-block.policy-allowed { --bar: var(--bar-managed); }
       #tab-policy .policy-head { display: flex; align-items: center; gap: var(--s2); min-width: 0; }
       #tab-policy .policy-status { flex: none; font-weight: 700; text-transform: uppercase; letter-spacing: .04em; font-size: 0.85em; padding: 2px var(--s1); border-radius: var(--r-ctl); color: var(--bg); background: var(--bar-neutral); }
       #tab-policy .policy-status-denied, #tab-policy .policy-status-error { background: var(--bar-degraded); }
+      #tab-policy .policy-status-passed { background: var(--bar-managed); }
       #tab-policy .policy-root { font: 600 var(--t-caption) var(--font-mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; flex: 1; }
       #tab-policy .policy-clear { flex: none; background: none; border: none; color: var(--muted); cursor: pointer; font-size: var(--t-body); line-height: 1; padding: 0 2px; }
       #tab-policy .policy-clear:hover { color: var(--fg); }
       #tab-policy .policy-counts { display: flex; flex-wrap: wrap; gap: var(--s1); }
       #tab-policy .policy-pill { font-size: 0.9em; padding: 1px var(--s2); border-radius: 999px; border: 1px solid var(--line); color: var(--muted); font-variant-numeric: tabular-nums; }
       #tab-policy .policy-pill-failed { color: var(--degraded); border-color: var(--degraded); font-weight: 600; }
+      #tab-policy .policy-pill-passed { color: var(--managed); border-color: var(--managed); font-weight: 600; }
       #tab-policy .policy-pill-warning { color: var(--foreign); border-color: var(--foreign); font-weight: 600; }
       #tab-policy .policy-error { color: var(--degraded); overflow-wrap: anywhere; white-space: pre-wrap; font-family: var(--font-mono); }
       #tab-policy .policy-rules { color: var(--muted); overflow-wrap: anywhere; }
@@ -897,6 +907,15 @@
       .static #panel-tabs button[data-tab="substrates"], .static #panel-body section[data-tab="substrates"],
       .static:not(.static-history) #panel-tabs button[data-tab="deploy"], .static:not(.static-history) #panel-body section[data-tab="deploy"],
       .static .lanes-link { display: none !important; }
+      /* The folder page: five tabs in one row, the theme and the picture's options folded, one line under the panel. */
+      .folder #panel-tablist { display: flex; }
+      .folder #panel-tabs button[data-tab] { flex: 1 1 auto; padding: var(--s2) 1px; }
+      #panel-tips[hidden] { display: none; }
+      #panel-more { margin-top: var(--s4); }
+      #panel-more > summary, #foot-details > summary { cursor: pointer; color: var(--muted); font: 600 var(--t-caption)/1.4 var(--font-ui); }
+      #foot-details > summary { font-weight: 400; }
+      #foot-line { margin: 0 0 2px; font: var(--t-caption)/1.45 var(--font-ui); color: var(--fg); }
+      #foot-details > span { display: block; }
       .embed #panel.collapsed { width: auto; }
       .embed #panel.collapsed #panel-tabs { gap: var(--s1); padding: 2px var(--s1); }
       /* #569: ?embed=1&bare=1, the kiosk's frame: the graph alone. Nothing to

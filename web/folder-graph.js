@@ -7,6 +7,7 @@
 // in the page: `refresh()` reads the folder again after a new pick, a followed
 // edit or a policy check, and asks the last question again.
 import { initGraphPane, templateControl } from "./graph-query.js";
+import { undrawnLine } from "./folder-words.js";
 import { NO_FINDINGS, asksFindings, findingsName } from "./graph-words.js";
 
 export const GRAPH_WORDS = {
@@ -14,6 +15,8 @@ export const GRAPH_WORDS = {
   loading: "Loading the graph database into this page. It is a 24 MB file, fetched once; your folder stays here.",
   building: "Building the database from this folder…",
   about: "Ask about",
+  pick: "pick a resource",
+  pickFirst: "Pick a resource above first.",
   none: (id) => `There is no question ${id} here.`,
   reload: "Reload the page and open the folder again.",
   /** Shown over the answer to a question the address named. */
@@ -31,17 +34,10 @@ export function runsHere(t, node) {
   return !!node && (!t.sources || t.sources.includes(node.source)) && (!t.kinds || t.kinds.includes(node.kind));
 }
 
-/** The resource a question starts from when none is chosen: the one most references point at, so its answer has something to show, and a variable or an output only when there is nothing else. */
-export function firstNode(nodes) {
-  const things = nodes.filter((n) => !/::(Variable|Local|Output|Provider|Settings)$/.test(n.kind));
-  return (things.length ? things : nodes).reduce((best, n) => (!best || n.dependents > best.dependents ? n : best), null);
-}
-
 /* c8 ignore start: the DOM half, driven by the page */
 const MARKUP = `
   <header>
     <h1></h1>
-    <span id="g-peer" class="g-muted"></span>
     <span id="g-counts" class="g-muted"></span>
     <button id="folder-graph-close" type="button">Close</button>
     <p id="g-intro" class="g-caption"></p>
@@ -78,7 +74,7 @@ const MARKUP = `
       <p class="g-caption" data-caption="sources"></p>
       <pre id="g-sources"></pre>
       <pre id="g-notes"></pre>
-      <details class="g-schema"><summary>What is in here</summary><div id="g-schema"></div></details>
+      <details class="g-schema"><summary>What is in here</summary><div id="g-schema"></div><p class="g-caption">Engine: <span id="g-peer"></span></p></details>
     </section>
     <section>
       <p id="folder-graph-from" role="status" hidden></p>
@@ -86,16 +82,18 @@ const MARKUP = `
       <div id="g-about"></div>
       <a id="g-link" hidden></a>
       <pre id="g-error"></pre>
-      <div id="g-draw"></div>
       <div id="g-rows"></div>
+      <div id="g-draw"></div>
     </section>
   </div>`;
 
 const STYLE = `
-  #folder-graph { position: fixed; z-index: 1001; inset: 42vh 20px 20px; display: flex; flex-direction: column; background: var(--bg, #f6f7f4); color: var(--fg, #24292f);
+  #folder-graph { position: fixed; z-index: 1001; inset: 40vh 12px 12px; display: flex; flex-direction: column; background: var(--bg, #f6f7f4); color: var(--fg, #24292f);
     border: 1px solid var(--line, #dcddde); border-radius: var(--r-shell, 10px); box-shadow: 0 4px 24px rgba(0,0,0,.25); font: 14px/1.45 var(--font-ui, system-ui, sans-serif); }
   #folder-graph[hidden] { display: none; }
-  @media (max-height: 700px), (max-width: 800px) { #folder-graph { inset: 20px; } }
+  @media (max-height: 700px), (max-width: 800px) { #folder-graph { inset: calc(var(--top-bar, 0px) + 12px) 12px 12px; } }
+  /* While the pane is open the graph has the part of the window above it, and opens its view there. */
+  @media (min-height: 701px) and (min-width: 801px) { html.folder-asking #app { height: calc(40vh - var(--top-bar, 0px)); } html.folder-asking #graph-legend { display: none; } }
   #folder-graph-from { margin: 10px 0 0; padding: 6px 10px; border-left: 3px solid var(--pending, #0969da); background: var(--panel, #ebecec); }
   #folder-graph header { display: flex; flex-wrap: wrap; gap: 6px 16px; align-items: baseline; padding: 12px 16px; border-bottom: 1px solid var(--line, #dcddde); }
   #folder-graph header button { margin: 0 0 0 auto; }
@@ -131,6 +129,7 @@ const STYLE = `
   #folder-graph td.g-id span { display: block; max-width: 12ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   #folder-graph ul { margin: 6px 0 0; padding-left: 18px; font: 12px/1.4 var(--font-mono, monospace); }
   #folder-graph #g-draw svg { max-width: 100%; height: auto; display: block; }
+  #folder-graph #g-draw { margin-top: 12px; }
   #folder-graph .g-edge { stroke: var(--edge, #87898d); stroke-width: 1.4; }
   #folder-graph .g-edge.derived { stroke-dasharray: 5 4; stroke: var(--foreign, #4d2d00); }
   #folder-graph .g-edge.row { stroke: var(--fg, #24292f); stroke-opacity: .7; }
@@ -144,9 +143,9 @@ const STYLE = `
 
 /**
  * Mount the pane on `doc` over `pane` (src/folder-page/graph.ts `createGraphPane`).
- * `selected()` is the id of the card selected on the graph, or null.
+ * `selected()` is the id of the card selected on the graph, or null; `drawn()` is the graph on screen.
  */
-export function mountFolderGraph(doc, pane, { selected = () => null } = {}) {
+export function mountFolderGraph(doc, pane, { selected = () => null, drawn = () => null } = {}) {
   const style = doc.createElement("style");
   style.textContent = STYLE;
   doc.head.appendChild(style);
@@ -172,7 +171,7 @@ export function mountFolderGraph(doc, pane, { selected = () => null } = {}) {
   const busy = (words) => {
     $("folder-graph-loading").textContent = words;
     $("folder-graph-loading").hidden = !words;
-    for (const b of box.querySelectorAll("form button, #folder-questions button")) b.disabled = !!words;
+    for (const b of box.querySelectorAll("form button, #folder-questions button")) b.disabled = !!words || !!b.dataset.needsNode;
   };
   const base = initGraphPane(doc, pane.fetchJson, { bundle: { estate: null, searches: [] }, viewLinks: false, where: "folder" });
   const from = (words) => {
@@ -198,6 +197,11 @@ export function mountFolderGraph(doc, pane, { selected = () => null } = {}) {
         b.dataset.question = t.name;
         b.textContent = templateControl(t).label.replace(/ \(Cypher\)$/, "");
         if (t.note) b.title = t.note;
+        if (!node && t.start !== "findings") {
+          b.disabled = true;
+          b.dataset.needsNode = "1";
+          b.title = GRAPH_WORDS.pickFirst;
+        }
         b.addEventListener("click", () => {
           from("");
           void run(t, node ? node.key : "");
@@ -205,7 +209,8 @@ export function mountFolderGraph(doc, pane, { selected = () => null } = {}) {
         host.appendChild(b);
       }
     };
-    const here = templates.filter((t) => runsHere(t, node));
+    // With no resource picked, the questions about one show, and wait for it.
+    const here = templates.filter((t) => runsHere(t, node) || (!node && t.language === "cypher"));
     list($("folder-node-questions"), here.filter((t) => t.start !== "findings"));
     list($("folder-finding-questions"), here.filter((t) => t.start === "findings"));
     $("folder-questions").hidden = !here.length;
@@ -233,22 +238,24 @@ export function mountFolderGraph(doc, pane, { selected = () => null } = {}) {
     loaded = true;
     const { peer, counts, sources } = status.body;
     $("g-peer").textContent = peer?.available ? `LadybugDB ${peer.version ?? ""}`.trim() : "";
-    $("g-counts").textContent = `${counts.resources} resources, ${counts.refs} edges${counts.findings ? `, ${counts.findings} ${findingsName(sources)}` : ""}`;
+    const undrawn = undrawnLine(list, drawn());
+    $("g-counts").textContent = `${counts.resources} resources, ${counts.refs} edges${counts.findings ? `, ${counts.findings} ${findingsName(sources)}` : ""}${undrawn ? `. ${undrawn}` : ""}`;
     base.showStatus(status.body);
     nodes = list;
     templates = catalog.body.templates || [];
     const select = $("folder-graph-node");
     const had = select.value;
     select.textContent = "";
+    select.add(new Option(GRAPH_WORDS.pick, ""));
     for (const n of nodes) select.add(new Option(n.key, n.key));
-    const start = [wanted?.node, picked, had, selected()].find((k) => k && nodes.some((n) => n.key === k)) || firstNode(nodes)?.key;
-    if (start) select.value = start;
+    select.value = [wanted?.node, picked, had, selected()].find((k) => k && nodes.some((n) => n.key === k)) || "";
     questions();
     busy("");
     if (wanted) {
       const t = templates.find((x) => x.name === wanted.id);
       const node = nodes.find((n) => n.key === select.value);
-      if (!t) said(asksFindings(wanted.id) ? NO_FINDINGS.folder : GRAPH_WORDS.none(wanted.id)); // kept: a policy check still running brings the findings' questions
+      if (!t) said(asksFindings(wanted.id) ? (sources.some((s) => s.scopeKey.startsWith("lint/")) ? NO_FINDINGS.clean : NO_FINDINGS.folder) : GRAPH_WORDS.none(wanted.id)); // kept: a policy check still running brings the findings' questions
+      else if (!node && t.start !== "findings" && t.language === "cypher") said(GRAPH_WORDS.pickFirst);
       else if (!runsHere(t, node)) said(GRAPH_WORDS.serve(t.title));
       else {
         from(wanted.link ? GRAPH_WORDS.fromLink(wanted.link.demo, wanted.link.check) : "");
@@ -267,6 +274,7 @@ export function mountFolderGraph(doc, pane, { selected = () => null } = {}) {
   });
   const close = () => {
     box.hidden = true;
+    doc.documentElement.classList.remove("folder-asking");
   };
   $("folder-graph-close").addEventListener("click", close);
   box.addEventListener("keydown", (e) => {
@@ -277,6 +285,7 @@ export function mountFolderGraph(doc, pane, { selected = () => null } = {}) {
     /** Open the pane; `ask` is a question's id to run, on `node` when it takes one. */
     async open(ask) {
       box.hidden = false;
+      doc.documentElement.classList.add("folder-asking");
       $("folder-graph-close").focus();
       if (ask) wanted = ask;
       // Read again each time: an audit run since adds its findings, and an unchanged folder is not built twice.

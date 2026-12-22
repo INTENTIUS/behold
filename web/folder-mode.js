@@ -45,6 +45,12 @@ const BROWSERS = "Chrome, Edge, Firefox or Safari";
 
 /** The words the page shows, each once. */
 export const WORDS = {
+  name: "behold",
+  tagline: "Your infrastructure code as a graph, read from the files.",
+  purpose: "See what a change touches and what a policy check denies, before apply.",
+  docs: "Docs",
+  source: "Source",
+  notes: "Notes",
   title: "Draw a folder from your machine",
   // A page built from a chant that reads no other folder in a browser.
   titleTerraform: "Draw a Terraform or OpenTofu folder",
@@ -61,8 +67,13 @@ export const WORDS = {
   reading: "reading…",
   ask: "Ask the graph",
   demos: "Or draw an example:",
+  fixed: "See it repaired",
+  broken: "See it with the faults",
   noDemo: (name) => `There is no demo named “${name}” here.`,
 };
+
+/** The product's docs and repository (docs/astro.config.mjs, package.json). */
+export const LINKS = { docs: "https://intentius.io/behold/using/folder-page/", source: "https://github.com/INTENTIUS/behold" };
 
 /** The address's demo, its question, and the query with the demo's own check written in: the Policy tab runs what `?check=` names. */
 export function demoAddress(search, demos) {
@@ -79,6 +90,19 @@ export function demoAddress(search, demos) {
   // A question in the address is asked of the checked demo: the questions about findings exist only once a check ran.
   const own = (asked.includes("1") || ask) && demo && demo.check ? [demo.check] : [];
   return { name, demo, ask, search: writeCheckQuery(search, own) };
+}
+
+/** The address of a demo's repaired twin, or of the one with the faults, and the link's words. A check or a question in the address goes with it. */
+export function twinLink(demo, demos, search, ask = null) {
+  const to = demo && (demos || []).find((d) => d.name === (demo.fixed || demo.broken));
+  if (!to) return null;
+  const q = new URLSearchParams({ demo: to.name });
+  if (new URLSearchParams(search || "").has(CHECK_PARAM)) q.set(CHECK_PARAM, "1");
+  if (ask) {
+    q.set("ask", ask.id);
+    if (ask.node) q.set("node", ask.node);
+  }
+  return { href: `./?${q}`, words: demo.fixed ? WORDS.fixed : WORDS.broken };
 }
 
 /** Read a demo's files from beside the page: its index, then each file, a few at a time. A file listed by name only is not asked for. */
@@ -164,6 +188,7 @@ export function startFolderMode(win, load = () => import("./folder.js"), loadGra
   const firstPick = new Promise((ok) => (wake = ok));
   const demos = Array.isArray(flag.demos) ? flag.demos : [];
   const asked = demoAddress(win.location.search, demos);
+  const askedFirst = asked.ask;
   // Before the app reads its address: this module runs first (web/app.js).
   if (asked.search !== win.location.search) setAddress(asked.search);
 
@@ -186,7 +211,7 @@ export function startFolderMode(win, load = () => import("./folder.js"), loadGra
       loadGraph().then(([ui, db]) => {
         let shown = null;
         const pane = db.createGraphPane({ version: () => reader.graphVersion(), source: () => reader.graphSource() }, (bytes) => shown && shown.loading(bytes));
-        shown = ui.mountFolderGraph(doc, pane, { selected: () => (doc.getElementById("inspect-body") || { dataset: {} }).dataset.node || null });
+        shown = ui.mountFolderGraph(doc, pane, { selected: () => (doc.getElementById("inspect-body") || { dataset: {} }).dataset.node || null, drawn: () => flag.drawn || null });
         return shown;
       });
     try {
@@ -227,27 +252,59 @@ export function startFolderMode(win, load = () => import("./folder.js"), loadGra
   // --- The picker ----------------------------------------------------------
   const style = doc.createElement("style");
   style.textContent = `
-    #folder-page { position: fixed; z-index: 1000; bottom: 12px; left: 50%; transform: translateX(-50%); max-width: min(560px, calc(100vw - 32px));
-      background: var(--panel, #ebecec); color: var(--fg, #24292f); border: 1px solid var(--line, #dcddde); border-radius: var(--r-shell, 10px);
-      padding: 10px 14px; font: var(--t-body, 12.5px)/1.45 var(--font-ui, system-ui, sans-serif); box-shadow: 0 2px 10px rgba(0,0,0,.12); }
-    #folder-page.empty { bottom: auto; top: 30vh; padding: 18px 22px; }
-    #folder-page h1 { font-size: var(--t-display, 15px); margin: 0 0 6px; }
+    #folder-page { background: var(--panel, #ebecec); color: var(--fg, #24292f); font: var(--t-body, 12.5px)/1.45 var(--font-ui, system-ui, sans-serif); }
+    #folder-page h1 { font-size: var(--t-display, 15px); margin: 0; }
     #folder-page p { margin: 4px 0; }
     #folder-page .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
-    #folder-page .pick { cursor: pointer; padding: 4px 10px; border-radius: var(--r-ctl, 3px); background: var(--pending, #0969da); color: #fff; }
+    #folder-page .pick { cursor: pointer; padding: 4px 10px; border-radius: var(--r-ctl, 3px); background: var(--pending, #0969da); color: #fff; white-space: nowrap; }
     #folder-page button.pick { border: 0; font: inherit; }
     #folder-page button.pick:focus-visible { outline: 2px solid var(--focus, #52709b); }
-    #folder-follow { display: block; }
     #folder-page label.pick:focus-within { outline: 2px solid var(--focus, #52709b); }
     #folder-page input[type=file] { position: absolute; width: 1px; height: 1px; opacity: 0; }
     #folder-page .muted, #folder-page footer { color: var(--muted, #696b6c); font-size: var(--t-caption, 11.5px); }
+    #folder-serve code { white-space: nowrap; }
     #folder-page ul { margin: 4px 0; padding-left: 18px; }
     #folder-page .refusal { color: var(--degraded, #b35900); }
-    #folder-page footer { margin-top: 6px; }
-    #folder-ask { border: 1px solid var(--line, #dcddde); background: none; color: inherit; border-radius: var(--r-ctl, 3px); padding: 3px 9px; font: inherit; cursor: pointer; }
+    #folder-ask { border: 1px solid var(--line, #dcddde); background: none; color: inherit; border-radius: var(--r-ctl, 3px); padding: 3px 9px; font: inherit; cursor: pointer; white-space: nowrap; }
     #folder-ask[hidden] { display: none; }
-    #folder-demos a { color: var(--pending, #0969da); }
-    html.folder-empty #graph { visibility: hidden; }
+    #folder-page a { color: var(--pending, #0969da); }
+    #folder-brand { display: flex; gap: 8px; align-items: baseline; }
+    #folder-brand b { font: 700 var(--t-display, 15px)/1.2 var(--font-mono, monospace); }
+    #folder-links { display: flex; gap: 10px; }
+    /* The first screen. */
+    #folder-page.empty { position: fixed; z-index: 1000; top: 14vh; left: 50%; transform: translateX(-50%); width: min(620px, calc(100vw - 32px)); max-height: 82vh; overflow: auto;
+      border: 1px solid var(--line, #dcddde); border-radius: var(--r-shell, 10px); padding: 24px 28px; box-shadow: 0 2px 10px rgba(0,0,0,.12); }
+    #folder-page.empty #folder-brand b { font-size: 26px; }
+    #folder-page.empty #folder-links { margin-left: auto; }
+    #folder-page.empty #folder-tagline { font-size: 15px; margin: 2px 0 0; }
+    #folder-page.empty #folder-purpose { font-size: 15px; font-weight: 600; margin: 2px 0 16px; }
+    #folder-page.empty h1 { margin: 0 0 4px; }
+    #folder-page.empty .row { margin: 10px 0 4px; }
+    #folder-page.empty #folder-demos { margin-top: 14px; }
+    #folder-page.empty #folder-demos li { margin: 6px 0; }
+    #folder-page.empty #folder-demos a { font-weight: 600; }
+    #folder-page.empty #folder-notes > summary { display: none; }
+    #folder-page.empty footer { margin-top: 10px; }
+    /* A folder is drawn: a bar along the top, and the app under it. */
+    html.folder { --top-bar: 0px; }
+    html.folder:not(.folder-empty) { --top-bar: 42px; }
+    html.folder:not(.folder-empty) body { padding-top: var(--top-bar); }
+    html.folder:not(.folder-empty) #q-line { top: calc(var(--top-bar) + 12px); }
+    #folder-page:not(.empty) { position: fixed; z-index: 1002; top: 0; left: 0; right: 0; height: var(--top-bar); display: flex; gap: 12px; align-items: center; padding: 0 14px; border-bottom: 1px solid var(--line, #dcddde); }
+    #folder-page:not(.empty) h1 { font-size: 13px; font-weight: 600; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    #folder-page:not(.empty) #folder-brand { flex: none; padding-right: 12px; border-right: 1px solid var(--line, #dcddde); }
+    #folder-twin { flex: none; white-space: nowrap; font-weight: 600; }
+    #folder-twin[hidden] { display: none; }
+    #folder-page:not(.empty) .row { flex: none; flex-wrap: nowrap; white-space: nowrap; }
+    #folder-page:not(.empty) :is(#folder-tagline, #folder-purpose, #folder-lead, #folder-serve, #folder-demos, #folder-upload-note) { display: none; }
+    #folder-page:not(.empty) #folder-follow { flex: none; }
+    #folder-page:not(.empty) #folder-end { margin-left: auto; flex: none; display: flex; gap: 14px; align-items: center; }
+    #folder-page:not(.empty) #folder-notes { position: relative; }
+    #folder-page:not(.empty) #folder-notes > summary { cursor: pointer; white-space: nowrap; }
+    #folder-page:not(.empty) #folder-notes-body { position: absolute; right: 0; top: calc(100% + 8px); width: min(440px, calc(100vw - 32px)); max-height: 60vh; overflow: auto; padding: 10px 14px; background: var(--panel, #ebecec);
+      border: 1px solid var(--line, #dcddde); border-radius: var(--r-shell, 10px); box-shadow: 0 4px 16px rgba(0,0,0,.18); overflow-wrap: anywhere; }
+    @media (max-width: 800px) { #folder-page:not(.empty) :is(h1, #folder-links, #folder-status, #folder-follow) { display: none; } #folder-page:not(.empty) #folder-brand { border: 0; } }
+    html.folder-empty #app, html.folder-empty #panel { visibility: hidden; }
   `;
   doc.head.appendChild(style);
   doc.documentElement.classList.add("static", "folder", "folder-empty");
@@ -256,6 +313,30 @@ export function startFolderMode(win, load = () => import("./folder.js"), loadGra
   box.id = "folder-page";
   box.className = "empty";
   box.setAttribute("aria-label", "folder");
+  const link = (words, href) => {
+    const a = doc.createElement("a");
+    a.textContent = words;
+    a.href = href;
+    a.target = "_blank";
+    a.rel = "noopener noreferrer";
+    return a;
+  };
+  const line = (id, words) => {
+    const p = doc.createElement("p");
+    p.id = id;
+    p.textContent = words;
+    return p;
+  };
+  const brand = doc.createElement("div");
+  brand.id = "folder-brand";
+  brand.title = `${WORDS.tagline} ${WORDS.purpose}`;
+  const mark = doc.createElement("b");
+  mark.textContent = WORDS.name;
+  brand.append(mark);
+  const links = doc.createElement("span");
+  links.id = "folder-links";
+  links.className = "muted";
+  links.append(link(WORDS.docs, LINKS.docs), link(WORDS.source, LINKS.source));
   const h = doc.createElement("h1");
   h.textContent = flag.every ? WORDS.title : WORDS.titleTerraform;
   const lead = doc.createElement("p");
@@ -300,7 +381,7 @@ export function startFolderMode(win, load = () => import("./folder.js"), loadGra
     const words = doc.createElement("p");
     words.textContent = WORDS.demos;
     const ul = doc.createElement("ul");
-    for (const d of demos) {
+    for (const d of demos.filter((x) => !x.broken)) {
       const li = doc.createElement("li");
       const a = doc.createElement("a");
       a.href = `./?${new URLSearchParams({ demo: d.name })}`;
@@ -311,7 +392,31 @@ export function startFolderMode(win, load = () => import("./folder.js"), loadGra
     }
     demoList.append(words, ul);
   }
-  box.append(h, lead, row, notes, demoList, serve, foot);
+  // The notes and the versions: open on the first screen, behind one word once a folder is drawn.
+  const noted = doc.createElement("details");
+  noted.id = "folder-notes";
+  noted.open = true;
+  const notedWord = doc.createElement("summary");
+  const notedBody = doc.createElement("div");
+  notedBody.id = "folder-notes-body";
+  notedBody.append(notes, foot);
+  noted.append(notedWord, notedBody);
+  // A demo's twin: the same shop repaired, or with its faults. Its address is written when it is used, so a check run since the load goes with it.
+  const twin = doc.createElement("a");
+  twin.id = "folder-twin";
+  twin.hidden = true;
+  const aimTwin = () => {
+    const to = twinLink(asked.demo, demos, win.location.search, askedFirst);
+    if (!to) return;
+    twin.href = to.href;
+    twin.textContent = to.words;
+  };
+  for (const on of ["pointerdown", "focus", "click"]) twin.addEventListener(on, aimTwin);
+  const end = doc.createElement("div");
+  end.id = "folder-end";
+  brand.append(links);
+  end.append(noted);
+  box.append(brand, line("folder-tagline", WORDS.tagline), line("folder-purpose", WORDS.purpose), h, twin, lead, row, demoList, serve, end);
   if (asked.name !== null && !asked.demo) setNotes([{ text: WORDS.noDemo(asked.name), refusal: true }]);
 
   // What a drawn folder changes on the box; the picker below fills in its own parts.
@@ -332,14 +437,20 @@ export function startFolderMode(win, load = () => import("./folder.js"), loadGra
     }
     picked = snap;
     if (pickText) pickText.textContent = demo ? WORDS.open : WORDS.again;
-    box.classList.remove("empty");
+    if (box.classList.contains("empty")) {
+      box.classList.remove("empty");
+      noted.open = false;
+      end.prepend(links);
+    }
+    // The Policy tab fills its fields with the demo's own check.
+    flag.check = (demo && demo.check) || null;
     doc.documentElement.classList.remove("folder-empty");
+    win.dispatchEvent(new win.Event("resize")); // the panel moves under the bar
     h.textContent = demo ? demo.title : snap.name;
-    lead.hidden = true;
-    serve.hidden = true;
-    demoList.hidden = true;
+    h.title = demo ? `${demo.title} ${demo.description || ""}`.trim() : snap.name;
     askButton.hidden = false;
-    if (upload) upload.hidden = true;
+    aimTwin();
+    twin.hidden = !demo || !twin.textContent;
     if (reopen) reopen.hidden = true;
     counted(snap);
     if (wake) {
@@ -412,8 +523,8 @@ export function startFolderMode(win, load = () => import("./folder.js"), loadGra
     follow.id = "folder-follow";
     follow.className = "muted";
     row.append(label, askButton, status);
-    box.insertBefore(upload, notes);
-    box.insertBefore(follow, notes);
+    box.insertBefore(upload, demoList);
+    box.insertBefore(follow, demoList);
 
     if (input) {
       input.addEventListener("click", () => {
@@ -512,6 +623,9 @@ export function startFolderMode(win, load = () => import("./folder.js"), loadGra
 
   function setNotes(items) {
     notes.textContent = "";
+    notedWord.textContent = items.length ? `${WORDS.notes} (${items.length})` : WORDS.notes;
+    // What could not be read is not left behind a word.
+    if (items.some((it) => it.refusal)) noted.open = true;
     if (!items.length) return;
     const ul = doc.createElement("ul");
     for (const it of items) {

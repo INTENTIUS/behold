@@ -1,0 +1,14 @@
+{
+  "name": "behold-example-shop-chant-fixed",
+  "private": true,
+  "type": "module",
+  "description": "The shop estate as a chant project: the same resources as example-shop-terraform-fixed, with no lint finding.",
+  "scripts": {
+    "graph": "chant graph . --format ir",
+    "lint": "chant lint ."
+  },
+  "dependencies": {
+    "@intentius/chant": "^0.124.136",
+    "@intentius/chant-lexicon-aws": "^0.124.115"
+  }
+}

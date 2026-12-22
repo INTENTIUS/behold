@@ -183,6 +183,9 @@ describe.runIf(peer.ok)("behold's questions, on the real engine", () => {
     for (const t of FINDING_TEMPLATES) expect(await db.refusal(t.query), t.name).toBeUndefined();
     expect(withFindingTemplates(chantCatalog(), {}).templates).toEqual(chantCatalog().templates);
     expect(withFindingTemplates(chantCatalog(), { findings: [] }).templates).toEqual(chantCatalog().templates);
+    // A check that found nothing leaves the one question whose answer is that nothing is denied.
+    const clean = withFindingTemplates(chantCatalog(), { findings: [], sources: [{ scopeKey: "policy/policy/plans/prod.json" }] as never });
+    expect(clean.templates.slice(chantCatalog().templates.length).map((t) => t.name)).toEqual(["findings-denied"]);
   });
 
   it("findings-denied: the denial most depend on first, one off the graph last", async () => {

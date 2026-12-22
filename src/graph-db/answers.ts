@@ -158,7 +158,7 @@ export async function templateAnswer(r: PaneReads, name: string, nodeKey: string
   const cat = await r.catalog();
   const fromFindings = cat.templates.some((t) => t.name === name && t.start === "findings");
   if (!fromFindings && isFindingTemplate(name) && !cat.templates.some((t) => t.name === name)) {
-    return { status: 400, body: { error: `${name} asks about findings, and none are loaded`, code: "template-no-findings", remedy: "Run a policy check that finds something first: the Policy tab, or GET /api/policy/check?plan=<show -json file>&policy=<path>.", sources: stamps(rows) } };
+    return { status: 400, body: { error: `${name} asks about findings, and none are loaded`, code: "template-no-findings", remedy: "Run a policy check first: the Policy tab, or GET /api/policy/check?plan=<show -json file>&policy=<path>.", sources: stamps(rows) } };
   }
   const node = fromFindings ? undefined : rows.resources.find((x) => x.key === nodeKey);
   if (!node && !fromFindings) return { status: 404, body: { error: nodeKey ? `no node ${nodeKey}; resolve it first` : `${name || "a template"} starts from a resource; resolve one first`, code: "template-node", sources: stamps(rows) } };

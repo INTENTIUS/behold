@@ -63,9 +63,14 @@ export const FINDING_TEMPLATES: readonly Template[] = [
 /** Whether `name` is one of behold's finding questions, listed now or not. */
 export const isFindingTemplate = (name: string): boolean => FINDING_TEMPLATES.some((t) => t.name === name);
 
-/** `cat` with behold's finding questions after it, while `rows` holds a finding. */
-export function withFindingTemplates(cat: TemplateCatalog, rows: Pick<LoadedRows, "findings">): TemplateCatalog {
-  if (!rows.findings?.length) return cat;
+/**
+ * `cat` with behold's finding questions after it, while `rows` holds a finding. A policy check that found nothing
+ * leaves one of them, what is denied, whose answer is that nothing is.
+ */
+export function withFindingTemplates(cat: TemplateCatalog, rows: Pick<LoadedRows, "findings"> & Partial<Pick<LoadedRows, "sources">>): TemplateCatalog {
+  const checked = (rows.sources ?? []).some((s) => s.scopeKey.startsWith("policy/"));
+  if (!rows.findings?.length && !checked) return cat;
+  const asked = rows.findings?.length ? FINDING_TEMPLATES : FINDING_TEMPLATES.filter((t) => t.name === "findings-denied");
   const taken = new Set(cat.templates.map((t) => t.name));
-  return { ...cat, templates: [...cat.templates, ...FINDING_TEMPLATES.filter((t) => !taken.has(t.name))], note: `${cat.note}, and behold's own questions about the findings loaded` };
+  return { ...cat, templates: [...cat.templates, ...asked.filter((t) => !taken.has(t.name))], note: `${cat.note}, and behold's own questions about the findings loaded` };
 }

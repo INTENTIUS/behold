@@ -45,6 +45,12 @@ export const EMPTY = "No policy verdict in the reports.";
 /** Shown under the form until the first check. */
 export const CHECK_HELP = "Save one with terraform show -json p > plans/dev.json";
 
+/** Above the form: what the tab looks at, beside the Audit tab. */
+export const ABOUT_POLICY = "What a saved plan would change, checked against the rules named under Policies. The Audit tab checks the files instead, so the two can differ.";
+
+/** Check pressed with no plan in the field, where the folder has some: the picks under the form stay. */
+export const NO_PLAN_CHOSEN = { error: "No plan is chosen.", remedy: "Click one of the saved plans above, or type a path.", pick: true };
+
 /** The most saved plans offered as picks above the first check. */
 export const PICKS_MAX = 4;
 
@@ -135,11 +141,13 @@ export function findingElement(f, kind, opts = {}) {
 /** One block as DOM. `ui` is {button, copy, link, reportHref?, onFinding?, onClear?, fileHref?}; `place` is the view's places on the graph, and `mem` what the tab remembers between two drawings. */
 export function blockElement(view, now, ui, place = null, mem = newMemory()) {
   const b = policyBlock(view, now);
-  const box = el("div", `ws-gate policy-block policy-${b.tone}`);
+  // A plan checked here is allowed or denied; a report's root passed or was denied, in the report's own word.
+  const allowed = view.source.kind === "local" && view.result === "passed";
+  const box = el("div", `ws-gate policy-block policy-${allowed ? "allowed" : b.tone}`);
   box.id = blockId(view.root);
   // The head: a status pill, the root, and the counts as pills.
   const head = el("div", "policy-head");
-  const status = el("span", `policy-status policy-status-${view.result}`, b.status);
+  const status = el("span", `policy-status policy-status-${view.result}`, allowed ? "allowed" : b.status);
   status.title = b.title;
   const root = el("span", "policy-root", b.root);
   root.title = b.title;
@@ -166,6 +174,7 @@ export function blockElement(view, now, ui, place = null, mem = newMemory()) {
       { rows: [...denials, ...warned], sections: [{ el: w, sevs: ["warning"] }], mem, scope: view.root },
     ),
   );
+  if (allowed && !b.counts.denials && !b.counts.warnings) counts.append(el("span", "policy-pill policy-pill-passed", "0 denials · 0 warnings"));
   const engine = el("span", "policy-pill", b.engine ? b.engine : "engine not recorded");
   engine.title = b.header;
   counts.appendChild(engine);
@@ -223,6 +232,7 @@ export function renderPolicyPanel(host, state, now, ui) {
   host.replaceChildren();
   const plans = Array.isArray(state.plans) ? state.plans : [];
   if (ui.canCheck) {
+    host.appendChild(el("p", "tab-about", ABOUT_POLICY));
     const form = el("form", "policy-form");
     const field = (name, label, value, placeholder) => {
       const l = el("label", "", label);
@@ -235,7 +245,7 @@ export function renderPolicyPanel(host, state, now, ui) {
       l.htmlFor = i.id = `policy-${name}`;
       return i;
     };
-    const plan = field("plan", "Plan", state.plan || "", plans.length ? plans[0].path : "plans/dev.json");
+    const plan = field("plan", "Plan", state.plan || "", "path of a saved plan");
     if (plans.length) {
       const list = el("datalist", "");
       list.id = "policy-plans";
@@ -249,7 +259,7 @@ export function renderPolicyPanel(host, state, now, ui) {
       form.appendChild(list);
     }
     if (ui.onPlanFocus) plan.addEventListener("focus", () => ui.onPlanFocus());
-    const policy = field("policy", "Policies", state.policy ?? "policy", "policy");
+    const policy = field("policy", "Policies", state.policy ?? "policy", "a folder or file of rules");
     const go = ui.button(state.checking ? "Checking" : "Check", "", () => {});
     go.type = "submit";
     go.disabled = !!state.checking;
@@ -259,7 +269,7 @@ export function renderPolicyPanel(host, state, now, ui) {
       ui.onCheck(plan.value, policy.value);
     });
     host.appendChild(form);
-    const first = !(state.checks || []).length && !state.refusal;
+    const first = !(state.checks || []).length && (!state.refusal || !!state.refusal.pick);
     if (first && plans.length) {
       const picks = el("div", "policy-picks");
       picks.appendChild(el("span", "policy-picks-label", "Saved plans"));

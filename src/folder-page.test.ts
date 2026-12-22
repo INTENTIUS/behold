@@ -379,7 +379,7 @@ type Browser = { newContext(o?: object): Promise<any>; close(): Promise<void> };
 
 const SENTINEL = `behold-sentinel-${process.pid}-7f3a91`;
 const SECRET = `${SENTINEL}-sensitive-default`;
-const NOTE = `document.getElementById("folder-note") ? document.getElementById("folder-note").innerText : ""`;
+const NOTE = `document.getElementById("folder-note") ? document.getElementById("folder-note").textContent : ""`;
 
 /** Everything the page keeps: local and session storage, and every IndexedDB store's values. */
 const STORAGE = `(async () => {
@@ -591,8 +591,8 @@ describe.each(ENGINES)("the folder page in a real browser: %s (behold#1319, beho
       expect(await p.page.evaluate(CARDS)).toEqual(golden.nodes);
       expect(await p.page.evaluate(EDGES)).toEqual(golden.edges);
       expect((await p.page.evaluate(NOTE)).toLowerCase()).toContain(NO_LINT_NOTE.toLowerCase());
-      expect(await p.page.evaluate(`document.getElementById("folder-versions").innerText`)).toContain(localChant() ? `local build of chant (${localChant()!.sha})` : `chant ${CHANT_RELEASE.version}`);
-      if (!localChant()) expect(await p.page.evaluate(`document.getElementById("folder-versions").innerText`)).toContain(`terraform lexicon ${CHANT_RELEASE.lexicons[TERRAFORM]}`);
+      expect(await p.page.evaluate(`document.getElementById("folder-versions").textContent`)).toContain(localChant() ? `local build of chant (${localChant()!.sha})` : `chant ${CHANT_RELEASE.version}`);
+      if (!localChant()) expect(await p.page.evaluate(`document.getElementById("folder-versions").textContent`)).toContain(`terraform lexicon ${CHANT_RELEASE.lexicons[TERRAFORM]}`);
 
       // Open the planted file's card, so its source is on the page too.
       await p.page.click(`#graph [data-node-id="terraform-estate/baseline/aws_iam_policy.boundary"]`).catch(() => undefined);

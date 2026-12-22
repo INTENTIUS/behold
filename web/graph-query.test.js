@@ -5,7 +5,7 @@ import { INTRO, NO_FINDINGS, QUESTIONS, TABLES, asksFindings, findingsName, load
 import { FINDING_TEMPLATES } from "../src/graph-db/finding-templates.ts";
 import { schemaOf } from "../src/graph-db/answers.ts";
 import { GRAPH_LAYOUT } from "../src/graph-db/layout.generated.ts";
-import { STATIC_SEARCH_LINE, aboutHtml, emptyText, keySaidByAddress, schemaHtml, answerDrawing, candidateItems, circleLayout, columnLayout, derivedLegend, drawLayout, drawSvg, isPairs, pairsLegend, keyColumns, keyName, labelBox, labelOverlaps, noteLines, queryUrl, refusalText, resolveUrl, rowsTable, sourceLines, templateControl, templateUrl } from "./graph-query.js";
+import { STATIC_SEARCH_LINE, aboutHtml, dotLabel, emptyText, saysNothing, keySaidByAddress, schemaHtml, answerDrawing, candidateItems, circleLayout, columnLayout, derivedLegend, drawLayout, drawSvg, isPairs, pairsLegend, keyColumns, keyName, labelBox, labelOverlaps, noteLines, queryUrl, refusalText, resolveUrl, rowsTable, sourceLines, templateControl, templateUrl } from "./graph-query.js";
 
 describe("the routes the page asks", () => {
   it("are GETs with the query in the URL", () => {
@@ -383,13 +383,28 @@ describe("what the pane says about itself", () => {
     expect(html).toContain(`<tr title="${row.key}"><td title="${row.key}">`);
   });
 
-  it("says how to read the picture and the table above an answer", () => {
+  it("says how to read the picture, and one sentence above an answer", () => {
     const nodes = [{ key: "a" }, { key: "b" }];
     expect(pictureLine({ nodes: [], edges: [] })).toBe("");
     expect(pictureLine({ nodes, edges: [] })).toBe("In the picture, each dot is a resource.");
     expect(pictureLine({ nodes, edges: [{ origin: "declared" }] })).toBe("In the picture, each dot is a resource and an arrow points to what it refers to.");
-    const html = aboutHtml({ says: "Each row is <one>.", meanings: { rule: "the check that fired" }, columns: ["rule", "x"], rows: [{}], drawing: { nodes: [], edges: [] } });
-    expect(html).toBe("<p>Each row is &lt;one&gt;.</p><p>In the table: <code>rule</code> the check that fired</p>");
+    expect(aboutHtml("Each row is <one>.")).toBe("<p>Each row is &lt;one&gt;.</p>");
+    expect(aboutHtml("")).toBe("");
+  });
+
+  it("labels a dot with its type and name, so two resources of one name differ", () => {
+    expect(dotLabel({ key: "shop/prod/aws_s3_bucket.uploads", name: "uploads" })).toBe("s3_bucket uploads");
+    expect(dotLabel({ key: "shop/prod/aws_s3_bucket_public_access_block.uploads", name: "uploads" })).toBe("s3_public_access_block uploads");
+    expect(dotLabel({ key: "uploads", name: "uploads", kind: "AWS::S3::Bucket" })).toBe("S3 Bucket uploads");
+    expect(dotLabel({ key: "a" })).toBe("a");
+  });
+
+  it("knows an answer that says nothing beyond the resource, and what a clean check says", () => {
+    expect(saysNothing(["key", "owner"], [{ key: "a", owner: null }])).toBe(true);
+    expect(saysNothing(["key", "owner"], [{ key: "a", owner: "team" }])).toBe(false);
+    expect(saysNothing(["key"], [{ key: "a" }])).toBe(false);
+    expect(emptyText({ question: "findings-denied", cypher: "MATCH (f:Finding) RETURN f", findings: 0, where: "folder" })).toBe(NO_FINDINGS.checked);
+    expect(emptyText({ question: "findings-denied", cypher: "MATCH (f:Finding) RETURN f", findings: 1, where: "folder" })).toBe(QUESTIONS["findings-denied"].none);
   });
 
   it("says what to do when an answer is empty", () => {

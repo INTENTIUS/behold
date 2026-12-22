@@ -21,7 +21,7 @@ import { shiftInto } from "./float-place.js"; // behold#764
 import { cssString, hoverCss, hoverFromMessage, hoverLinks, hoverMessage, isLightBg, rootPaint, rootText } from "./kiosk-roots.js";
 import { gateCards } from "./workspace-gates.js";
 import { cornerOf, doraLine, estateLine, hrefOf as tgHref, legend as tgLegend, markLine, recentRows as tgRecentRows, refusedWaveCards, rootRows as tgRootRows, waveCards } from "./terragucci.js";
-import { blockId as policyBlockId, checkUrl as policyCheckUrl, findingElement as policyFindingEl, policyViews, renderPolicyPanel } from "./policy-panel.js";
+import { NO_PLAN_CHOSEN, blockId as policyBlockId, checkUrl as policyCheckUrl, findingElement as policyFindingEl, policyViews, renderPolicyPanel } from "./policy-panel.js";
 import { markLegend as policyLegend, markTag as policyTag, markTitle as policyTitle, policyMarks, withCardFindings } from "./policy-marks.js";
 import { checkKey as policyCheckKey, checksOf as policyChecksOf, createRechecker as createPolicyRechecker, inputPaths as policyInputPaths, readCheckQuery, refusedView as policyRefusedView, touchedChecks as policyTouched, writeCheckQuery } from "./policy-address.js";
 import { laneElement as tgLane, rootOfCard as tgRootOfCard, historyElement as tgHistoryLane } from "./terragucci-timeline.js";
@@ -167,6 +167,9 @@ import { NODE, canvasView, codeOf, coldGraph, framesLayout, layoutGraph } from "
 import { clearColdGraph, paintColdFrames, paintColdGraph } from "./cold-start-canvas-paint.js"; // behold#1273
 import { coldColumn, readStop, unitDrill } from "./cold-start-layers.js"; // behold#1273
 import { renderColdColumn } from "./cold-start-column.js"; // behold#1273
+import { drawnLine } from "./folder-words.js";
+import { sourceBlock } from "./source-block.js";
+import { startView } from "./start-view.js";
 import { FLASH_MS as TG_FLASH_MS, coveredEdges as tgCoveredEdges, createReadFlash, dependsLine as tgDependsLine, hotReads as tgHotReads, nearestOn as tgNearestOn, pillSpots as tgPillSpots, readKey as tgReadKey, readerStates as tgReaderStates } from "./tg-read-pills.js"; // behold#744
 import { outsideCard as tgOutsideCard, outsideModel as tgOutsideModel, outsideSpots as tgOutsideSpots } from "./tg-outside.js"; // behold#743
 initTheme();
@@ -183,6 +186,7 @@ const kioskTouch = () => !!(embedOpts.embed && embedOpts.bare) && typeof matchMe
 if (kioskTouch()) document.documentElement.classList.add("kiosk-touch");
 initPanel({ embed: embedOpts.embed, phone: typeof matchMedia === "function" && matchMedia(INSPECT_PHONE_QUERY).matches, phoneQuery: INSPECT_PHONE_QUERY });
 mountThemePicker(document.getElementById("panel-theme"));
+foldFolderPanel();
 
 // Colour node fills by category/kind using the theme's FULL palette (spicypath-style, so the
 // graph shows the theme's many colours), while pinhole's drift stays on the bar/stroke. Node
@@ -433,6 +437,8 @@ onThemeChange(() => (recolorNodesByCategory(), drawTgReads())); // behold#571: d
 // health marks when there are any. Closed once, it stays closed for this
 // viewer (a "legend" button brings it back).
 const LEGEND_KEY = "behold.graph.legend.hidden";
+/** The types a color key lists before "and N more types". */
+const KEY_ROWS = 6;
 function legendHidden() {
   let saved = null;
   try {
@@ -450,7 +456,8 @@ function renderGraphLegend() {
   let el = document.getElementById("graph-legend");
   const ir = lastGraphIr;
   const onOverlay = !!(lastMeta && lastMeta.env);
-  if (!ir || !onOverlay || activeColourMode() !== "drift" || embedOpts.bare) {
+  // A graph with no live read has a key too: there a color is a resource type and nothing else.
+  if (!ir || !ir.nodes.length || activeColourMode() !== "drift" || embedOpts.bare || (!onOverlay && (embedOpts.embed || tgStatesDrawn(ir)))) {
     if (el) el.remove();
     return;
   }
@@ -462,7 +469,7 @@ function renderGraphLegend() {
   el.innerHTML = "";
   if (legendHidden()) {
     el.className = "closed";
-    el.appendChild(button("legend", "act", () => {
+    el.appendChild(button(onOverlay ? "legend" : "color key", "act", () => {
       try {
         localStorage.setItem(LEGEND_KEY, "0");
       } catch {}
@@ -473,14 +480,14 @@ function renderGraphLegend() {
   el.className = "";
   const head = document.createElement("div");
   head.className = "gl-head";
-  head.textContent = "legend";
+  head.textContent = onOverlay ? "legend" : "color key";
   const close = button("×", "gl-close", () => {
     try {
       localStorage.setItem(LEGEND_KEY, "1");
     } catch {}
     renderGraphLegend();
   });
-  close.title = "Hide the legend (the Model tab keeps it)";
+  close.title = onOverlay ? "Hide the legend (the Model tab keeps it)" : "Hide the color key";
   head.appendChild(close);
   el.appendChild(head);
   const line = (swatch, text, count, cls) => {
@@ -499,6 +506,36 @@ function renderGraphLegend() {
     }
     el.appendChild(row);
   };
+  if (!onOverlay) {
+    const byKind = new Map();
+    for (const n of ir.nodes) {
+      const k = n.kind || n.lexicon || "node";
+      byKind.set(k, (byKind.get(k) || 0) + 1);
+    }
+    const most = [...byKind].sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1));
+    el.className = "key";
+    const say = document.createElement("div");
+    say.className = "gl-say";
+    say.textContent = "A card's color is its resource type. Some types look alike.";
+    el.appendChild(say);
+    for (const [k, n] of most.slice(0, KEY_ROWS)) {
+      const sw = document.createElement("span");
+      sw.className = "gl-fills";
+      const f = document.createElement("i");
+      f.style.background = colorForCategory(k);
+      sw.appendChild(f);
+      line(sw, k, String(n));
+      el.lastElementChild.title = k;
+    }
+    if (most.length > KEY_ROWS) {
+      const rest = document.createElement("div");
+      rest.className = "gl-sub";
+      rest.textContent = `and ${most.length - KEY_ROWS} more types`;
+      rest.title = most.slice(KEY_ROWS).map(([k, n]) => `${k} ${n}`).join("\n");
+      el.appendChild(rest);
+    }
+    return;
+  }
   const kinds = [...new Set(ir.nodes.map((n) => n.kind || n.lexicon || "node"))].slice(0, 3);
   const fills = document.createElement("span");
   fills.className = "gl-fills";
@@ -1281,7 +1318,19 @@ function inspect(node) {
   // live, undeclared node's owner chain resolves to. Shown immediately from
   // the graph node itself, no diff fetch needed.
   if (node.runtimeOwner) id("runtime owner", node.runtimeOwner);
-  if (node.sourceLoc && node.sourceLoc.file) id("source", node.sourceLoc.file);
+  // A card that carries its file's text shows its own block, under the file and lines it is on.
+  const block = sourceBlock(node);
+  if (block) {
+    const h = document.createElement("h3");
+    h.textContent = "source";
+    const at = document.createElement("div");
+    at.className = "source-at";
+    at.textContent = block.at;
+    const pre = document.createElement("pre");
+    pre.className = "source-block";
+    pre.textContent = block.text;
+    panel.append(h, at, pre);
+  } else if (node.sourceLoc && node.sourceLoc.file) id("source", node.sourceLoc.file);
 
   // #490: what terragucci's reports found about this card, each dated and
   // linked to its run. Not a status: the card's fill says nothing about it.
@@ -1735,7 +1784,7 @@ function inspect(node) {
   // The `release` chip is the card's abbreviation of the section above, not a
   // declared value, so it stays out of this list when the section rendered.
   const memberRuns = node.lexicon === "member-runs";
-  const attrKeys = Object.keys(node.attrs || {}).filter((k) => !k.startsWith("_") && !((k === "release" || k === "since") && release) && !(memberRuns && (k === "apply" || k === "since" || k === "runs" || k === "local")));
+  const attrKeys = Object.keys(node.attrs || {}).filter((k) => !k.startsWith("_") && !((k === "release" || k === "since") && release) && !(memberRuns && (k === "apply" || k === "since" || k === "runs" || k === "local")) && !(block && (k === "source" || k === "file" || k === "line")));
   if (attrKeys.length) {
     const decl = section("declared");
     // #393 item 10: a choudoufu card that can be adopted leads with the write
@@ -2119,6 +2168,7 @@ function wire(ir) {
       host.querySelectorAll(".sel").forEach((n) => n.classList.remove("sel"));
       g.classList.add("sel");
       inspect(node);
+      openInspectForCard();
       // On a phone the pane is folded under the graph; a tap on a card is asking for it.
       if (onPhone()) document.getElementById("app").classList.remove("inspect-collapsed");
       noteSelection(node.id);
@@ -2416,8 +2466,12 @@ function renderPanelView() {
   // this tab is for is "what am I looking at", and colour is half that answer.
   // Sits below the stops because it is not a granularity: every zoom paints in
   // whichever of the three you picked.
-  zoom.appendChild(panelHeading("color by"));
-  for (const mode of COLOUR_MODES) {
+  // The folder page never has live state, a cost or a headroom figure, so it offers no choice of color.
+  if (window.__BEHOLD_FOLDER__) {
+    zoom.appendChild(panelHeading("color"));
+    zoom.appendChild(panelMuted("A card's color is its resource type. The key is on the graph."));
+  } else zoom.appendChild(panelHeading("color by"));
+  for (const mode of window.__BEHOLD_FOLDER__ ? [] : COLOUR_MODES) {
     const gate = mode === "drift" ? { available: true, reason: "" } : modeAvailability(lastMeta, mode);
     const b = panelOpt(
       mode,
@@ -2513,7 +2567,36 @@ function renderPanelView() {
     return l;
   };
   png.append("PNG ", scaleSel, check("heading", "heading"), check("key", "key"));
-  tools.appendChild(png);
+  const exportHost = document.getElementById("panel-export");
+  if (exportHost) exportHost.replaceChildren(png);
+  else tools.appendChild(png);
+}
+
+/** The folder page's panel: the theme and the picture's options behind one line, and one plain line under the panel with the full state behind another. */
+function foldFolderPanel() {
+  if (!window.__BEHOLD_FOLDER__) return;
+  const disclosure = (id, words) => {
+    const d = document.createElement("details");
+    d.id = id;
+    const s = document.createElement("summary");
+    s.textContent = words;
+    d.appendChild(s);
+    return d;
+  };
+  const theme = document.getElementById("panel-theme");
+  const more = disclosure("panel-more", "Export & theme");
+  const host = document.createElement("div");
+  host.id = "panel-export";
+  const heading = theme.previousElementSibling;
+  theme.parentElement.insertBefore(more, heading);
+  more.append(host, heading, theme);
+  document.getElementById("panel-tips").hidden = true; // tips are about gates, which need a server
+  const foot = document.getElementById("panel-foot");
+  const line = document.createElement("p");
+  line.id = "foot-line";
+  const details = disclosure("foot-details", "Details");
+  details.append(document.getElementById("statusbar"), document.getElementById("meta"));
+  foot.append(line, details);
 }
 
 // Scope tab: which world the graph reads — env (source vs live overlay),
@@ -3723,7 +3806,7 @@ function revealMember(member) {
   if (h / w > aspect) w = h / aspect;
   else h = w * aspect;
   vb = [box.x + box.width / 2 - w / 2, box.y + box.height / 2 - h / 2, w, h];
-  vbAtFit = false;
+  vbAtFit = vbAtStart = false;
   applyVB();
   return true;
 }
@@ -3790,6 +3873,7 @@ function selectNode(id, { quiet = false } = {}) {
   const g = host.querySelector(`[data-node-id="${CSS.escape(id)}"]`);
   if (g) g.classList.add("sel");
   inspect(node);
+  openInspectForCard();
   noteSelection(node.id, { quiet });
   carvePick(node);
 }
@@ -4714,7 +4798,7 @@ function mountLiveCarve(g, svgEl) {
       // A held small stage in Watch keeps its one framing: only the carve's director moves the camera then.
       if (kioskHeld && kioskShot && !dotsCarving()) return;
       vb = a.slice();
-      vbAtFit = false;
+      vbAtFit = vbAtStart = false;
       applyVB();
     },
     live: liveCarve,
@@ -6952,7 +7036,7 @@ function applyKioskShot(animate) {
   if (sameViewBox(vb, to)) return kioskTellBoxes();
   // A held small stage lands on its one framing at once: a frame the kiosk swapped in never moves into it on screen.
   const landing = !!kioskHeld && vbAtFit;
-  vbAtFit = false;
+  vbAtFit = vbAtStart = false;
   const ms = kioskShot.ms;
   if (!animate || landing || reducedMotion() || !(ms > 0)) {
     if (shotAnim) cancelAnimationFrame(shotAnim.raf);
@@ -7130,7 +7214,7 @@ function shotFrameApply(failed = !!document.querySelector("#graph > .err")) {
     const to = target && shotViewBox(target, { width: pane.width, height: pane.height }, { bottom: SHOT_CAPTION_PX });
     if (to) {
       vb = to;
-      vbAtFit = false;
+      vbAtFit = vbAtStart = false;
       applyVB();
     }
   }
@@ -7596,10 +7680,16 @@ async function loadPolicyPlans() {
     .then((r) => (r.ok ? r.json() : null))
     .catch(() => null);
   if (!body || !Array.isArray(body.plans)) return;
-  const before = JSON.stringify([policyState.plans, policyState.policy]);
+  const before = JSON.stringify([policyState.plans, policyState.policy, policyState.plan]);
   policyState.plans = body.plans;
-  if (!policyState.policyTyped && !policyState.checks.length) policyState.policy = body.policy || "";
-  if (JSON.stringify([policyState.plans, policyState.policy]) !== before && !policyState.checking) renderPolicyTab();
+  if (!policyState.policyTyped && !policyState.checks.length) {
+    policyState.policy = body.policy || "";
+    // One saved plan, or the plan a demo names, is the one to check: it is in the field, not only suggested.
+    const demo = window.__BEHOLD_FOLDER__ && window.__BEHOLD_FOLDER__.check;
+    if (demo && body.plans.some((p) => p.path === demo.plan)) Object.assign(policyState, demo);
+    else policyState.plan = body.plans.length === 1 ? body.plans[0].path : "";
+  }
+  if (JSON.stringify([policyState.plans, policyState.policy, policyState.plan]) !== before && !policyState.checking) renderPolicyTab();
 }
 /** The views the Policy tab draws, placed on the graph drawn now (web/policy-marks.js). */
 function policyMarksNow() {
@@ -7649,6 +7739,7 @@ function markPolicyCards(marks = policyMarksNow()) {
   const key = JSON.stringify(marks.nodes);
   if (key !== policyMarked) {
     policyMarked = key;
+    if (vbAtStart) refitNow(); // the opening view goes to the cards with findings
     const shown = document.getElementById("inspect-body")?.dataset.node;
     const node = shown && lastGraphIr && lastGraphIr.nodes.find((n) => n.id === shown);
     if (node) inspect(node);
@@ -7662,6 +7753,10 @@ async function fetchPolicyCheck(plan, policy) {
 async function runPolicyCheck(plan, policy) {
   if (!policyCanCheck()) return;
   if (policy !== policyState.policy) policyState.policyTyped = true;
+  if (!plan.trim() && (policyState.plans || []).length) {
+    Object.assign(policyState, { plan: "", policy, refusal: NO_PLAN_CHOSEN });
+    return renderPolicyTab();
+  }
   Object.assign(policyState, { plan, policy, checking: true, refusal: null });
   renderPolicyTab();
   const body = await fetchPolicyCheck(plan, policy);
@@ -7696,6 +7791,8 @@ function runAddressChecks() {
   const asked = readCheckQuery(location.search);
   if (!asked.length) return;
   policyState.policyTyped = true;
+  // On the folder page a link that asks for a check opens on its verdict: an allowed plan rings no card.
+  if (window.__BEHOLD_FOLDER__) setPanelTab("policy");
   void (async () => {
     for (const c of [...asked].reverse()) await runPolicyCheck(c.plan, c.policy);
   })();
@@ -9310,6 +9407,11 @@ function renderStatusbar() {
     if (lastNoteShort) note.title = lastNote;
     el.appendChild(note);
   }
+  const line = document.getElementById("foot-line");
+  if (line && lastGraphIr) {
+    line.textContent = drawnLine(lastGraphIr, lastNoteShort || lastNote || "");
+    window.__BEHOLD_FOLDER__.drawn = lastGraphIr; // the graph database pane counts its own against it
+  }
 }
 
 // The note from the last /api/graph or /api/overlay response (`meta.note`),
@@ -10849,7 +10951,7 @@ function render(ir, svg, m) {
   }
   // #712: only the dots preview's meta carries `dots`. #715: a live carve, when the gate opened.
   if (svgEl && m && m.dots) {
-    mountDots({ host: g, svg: svgEl, meta: m, vbInit: vbInit.slice(), getVB: () => vb, setVB: (a) => { vb = a.slice(); vbAtFit = false; applyVB(); } })
+    mountDots({ host: g, svg: svgEl, meta: m, vbInit: vbInit.slice(), getVB: () => vb, setVB: (a) => { vb = a.slice(); vbAtFit = vbAtStart = false; applyVB(); } })
       .then(fitClearOfRail)
       .catch((err) => console.warn("dots preview:", err));
   } else if (svgEl && liveCarve) mountLiveCarve(g, svgEl);
@@ -10977,8 +11079,18 @@ function setupGraphViewBox(svg) {
     // on the raw box — a re-render (a zoom change, an env change, the SSE
     // re-pull) goes through here and never through fitGraph, so the first
     // column would slide back under the panel at every one of them.
-    vb = fittedViewBox() || a.slice();
-    vbAtFit = true;
+    // The drawing's background reaches past the drawing, so no edge of it shows when the view does.
+    for (const r of svg.querySelectorAll(':scope > rect[fill="url(#pin-bg)"], :scope > rect[fill="url(#pin-dots)"]')) {
+      for (const [at, len, side] of [["x", "width", a[2]], ["y", "height", a[3]]]) {
+        const by = 2 * Math.max(a[2], a[3]);
+        r.setAttribute(at, String(-by));
+        r.setAttribute(len, String(side + 2 * by));
+      }
+    }
+    const start = startViewBox();
+    vb = start || fittedViewBox() || a.slice();
+    vbAtFit = !start;
+    vbAtStart = !!start;
     applyVB();
     // behold#571: in the kiosk's Watch mode a re-render keeps the shot the kiosk asked for.
     if (kioskShot) queueMicrotask(() => applyKioskShot(false));
@@ -11075,8 +11187,34 @@ function fittedViewBox() {
   return [x0 - left / s - (band / s - w0) / 2, y0 - (vh - h0) / 2, vw, vh];
 }
 
+/** The height of the row of buttons along the graph's top edge, in pixels. */
+const START_TOP = 40;
+/** The viewBox a graph opens on when fitting all of it would draw its cards too small to read (web/start-view.js); null when the fit is readable, in a frame, and on a stage that frames its own view. */
+function startViewBox() {
+  const svg = currentSvg();
+  const host = document.getElementById("graph");
+  if (!vbInit || !svg || !host || embedOpts.embed || kioskShot || kioskHeld || document.documentElement.classList.contains("cold-start-on") || (lastMeta && lastMeta.dots)) return null;
+  const groups = [...svg.querySelectorAll("[data-node-id]")];
+  const title = groups.length && groups[0].querySelector("text");
+  if (!title) return null;
+  const pane = host.getBoundingClientRect();
+  const { left, right: panelRight } = panelInsets(pane);
+  const right = Math.max(panelRight, railInset(pane));
+  const boxes = [...svg.querySelectorAll("rect[data-group-id]")].map((r) => boxInSvg(svg, r)).filter((b) => b && b.width > 0).sort((a, b) => a.width * a.height - b.width * b.height);
+  const holds = (b, c) => c.x >= b.x && c.y >= b.y && c.x + c.width <= b.x + b.width && c.y + c.height <= b.y + b.height;
+  const found = policyMarksNow().nodes;
+  const cards = groups
+    .map((g) => ({ box: boxInSvg(svg, g), found: !!found[g.getAttribute("data-node-id")] }))
+    .filter((c) => c.box && c.box.width > 0)
+    .map((c) => ({ ...c.box, found: c.found, group: boxes.findIndex((b) => holds(b, c.box)) }));
+  // The buttons along the pane's top edge cover what is under them.
+  const v = startView({ content: vbInit, cards, band: pane.width - left - right, height: pane.height - START_TOP, titleUnits: parseFloat(getComputedStyle(title).fontSize) });
+  return v && [v.x - left / v.scale, v.y - START_TOP / v.scale, pane.width / v.scale, pane.height / v.scale];
+}
+
 function fitGraph() {
   if (!vbInit) return;
+  vbAtStart = false;
   if (kioskShot) return applyKioskShot(false); // behold#571: the kiosk's shot stands in for the fit
   vb = fittedViewBox() || vbInit.slice();
   vbAtFit = true;
@@ -11091,6 +11229,7 @@ function fitGraph() {
 // view IS the fit: a pan or a zoom takes ownership of the viewBox, and nothing
 // here may pull it back out from under the reader's hands.
 let vbAtFit = false;
+let vbAtStart = false; // the view is the one the graph opened on, which moves with the pane as a fit does
 function watchPaneForFit(host) {
   if (typeof ResizeObserver === "undefined") return;
   // The refit waits for the last size change and sets the view directly: no swoop, and a resize burst fits once.
@@ -11107,6 +11246,12 @@ function watchPaneForFit(host) {
 function refitNow() {
   if (kioskShot) applyKioskShot("now");
   else if (vbAtFit) fitGraph();
+  else if (vbAtStart) {
+    const start = startViewBox();
+    if (!start) return fitGraph();
+    vb = start;
+    applyVB();
+  }
 }
 
 // --- #396 item 7b: box titles and badges that survive the fit ---------------
@@ -11336,7 +11481,7 @@ function revealNode(id) {
   const w = Math.min(vbInit[2], Math.max(box.width * REVEAL_CARDS_ACROSS, vbInit[2] / 60));
   const h = w * (vbInit[3] / vbInit[2]);
   vb = [box.x + box.width / 2 - w / 2, box.y + box.height / 2 - h / 2, w, h];
-  vbAtFit = false;
+  vbAtFit = vbAtStart = false;
   applyVB();
   return true;
 }
@@ -11379,7 +11524,7 @@ function ensureZoomControls(host) {
       vb[1] = cy - ((cy - vb[1]) * nh) / vb[3];
       vb[2] = nw;
       vb[3] = nh;
-      vbAtFit = false;
+      vbAtFit = vbAtStart = false;
       applyVB();
       kioskViewerMoved();
     },
@@ -11428,7 +11573,7 @@ function ensureZoomControls(host) {
       if (!touch.moved && touch.pts.length && Math.abs(pts[0].x - touch.pts[0].x) + Math.abs(pts[0].y - touch.pts[0].y) > 3) touch.moved = true;
       if (touch.moved) panMoved = true;
       touch.pts = pts;
-      vbAtFit = false;
+      vbAtFit = vbAtStart = false;
       applyVB();
       if (touch.moved || pts.length >= 2) kioskViewerMoved();
     },
@@ -11465,7 +11610,7 @@ function ensureZoomControls(host) {
     }
     vb[0] -= (dx / r.width) * vb[2];
     vb[1] -= (dy / r.height) * vb[3];
-    vbAtFit = false;
+    vbAtFit = vbAtStart = false;
     px = e.clientX;
     py = e.clientY;
     applyVB();
@@ -13196,6 +13341,31 @@ function setInspectCollapsed(on) {
     /* private mode */
   }
 }
+/** The folder page starts with the pane folded, and the first card picked opens it; folded by hand, it stays folded. The graph keeps its scale and its top left corner, so the card does not move. */
+function openInspectForCard() {
+  const app = document.getElementById("app");
+  if (!window.__BEHOLD_FOLDER__ || !app.classList.contains("inspect-collapsed")) return;
+  try {
+    if (localStorage.getItem(INSPECT_COLLAPSED_KEY) === "1") return;
+  } catch {
+    /* private mode */
+  }
+  const host = document.getElementById("graph");
+  const wide = host.getBoundingClientRect().width;
+  app.classList.remove("inspect-collapsed");
+  renderPanelView();
+  if (!vb || !wide) return;
+  const now = host.getBoundingClientRect();
+  const units = vb[2] / wide;
+  vb = [vb[0], vb[1], now.width * units, now.height * units];
+  vbAtFit = vbAtStart = false;
+  // A card the pane would cover comes into view, by as little as it takes.
+  const g = document.getElementById("inspect-body").dataset.node;
+  const card = g && currentSvg() && currentSvg().querySelector(`[data-node-id="${CSS.escape(g)}"]`);
+  const box = card && boxInSvg(currentSvg(), card);
+  if (box) vb[0] += Math.max(0, box.x + box.width + 24 * units - (vb[0] + vb[2]));
+  applyVB();
+}
 function toggleInspect() {
   setInspectCollapsed(!document.getElementById("app").classList.contains("inspect-collapsed"));
 }
@@ -13215,7 +13385,7 @@ function initInspectPane() {
   }
   // behold#696: folded on a phone too, where the pane beside the graph left it a sliver.
   const phone = typeof matchMedia === "function" && matchMedia(INSPECT_PHONE_QUERY).matches;
-  if (inspectStartsFolded(folded, { embed: embedOpts.embed, phone })) app.classList.add("inspect-collapsed");
+  if (inspectStartsFolded(folded, { embed: embedOpts.embed, phone, folder: !!window.__BEHOLD_FOLDER__ })) app.classList.add("inspect-collapsed");
 
   document.getElementById("inspect-collapse").addEventListener("click", () => setInspectCollapsed(true));
   document.getElementById("inspect-reopen").addEventListener("click", () => setInspectCollapsed(false));
@@ -13238,7 +13408,7 @@ function initInspectPane() {
       const w = parseInt(getComputedStyle(document.documentElement).getPropertyValue("--inspect-w"));
       if (w) localStorage.setItem("behold.inspectW", String(w));
       // Graph viewBox is pane-relative; refit so nothing clips after a resize.
-      if (typeof fitGraph === "function") fitGraph();
+      refitNow();
     };
     window.addEventListener("mousemove", onMove);
     window.addEventListener("mouseup", onUp);
@@ -13338,7 +13508,7 @@ async function exportPng() {
   // the graph's own bounds instead, with a margin. Zoomed or panned, it takes
   // the view as it stands.
   const pad = vbInit ? Math.max(vbInit[2], vbInit[3]) * 0.02 : 0;
-  const area = vbAtFit && vbInit ? [vbInit[0] - pad, vbInit[1] - pad, vbInit[2] + 2 * pad, vbInit[3] + 2 * pad] : vb;
+  const area = (vbAtFit || vbAtStart) && vbInit ? [vbInit[0] - pad, vbInit[1] - pad, vbInit[2] + 2 * pad, vbInit[3] + 2 * pad] : vb;
   const box = svg.getBoundingClientRect();
   const w = Math.round(box.width);
   const h = Math.round((w * area[3]) / area[2]);

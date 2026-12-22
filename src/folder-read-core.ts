@@ -539,11 +539,15 @@ function edgeLexicons(host: FolderHost): (name: string) => Promise<EdgeLexicon |
   return async (name) => (name === "terraform" ? TERRAFORM_EDGES : host.chant?.edges(name));
 }
 
-/** The note's clauses this page adds after serve's own. */
-function pageClauses(notes: Omit<FolderNotes, "lint">, lint: string): { long: string[]; short: string[] } {
+/** The checks ran over every member and none has an error. */
+const lintIsClean = (members: readonly { name: string }[], lint: readonly LintRead[]): boolean =>
+  lint.length > 0 && lint.every((l) => !l.report.findings.some((f) => f.severity === "error")) && members.every((m) => lint.some((l) => l.member === m.name));
+
+/** The note's clauses this page adds after serve's own. `clean` is {@link lintIsClean}. */
+function pageClauses(notes: Omit<FolderNotes, "lint">, lint: string, clean = false): { long: string[]; short: string[] } {
   return {
-    long: [...(notes.unread.length ? [`not read: ${notes.unread.join(", ")}`] : []), ...notes.notDrawn, ...notes.limits, lint],
-    short: [...(notes.unread.length ? [`${plural(notes.unread.length, "module")} not read`] : []), ...(lint === NO_LINT_NOTE ? ["no lint"] : [])],
+    long: [...(notes.unread.length ? [`not read: ${notes.unread.join(", ")}`] : []), ...notes.notDrawn, ...notes.limits, ...(clean ? ["no lint errors"] : []), lint],
+    short: [...(notes.unread.length ? [`${plural(notes.unread.length, "module")} not read`] : []), ...(lint === NO_LINT_NOTE ? ["no lint"] : []), ...(clean ? ["no lint errors"] : [])],
   };
 }
 
@@ -553,7 +557,7 @@ async function answerEstate(host: FolderHost, root: string, name: string, c: Com
   opts.onComposed?.(c.ir, c.members.map((m) => m.name), c.lint);
   const { ir: passed, pass, catalogNote } = await estatePasses(host, c, detail);
   const lint = lintClause(c.members, c.lint);
-  const page = pageClauses(c.notes, lint);
+  const page = pageClauses(c.notes, lint, lintIsClean(c.members, c.lint));
   const base = { projectDir: c.facts.dirs.length > 1 || c.facts.workspace ? shownDir(name, root, c.facts.dirs[0] ?? root) : name, env: null };
   const notes: FolderNotes = { ...c.notes, lint };
   const roots = c.terraformDirs.map((t) => t.scan);
@@ -626,7 +630,7 @@ async function answerProject(host: FolderHost, root: string, name: string, opts:
   const reads: LintRead[] = report ? [{ report }] : [];
   opts.onComposed?.(ir, [], reads);
   const lintOfRead = lintClause([], reads);
-  const page = pageClauses(notes, lintOfRead);
+  const page = pageClauses(notes, lintOfRead, lintIsClean([], reads));
   const answerNotes: FolderNotes = { ...notes, lint: lintOfRead };
   const meta = { projectDir: name, env: null, tier: null, target: null };
   if (opts.logical) {

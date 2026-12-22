@@ -442,17 +442,41 @@ export function schemaHtml(schema) {
     .join("");
 }
 
-/** What stands above an answer, as HTML text: what the question answers, how to read its picture, and its columns. */
-export function aboutHtml({ says, meanings = {}, columns = [], rows = [], drawing, foldKey = false }) {
-  const shown = foldKey && keySaidByAddress(columns, rows) ? columns.filter((c) => c !== "key") : columns;
-  const said = rows.length ? shown.filter((c) => Object.prototype.hasOwnProperty.call(meanings, c)) : [];
-  const lead = [says, pictureLine(drawing)].filter(Boolean).join(" ");
-  const cols = said.length ? `<p>In the table: ${said.map((c) => `<code>${esc(c)}</code> ${esc(meanings[c])}`).join(" · ")}</p>` : "";
-  return `${lead ? `<p>${esc(lead)}</p>` : ""}${cols}`;
+/** What stands above an answer, as HTML text: what the question answers. What a column holds is its header's tooltip. */
+export function aboutHtml(says) {
+  return says ? `<p>${esc(says)}</p>` : "";
+}
+
+/** The columns that say which resource a row is about, not something about it. */
+const SAYS_WHICH = new Set(["key", "name"]);
+/** Whether every row says nothing beyond the resource it is about: its other columns are all empty. */
+export function saysNothing(columns, rows) {
+  const about = (columns ?? []).filter((c) => !SAYS_WHICH.has(c));
+  const empty = (v) => v === null || v === undefined || v === "" || (typeof v === "object" && !Object.values(v).some((x) => !empty(x)));
+  return about.length > 0 && rows.length > 0 && rows.every((r) => about.every((c) => empty(r[c]) || r[c] === "[]" || r[c] === "{}"));
+}
+
+/** A type cut to fit beside a name: words leave from the second on, so its start and its end stay. */
+function shortType(type, room) {
+  const words = type.split("_");
+  while (words.length > 2 && words.join("_").length > room) words.splice(1, 1);
+  return words.join("_");
+}
+/** A dot's label, `type name`: two resources of one name are told apart. Terraform's type is in the key, without its provider's prefix; another source's is the end of its kind. */
+export function dotLabel(n, most = 32) {
+  const name = String(n.name || n.key);
+  const block = /(?:^|[./])(?:data\.)?([a-z0-9]+)_([a-z0-9_]+)\.([^./]+)$/.exec(n.key || "");
+  if (block && block[3].replace(/\[.*$/, "") === name.replace(/\[.*$/, "")) return `${shortType(block[2], most - name.length - 1)} ${name}`;
+  const parts = String(n.kind || "").split("::");
+  if (parts.length < 3 || parts[0] === "Terraform") return name;
+  const type = parts.slice(-2).join(" ");
+  return `${type} ${name}`.length <= most ? `${type} ${name}` : `${parts.at(-1)} ${name}`;
 }
 
 /** What an answer with no rows says: what it means and what to do next. */
 export function emptyText({ question, cypher = "", findings = 0, where = "serve" }) {
+  // The question is offered with no finding loaded only once a policy check ran.
+  if (!findings && question === "findings-denied") return NO_FINDINGS.checked;
   if (!findings && /\b(Finding|FLAGS)\b/.test(cypher)) return NO_FINDINGS[where];
   const none = question && QUESTIONS[question]?.none;
   return none ?? `No rows: nothing in the graph matches. “${SCHEMA_TITLE}” lists the names a query can use.`;
@@ -555,16 +579,19 @@ export function initGraphPane(doc = document, fetchJson = (u) => fetch(u, { head
     const { status, body } = answer;
     const ok = status === 200;
     const table = ok && !!body.columns;
-    const rows = table ? (body.rows ?? []) : [];
     const words = question ? QUESTIONS[question.name] : undefined;
+    // A question whose rows hold nothing but the resource asked about gets its sentence, not a row of blanks.
+    const rows = !table || (words?.none && saysNothing(body.columns, body.rows ?? [])) ? [] : (body.rows ?? []);
     const drawing = ok ? answerDrawing(body) : { nodes: [], edges: [] };
     const meanings = words?.columns ?? {};
     const foldKey = question?.start === "findings";
     $("g-asked").textContent = title;
     $("g-error").textContent = ok ? "" : refusalText(body);
-    $("g-about").innerHTML = table ? aboutHtml({ says: words?.says ?? question?.note ?? (rows.length ? "Each row is one match of your query." : ""), meanings, columns: body.columns, rows, drawing, foldKey }) : "";
+    $("g-about").innerHTML = table ? aboutHtml(words?.says ?? question?.note ?? (rows.length ? "Each row is one match of your query." : "")) : "";
     // behold#1190: both ends of each row, where the answer's drawing names them.
-    $("g-draw").innerHTML = drawSvg(drawing);
+    const most = drawing.edges.some((e) => e.column !== undefined) ? 24 : 32;
+    const line = pictureLine(drawing);
+    $("g-draw").innerHTML = drawSvg({ ...drawing, nodes: drawing.nodes.map((n) => ({ ...n, name: dotLabel(n, most) })) }) + (line ? `<p class="g-caption">${esc(line)}</p>` : "");
     if (!table) $("g-rows").innerHTML = "";
     else if (rows.length) $("g-rows").innerHTML = rowsTable(body.columns, rows, { meanings, foldKey });
     else $("g-rows").innerHTML = `<p>${codeHtml(emptyText({ question: question?.name, cypher, findings, where }))}</p>`;
@@ -626,7 +653,7 @@ export function initGraphPane(doc = document, fetchJson = (u) => fetch(u, { head
   /** The findings' heading and caption: what they are called, and where each came from. */
   const sayFindings = (sources) => {
     $("g-findings-title").textContent = `About the ${findingsName(sources)}`;
-    $("g-findings-note").innerHTML = codeHtml([findings ? CAPTIONS.findings : NO_FINDINGS[where], loadedLine(sources)].filter(Boolean).join(" "));
+    $("g-findings-note").innerHTML = codeHtml([findings ? CAPTIONS.findings : (sources ?? []).some((s) => s.scopeKey?.startsWith("policy/")) ? NO_FINDINGS.checked : NO_FINDINGS[where], loadedLine(sources)].filter(Boolean).join(" "));
   };
   /** What a status answer says of the graph: its sources, notes, tables and findings. */
   const showStatus = (body) => {

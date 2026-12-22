@@ -273,7 +273,7 @@ export function readerVersions(from = join(ROOT, "src")): ReaderVersions {
 
 /** The flag script: folder mode on, the page read-only, the versions the footer names, and the demos it lists. */
 export function flagScript(v: ReaderVersions, demos: readonly Demo[] = [], has: { renderers?: boolean; every?: boolean } = {}): string {
-  const list = demos.map(({ name, title, description, check }) => ({ name, title, description, ...(check ? { check } : {}) }));
+  const list = demos.map(({ name, title, description, check, fixed, broken }) => ({ name, title, description, ...(check ? { check } : {}), ...(fixed ? { fixed } : {}), ...(broken ? { broken } : {}) }));
   return `window.__BEHOLD_FOLDER__ = ${JSON.stringify({ chant: v.chant, terraform: v.terraform, parser: v.parser, ...(v.local ? { local: v.local } : {}), ...(has.every ? { every: true, audit: true } : {}), ...(has.renderers ? { renderers: true } : {}), ...(list.length ? { demos: list } : {}) })};\nwindow.__BEHOLD_PUBLIC__ = true;\n`;
 }
 

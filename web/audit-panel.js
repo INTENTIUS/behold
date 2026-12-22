@@ -50,9 +50,12 @@ export function diffFor(report, f) {
   return { file: q.file, diff: q.diff, title: `${q.file}${others.length ? `, with the fixes for ${others.join(", ")}` : ""}` };
 }
 
+/** At the top of the tab: what it looks at, beside the Policy tab. */
+export const ABOUT_AUDIT = "The files in the folder, checked by chant's built-in checks. The Policy tab checks a saved plan against your rules instead, so the two can differ.";
+
 /** Draw the tab. `state` is `{ report, places, reading, refusal, notes }`; `onFinding` shows a card on the graph. */
 export function renderAudit(host, state, { onFinding }) {
-  host.replaceChildren();
+  host.replaceChildren(el("p", "tab-about", ABOUT_AUDIT));
   if (state.reading) return void host.append(el("div", "tg-legend", "auditing"));
   if (state.refusal) {
     host.append(el("div", "tg-refusal", state.refusal.error));

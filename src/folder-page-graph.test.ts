@@ -116,6 +116,32 @@ describe("the graph database and the demos in the folder page's bundle", () => {
     expect(demoAddress("?check=plans/x.json", DEMOS)).toEqual({ name: null, demo: null, ask: null, search: "?check=plans/x.json" });
   });
 
+  it("links a demo and its repaired twin, and takes the check and the question along", async () => {
+    const { twinLink } = (await import(join(ROOT, "web", "folder-mode.js"))) as { twinLink(d: object | null, all: object[], s: string, ask?: object | null): { href: string; words: string } | null };
+    const all = [{ name: "a", fixed: "b" }, { name: "b", broken: "a" }, { name: "c" }];
+    expect(twinLink(all[0]!, all, "?demo=a")).toEqual({ href: "./?demo=b", words: "See it repaired" });
+    expect(twinLink(all[0]!, all, "?demo=a&check=plans%2Fprod.json")!.href).toBe("./?demo=b&check=1");
+    expect(twinLink(all[1]!, all, "?demo=b&check=1", { id: "findings-denied", node: "" })).toEqual({ href: "./?demo=a&check=1&ask=findings-denied", words: "See it with the faults" });
+    expect(twinLink(all[2]!, all, "")).toBeNull();
+    expect(twinLink(null, all, "")).toBeNull();
+    const root = temp("behold-demo-twins-");
+    for (const d of ["a", "b"]) {
+      mkdirSync(join(root, d), { recursive: true });
+      writeFileSync(join(root, d, "main.tf"), "");
+    }
+    const row = (name: string, more: object) => ({ name, title: "t", description: "d", dir: name, ...more });
+    expect(readDemos(root, demoList([row("a", { fixed: "b" }), row("b", { broken: "a" })])).map((d) => d.fixed ?? d.broken)).toEqual(["b", "a"]);
+    expect(() => readDemos(root, demoList([row("a", { fixed: "b" }), row("b", {})]))).toThrow(/names it as "broken"/);
+  });
+
+  it("holds each repaired demo to the policy files of the one it repairs", () => {
+    const demos = readDemos(ROOT);
+    for (const d of demos.filter((x) => x.broken)) {
+      const from = demos.find((x) => x.name === d.broken)!;
+      for (const f of from.files.filter((x) => x.path.startsWith("policy/"))) expect(readFileSync(join(d.root, f.path), "utf8"), f.path).toBe(readFileSync(join(from.root, f.path), "utf8"));
+    }
+  });
+
   it("makes an engine's boxed and big numbers plain", () => {
     expect(plain({ a: Object(3), b: 5n, c: [Object(1), "x", null], d: 2n ** 70n })).toEqual({ a: 3, b: 5, c: [1, "x", null], d: String(2n ** 70n) });
   });
