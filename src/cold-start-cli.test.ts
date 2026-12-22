@@ -46,6 +46,8 @@ console.log("No changes. Your infrastructure matches the configuration.");
 `;
 import { estateNouns } from "./cold-start-providers.ts";
 import { forgetPlanAnswers, ENGINE_VERSION, engineInstallDir, readColdStartFacts } from "./cold-start-run.ts";
+import { engineAsset, type Download } from "./cold-start-run.ts";
+import { createHash } from "node:crypto";
 import { heldPlanFile, unitCacheDir, coldStartReportFor, COLD_START_RUN_TABLE, defaultGit, IMPORTS_HEADER, IMPORTS_NOTE, RUN_IDS, headerFirst, TERMINAL_DRIVES, type ReadIdentity, type ResolveTool, type SpawnRun } from "./cold-start-run.ts";
 
 const ACCT = "123456789012";
@@ -71,6 +73,25 @@ function fakeChild() {
   };
   return ee;
 }
+
+/**
+ * The engine's release, served without the network: a small archive holding a
+ * choudoufu file, and a SHA256SUMS that names it. A walk that puts the engine
+ * in place downloads, checks and unpacks this as it would the real release.
+ */
+let engineRelease: { archive: Uint8Array; sums: Uint8Array } | undefined;
+const engineDownload: Download = async (url) => {
+  if (!engineRelease) {
+    const a = engineAsset(ENGINE_VERSION);
+    if ("refused" in a) throw new Error(a.refused);
+    const d = mkdtempSync(join(tmpdir(), "behold-engine-release-"));
+    writeFileSync(join(d, "choudoufu"), "#!/bin/sh\n");
+    execFileSync("tar", ["-czf", a.asset, "choudoufu"], { cwd: d });
+    const archive = readFileSync(join(d, a.asset));
+    engineRelease = { archive, sums: Buffer.from(`${createHash("sha256").update(archive).digest("hex")}  ${a.asset}\n`) };
+  }
+  return url.endsWith("/SHA256SUMS") ? engineRelease.sums : engineRelease.archive;
+};
 
 interface Opts {
   identity?: string;
@@ -210,7 +231,7 @@ function harness(o: Opts = {}) {
   const posts: { path: string; body: Record<string, unknown> }[] = [];
   const out = (c: ReturnType<typeof fakeChild>, text: string, code = 0) => {
     c.stdout.write(text);
-    setTimeout(() => c.emit("close", code, null), 5);
+    setTimeout(() => c.emit("close", code, null), 1);
   };
   /** A plan document with the planted values added: a sensitive output, before and after, and a sensitive attribute of a resource the plan imports. */
   const planted = (doc: Record<string, unknown>): Record<string, unknown> => {
@@ -499,13 +520,13 @@ function harness(o: Opts = {}) {
     env: { PATH: "", XDG_DATA_HOME: data },
     // Whether a browser opens is pinned: never this machine's platform or display.
     platform: "darwin",
-    coldStartRun: { spawn, resolve: resolveOk, identity: idOf(o.identity ?? ACCT), cacheRoot: () => cache, git: () => ({ repo: true, branch: "cold-start", changes: [] }), tfVersion: () => "1.9.0", ...(o.k8s ? { engineScopes: () => true } : {}) },
+    coldStartRun: { spawn, resolve: resolveOk, identity: idOf(o.identity ?? ACCT), cacheRoot: () => cache, git: () => ({ repo: true, branch: "cold-start", changes: [] }), tfVersion: () => "1.9.0", download: engineDownload, ...(o.k8s ? { engineScopes: () => true } : {}) },
     intercept,
     report: async (_p, outDir) => {
       reports.push(outDir);
       return join(outDir, "cold-start.html");
     },
-    pollMs: 5,
+    pollMs: 1,
     ...over,
   });
   const run = async (argv: string[], over: Partial<ColdStartCliIO> = {}) => {
