@@ -99,8 +99,9 @@ attributes, sensitive outputs and variables declared `sensitive`.
 Values the plan marks sensitive are replaced. A value a policy derived from
 one, such as a substring or a hash, is shown as the policy wrote it.
 
-Nothing is kept. The plan and the verdict live for one request. No file is
-written in the project, and the plan is not logged.
+The plan is not kept or logged, and no file is written in the project. The
+verdict stays in memory while behold serves, so the graph pane can be asked
+about it.
 
 ## Where a verdict comes from
 
@@ -151,6 +152,12 @@ A finding that marks no card says why, with what to do on the line below:
 | root not drawn | behold skipped the plan's root. The line gives behold's reason, such as no `terraform` or `provider` block. |
 | root unclear | The plan's resources are not all drawn under one root. |
 | no card | No card on the graph is this resource. |
+
+## Ask about the findings
+
+Once a check has run, the [graph pane](/behold/using/graph-database/#policy-findings)
+at `/graph` answers questions about it: what is denied, what a finding affects,
+what depends on anything denied, and which resources have no finding.
 
 ## What the plan changes
 

@@ -175,7 +175,7 @@ function tableColumns(schema: Schema, spec: TableSpec): LayoutColumn[] {
   const listed = new Set<string>();
   for (const c of spec.columns) {
     if ("own" in c) {
-      const values = c.valuesFrom ? [...new Set(c.valuesFrom.flatMap((r) => enumValues(schema, r)))].sort() : undefined;
+      const values = c.valuesFrom ? [...new Set(c.valuesFrom.flatMap((r) => enumValues(schema, r)))].sort() : c.values;
       out.push({ name: c.own, type: c.type, from: "behold", ...(values ? { values } : {}) });
       continue;
     }

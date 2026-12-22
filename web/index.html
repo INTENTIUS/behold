@@ -411,6 +411,16 @@
          the warning tone (--foreign), on the left bar the other panels use (.ws-gate's inset bar, behold#571). */
       #panel-body #tab-policy.active { display: flex; flex-direction: column; gap: var(--s3); font-size: var(--t-caption); }
       #tab-policy .tg-legend { color: var(--muted); }
+      #panel-body #tab-audit.active { display: flex; flex-direction: column; gap: var(--s3); font-size: var(--t-caption); overflow-wrap: anywhere; }
+      #tab-audit .tg-legend, #tab-audit .audit-where, #tab-audit .audit-off { color: var(--muted); }
+      #tab-audit .tg-refusal { color: var(--degraded); font-weight: 600; }
+      #tab-audit summary { cursor: pointer; font-weight: 600; }
+      #tab-audit .audit-finding { border-left: 3px solid var(--line); padding: var(--s1) var(--s2); margin-top: var(--s2); }
+      #tab-audit .audit-error { border-left-color: var(--degraded); }
+      #tab-audit .audit-warning { border-left-color: var(--foreign); }
+      #tab-audit .audit-head { display: flex; gap: var(--s2); align-items: baseline; flex-wrap: wrap; }
+      #tab-audit .audit-rule { font: 600 var(--t-caption) var(--font-mono); }
+      #tab-audit pre { overflow: auto; max-height: 40vh; }
       #tab-policy .tg-refusal { color: var(--degraded); font-weight: 600; }
       #tab-policy .policy-refusal { display: flex; flex-direction: column; gap: 2px; overflow-wrap: anywhere; }
       #tab-policy .policy-form { display: grid; grid-template-columns: auto 1fr auto; gap: var(--s1) var(--s2); align-items: center; }

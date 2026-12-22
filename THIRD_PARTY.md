@@ -128,6 +128,16 @@ LadybugDB's name and logo belong to its owners and are used only to say which en
 the pane's queries. Their appearance here implies no affiliation with, sponsorship by, or
 endorsement from them.
 
+## kustomize and Helm (`kustomize.wasm.gz`, `helm.wasm.gz` in the folder page)
+
+The page `scripts/folder-page/bundle.ts` builds carries kustomize's
+[`sigs.k8s.io/kustomize/api`](https://github.com/kubernetes-sigs/kustomize) 0.21.3 and
+[Helm](https://github.com/helm/helm) 3.22.2, both **Apache-2.0**, compiled to WebAssembly from
+[`wasm/kustomize`](./wasm/kustomize) and [`wasm/helm`](./wasm/helm) with the Go modules they
+import. The licence and notice of each module, and of Go, are in
+[`licenses/kustomize-helm-wasm-LICENSES.txt`](./licenses/kustomize-helm-wasm-LICENSES.txt), written by
+[`scripts/folder-page/wasm-licenses.ts`](./scripts/folder-page/wasm-licenses.ts).
+
 ## Cloud architecture icons (`web/icons/aws/`, `web/icons/azure/`, `web/icons/gcp/`)
 
 The AWS, Azure and Google Cloud icons on cards and cloud boxes (#872) are the

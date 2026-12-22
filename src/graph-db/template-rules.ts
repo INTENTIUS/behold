@@ -12,8 +12,8 @@ export type TemplateLanguage = "search" | "cypher";
 /** What answering reads: the declared source, a live read, recorded snapshots, or only the session's database. */
 export type TemplateReads = "source" | "live" | "snapshots" | "session";
 
-/** Where a template came from: chant's own catalog, or the project's `.chant/templates.json`. */
-export type TemplateOrigin = "chant" | "project";
+/** Where a template came from: chant's own catalog, the project's `.chant/templates.json`, or behold's questions about the policy findings (./finding-templates.ts). */
+export type TemplateOrigin = "chant" | "project" | "behold";
 
 export interface TemplateInput {
   name: string;
@@ -26,6 +26,8 @@ export interface Template {
   name: string;
   title: string;
   origin: TemplateOrigin;
+  /** `findings`: it starts from the policy findings loaded and takes no node. Absent: it starts from a resource. */
+  start?: "findings";
   /** The sources whose nodes it applies to; absent means every source. */
   sources?: readonly SourceKind[];
   /** The node kinds it applies to, as the graph holds them; absent means every kind. */
@@ -118,9 +120,9 @@ export interface Expanded {
 
 type TemplateNode = Pick<ResourceRow, "key" | "source"> & { kind?: string; scopeKey?: string };
 
-/** Whether a template is offered on a node: its sources, and its kinds when it names them. */
+/** Whether a template is offered on a node: one that starts from a node, by its sources, and its kinds when it names them. */
 export function applies(t: Template, r: Pick<TemplateNode, "source" | "kind">): boolean {
-  return (!t.sources || t.sources.includes(r.source)) && (!t.kinds || (r.kind !== undefined && t.kinds.includes(r.kind)));
+  return t.start === undefined && (!t.sources || t.sources.includes(r.source)) && (!t.kinds || (r.kind !== undefined && t.kinds.includes(r.kind)));
 }
 
 /**
@@ -135,11 +137,12 @@ export function searchIdOf(node: Pick<ResourceRow, "key"> & { scopeKey?: string 
   return node.key;
 }
 
-/** Fill one template of `templates` (a session's catalog) for one node. */
-export function expandTemplate(templates: readonly Template[], name: string, node: TemplateNode, inputs: Record<string, string> = {}): Expanded {
+/** Fill one template of `templates` (a session's catalog) for one node; a template that starts from the findings takes none. */
+export function expandTemplate(templates: readonly Template[], name: string, node: TemplateNode | undefined, inputs: Record<string, string> = {}): Expanded {
   const t = templates.find((x) => x.name === name);
   if (!t) throw new TemplateError(`no template ${name} (there are ${templates.map((x) => x.name).join(", ")})`, "template-unknown");
-  if (!applies(t, node)) {
+  if (t.start === undefined && !node) throw new TemplateError(`${name} starts from a resource`, "template-not-applicable");
+  if (node && t.start === undefined && !applies(t, node)) {
     const what = t.sources && !t.sources.includes(node.source) ? `${t.sources.join(", ")} nodes, and ${node.key} is a ${node.source} node` : `${t.kinds!.join(", ")}, and ${node.key} is ${node.kind ? `a ${node.kind}` : "of no kind"}`;
     throw new TemplateError(`${name} applies to ${what}`, "template-not-applicable");
   }
@@ -155,11 +158,11 @@ export function expandTemplate(templates: readonly Template[], name: string, nod
   const head = { template: t.name, reads: t.reads, ...(env ? { env } : {}) };
   if (t.language === "cypher") {
     // A scope says where the query is read, not part of its text (chant's expandTemplate leaves it out of the parameters too).
-    const params: Record<string, string> = { key: node.key };
+    const params: Record<string, string> = t.start === undefined ? { key: node!.key } : {};
     for (const i of t.inputs) if (i.kind !== "scope") params[i.name] = inputs[i.name]!;
     return { ...head, language: "cypher", query: t.query, params };
   }
-  let q = t.query.replace("{{node}}", searchIdOf(node));
+  let q = t.query.replace("{{node}}", node ? searchIdOf(node) : "");
   for (const i of t.inputs) {
     if (i.kind === "scope") continue;
     const v = inputs[i.name]!;

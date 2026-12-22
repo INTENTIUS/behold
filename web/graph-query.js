@@ -49,6 +49,8 @@ export function candidateItems(body) {
 /** One line per source: what it is and when it was read ("declared" when nothing was read live). */
 export function sourceLines(sources) {
   return (sources ?? []).map((s) => {
+    // A policy check over a saved plan: its nodes are its findings, its edges the resources they flag.
+    if (s.source === "policy") return `policy check of ${s.from}: checked ${s.readAt}; ${s.nodes} finding${s.nodes === 1 ? "" : "s"}, ${s.edges} on the graph`;
     const what = `${s.member ? `${s.member}: ` : ""}${s.name}${s.version ? ` ${s.version}` : ""} (${s.source}, ${s.scopeKey})`;
     const when = s.observedAt ? `observed ${s.observedAt}` : "declared source, not observed";
     return `${what}${s.indexVersion ? `, version ${s.indexVersion}` : ""}: ${when}; loaded ${s.readAt}; ${s.nodes} nodes, ${s.edges} edges`;
@@ -431,6 +433,11 @@ export function refusalText(body) {
   return lines.join("\n");
 }
 
+/** The catalog's templates that start from the policy findings, not from a resource. */
+export function findingTemplates(templates) {
+  return (templates ?? []).filter((t) => t.start === "findings");
+}
+
 /** behold#1180: the line under the template list in a bundle, when it lists a search template. */
 export const STATIC_SEARCH_LINE = "Search templates run on behold serve; the Cypher templates run in this page.";
 
@@ -443,7 +450,7 @@ export const STATIC_SEARCH_LINE = "Search templates run on behold serve; the Cyp
  */
 export function templateControl(t, bundle) {
   const label = `${t.title}${t.language === "cypher" ? " (Cypher)" : ""}${t.origin === "project" ? ", this project's" : ""}`;
-  if (!t.available) return { label, disabled: true, title: `${t.refusal} ${t.install}`, staticSearch: false };
+  if (t.available === false) return { label, disabled: true, title: `${t.refusal} ${t.install}`, staticSearch: false };
   if (!bundle || t.language !== "search") return { label, disabled: false, title: "", staticSearch: false };
   const q = t.expanded?.query?.trim();
   if (bundle.estate && q && (bundle.searches ?? []).includes(q)) return { label, disabled: false, title: "Opens the estate view, which this export captured the query for.", staticSearch: false };
@@ -476,12 +483,51 @@ export function initGraphPane(doc = document, fetchJson = (u) => fetch(u, { head
       link.hidden = false;
     } else link.hidden = true;
   };
+  /** Run one template, asking for its inputs first. */
+  const runTemplate = async (t, node) => {
+    const inputs = {};
+    for (const i of t.inputs) {
+      const v = globalThis.prompt?.(`${t.title}: ${i.description}`);
+      if (!v) return;
+      inputs[i.name] = v;
+    }
+    const a = await ask(templateUrl(t.name, node, inputs));
+    if (a.status === 200 && a.body.search) {
+      // A search template draws in behold's own view, through the q key.
+      globalThis.location.href = a.body.link;
+      return;
+    }
+    show(a);
+  };
+  /** The questions that start from the policy findings, while some are loaded. */
+  const findingQuestions = async (findings) => {
+    const box = $("g-findings");
+    if (!box) return;
+    if (!findings) {
+      box.hidden = true;
+      return;
+    }
+    const r = await fetchJson("/api/graphdb/templates");
+    const list = findingTemplates(r.status === 200 ? r.body.templates : []);
+    const menu = $("g-finding-templates");
+    menu.innerHTML = "";
+    for (const t of list) {
+      const b = doc.createElement("button");
+      b.type = "button";
+      b.textContent = templateControl(t, opts.bundle).label;
+      if (t.note) b.title = t.note;
+      b.addEventListener("click", () => runTemplate(t, ""));
+      menu.append(b);
+    }
+    box.hidden = list.length === 0;
+  };
   const status = async (rebuild = false) => {
     const s = await fetchJson(rebuild ? "/api/graphdb?rebuild=1" : "/api/graphdb");
     if (s.status !== 200) return show(s);
     const peer = s.body.peer;
     $("g-peer").textContent = peer?.available ? `LadybugDB ${peer.version ?? ""}`.trim() : refusalText(peer?.refusal);
-    $("g-counts").textContent = `${s.body.counts.resources} resources, ${s.body.counts.refs} edges (${s.body.counts.derived} derived), ${s.body.counts.cloudIds} cloud ids`;
+    $("g-counts").textContent = `${s.body.counts.resources} resources, ${s.body.counts.refs} edges (${s.body.counts.derived} derived), ${s.body.counts.cloudIds} cloud ids${s.body.counts.findings ? `, ${s.body.counts.findings} policy findings` : ""}`;
+    await findingQuestions(s.body.counts.findings);
     $("g-sources").textContent = sourceLines(s.body.sources).join("\n");
     $("g-notes").textContent = noteLines(s.body.notes).join("\n");
     // behold#1269: the pairing between declared blocks and the listing, one block per pairs file.
@@ -552,21 +598,7 @@ export function initGraphPane(doc = document, fetchJson = (u) => fetch(u, { head
       b.disabled = c.disabled;
       if (c.title) b.title = c.title;
       staticSearch ||= c.staticSearch;
-      b.addEventListener("click", async () => {
-        const inputs = {};
-        for (const i of t.inputs) {
-          const v = globalThis.prompt?.(`${t.title}: ${i.description}`);
-          if (!v) return;
-          inputs[i.name] = v;
-        }
-        const a = await ask(templateUrl(t.name, node, inputs));
-        if (a.status === 200 && a.body.search) {
-          // A search template draws in behold's own view, through the q key.
-          globalThis.location.href = a.body.link;
-          return;
-        }
-        show(a);
-      });
+      b.addEventListener("click", () => runTemplate(t, node));
       menu.append(b);
     }
     if (staticSearch) {

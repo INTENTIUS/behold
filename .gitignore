@@ -31,3 +31,5 @@ dist-carve/
 # The ask demo page's bundle (behold#1163, `just ask-demo-bundle`)
 dist-ask-demo/
 dist-folder-page/
+# The folder page's renderers (behold#1345, scripts/folder-page/wasm-build.ts)
+dist-wasm/

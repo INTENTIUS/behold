@@ -429,7 +429,7 @@ function nearestByRef(start: string, want: Set<string>, refOut: Map<string, Set<
  * each filter sees only half of it — see `retainCrossLensEdges` (#321), the pass
  * that runs once the projections have joined.
  */
-export function projectTopology(ir: GraphIR, env?: string, boundContext?: string, sourceRoots?: string | string[]): LogicalProjection {
+export function projectTopology(ir: GraphIR, env?: string, boundContext?: string, sourceRoots?: string | string[], exists: (path: string) => boolean = () => false): LogicalProjection {
   const projections = [
     projectLogical(ir),
     projectAzureLogical(ir, env),
@@ -445,7 +445,7 @@ export function projectTopology(ir: GraphIR, env?: string, boundContext?: string
     // base `sourceLoc.file` was reported against — the graphed root on the
     // declared path, the project dir on the live overlay path (see the lens's
     // doc); a caller without one (tests, composition paths) just skips it.
-    ...(sourceRoots && (!Array.isArray(sourceRoots) || sourceRoots.length) ? [projectKustomizeLogical(ir, sourceRoots)] : []),
+    ...(sourceRoots && (!Array.isArray(sourceRoots) || sourceRoots.length) ? [projectKustomizeLogical(ir, sourceRoots, exists)] : []),
   ];
 
   const nodes: IRNode[] = [];

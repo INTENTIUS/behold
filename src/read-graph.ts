@@ -82,6 +82,7 @@ import { discoveredNote, discoverApplies, discoverWorkspace, readDiscovered, Dis
 import { REFERENCE_CATALOG_CHANT_FLOOR } from "./chant-floors.ts";
 import { meetsFloor } from "./floor.ts";
 import { applyReferenceCatalog, readReferenceCatalog, referenceCatalogOf, type CatalogIr, type CatalogReadDeps, type ReferenceCatalog } from "./reference-catalog.ts";
+import { joinNotes } from "./view-shape.ts";
 import { drawnMembers, hasDeclaration, readWorkspace, workspaceLookup, type DiscoveredDir, type Workspace } from "./workspace.ts";
 
 export interface ReadGraphOptions extends GraphOptions {
@@ -143,13 +144,6 @@ async function resolveDirs(dir: string | readonly string[], workspace: Workspace
   // A declaration of no members (terragucci writes one for its gates) declares nothing to draw (#489).
   if (!read.workspace.members.length) return { dirs: [dir], workspace: undefined };
   return { dirs: drawnMembers(read.workspace).map((m) => m.abs), workspace: read.workspace };
-}
-
-/** Two notes as one: the long forms and the short forms each joined as the member kinds join theirs. */
-function joinNotes(a: { note?: string; noteShort?: string }, b: { note?: string; noteShort?: string }): { note?: string; noteShort?: string } {
-  const note = [a.note, b.note].filter(Boolean).join("; ");
-  const short = [a.noteShort ?? a.note, b.noteShort ?? b.note].filter(Boolean).join(" · ");
-  return note ? { note, ...(short && short !== note ? { noteShort: short } : {}) } : {};
 }
 
 /** Read `dir` into behold's graph. The module header says what each argument and answer is. */

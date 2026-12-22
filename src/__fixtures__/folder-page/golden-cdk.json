@@ -1,0 +1,18 @@
+{
+  "fixture": "cdk",
+  "detail": 2,
+  "nodes": [
+    "cdk-out/cdk-out/HandlerGHI789",
+    "cdk-out/cdk-out/HandlerRoleDEF456",
+    "cdk-out/cdk-out/QueueABC123",
+    "root/root/HandlerGHI789",
+    "root/root/HandlerRoleDEF456",
+    "root/root/QueueABC123"
+  ],
+  "edges": [
+    "cdk-out/cdk-out/HandlerGHI789 -> cdk-out/cdk-out/HandlerRoleDEF456",
+    "cdk-out/cdk-out/HandlerGHI789 -> cdk-out/cdk-out/QueueABC123",
+    "root/root/HandlerGHI789 -> root/root/HandlerRoleDEF456",
+    "root/root/HandlerGHI789 -> root/root/QueueABC123"
+  ]
+}

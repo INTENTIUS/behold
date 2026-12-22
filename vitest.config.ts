@@ -2,6 +2,7 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { defineConfig } from "vitest/config";
+import { localChant, localChantFile } from "./scripts/folder-page/local-chant.ts";
 // web/ is plain browser ESM (tsconfig excludes it), but web/layout-store.js is
 // pure logic with no DOM in it — #228's delta store — so it gets real unit
 // tests next to it rather than only smoke coverage.
@@ -13,7 +14,11 @@ import { defineConfig } from "vitest/config";
 // when someone remembers to redirect. On the next occurrence,
 // `jq '.testResults[] | select(.status != \"passed\") | .name' .vitest-last.json`
 // names the file.
+// BEHOLD_LOCAL_CHANT (scripts/folder-page/local-chant.ts): chant's packages from a checkout's sources. No plugin when it is unset.
+const local = localChant();
+
 export default defineConfig({
+  ...(local ? { plugins: [{ name: "behold-local-chant", enforce: "pre" as const, resolveId: (id: string) => localChantFile(local.root, id) }] } : {}),
   test: {
     include: ["src/**/*.test.ts", "web/**/*.test.js", "action/**/*.test.ts", "ask-demo/**/*.test.js"],
     reporters: ["default", ["json", { outputFile: ".vitest-last.json" }]],

@@ -73,8 +73,8 @@
  * A member with no cluster Secret keeps the guess above.
  */
 import type { GraphIR, IRNode } from "@intentius/chant";
-import { contextBindsCluster } from "./k8s-target.ts";
-import { catalogOfIr, type CatalogIr, type IrCatalog } from "./reference-catalog.ts";
+import { contextBindsCluster } from "./context-cluster.ts";
+import { catalogOfIr, type CatalogIr, type IrCatalog } from "./reference-catalog-shape.ts";
 
 /**
  * Managed-cluster kinds across the three cloud lexicons — the node a k8s

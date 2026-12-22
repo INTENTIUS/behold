@@ -13,7 +13,8 @@
  *     "layout":  the GraphLayout the rows are for (./layout-gen.ts): its DDL and
  *                insert statements build the database,
  *     "rows":    the session's LoadedRows (./rows.ts) without `layout`:
- *                resources, cloudIds, knownAs, refs, sources, notes,
+ *                resources, cloudIds, knownAs, refs, sources, notes, and
+ *                findings and flags when the export ran a policy check,
  *     "catalog": the project's template catalog (chant's templates and the
  *                project's `.chant/templates.json`): source, note, templates,
  *                refused, `projectFile` (chant's name for the project's

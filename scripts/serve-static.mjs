@@ -51,8 +51,10 @@ function headersFor(rules, path) {
   return out;
 }
 const read = (f) => (existsSync(join(dir, f)) ? readFileSync(join(dir, f), "utf8") : "");
-const rules = headerRules(read("_headers"));
-const hidden = new Set(["_headers", ...read(".assetsignore").split(/\r?\n/).map((l) => l.trim()).filter(Boolean)]);
+// Read on every request, so a bundle rebuilt into the folder is served with its own headers: a rebuild can change
+// the hash the sandboxed frame's policy allows, and a stale one blocks the frame.
+const rulesNow = () => headerRules(read("_headers"));
+const hiddenNow = () => new Set(["_headers", ...read(".assetsignore").split(/\r?\n/).map((l) => l.trim()).filter(Boolean)]);
 
 createServer((req, res) => {
   if (req.method !== "GET" && req.method !== "HEAD") {
@@ -60,7 +62,8 @@ createServer((req, res) => {
     return;
   }
   const path = decodeURIComponent(new URL(req.url, "http://x").pathname);
-  const extra = headersFor(rules, path);
+  const extra = headersFor(rulesNow(), path);
+  const hidden = hiddenNow();
   let file = normalize(join(dir, path));
   if ((file !== dir && !file.startsWith(dir + sep)) || hidden.has(file.slice(dir.length + 1).split(sep)[0])) {
     res.writeHead(404).end();

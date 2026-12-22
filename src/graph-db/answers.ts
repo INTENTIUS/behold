@@ -8,6 +8,7 @@
  * Nothing here imports Node.
  */
 import { CypherRefused, parseParams, type CypherAnswer } from "./cypher.ts";
+import { isFindingTemplate } from "./finding-templates.ts";
 import type { PeerRefusal } from "./peer.ts";
 import type { LoadedRows, SourceStamp } from "./rows.ts";
 import { TemplateError, applies, expandTemplate, resolveResource, type Expanded, type TemplateCatalog } from "./template-rules.ts";
@@ -41,8 +42,8 @@ export interface PaneReads {
 export const stamps = (rows: LoadedRows): SourceStamp[] => rows.sources;
 
 /** The counts the pane's header shows. */
-export function countsOf(r: LoadedRows): { resources: number; cloudIds: number; knownAs: number; refs: number; derived: number } {
-  return { resources: r.resources.length, cloudIds: r.cloudIds.length, knownAs: r.knownAs.length, refs: r.refs.length, derived: r.refs.filter((e) => e.origin === "derived").length };
+export function countsOf(r: LoadedRows): { resources: number; cloudIds: number; knownAs: number; refs: number; derived: number; findings: number } {
+  return { resources: r.resources.length, cloudIds: r.cloudIds.length, knownAs: r.knownAs.length, refs: r.refs.length, derived: r.refs.filter((e) => e.origin === "derived").length, findings: r.findings?.length ?? 0 };
 }
 
 /** The answer's keys, with the edges among them: what the pane draws. */
@@ -80,7 +81,7 @@ export function viewLinkFor(origin: string, rows: LoadedRows, keys: readonly str
 }
 
 /** The remedy a refused query carries. */
-export const CYPHER_REMEDY = "The graph holds Resource, CloudId, KNOWN_AS and REF; see GET /api/graphdb for what is loaded.";
+export const CYPHER_REMEDY = "The graph holds Resource, CloudId, KNOWN_AS and REF, and a policy check's Finding and FLAGS; see GET /api/graphdb for what is loaded.";
 
 /** One query run, as the query and template routes answer it. */
 export async function cypherAnswer(r: PaneReads, cypher: string, params: Record<string, unknown>, extra: Record<string, unknown> = {}): Promise<Answer> {
@@ -132,12 +133,16 @@ export async function resolveAnswer(r: PaneReads, ref: string): Promise<Answer> 
   return { status: 200, body: { ref, resolved: candidates.length === 1, candidates, templates, refused: cat.refused, link: viewLinkFor(r.origin, rows, candidates.map((x) => x.key)), sources: stamps(rows) } };
 }
 
-/** GET /api/graphdb/template: one template filled for one node; a Cypher one runs. */
+/** GET /api/graphdb/template: one template filled for one node, or for none when it starts from the policy findings; a Cypher one runs. */
 export async function templateAnswer(r: PaneReads, name: string, nodeKey: string, inputs: Record<string, string>): Promise<Answer> {
   const rows = await r.rows();
-  const node = rows.resources.find((x) => x.key === nodeKey);
-  if (!node) return { status: 404, body: { error: `no node ${nodeKey}; resolve it first`, code: "template-node", sources: stamps(rows) } };
   const cat = await r.catalog();
+  const fromFindings = cat.templates.some((t) => t.name === name && t.start === "findings");
+  if (!fromFindings && isFindingTemplate(name) && !cat.templates.some((t) => t.name === name)) {
+    return { status: 400, body: { error: `${name} asks about policy findings, and none are loaded`, code: "template-no-findings", remedy: "Run a policy check that finds something first: the Policy tab, or GET /api/policy/check?plan=<show -json file>&policy=<path>.", sources: stamps(rows) } };
+  }
+  const node = fromFindings ? undefined : rows.resources.find((x) => x.key === nodeKey);
+  if (!node && !fromFindings) return { status: 404, body: { error: nodeKey ? `no node ${nodeKey}; resolve it first` : `${name || "a template"} starts from a resource; resolve one first`, code: "template-node", sources: stamps(rows) } };
   let x: Expanded;
   try {
     x = expandTemplate(cat.templates, name, node, inputs);

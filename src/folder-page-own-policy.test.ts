@@ -26,7 +26,7 @@ import { OWN_POLICY_JS, policyAnswer, setOwnPolicyRunner, setPolicyRunner, takeP
 import { runReadyMade } from "./folder-page/policy-run.ts";
 import { SENSITIVE_MASK } from "./sensitive-names.ts";
 import { ENGINES, engineOrSkip, type EngineBrowser } from "./folder-page-engines.ts";
-import { ESBUILD_WASM_GZ, FOLDER_PAGE_CSP, POLICY_BUILD_JS, SANDBOX_HTML, SANDBOX_PATH, buildFolderPageBundle, headersFile, sandboxCsp } from "../scripts/folder-page/bundle.ts";
+import { ESBUILD_WASM_GZ, FOLDER_PAGE_CSP, LBUG_WORKER_FILE, POLICY_BUILD_JS, SANDBOX_HTML, SANDBOX_PATH, buildFolderPageBundle, headersFile, sandboxCsp } from "../scripts/folder-page/bundle.ts";
 import { RINGED, TAB_FINDINGS, checkOwnPolicyFiles, cspDirectives, requestProblems, serveBundle, servedFiles, until, type Seen } from "../scripts/folder-page/check.ts";
 import { OWN_POLICY_GOLDEN, pageSaid, readOwnPolicyGolden, serveOwnPolicyGolden, type OwnPolicyCase } from "../scripts/folder-page/golden.ts";
 import { LIB_ENTRIES, policyLib } from "../scripts/folder-page/policy-lib.ts";
@@ -192,13 +192,14 @@ describe("the bundle's files for own policies (behold#1324)", () => {
     await buildFolderPageBundle({ out });
   }, 180_000);
 
-  it("gives the frame its own policy and leaves the page's rule unchanged: 'unsafe-eval' nowhere, blob: only in the frame's rule", () => {
+  it("gives the frame its own policy and leaves the page's rule unchanged: 'unsafe-eval' in neither, blob: only in the frame's rule", () => {
     const headers = readFileSync(join(out, "_headers"), "utf8");
-    const [page, frame] = headers.split(`/${SANDBOX_PATH}\n`);
+    // The graph database worker's own rule comes last (src/folder-page-graph.test.ts holds it).
+    const [page, frame] = headers.split(`/${LBUG_WORKER_FILE}\n`)[0]!.split(`/${SANDBOX_PATH}\n`);
     expect(page).toBe(headersFile());
     expect(page).toContain(`Content-Security-Policy: ${FOLDER_PAGE_CSP}`);
     expect(page).not.toMatch(/'unsafe-eval'|blob:/);
-    expect(headers).not.toContain("'unsafe-eval'");
+    expect(frame).not.toContain("'unsafe-eval'");
     const html = readFileSync(join(out, SANDBOX_HTML), "utf8");
     const hash = (/script-src 'sha256-([^']+)'/.exec(frame!) ?? [])[1]!;
     expect(frame).toBe(`  ! Content-Security-Policy\n  Content-Security-Policy: ${sandboxCsp(hash)}\n`);

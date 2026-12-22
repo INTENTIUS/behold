@@ -15,7 +15,7 @@ import { join } from "node:path";
 import { CHANT_RELEASE } from "./chant-release.ts";
 import { NO_LINT_NOTE, readFolderGraph, unreadModules } from "./folder-read.ts";
 import { FOLLOW_MAX } from "./folder-page/folder-source.ts";
-import { keepFile } from "./folder-page/snapshot.ts";
+import { keepContext, keepFile, remotesOnly } from "./folder-page/snapshot.ts";
 import { ALL_SETS, policyFilesAt, readyMadeFile, setsNamed } from "./folder-page/policy-files.ts";
 import { OWN_POLICY_JS, policyAnswer, policyInputs, policyWatches, setOwnPolicyRunner, setPolicyRunner, takePolicyFiles, type PickedFile } from "./folder-page/policy.ts";
 import { POLICY_BUILD_JS } from "./folder-page/own-policy.ts";
@@ -26,6 +26,7 @@ import { SENSITIVE_MASK } from "./sensitive-names.ts";
 import { ENGINES, engineOrSkip, type Engine } from "./folder-page-engines.ts";
 import { BundleRefusal, FOLDER_PAGE_CSP, POLICY_SETS_JS, WORKER_NAME, WRITE_APIS, buildFolderPageBundle, headersFile, readerVersions } from "../scripts/folder-page/bundle.ts";
 import { CARDS, DENIED_CARD, EDGES, RINGED, TAB_FINDINGS, checkBundle, checkSavedPlan, requestProblems, serveBundle, servedFiles, until, type Seen } from "../scripts/folder-page/check.ts";
+import { localChant } from "../scripts/folder-page/local-chant.ts";
 import { GOLDEN_FIXTURES, OWN_POLICY_GOLDEN, POLICY_GOLDEN, goldenOf, readGolden, readOwnPolicyGolden, readPolicyGolden, serveGolden, servePolicyGolden } from "../scripts/folder-page/golden.ts";
 
 const ROOT = join(import.meta.dirname, "..");
@@ -104,20 +105,28 @@ describe("the folder page's reader, in Node (behold#1319)", () => {
     expect(text).not.toContain(secret);
   });
 
-  it("keeps only what serve's reader reads, and skips the directories serve's walk skips", () => {
-    expect(keepFile("estate/main.tf")).toBe("read");
-    expect(keepFile("estate/envs/prod/x.tf.json")).toBe("read");
-    expect(keepFile("estate/a.tofu")).toBe("read");
-    expect(keepFile("estate/a.tofu.json")).toBe("read");
-    expect(keepFile("estate/envs/prod/terraform.tfvars")).toBe("read");
-    expect(keepFile("estate/envs/prod/x.auto.tfvars.json")).toBe("read");
-    expect(keepFile("estate/chant.workspace.json")).toBe("read");
-    expect(keepFile("estate/chant.config.ts")).toBe("name");
-    expect(keepFile("estate/live/terragrunt.hcl")).toBe("name");
+  it("keeps configuration by kind of file, and never a file whose name says it holds credentials or state (behold#1345)", () => {
+    for (const read of ["main.tf", "envs/prod/x.tf.json", "a.tofu", "a.tofu.json", "envs/prod/terraform.tfvars", "envs/prod/x.auto.tfvars.json", "chant.workspace.json", "live/terragrunt.hcl", "k8s/web.yaml", "template.json", "Pulumi.yaml", "stack-export.json", "cdk.out/App.template.json", "migrations/1.sql", "Dockerfile", ".github/workflows/ci.yml", ".git/config"]) expect(keepFile(`estate/${read}`), read).toBe("read");
+    for (const never of [".env", ".env.local", "prod.env", "server.pem", "id_rsa", "terraform.tfstate", "terraform.tfstate.backup", "credentials.json", "kubeconfig", ".npmrc", "chart/.env"]) expect(keepFile(`estate/${never}`, { whole: new Set(["", "chart"]), code: true }), never).toBeNull();
+    for (const skipped of [".terraform", "node_modules", "dist", ".hidden", "cdk.out/asset.1234", ".git/objects"]) expect(keepFile(`estate/${skipped}/main.tf`), skipped).toBeNull();
     expect(keepFile("estate/README.md")).toBeNull();
-    expect(keepFile("estate/plans/dev.json")).toBeNull();
-    expect(keepFile("estate/sub/chant.workspace.json")).toBeNull();
-    for (const skipped of [".terraform", "node_modules", ".git", "dist", ".chant", "cdk.out", ".hidden"]) expect(keepFile(`estate/${skipped}/main.tf`)).toBeNull();
+    expect(keepFile("estate/flyway.conf")).toBe("name");
+  });
+
+  it("keeps a chart's and a kustomization's every text file, and code only beside a chant project", () => {
+    const ctx = keepContext(["estate/chart/Chart.yaml", "estate/chart/files/motd.txt", "estate/app/index.ts"]);
+    expect(keepFile("estate/chart/files/motd.txt", ctx)).toBe("read");
+    expect(keepFile("estate/chart/charts/cache-1.0.0.tgz", ctx)).toBe("bytes");
+    expect(keepFile("estate/chart/logo.png", ctx)).toBeNull();
+    expect(keepFile("estate/other/motd.txt", ctx)).toBeNull();
+    expect(keepFile("estate/app/index.ts", ctx)).toBeNull();
+    expect(keepFile("estate/src/web.ts", keepContext(["estate/chant.config.ts"]))).toBe("read");
+  });
+
+  it("holds a remote's address from .git/config with no user or password, and nothing else of it", () => {
+    const kept = remotesOnly('[core]\n\tbare = false\n[remote "origin"]\n\turl = https://me:token@example.com/shop.git\n\tfetch = +refs/heads/*\n[user]\n\temail = me@example.com\n');
+    expect(kept).toContain("https://example.com/shop.git");
+    expect(kept).not.toMatch(/token|fetch|email|core/);
   });
 
   it("names each module it could not read, from the reader's warnings", () => {
@@ -341,8 +350,9 @@ describe("the folder page bundle (behold#1319)", () => {
 
   it("names the chant release the reader is from, and refuses a reader that is not it", () => {
     const flag = readFileSync(join(out, "folder-flag.js"), "utf8");
-    expect(flag).toContain(`"chant":"${CHANT_RELEASE.version}"`);
-    expect(flag).toContain(`"terraform":"${CHANT_RELEASE.lexicons[TERRAFORM]}"`);
+    const local = localChant();
+    expect(flag).toContain(`"chant":"${local ? `local ${local.sha}` : CHANT_RELEASE.version}"`);
+    expect(flag).toContain(`"terraform":"${local ? `local ${local.sha}` : CHANT_RELEASE.lexicons[TERRAFORM]}"`);
     expect(flag).toContain("window.__BEHOLD_PUBLIC__ = true;");
     expect(() => readerVersions(temp("behold-folder-noreader-"))).toThrow(BundleRefusal);
   });
@@ -581,8 +591,8 @@ describe.each(ENGINES)("the folder page in a real browser: %s (behold#1319, beho
       expect(await p.page.evaluate(CARDS)).toEqual(golden.nodes);
       expect(await p.page.evaluate(EDGES)).toEqual(golden.edges);
       expect((await p.page.evaluate(NOTE)).toLowerCase()).toContain(NO_LINT_NOTE.toLowerCase());
-      expect(await p.page.evaluate(`document.getElementById("folder-versions").innerText`)).toContain(`chant ${CHANT_RELEASE.version}`);
-      expect(await p.page.evaluate(`document.getElementById("folder-versions").innerText`)).toContain(`terraform lexicon ${CHANT_RELEASE.lexicons[TERRAFORM]}`);
+      expect(await p.page.evaluate(`document.getElementById("folder-versions").innerText`)).toContain(localChant() ? `local build of chant (${localChant()!.sha})` : `chant ${CHANT_RELEASE.version}`);
+      if (!localChant()) expect(await p.page.evaluate(`document.getElementById("folder-versions").innerText`)).toContain(`terraform lexicon ${CHANT_RELEASE.lexicons[TERRAFORM]}`);
 
       // Open the planted file's card, so its source is on the page too.
       await p.page.click(`#graph [data-node-id="terraform-estate/baseline/aws_iam_policy.boundary"]`).catch(() => undefined);
@@ -660,22 +670,21 @@ describe.each(ENGINES)("the folder page in a real browser: %s (behold#1319, beho
       await pick(p.page, folderOf("docs-only", { "README.md": "# not terraform\n" }));
       const s = await settled(p.page);
       expect(s.cards).toEqual([]);
-      expect(s.note).toContain("docs-only holds no Terraform root — no directory under it declares a `terraform` or `provider` block beside a resource, data or module block.");
+      expect(s.note).toContain(localChant() ? "docs-only holds nothing this page draws" : "docs-only holds no Terraform root — no directory under it declares a `terraform` or `provider` block beside a resource, data or module block.");
       expect(p.errors).toEqual([]);
     } finally {
       await p.close();
     }
   });
 
-  it("says a chant project is drawn by behold serve, and draws nothing", { timeout: 120_000 }, async (ctx) => {
-    if (!browser) return ctx.skip();
+  it("without a chant that reads a project in a browser, says behold serve draws a chant project", { timeout: 120_000 }, async (ctx) => {
+    if (!browser || localChant()) return ctx.skip();
     const p = await open();
     try {
       await pick(p.page, folderOf("chant-app", { "chant.config.ts": "export default {};\n", "main.tf": `${TF_ROOT}resource "aws_s3_bucket" "b" {}\n` }));
       const s = await settled(p.page);
       expect(s.cards).toEqual([]);
       expect(s.note).toContain("chant-app is a chant project");
-      expect(s.note).toContain("`behold serve` draws a chant project");
     } finally {
       await p.close();
     }
@@ -866,11 +875,11 @@ describe.each(ENGINES)("the folder page in a real browser: %s (behold#1319, beho
         expect(await p.page.evaluate(CARDS)).toEqual([...golden.nodes, "terraform-estate/prod/aws_sns_topic.added"].sort());
         expect(await p.page.evaluate("window.__changed")).toBeGreaterThan(changed0);
 
-        // Changes the reader does not use redraw nothing: a README, a plan file, a Terraform file under a skipped directory.
+        // Changes the reader does not use redraw nothing: a README, a saved plan, git's config, a Terraform file under a skipped directory.
         await new Promise((r) => setTimeout(r, 1_500));
         const settledAt = (await p.page.evaluate("window.__changed")) as number;
         await p.page.evaluate(() => (window as any).__put("README.md", "# edited\n"));
-        await p.page.evaluate(() => (window as any).__put("plans/dev.json", "{}"));
+        await p.page.evaluate(() => (window as any).__put("plans/dev.json", '{"format_version":"1.2","terraform_version":"1.9.0","planned_values":{}}'));
         await p.page.evaluate(() => (window as any).__put("node_modules/m/main.tf", 'resource "aws_sns_topic" "ignored" {}\n'));
         await p.page.evaluate(() => (window as any).__put(".git/config", "x"));
         await new Promise((r) => setTimeout(r, 3_000));
@@ -955,7 +964,7 @@ describe.each(ENGINES)("the folder page in a real browser: %s (behold#1319, beho
       for (let i = 0; i < FOLLOW_MAX; i++) many[`extra/f${i}.tf`] = `# ${i}\n`;
       await pickHandle(p.page, "big", many);
       await until<string>(p.page, FOLLOW, (t) => t.length > 0, 120_000, "the follow note");
-      expect(await p.page.evaluate(FOLLOW)).toBe(`Not following edits: the folder holds more than ${FOLLOW_MAX} Terraform, plan and policy files. Pick again to redraw.`);
+      expect(await p.page.evaluate(FOLLOW)).toBe(`Not following edits: the folder holds more than ${FOLLOW_MAX} files this page reads. Pick again to redraw.`);
       expect(await p.page.evaluate(`document.getElementById("folder-follow").dataset.mode`)).toBe("capped");
       expect(await p.page.evaluate(`document.getElementById("folder-pick").innerText`)).toBe("Pick again");
       expect(await p.page.evaluate("window.__picks")).toEqual(['{"mode":"read"}']);
@@ -976,7 +985,7 @@ describe.each(ENGINES)("the folder page in a real browser: %s (behold#1319, beho
         for (let i = 0; i <= n; i++) await (window as any).__put(`more/f${i}.tf`, `# ${i}\n`);
       }, FOLLOW_MAX);
       await until<string>(p.page, FOLLOW, (t) => t.startsWith("Not following edits"), 30_000, "the follow to stop");
-      expect(await p.page.evaluate(FOLLOW)).toBe(`Not following edits: the folder now holds more than ${FOLLOW_MAX} Terraform, plan and policy files. Pick again to redraw.`);
+      expect(await p.page.evaluate(FOLLOW)).toBe(`Not following edits: the folder now holds more than ${FOLLOW_MAX} files this page reads. Pick again to redraw.`);
     } finally {
       await p.close();
     }

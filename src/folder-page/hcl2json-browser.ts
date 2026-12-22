@@ -36,6 +36,11 @@ let started: Promise<Bridge> | undefined;
 function loadGlue(base: string): Promise<void> {
   const g = globalThis as unknown as { Go?: unknown; document?: Document };
   if (g.Go) return Promise.resolve();
+  const worker = globalThis as unknown as { importScripts?: (...urls: string[]) => void };
+  if (!g.document && worker.importScripts) {
+    worker.importScripts(new URL(WASM_EXEC_FILE, base).href);
+    return Promise.resolve();
+  }
   return new Promise((ok, no) => {
     const s = g.document!.createElement("script");
     s.src = new URL(WASM_EXEC_FILE, base).href;

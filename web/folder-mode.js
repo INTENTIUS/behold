@@ -24,6 +24,20 @@
 // and keeps the directory handle in IndexedDB so the folder can be reopened
 // after a reload. Only the files folder.js keeps are read, in the page;
 // nothing is sent, and no file text is stored.
+//
+// Two more ways in, both named in the page's address:
+//
+//  - `?demo=<name>`: a demo folder the page is served with (the bundle's
+//    demos/, scripts/folder-page/demos.ts). Its files are read from the page's
+//    own origin into the same snapshot a pick makes. The plain link draws
+//    the demo unchecked; `&check=1` writes the demo's own policy check into
+//    the address as `?check=`, which the Policy tab runs.
+//  - `?ask=<question>`: opens the graph database pane on one question
+//    template, on the resource `?node=` names when it takes one.
+//
+// The graph database pane (web/folder-graph.js, graph-pane.js and LadybugDB's
+// WebAssembly build) is loaded the first time it is opened, not before.
+import { CHECK_PARAM, writeCheckQuery } from "./policy-address.js";
 
 const API = "/api/";
 const NOT_HERE = { error: "not in this view", code: "folder-page", remedy: "`behold serve` answers it." };
@@ -31,8 +45,12 @@ const BROWSERS = "Chrome, Edge, Firefox or Safari";
 
 /** The words the page shows, each once. */
 export const WORDS = {
-  title: "Draw a Terraform or OpenTofu folder",
-  lead: "Pick a folder. It is read in this page: nothing is uploaded, stored or written.",
+  title: "Draw a folder from your machine",
+  // A page built from a chant that reads no other folder in a browser.
+  titleTerraform: "Draw a Terraform or OpenTofu folder",
+  lead: "This page draws the infrastructure code in a folder, in your browser. Nothing is installed, and no file leaves your machine.",
+  serve: "Live state, drift, applies and MCP tools come with behold serve, on your machine:",
+  command: "npx @intentius/behold serve .",
   upload: "Your browser may call the pick an upload. No file leaves this page.",
   open: "Open a folder",
   again: "Pick again",
@@ -41,7 +59,45 @@ export const WORDS = {
   reopen: (name) => `Open ${name} again`,
   noPicker: `This page needs a browser that can open a folder: ${BROWSERS}.`,
   reading: "reading…",
+  ask: "Ask the graph",
+  demos: "Or draw an example:",
+  noDemo: (name) => `There is no demo named “${name}” here.`,
 };
+
+/** The address's demo, its question, and the query with the demo's own check written in: the Policy tab runs what `?check=` names. */
+export function demoAddress(search, demos) {
+  const q = new URLSearchParams(search || "");
+  const name = q.get("demo");
+  const id = (q.get("ask") || "").trim();
+  const ask = id ? { id, node: q.get("node") || "" } : null;
+  if (name === null) return { name: null, demo: null, ask, search: search || "" };
+  const demo = (demos || []).find((d) => d.name === name) || null;
+  // `check=1` asks for the demo's own check; a check named by its paths is the person's. With neither, the demo
+  // is drawn unchecked: the plain link shows the estate, and the Policy tab offers its plan and policy.
+  const asked = q.getAll(CHECK_PARAM);
+  if (asked.some((c) => c !== "1")) return { name, demo, ask, search: search || "" };
+  // A question in the address is asked of the checked demo: the questions about findings exist only once a check ran.
+  const own = (asked.includes("1") || ask) && demo && demo.check ? [demo.check] : [];
+  return { name, demo, ask, search: writeCheckQuery(search, own) };
+}
+
+/** Read a demo's files from beside the page: its index, then each file, a few at a time. A file listed by name only is not asked for. */
+export async function readDemo(name, get) {
+  const at = `./demos/${encodeURIComponent(name)}/`;
+  const ok = async (url) => {
+    const r = await get(url);
+    if (!r.ok) throw new Error(`the demo could not be read: ${url} answered ${r.status}`);
+    return r;
+  };
+  const index = await (await ok(`${at}index.json`)).json();
+  const files = index.files.map((f) => ({ path: f.path, nameOnly: !!f.nameOnly }));
+  const queue = files.filter((f) => !f.nameOnly);
+  const next = async () => {
+    for (let f = queue.shift(); f; f = queue.shift()) f.text = await (await ok(at + f.path.split("/").map(encodeURIComponent).join("/"))).text();
+  };
+  await Promise.all(Array.from({ length: 8 }, next));
+  return { folder: index.folder, files };
+}
 
 /** Whether this browser's file input can pick a folder. */
 export function canPickFolder(win) {
@@ -96,7 +152,7 @@ export function fakeEventSource(win, sources) {
  * Install folder mode on `win`: the fetch and EventSource wrap, and the
  * picker. `load` imports folder.js (a test hands its own).
  */
-export function startFolderMode(win, load = () => import("./folder.js")) {
+export function startFolderMode(win, load = () => import("./folder.js"), loadGraph = () => Promise.all([import("./folder-graph.js"), import("./graph-pane.js")])) {
   const doc = win.document;
   const origin = win.location.origin;
   const flag = win.__BEHOLD_FOLDER__ || {};
@@ -106,6 +162,44 @@ export function startFolderMode(win, load = () => import("./folder.js")) {
   let picked = null;
   let wake = null;
   const firstPick = new Promise((ok) => (wake = ok));
+  const demos = Array.isArray(flag.demos) ? flag.demos : [];
+  const asked = demoAddress(win.location.search, demos);
+  // Before the app reads its address: this module runs first (web/app.js).
+  if (asked.search !== win.location.search) setAddress(asked.search);
+
+  /** Put `search` in the address without a load. */
+  function setAddress(search) {
+    try {
+      win.history.replaceState(win.history.state, "", win.location.pathname + search + win.location.hash);
+    } catch {
+      /* the page still draws; only its address is behind */
+    }
+  }
+
+  // --- The graph database pane, loaded when first opened --------------------
+  let graph = null; // the pane once it is mounted, as a promise
+  const openGraph = async (ask) => {
+    if (!picked) return;
+    const first = !graph;
+    graph =
+      graph ||
+      loadGraph().then(([ui, db]) => {
+        let shown = null;
+        const pane = db.createGraphPane({ version: () => reader.graphVersion(), source: () => reader.graphSource() }, (bytes) => shown && shown.loading(bytes));
+        shown = ui.mountFolderGraph(doc, pane, { selected: () => (doc.getElementById("inspect-body") || { dataset: {} }).dataset.node || null });
+        return shown;
+      });
+    try {
+      await (await graph).open(ask);
+    } catch (e) {
+      if (first) graph = null;
+      setNotes([{ text: `The graph database did not load: ${String((e && e.message) || e)}`, refusal: true }]);
+    }
+  };
+  /** The folder or a check changed: a pane that has been opened reads it again. */
+  const refreshGraph = () => {
+    if (graph) graph.then((g) => g.refresh()).catch(() => {});
+  };
 
   win.fetch = async (input, init) => {
     const api = apiPath(input, origin);
@@ -117,7 +211,15 @@ export function startFolderMode(win, load = () => import("./folder.js")) {
     const a = reader && reader.answer(api.path, api.search);
     if (!a) return json(NOT_HERE, 404);
     const { status, body } = await a;
-    if (api.path === "/api/graph") showNotes(body, status);
+    if (api.path === "/api/graph") {
+      showNotes(body, status);
+      if (status === 200 && asked.ask) {
+        const ask = asked.ask;
+        asked.ask = null;
+        setTimeout(() => void openGraph({ ...ask, link: { demo: asked.demo ? asked.demo.title : "", check: (asked.demo && asked.demo.check) || null } }), 0);
+      }
+    }
+    if (api.path === "/api/policy/check") refreshGraph();
     return json(body, status);
   };
   win.EventSource = fakeEventSource(win, sources);
@@ -132,8 +234,8 @@ export function startFolderMode(win, load = () => import("./folder.js")) {
     #folder-page h1 { font-size: var(--t-display, 15px); margin: 0 0 6px; }
     #folder-page p { margin: 4px 0; }
     #folder-page .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
-    #folder-page label.pick { cursor: pointer; padding: 4px 10px; border-radius: var(--r-ctl, 3px); background: var(--pending, #0969da); color: #fff; }
-    #folder-page button.pick { border: 0; font: inherit; cursor: pointer; margin-right: 6px; }
+    #folder-page .pick { cursor: pointer; padding: 4px 10px; border-radius: var(--r-ctl, 3px); background: var(--pending, #0969da); color: #fff; }
+    #folder-page button.pick { border: 0; font: inherit; }
     #folder-page button.pick:focus-visible { outline: 2px solid var(--focus, #52709b); }
     #folder-follow { display: block; }
     #folder-page label.pick:focus-within { outline: 2px solid var(--focus, #52709b); }
@@ -142,6 +244,9 @@ export function startFolderMode(win, load = () => import("./folder.js")) {
     #folder-page ul { margin: 4px 0; padding-left: 18px; }
     #folder-page .refusal { color: var(--degraded, #b35900); }
     #folder-page footer { margin-top: 6px; }
+    #folder-ask { border: 1px solid var(--line, #dcddde); background: none; color: inherit; border-radius: var(--r-ctl, 3px); padding: 3px 9px; font: inherit; cursor: pointer; }
+    #folder-ask[hidden] { display: none; }
+    #folder-demos a { color: var(--pending, #0969da); }
     html.folder-empty #graph { visibility: hidden; }
   `;
   doc.head.appendChild(style);
@@ -152,10 +257,16 @@ export function startFolderMode(win, load = () => import("./folder.js")) {
   box.className = "empty";
   box.setAttribute("aria-label", "folder");
   const h = doc.createElement("h1");
-  h.textContent = WORDS.title;
+  h.textContent = flag.every ? WORDS.title : WORDS.titleTerraform;
   const lead = doc.createElement("p");
   lead.id = "folder-lead";
   lead.textContent = WORDS.lead;
+  const serve = doc.createElement("p");
+  serve.id = "folder-serve";
+  serve.className = "muted";
+  const command = doc.createElement("code");
+  command.textContent = WORDS.command;
+  serve.append(`${WORDS.serve} `, command);
   const row = doc.createElement("div");
   row.className = "row";
   const status = doc.createElement("span");
@@ -165,15 +276,114 @@ export function startFolderMode(win, load = () => import("./folder.js")) {
   notes.id = "folder-note";
   const foot = doc.createElement("footer");
   foot.id = "folder-versions";
-  foot.textContent = `read with chant ${flag.chant || "?"} and its terraform lexicon ${flag.terraform || "?"}`;
-  box.append(h, lead, row, notes, foot);
+  foot.textContent = flag.local ? `read with a local build of chant (${flag.local})` : flag.every ? `read with chant ${flag.chant || "?"}` : `read with chant ${flag.chant || "?"} and its terraform lexicon ${flag.terraform || "?"}`;
+  const askButton = doc.createElement("button");
+  askButton.type = "button";
+  askButton.id = "folder-ask";
+  askButton.hidden = true;
+  askButton.textContent = WORDS.ask;
+  askButton.addEventListener("click", () => void openGraph());
+  // The View tab's link to the graph pane's own page (web/app.js), which only a server has.
+  doc.addEventListener(
+    "click",
+    (e) => {
+      const a = e.target && e.target.closest ? e.target.closest('a[href="/graph"]') : null;
+      if (!a) return;
+      e.preventDefault();
+      void openGraph();
+    },
+    true,
+  );
+  const demoList = doc.createElement("div");
+  demoList.id = "folder-demos";
+  if (demos.length) {
+    const words = doc.createElement("p");
+    words.textContent = WORDS.demos;
+    const ul = doc.createElement("ul");
+    for (const d of demos) {
+      const li = doc.createElement("li");
+      const a = doc.createElement("a");
+      a.href = `./?${new URLSearchParams({ demo: d.name })}`;
+      a.textContent = d.title;
+      li.append(a);
+      if (d.description) li.append(` ${d.description}`);
+      ul.appendChild(li);
+    }
+    demoList.append(words, ul);
+  }
+  box.append(h, lead, row, notes, demoList, serve, foot);
+  if (asked.name !== null && !asked.demo) setNotes([{ text: WORDS.noDemo(asked.name), refusal: true }]);
+
+  // What a drawn folder changes on the box; the picker below fills in its own parts.
+  let pickText = null;
+  let upload = null;
+  let reopen = null;
+  let follow = null;
+  /** The page has the folder's first snapshot: show it, and wake the reads that waited. */
+  function drawn(snap, demo = null) {
+    // A folder in place of a demo: the address no longer names the demo, so a reload does not bring it back.
+    if (!demo && asked.demo) {
+      const q = new URLSearchParams(win.location.search);
+      if (q.has("demo")) {
+        q.delete("demo");
+        q.delete("ask");
+        setAddress(q.size ? `?${q}` : "");
+      }
+    }
+    picked = snap;
+    if (pickText) pickText.textContent = demo ? WORDS.open : WORDS.again;
+    box.classList.remove("empty");
+    doc.documentElement.classList.remove("folder-empty");
+    h.textContent = demo ? demo.title : snap.name;
+    lead.hidden = true;
+    serve.hidden = true;
+    demoList.hidden = true;
+    askButton.hidden = false;
+    if (upload) upload.hidden = true;
+    if (reopen) reopen.hidden = true;
+    counted(snap);
+    if (wake) {
+      wake();
+      wake = null;
+    } else {
+      raiseChanged();
+    }
+    raisePolicyInput();
+    refreshGraph();
+  }
+  const counted = (snap) => {
+    status.textContent = `${snap.read} file${snap.read === 1 ? "" : "s"} read`;
+  };
+  const raiseChanged = () => {
+    for (const s of [...sources]) s.dispatchEvent(new win.MessageEvent("changed", { data: "" }));
+  };
+  // behold#1323: the Policy tab lists the folder's plans again, and checks again what it checked.
+  const raisePolicyInput = () => {
+    const paths = reader && reader.policyInputs ? reader.policyInputs() : [];
+    for (const s of [...sources]) s.dispatchEvent(new win.MessageEvent("policy-input", { data: JSON.stringify({ paths }) }));
+  };
+
+  if (asked.demo) {
+    void (async () => {
+      status.textContent = WORDS.reading;
+      try {
+        const [r, d] = await Promise.all([reader || load(), readDemo(asked.demo.name, fetch0)]);
+        reader = reader || r;
+        if (picked) return; // a folder was picked meanwhile
+        drawn(await reader.takeTexts(d.folder, d.files), asked.demo);
+      } catch (e) {
+        status.textContent = "";
+        setNotes([{ text: String((e && e.message) || e), refusal: true }]);
+      }
+    })();
+  }
 
   if (!canPickFolder(win)) {
     const no = doc.createElement("p");
     no.id = "folder-no-picker";
     no.className = "refusal";
     no.textContent = WORDS.noPicker;
-    row.appendChild(no);
+    row.append(no, askButton, status);
   } else {
     const direct = hasDirectoryPicker(win);
     const label = doc.createElement(direct ? "button" : "label");
@@ -181,6 +391,7 @@ export function startFolderMode(win, load = () => import("./folder.js")) {
     label.id = "folder-pick";
     const text = doc.createElement("span");
     text.textContent = WORDS.open;
+    pickText = text;
     let input = null;
     if (direct) {
       label.type = "button";
@@ -193,47 +404,16 @@ export function startFolderMode(win, load = () => import("./folder.js")) {
     }
     label.append(text);
     if (input) label.append(input);
-    const upload = doc.createElement("span");
+    upload = doc.createElement("span");
     upload.className = "muted";
     upload.id = "folder-upload-note";
     upload.textContent = WORDS.upload;
-    const follow = doc.createElement("span");
+    follow = doc.createElement("span");
     follow.id = "folder-follow";
     follow.className = "muted";
-    row.append(label, status);
+    row.append(label, askButton, status);
     box.insertBefore(upload, notes);
     box.insertBefore(follow, notes);
-
-    /** The page has the folder's first snapshot: show it, and wake the reads that waited. */
-    function drawn(snap) {
-      picked = snap;
-      text.textContent = WORDS.again;
-      box.classList.remove("empty");
-      doc.documentElement.classList.remove("folder-empty");
-      h.textContent = snap.name;
-      lead.hidden = true;
-      upload.hidden = true;
-      if (reopen) reopen.hidden = true;
-      counted(snap);
-      if (wake) {
-        wake();
-        wake = null;
-      } else {
-        raiseChanged();
-      }
-      raisePolicyInput();
-    }
-    const counted = (snap) => {
-      status.textContent = `${snap.read} file${snap.read === 1 ? "" : "s"} read`;
-    };
-    const raiseChanged = () => {
-      for (const s of [...sources]) s.dispatchEvent(new win.MessageEvent("changed", { data: "" }));
-    };
-    // behold#1323: the Policy tab lists the folder's plans again, and checks again what it checked.
-    const raisePolicyInput = () => {
-      const paths = reader && reader.policyInputs ? reader.policyInputs() : [];
-      for (const s of [...sources]) s.dispatchEvent(new win.MessageEvent("policy-input", { data: JSON.stringify({ paths }) }));
-    };
 
     if (input) {
       input.addEventListener("click", () => {
@@ -256,7 +436,6 @@ export function startFolderMode(win, load = () => import("./folder.js")) {
 
     // --- A directory handle: follow it, and keep it for the next visit ------
     let following = null;
-    let reopen = null;
     async function openHandle(handle) {
       status.textContent = WORDS.reading;
       try {
@@ -274,6 +453,7 @@ export function startFolderMode(win, load = () => import("./folder.js")) {
               picked = e.snapshot;
               counted(e.snapshot);
               raiseChanged();
+              refreshGraph();
             }
             raisePolicyInput();
           } else {
@@ -282,7 +462,7 @@ export function startFolderMode(win, load = () => import("./folder.js")) {
         });
         following = f;
         follow.dataset.mode = f.mode;
-        follow.textContent = f.mode === "capped" ? `Not following edits: the folder holds more than ${reader.FOLLOW_MAX} Terraform, plan and policy files. ${WORDS.again} to redraw.` : WORDS.following;
+        follow.textContent = f.mode === "capped" ? `Not following edits: the folder holds more than ${reader.FOLLOW_MAX} files this page reads. ${WORDS.again} to redraw.` : WORDS.following;
       } catch (e) {
         status.textContent = "";
         setNotes([{ text: String((e && e.message) || e), refusal: true }]);
@@ -352,7 +532,9 @@ export function startFolderMode(win, load = () => import("./folder.js")) {
     const f = (body && body.folder) || {};
     const items = [];
     if (f.unread && f.unread.length) items.push({ text: `Not read: ${f.unread.join(", ")}.` });
+    // A limit of this view, and what a reader said, in its own words; a member's name keeps its case.
     for (const n of f.notDrawn || []) items.push({ text: `${n[0].toUpperCase()}${n.slice(1)}.` });
+    for (const n of [...(f.limits || []), ...(f.said || [])]) items.push({ text: /[.!?]$/.test(n) ? n : `${n}.` });
     if (f.unparsed && f.unparsed.length) items.push({ text: `Did not parse: ${f.unparsed.join(", ")}.` });
     if (f.lint) items.push({ text: `${f.lint[0].toUpperCase()}${f.lint.slice(1)}.` });
     setNotes(items);

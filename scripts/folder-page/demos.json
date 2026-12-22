@@ -1,0 +1,26 @@
+{
+  "demos": [
+    {
+      "name": "shop-terraform",
+      "title": "A shop, in Terraform",
+      "description": "Two services, their queues, buckets and network over a shared platform root, with three planted faults and the plan that shows them.",
+      "dir": "example-shop-terraform",
+      "check": {
+        "plan": "plans/prod.json",
+        "policy": "policy"
+      }
+    },
+    {
+      "name": "shop-chant",
+      "title": "The same shop, in TypeScript",
+      "description": "The same resources and the same three planted faults, written as a chant project.",
+      "dir": "example-shop-chant"
+    },
+    {
+      "name": "terraform-estate",
+      "title": "A Terraform estate",
+      "description": "A platform root, a production root and the service module it calls.",
+      "dir": "example-terraform-estate"
+    }
+  ]
+}

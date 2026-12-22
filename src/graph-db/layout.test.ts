@@ -60,13 +60,16 @@ function fixtureRows(layout?: GraphLayout): LoadedRows {
 }
 
 describe("the generated layout", () => {
-  it("is #1027's hand-written layout, with chant's and the engine's ownership in two columns (behold#906 Q4)", () => {
+  it("is #1027's hand-written layout and the policy findings' tables, with chant's and the engine's ownership in two columns (behold#906 Q4)", () => {
     expect(GRAPH_LAYOUT.ddl).toEqual([
       "CREATE NODE TABLE Resource(key STRING, source STRING, scopeKey STRING, version STRING, id STRING, kind STRING, lexicon STRING, listedType STRING, location STRING, nativeId STRING, name STRING, address STRING, ownership STRING, engineOwnership STRING, attrs STRING, tags STRING, facts STRING, observedAt STRING, PRIMARY KEY(key))",
       "CREATE NODE TABLE CloudId(value STRING, kind STRING, PRIMARY KEY(value))",
       "CREATE REL TABLE KNOWN_AS(FROM Resource TO CloudId)",
       "CREATE REL TABLE REF(FROM Resource TO Resource, kind STRING, viaAttr STRING, toAttr STRING, grain STRING, origin STRING, rule STRING, relation STRING, ambiguous BOOLEAN)",
+      "CREATE NODE TABLE Finding(id STRING, rule STRING, ruleFile STRING, outcome STRING, message STRING, address STRING, plan STRING, policy STRING, root STRING, matched BOOLEAN, unmatchedWhy STRING, checkedAt STRING, PRIMARY KEY(id))",
+      "CREATE REL TABLE FLAGS(FROM Finding TO Resource)",
     ]);
+    expect(GRAPH_LAYOUT.inserts.FLAGS).toBe("MATCH (f:Finding {id: $finding}), (r:Resource {key: $resource}) CREATE (f)-[:FLAGS]->(r)");
     expect(GRAPH_LAYOUT.inserts.KNOWN_AS).toBe("MATCH (r:Resource {key: $key}), (c:CloudId {value: $value}) CREATE (r)-[:KNOWN_AS]->(c)");
     expect(GRAPH_LAYOUT.inserts.REF).toBe(
       "MATCH (a:Resource {key: $from}), (b:Resource {key: $to}) CREATE (a)-[:REF {kind: $kind, viaAttr: $viaAttr, toAttr: $toAttr, grain: $grain, origin: $origin, rule: $rule, relation: $relation, ambiguous: $ambiguous}]->(b)",

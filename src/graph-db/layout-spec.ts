@@ -32,6 +32,8 @@ export interface OwnColumnSpec {
   own: string;
   type: ColumnType;
   valuesFrom?: readonly string[];
+  /** The values it can hold, when behold itself closes them. */
+  values?: readonly string[];
 }
 
 export type ColumnSpec = FieldColumnSpec | OwnColumnSpec;
@@ -39,8 +41,8 @@ export type ColumnSpec = FieldColumnSpec | OwnColumnSpec;
 export interface NodeTableSpec {
   kind: "node";
   name: string;
-  /** The `$defs` entry the field columns come from. */
-  def: string;
+  /** The `$defs` entry the field columns come from; absent for a table that is behold's alone. */
+  def?: string;
   /** Where the documents reach the definition, `Def.prop[]` paths; each must resolve to `def`. */
   reachedBy: readonly string[];
   primaryKey: string;
@@ -72,7 +74,7 @@ export type TableSpec = NodeTableSpec | RelTableSpec;
 const own = (name: string, type: ColumnType = "STRING", valuesFrom?: readonly string[]): OwnColumnSpec => ({ own: name, type, ...(valuesFrom ? { valuesFrom } : {}) });
 const field = (name: string): FieldColumnSpec => ({ field: name });
 
-/** behold#1025's three tables and KNOWN_AS, in DDL order. */
+/** behold#1025's three tables and KNOWN_AS, then the policy findings, in DDL order. */
 export const LAYOUT_SPEC: readonly TableSpec[] = [
   {
     kind: "node",
@@ -145,6 +147,38 @@ export const LAYOUT_SPEC: readonly TableSpec[] = [
       to: "the edge's end, the relation's TO",
       crossPipeline: "CI pipelines are not loaded into the pane",
     },
+  },
+  // A policy check's findings (./finding-rows.ts). chant's graph schema has no finding, so every column is behold's.
+  // There is no severity: a plan policy's finding is a rule, a resource and a message, denied or warned about.
+  {
+    kind: "node",
+    name: "Finding",
+    reachedBy: [],
+    primaryKey: "id",
+    columns: [
+      own("id"),
+      own("rule"),
+      own("ruleFile"),
+      { own: "outcome", type: "STRING", values: ["deny", "warn"] },
+      own("message"),
+      own("address"),
+      own("plan"),
+      own("policy"),
+      own("root"),
+      own("matched", "BOOLEAN"),
+      own("unmatchedWhy"),
+      own("checkedAt"),
+    ],
+    omit: {},
+  },
+  {
+    kind: "rel",
+    name: "FLAGS",
+    reachedBy: [],
+    from: { table: "Finding", variable: "f", param: "finding" },
+    to: { table: "Resource", variable: "r", param: "resource" },
+    columns: [],
+    omit: {},
   },
 ];
 

@@ -23,7 +23,7 @@
  * needs it. Nothing is sent, stored or written. `policyWatches` names the
  * files whose change, while the page follows the folder, rechecks.
  */
-import { fromLocalCheck } from "../policy-view.ts";
+import { fromLocalCheck, type PolicyView } from "../policy-view.ts";
 import {
   DEFAULT_POLICY_PATH,
   PLAN_FILE_CAP,
@@ -71,6 +71,10 @@ let runner: PolicyRunner | undefined;
 let ownRunner: OwnPolicyRunner | undefined;
 /** The plan and policy paths of every check asked since the page loaded: a new pick rechecks them. */
 const asked = new Set<string>();
+/** The last verdict of each check on the folder held now, by plan and policy path: the graph pane loads their findings. */
+const views = new Map<string, PolicyView>();
+/** Which folder's files `picked` holds: a check that ends after a new pick leaves no result. */
+let taken = 0;
 /** behold#1324: the bundle roots of own-policy checks asked so far. A file a policy may import from is under one. */
 const ownRoots = new Set<string>();
 const OWN_CODE_OR_JSON = /\.(ts|mts|cts|tsx|js|mjs|cjs|jsx|json)$/i;
@@ -87,6 +91,25 @@ export function takePolicyFiles(files: ReadonlyArray<{ path: string; file: Polic
   }
   picked = next;
   plansListed = undefined;
+  taken++;
+  if (views.size) {
+    views.clear();
+    revision++;
+  }
+}
+
+let revision = 0;
+/** The verdicts of the checks that answered on the folder held now, and a number that changes when they do, as serve keeps them (src/graph-db/policy-checks.ts). */
+export function heldChecks(): { revision: number; views: readonly PolicyView[] } {
+  return { revision, views: [...views.values()] };
+}
+/** Hold a check's verdict in place of its earlier one; a refused check drops it, because what it said no longer stands. */
+function hold(key: string, a: Answer): Answer {
+  const had = views.delete(key);
+  const view = a.status === 200 ? (a.body as { view?: PolicyView }).view : undefined;
+  if (view) views.set(key, view);
+  if (view || had) revision++;
+  return a;
 }
 
 /** Use `run` for checks instead of the worker (tests). */
@@ -259,7 +282,9 @@ export function policyAnswer(path: string, search: string): Promise<Answer> | un
   if (path === "/api/policy/plans") return (plansListed ??= listPlans());
   if (path !== "/api/policy/check") return undefined;
   const q = new URLSearchParams(search);
-  return check(q.get("plan") ?? "", q.get("policy") ?? "").catch((e: unknown) => json(500, { error: `The check could not run: ${e instanceof Error ? e.message : String(e)}`, code: "folder-policy", remedy: "Pick the folder again." }));
+  const at = taken;
+  const key = `${(q.get("plan") ?? "").trim()}\n${(q.get("policy") ?? "").trim()}`;
+  return check(q.get("plan") ?? "", q.get("policy") ?? "").then((a) => (at === taken ? hold(key, a) : a)).catch((e: unknown) => json(500, { error: `The check could not run: ${e instanceof Error ? e.message : String(e)}`, code: "folder-policy", remedy: "Pick the folder again." }));
 }
 
 let worker: Worker | undefined;

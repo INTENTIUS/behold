@@ -115,12 +115,16 @@ function buildInWorker(input: OwnPolicyInput): Promise<OwnBuildAnswer> {
 }
 
 /** Run the bundles in a new sandboxed frame, which is removed afterwards. Each file's answer, in order, up to the first that failed. */
-export function runInFrame(bundles: Array<{ file: string; code: string }>, plan: unknown, timeoutMs: number): Promise<FileAnswer[] | { error: string }> {
+/** How long after the frame's `load` its script may take to say it runs. */
+const FRAME_START_MS = 3_000;
+
+export function runInFrame(bundles: Array<{ file: string; code: string }>, plan: unknown, timeoutMs: number, subject = "plan policy"): Promise<FileAnswer[] | { error: string }> {
+  const sandbox = subject === "plan policy" ? "policy sandbox" : "sandbox";
   return new Promise((resolve) => {
     const frame = document.createElement("iframe");
     frame.setAttribute("sandbox", "allow-scripts");
     frame.setAttribute("aria-hidden", "true");
-    frame.title = "policy sandbox";
+    frame.title = sandbox;
     frame.style.display = "none";
     frame.src = `./${SANDBOX_PATH}`;
     const channel = new MessageChannel();
@@ -129,22 +133,39 @@ export function runInFrame(bundles: Array<{ file: string; code: string }>, plan:
       if (done) return;
       done = true;
       clearTimeout(timer);
+      removeEventListener("message", onReady);
       channel.port1.close();
       frame.remove();
       resolve(a);
     };
+    let ready = false;
+    const onReady = (e: MessageEvent) => {
+      if (e.source === frame.contentWindow && (e.data as { kind?: unknown } | null)?.kind === "behold-sandbox-ready") ready = true;
+    };
+    addEventListener("message", onReady);
     // Each file has its own limit in the frame; this one holds when the frame itself does not answer.
-    const timer = setTimeout(() => finish({ error: `the policy sandbox did not answer within ${Math.round((timeoutMs * bundles.length + 15_000) / 1000)} s` }), timeoutMs * bundles.length + 15_000);
+    const timer = setTimeout(() => finish({ error: `the ${sandbox} did not answer within ${Math.round((timeoutMs * bundles.length + 15_000) / 1000)} s` }), timeoutMs * bundles.length + 15_000);
     channel.port1.onmessage = (e: MessageEvent) => {
       const m = e.data as { kind?: unknown; results?: unknown } | null;
-      finish(m && m.kind === "behold-policy-results" && Array.isArray(m.results) ? (m.results as FileAnswer[]) : { error: "the policy sandbox answered something that is not a result" });
+      finish(m && m.kind === "behold-policy-results" && Array.isArray(m.results) ? (m.results as FileAnswer[]) : { error: `the ${sandbox} answered something that is not a result` });
     };
     frame.addEventListener(
       "load",
       () => {
-        if (!frame.contentWindow) return finish({ error: "the policy sandbox did not load" });
+        const send = () => {
+          if (!frame.contentWindow) return finish({ error: `the ${sandbox} did not load` });
         // The frame's origin is opaque, so "*" is the only target that reaches it; what is sent is the plan the policy is given, as serve gives it.
-        frame.contentWindow.postMessage({ kind: "behold-policy-run", bundles, plan, timeoutMs }, "*", [channel.port2]);
+          frame.contentWindow.postMessage({ kind: "behold-policy-run", bundles, plan, timeoutMs, subject }, "*", [channel.port2]);
+        };
+        // The frame's script says it runs as it starts, before `load`. One that has not was blocked, or is not the page's own.
+        const start = Date.now();
+        const wait = () => {
+          if (done) return;
+          if (ready) return send();
+          if (Date.now() - start > FRAME_START_MS) return finish({ error: `the ${sandbox} did not start: the browser blocked it, or the page's files changed since it was opened. Reload the page` });
+          setTimeout(wait, 20);
+        };
+        wait();
       },
       { once: true },
     );

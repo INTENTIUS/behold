@@ -306,6 +306,7 @@ const CYPHER_HELP =
   "A read-only Cypher query over the graph pane's database (behold#1027): every member's chant IR, every engine graph document (choudoufu, plunge) and every index version, in one LadybugDB. " +
   "Tables: Resource(key, source, scopeKey, version, id, kind, lexicon, listedType, location, nativeId, name, address, ownership, attrs, tags, facts, observedAt) keyed <member>/<id> as chant workspace search prints it; " +
   "CloudId(value, kind) with (Resource)-[:KNOWN_AS]->(CloudId), so the same object in two sources is two hops; (Resource)-[:REF {kind, viaAttr, toAttr, grain, origin, rule, relation, ambiguous}]->(Resource), origin derived for an identity match. " +
+  "When a policy check has run on the serve: Finding(id, rule, ruleFile, outcome deny or warn, message, address, plan, policy, root, matched, unmatchedWhy, checkedAt) with (Finding)-[:FLAGS]->(Resource). " +
   "attrs, tags and facts are JSON strings. Anything that writes (CREATE, MERGE, SET, DELETE, COPY, LOAD, CALL ...) is refused. Needs the optional peer @ladybugdb/core; without it ask refuses with the install line. " +
   "Example: MATCH (a:Resource)-[:KNOWN_AS]->(c:CloudId)<-[:KNOWN_AS]-(b:Resource) WHERE a.scopeKey <> b.scopeKey RETURN a.key, b.key, c.value";
 
@@ -343,18 +344,22 @@ async function askGraph(a: Record<string, unknown>, ctx: Context): Promise<CallT
   } else {
     if (a.params !== undefined) throw new ToolError("params goes with cypher");
     const ref = String(a.resource ?? "").trim();
-    if (!ref) throw new ToolError("resource is empty");
+    // A question about the policy findings starts from no resource; the route refuses a template that needs one.
+    const fromFindings = a.resource === undefined && typeof a.template === "string";
+    if (!ref && !fromFindings) throw new ToolError("resource is empty");
     if (typeof a.template === "string") {
-      // The template runs on the one node the resource resolves to, so resolve first, through the same route.
-      const resolved = await graphRoute(ctx, "resolve", new URLSearchParams({ ref }));
-      const cands = Array.isArray(resolved.body.candidates) ? (resolved.body.candidates as Array<{ key?: unknown }>) : [];
-      if (resolved.status !== 200) throw new ToolError(typeof resolved.body.error === "string" ? resolved.body.error : `resolve answered ${resolved.status}`, resolved.body);
-      if (cands.length !== 1 || typeof cands[0]!.key !== "string") {
-        throw new ToolError(`${ref} resolves to ${cands.length} nodes, so the template has no one node to run on; ask with the key of one`, { candidates: cands, sources: resolved.body.sources });
-      }
       path = "template";
       q.set("name", a.template);
-      q.set("node", cands[0]!.key as string);
+      if (!fromFindings) {
+        // The template runs on the one node the resource resolves to, so resolve first, through the same route.
+        const resolved = await graphRoute(ctx, "resolve", new URLSearchParams({ ref }));
+        const cands = Array.isArray(resolved.body.candidates) ? (resolved.body.candidates as Array<{ key?: unknown }>) : [];
+        if (resolved.status !== 200) throw new ToolError(typeof resolved.body.error === "string" ? resolved.body.error : `resolve answered ${resolved.status}`, resolved.body);
+        if (cands.length !== 1 || typeof cands[0]!.key !== "string") {
+          throw new ToolError(`${ref} resolves to ${cands.length} nodes, so the template has no one node to run on; ask with the key of one`, { candidates: cands, sources: resolved.body.sources });
+        }
+        q.set("node", cands[0]!.key as string);
+      }
       const inputs = jsonObjectArg(a.inputs, "inputs") ?? {};
       for (const [k, v] of Object.entries(inputs)) {
         if (typeof v !== "string") throw new ToolError(`input ${k} is a string`);
@@ -452,7 +457,7 @@ export const TOOLS: Tool[] = [
         template: {
           type: "string",
           description:
-            "With resource that resolves to one node: run one of the templates resolve lists for that node, by name. They are chant's and the project's own (.chant/templates.json), each with its origin; ask with resource alone to see them and their inputs. A click in the graph pane runs the same template.",
+            "With resource that resolves to one node: run one of the templates resolve lists for that node, by name. They are chant's and the project's own (.chant/templates.json), each with its origin; ask with resource alone to see them and their inputs. Without resource: one of behold's questions about the findings of the policy checks the serve has run, findings-denied, finding-affects (input finding, a finding's id), denied-dependents, no-findings or findings-by-rule. A click in the graph pane runs the same template.",
         },
         inputs: { type: "string", description: "With template: its inputs as a JSON object of strings ({\"kind\": \"aws_internet_gateway\"})." },
       },
@@ -460,8 +465,8 @@ export const TOOLS: Tool[] = [
     },
     annotations: READ_ONLY,
     async run(a, ctx) {
-      if (typeof a.cypher === "string" || typeof a.resource === "string") return askGraph(a, ctx);
-      if (a.params !== undefined || a.template !== undefined || a.inputs !== undefined) throw new ToolError("params goes with cypher, and template and inputs with resource");
+      if (typeof a.cypher === "string" || typeof a.resource === "string" || (typeof a.template === "string" && a.query === undefined && a.countBy === undefined)) return askGraph(a, ctx);
+      if (a.params !== undefined || a.template !== undefined || a.inputs !== undefined) throw new ToolError("params goes with cypher, and template and inputs with resource (a template about policy findings goes alone)");
       const view = viewOf(a);
       if (!view.q && !view.countBy) throw new ToolError("ask needs a query, or countBy to count the whole estate");
       const q = new URLSearchParams({

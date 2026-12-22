@@ -325,6 +325,10 @@ export interface ExportOptions {
   viewer?: SingleFileViewer;
   /** behold#1162: `--graphdb`: carry the graph pane's rows and LadybugDB's WebAssembly build, so the bundle's /graph page answers Cypher. */
   graphdb?: boolean;
+  /** `--check <plan>`, repeatable: check each saved plan, relative to the project, and carry the findings in the `--graphdb` rows. */
+  checks?: string[];
+  /** `--policy <path>`: the policy the checks run, `policy` by default. */
+  policy?: string;
   /** behold#1273: `--cold-start`: write the cold-start result as a deck of pages (`cold-start.html`): before and after first, then each folder, the account's two listings, what is left, and the detail. */
   coldStart?: boolean;
   /** behold#1273: `--cold-start=state|stateless`: the ending the deck reports, over the one the guide kept. */
@@ -482,6 +486,15 @@ export async function runExport(cfg: ServerOptions, outDir: string, opts: Export
       throw e;
     }
   }
+  // Each check runs through the serve's own route, whose session keeps the findings for the graph pane's rows. A refused one
+  // is a refused export: a bundle that quietly left the findings out would read as a pass.
+  if (opts.checks?.length && !opts.graphdb) throw new ExportRefusal("--check carries a policy check's findings in the graph pane's rows, so it needs --graphdb");
+  for (const plan of opts.checks ?? []) {
+    const res = await app.request(`/api/policy/check?${new URLSearchParams({ plan, ...(opts.policy ? { policy: opts.policy } : {}) })}`);
+    if (res.ok) continue;
+    const said = (await res.json().catch(() => ({}))) as { error?: string; remedy?: string };
+    throw new ExportRefusal(`--check ${plan}: ${said.error ?? `the check answered ${res.status}`}${said.remedy ? ` ${said.remedy}` : ""}`);
+  }
   for (const f of GRAPHDB_FILES) rmSync(join(outDir, f), { force: true });
   rmSync(join(outDir, COLD_START_PAGE_FILE), { force: true });
   if (opts.coldStart && cfg.public) throw new ExportRefusal("--cold-start reads the listing and the engine's verdicts, and a public view shows the declared source only");
@@ -622,7 +635,7 @@ export async function runExport(cfg: ServerOptions, outDir: string, opts: Export
     // behold#1180: its estate view is this folder's index.html, which answers only the queries --q captured.
     const bundle: GraphBundle = { estate: { href: "./" }, back: { href: "./", label: "Back to the estate" }, searches: axes.queries ?? [], indexVersions: false };
     writeFileSync(join(outDir, "graph.html"), staticGraphHtml(readFileSync(join(webDir(), "graph.html"), "utf8"), bundle));
-    graphdbLine = `  Graph DB: ${join(outDir, GRAPHDB_FILE)} (${file.rows.resources.length} resources, ${file.rows.refs.length} edges; ${LBUG_WORKER_FILE} ${(wasm.workerBytes / 1024 / 1024).toFixed(1)} MiB, ${WASM_PACKAGE} ${wasm.version})\n`;
+    graphdbLine = `  Graph DB: ${join(outDir, GRAPHDB_FILE)} (${file.rows.resources.length} resources, ${file.rows.refs.length} edges${file.rows.findings?.length ? `, ${file.rows.findings.length} policy findings` : ""}; ${LBUG_WORKER_FILE} ${(wasm.workerBytes / 1024 / 1024).toFixed(1)} MiB, ${WASM_PACKAGE} ${wasm.version})\n`;
   }
   // behold#1273: the closing step as a page, from the same reads the stepper makes.
   let coldStartLine = "";

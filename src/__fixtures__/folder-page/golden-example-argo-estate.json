@@ -1,0 +1,17 @@
+{
+  "fixture": "example-argo-estate",
+  "detail": 2,
+  "nodes": [
+    "app-a/deployment",
+    "app-a/service",
+    "app-b/deployment",
+    "app-b/service",
+    "control-plane/appA",
+    "control-plane/appB",
+    "control-plane/project"
+  ],
+  "edges": [
+    "app-a/service -> app-a/deployment",
+    "app-b/service -> app-b/deployment"
+  ]
+}

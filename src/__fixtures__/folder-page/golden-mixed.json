@@ -1,0 +1,16 @@
+{
+  "fixture": "mixed",
+  "detail": 2,
+  "nodes": [
+    "k8s/k8s/configMapWebConfig",
+    "k8s/k8s/deploymentWeb",
+    "k8s/k8s/serviceWeb",
+    "tf/tf/aws_sqs_queue.dead",
+    "tf/tf/aws_sqs_queue.work"
+  ],
+  "edges": [
+    "k8s/k8s/deploymentWeb -> k8s/k8s/configMapWebConfig",
+    "k8s/k8s/serviceWeb -> k8s/k8s/deploymentWeb",
+    "tf/tf/aws_sqs_queue.work -> tf/tf/aws_sqs_queue.dead"
+  ]
+}

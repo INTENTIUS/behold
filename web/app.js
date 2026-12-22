@@ -22,7 +22,7 @@ import { cssString, hoverCss, hoverFromMessage, hoverLinks, hoverMessage, isLigh
 import { gateCards } from "./workspace-gates.js";
 import { cornerOf, doraLine, estateLine, hrefOf as tgHref, legend as tgLegend, markLine, recentRows as tgRecentRows, refusedWaveCards, rootRows as tgRootRows, waveCards } from "./terragucci.js";
 import { blockId as policyBlockId, checkUrl as policyCheckUrl, findingElement as policyFindingEl, policyViews, renderPolicyPanel } from "./policy-panel.js";
-import { markLegend as policyLegend, markTag as policyTag, markTitle as policyTitle, policyMarks } from "./policy-marks.js";
+import { markLegend as policyLegend, markTag as policyTag, markTitle as policyTitle, policyMarks, withCardFindings } from "./policy-marks.js";
 import { checkKey as policyCheckKey, checksOf as policyChecksOf, createRechecker as createPolicyRechecker, inputPaths as policyInputPaths, readCheckQuery, refusedView as policyRefusedView, touchedChecks as policyTouched, writeCheckQuery } from "./policy-address.js";
 import { laneElement as tgLane, rootOfCard as tgRootOfCard, historyElement as tgHistoryLane } from "./terragucci-timeline.js";
 import { gateCardElement, renderLane } from "./terragucci-lifecycle.js";
@@ -89,6 +89,8 @@ import {
 } from "./behaviour-scale.js";
 import { startTemplates } from "./templates.js";
 import { appFrames, appRows as tplAppRows, frameOf as tplFrameOf, postAction, postUpgrade, renderAppSection } from "./template-apps.js";
+import { auditMarks } from "./audit-place.js";
+import { renderAudit } from "./audit-panel.js";
 import { addPanelTab, removePanelTab, initPanel, setPanelTab, togglePanelCollapsed, isPanelCollapsed, foldPanelOnPhone } from "./panel.js";
 // #254: the carve walkthrough's stepper — everything it DECIDES is a pure
 // function in there; this file owns the fetches, the graph selection, and the
@@ -1325,7 +1327,7 @@ function inspect(node) {
   }
   // behold#1308: what policy found on this card, drawn as the Policy tab draws a finding.
   const pm = policyMarksNow().nodes[node.id];
-  if (pm) {
+  if (pm && (pm.denials.length || pm.warnings.length)) {
     const h = document.createElement("h3");
     h.textContent = "policy";
     panel.appendChild(h);
@@ -7601,10 +7603,12 @@ async function loadPolicyPlans() {
 }
 /** The views the Policy tab draws, placed on the graph drawn now (web/policy-marks.js). */
 function policyMarksNow() {
+  const nodes = lastGraphIr ? lastGraphIr.nodes : [];
   if (!policyState) return { nodes: {}, places: [] };
+  const audited = auditState && auditState.report ? auditMarks(auditState.report, nodes).cards : {};
   const views = policyViews(tgAnswer, tgLifecycle, policyState.checks);
   const roots = tgAnswer && !tgAnswer.error && Array.isArray(tgAnswer.roots) ? tgAnswer.roots : [];
-  return policyMarks(views, { nodes: lastGraphIr ? lastGraphIr.nodes : [], tgRoots: roots, drawn: drawnNodeIds() });
+  return withCardFindings(policyMarks(views, { nodes, tgRoots: roots, drawn: drawnNodeIds() }), nodes, audited);
 }
 /**
  * A ring and a count on each card a verdict names: the failed tone where a denial is, the warning tone where only
@@ -7638,7 +7642,7 @@ function markPolicyCards(marks = policyMarksNow()) {
     const tag = svgEl("text", "tag", { x: box.x + box.width - 7, y: box.y - 10.5, "text-anchor": "end", "font-size": 11, "font-weight": 700, fill: "var(--bg)", "pointer-events": "none" });
     tag.textContent = words;
     const title = svgEl("title", "title", {});
-    title.textContent = `${policyTitle(m)}\n(policy: click the card for the findings)`;
+    title.textContent = `${policyTitle(m)}\n(click the card for the findings)`;
     g.append(ring, pill, tag, title);
   }
   // The Inspect pane shows a card's findings; when they change, it is drawn again.
@@ -7712,6 +7716,46 @@ function policyOpenLink(text, root) {
 renderPolicyTab();
 runAddressChecks();
 void loadPolicyPlans();
+// --- behold#1345: the Audit tab -----------------------------------------------
+// GET /api/audit: chant's audit of the files in the folder. Read when the tab
+// is opened, since it loads or runs every check, and again when the project
+// changes while the tab has been opened. `auditState` is a var: policyMarksNow
+// is reached before this line runs.
+var auditState = { report: null, refusal: null, reading: false };
+var auditHost = null;
+const canAudit = () => !embedOpts.embed && (window.__BEHOLD_FOLDER__ ? !!window.__BEHOLD_FOLDER__.audit : !staticMode && !publicMode);
+function initAudit() {
+  if (!canAudit()) return;
+  auditHost = addPanelTab("audit", "Audit", "What chant audit finds in the files of this folder: each finding's rule, file and fix. Read when you open the tab.");
+  if (!auditHost) return;
+  auditHost.id = "tab-audit";
+  const tab = document.querySelector('#panel-tabs button[data-tab="audit"]');
+  if (tab) tab.addEventListener("click", () => auditState.report || auditState.reading || void loadAudit());
+  if (auditHost.classList.contains("active")) void loadAudit();
+}
+function drawAudit() {
+  if (!auditHost) return;
+  const places = auditState.report ? auditMarks(auditState.report, lastGraphIr ? lastGraphIr.nodes : []).places : [];
+  const notes = window.__BEHOLD_FOLDER__ && auditState.report ? ["Saved Terraform plans, and files whose names say they hold credentials or state, are not read in this page, so they are not audited."] : [];
+  renderAudit(auditHost, { ...auditState, places, notes }, {
+    button,
+    onFinding: (id) => {
+      selectNode(id);
+      revealNode(id);
+    },
+  });
+  markPolicyCards();
+}
+async function loadAudit() {
+  Object.assign(auditState, { reading: true, refusal: null });
+  if (!auditState.report) drawAudit();
+  const a = await apiFetch("/api/audit")
+    .then((r) => r.json())
+    .catch((e) => ({ error: String(e), remedy: "" }));
+  Object.assign(auditState, { reading: false, report: (a && a.report) || null, refusal: a && a.report ? null : { error: (a && a.error) || "the audit answered nothing", remedy: (a && a.remedy) || "" } });
+  drawAudit();
+}
+initAudit();
 // #525: each environment's newest release from the release ledger on
 // chant/lifecycle, with a cell whose schema the environment before it does
 // not hold marked. Dated and read-only; a static export carries its snapshot.
@@ -12444,6 +12488,11 @@ events.addEventListener("policy-input", (e) => {
 });
 
 events.addEventListener("changed", () => {
+  // behold#1345: an audit that is shown is of the files as they were.
+  if (auditState.report || auditState.refusal) {
+    if (auditHost && auditHost.classList.contains("active")) void loadAudit();
+    else Object.assign(auditState, { report: null, refusal: null });
+  }
   queryAnswer = null; // #913: the source or the estate moved: the next paint asks again
   bulkDiffCache = null; // an op ran → per-node live state may have changed
   whyAnswers.clear(); // #471: a why read before the change may no longer hold

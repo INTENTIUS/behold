@@ -393,6 +393,7 @@ export function isScheduledRead(args: string[]): boolean {
     (args[0] === "operator" && ["status", "log"].includes(args[1])) ||
     isPlanPolicyRead(args) ||
     isIntentRead(args) ||
+    isAuditRead(args) ||
     isSearchRead(args);
 }
 
@@ -402,6 +403,11 @@ export function isScheduledRead(args: string[]): boolean {
  * goes away, like every other read. */
 export function isSearchRead(args: readonly string[]): boolean {
   return args[0] === "search" || (args[0] === "workspace" && args[1] === "search");
+}
+
+/** behold#1345: `chant audit`, the Audit tab's read. */
+export function isAuditRead(args: readonly string[]): boolean {
+  return args[0] === "audit";
 }
 
 /** behold#1308: `chant plan policy <path>`, the policy check over a saved plan. Scheduled like any other read, and never
@@ -440,10 +446,11 @@ export function runChantRaw(
   // event loop (2.2 s on chant's own repo). Its key is the argv, so only reads
   // in flight at the same moment share a spawn, which is all the scheduler
   // shares anyway: it never caches a finished read.
+  // An audit reads every kind of file, more than the source stamp covers, so it is keyed the same way (behold#1345).
   // A search at a workspace root would walk the whole workspace the same way,
   // so it is keyed the same way (behold#978).
   // A plan policy read is never shared (behold#1308): no stamp, so its key is unique.
-  const stamp = isPlanPolicyRead(args) ? undefined : isIntentRead(args) ? "intent" : isSearchRead(args) ? "search" : memberSourceStamp(dir);
+  const stamp = isPlanPolicyRead(args) ? undefined : isIntentRead(args) ? "intent" : isSearchRead(args) ? "search" : isAuditRead(args) ? "audit" : memberSourceStamp(dir);
   const effectiveEnv = { ...process.env, ...envOverride };
   const environment = Object.entries(effectiveEnv).sort(([a], [b]) => a.localeCompare(b));
   // Include the resolved compiler, exact argv (namespace/lens/env included),

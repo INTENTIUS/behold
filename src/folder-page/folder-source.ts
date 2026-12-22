@@ -24,18 +24,18 @@
  * Read-only: the directory is only listed and its files read with `getFile()`.
  * No handle method that creates, writes, moves or removes is called.
  */
-import { keepFile } from "./snapshot.ts";
-import { skipsDir } from "../terraform-roots.ts";
+import { PLAN_HEAD_BYTES, looksLikePlan } from "../policy-plan.ts";
+import { entersDir, holdsSecret, keepContext, keepFile, type Keep } from "./snapshot.ts";
 
 /** How often the listing is read where the browser has no observer for the directory. */
 export const POLL_MS = 1000;
-/** The most files the page follows (Terraform files, and the plan and policy files the Policy tab watches); a folder with more is drawn once and "Pick again" redraws it. */
+/** The most files the page follows (those a graph is drawn from, and the plan and policy files the Policy tab watches); a folder with more is drawn once and "Pick again" redraws it. */
 export const FOLLOW_MAX = 2000;
 
 export interface Entry {
   /** `<folder name>/<path>`, as `webkitRelativePath` gives it. */
   path: string;
-  how: "read" | "name";
+  how: Exclude<Keep, null>;
   file: File;
 }
 
@@ -68,34 +68,56 @@ interface FileHandle {
   getFile(): Promise<File>;
 }
 
-/** List the kept files of `root`, skipping the directories serve's walk skips without opening them. */
+/** The files looked at for a saved plan, by path, size and modified time: the follow poll reads no head twice. */
+const plans = new Map<string, boolean>();
+
+/** Whether `f` is a saved Terraform plan, from its first bytes. The Policy tab reads one when it is checked; nothing is drawn from it. */
+export async function isPlan(path: string, f: Pick<File, "size" | "lastModified" | "slice">): Promise<boolean> {
+  if (!path.endsWith(".json")) return false;
+  const key = `${path}|${f.size}|${f.lastModified}`;
+  let is = plans.get(key);
+  if (is === undefined) plans.set(key, (is = looksLikePlan(await f.slice(0, PLAN_HEAD_BYTES).text())));
+  return is;
+}
+
+/** List the kept files of `root`, without opening the directories the page skips. The listing comes first: what a folder holds decides which files are kept. */
 export async function scanFolder(root: FileSystemDirectoryHandle, watch: Watch = () => false): Promise<Scan> {
   const top = root as unknown as DirHandle;
-  const entries: Entry[] = [];
-  const files: Scan["files"] = [];
-  const watched: string[] = [];
-  let seen = 0;
-  const walk = async (dir: DirHandle, prefix: string): Promise<void> => {
+  const listed: Array<{ rel: string; h: FileHandle }> = [];
+  const walk = async (dir: DirHandle, parts: string[]): Promise<void> => {
     for await (const [name, h] of dir.entries()) {
-      const rel = `${prefix}/${name}`;
+      const at = [...parts, name];
       if (h.kind === "directory") {
-        if (!skipsDir(name)) await walk(h, rel);
-        continue;
-      }
-      seen++;
-      files.push({ path: rel, file: { getFile: () => h.getFile() } });
-      const how = keepFile(rel);
-      if (how) entries.push({ path: rel, how, file: await h.getFile() });
-      else if (watch(rel.slice(top.name.length + 1))) {
-        const f = await h.getFile();
-        watched.push(`${rel}|${f.size}|${f.lastModified}`);
-      }
+        if (entersDir(at)) await walk(h, at);
+      } else listed.push({ rel: `${top.name}/${at.join("/")}`, h });
     }
   };
-  await walk(top, top.name);
-  entries.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
-  const signature = entries.map((e) => (e.how === "read" ? `${e.path}|${e.file.size}|${e.file.lastModified}` : e.path)).join("\n");
-  return { name: top.name, entries, seen, signature, files, watched: watched.length, policySignature: watched.sort().join("\n") };
+  await walk(top, []);
+  const ctx = keepContext(listed.map((l) => l.rel));
+  const files: Scan["files"] = [];
+  const entries: Entry[] = [];
+  const watched: string[] = [];
+  const queue = [...listed];
+  const next = async (): Promise<void> => {
+    for (let l = queue.pop(); l; l = queue.pop()) {
+      const { rel, h } = l;
+      if (holdsSecret(h.name)) continue;
+      files.push({ path: rel, file: { getFile: () => h.getFile() } });
+      const how = keepFile(rel, ctx);
+      const plan = watch(rel.slice(top.name.length + 1));
+      if (!how && !plan) continue;
+      const file = await h.getFile();
+      if (how && !(plan && (await isPlan(rel, file)))) entries.push({ path: rel, how, file });
+      else watched.push(`${rel}|${file.size}|${file.lastModified}`);
+    }
+  };
+  await Promise.all(Array.from({ length: 16 }, next));
+  const byPath = (a: { path: string }, b: { path: string }) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
+  entries.sort(byPath);
+  files.sort(byPath);
+  // Git writes its config for its own reasons, and nothing on the graph follows it.
+  const signature = entries.filter((e) => e.path !== `${top.name}/.git/config`).map((e) => (e.how === "name" ? e.path : `${e.path}|${e.file.size}|${e.file.lastModified}`)).join("\n");
+  return { name: top.name, entries, seen: listed.length, signature, files, watched: watched.length, policySignature: watched.sort().join("\n") };
 }
 
 export type FollowEvent =
@@ -160,7 +182,7 @@ export async function followFolder(
         again = false;
         const scan = await scanFolder(root, opts.watch);
         if (ended || (scan.signature === sig && scan.policySignature === policySig)) continue;
-        if (scan.entries.length + scan.watched > max) return end(`the folder now holds more than ${max} Terraform, plan and policy files`);
+        if (scan.entries.length + scan.watched > max) return end(`the folder now holds more than ${max} files this page reads`);
         const graph = scan.signature !== sig;
         sig = scan.signature;
         policySig = scan.policySignature;

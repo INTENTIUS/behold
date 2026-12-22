@@ -14,13 +14,18 @@
  * Cypher template is prepared on it without running, and one the engine
  * cannot bind, or does not report read-only, moves to `refused`.
  *
+ * The findings of the policy checks the serve has run (./policy-checks.ts) are
+ * added to the rows as Finding and FLAGS (./finding-rows.ts). A check that
+ * runs, runs again or is refused gives the next read new rows without reading
+ * any source again, and the next query a new database.
+ *
  * Routes, every one a GET, none of which acts (the test in
  * src/graph-db/pane.test.ts walks them):
  *
  *   GET /api/graphdb              what is loaded, from where, read when; the peer's state
  *   GET /api/graphdb/query        ?cypher=&params=<JSON object>: one read-only Cypher query
  *   GET /api/graphdb/resolve      ?ref=: a name, id, address or cloud id to candidates and templates
- *   GET /api/graphdb/templates    the template catalog (chant's and the project's), with the refused project entries
+ *   GET /api/graphdb/templates    the template catalog (chant's and the project's, and behold's own while policy findings are loaded), with the refused project entries
  *   GET /api/graphdb/template     ?name=&node=&in.<input>=: one template filled for one node, run when it is Cypher
  *   GET /graph                    the pane's page (web/graph.html)
  *                                 and `pairing`, one section per pairs file (behold#1269)
@@ -46,6 +51,9 @@ import { GraphDb, graphDbDir } from "./db.ts";
 import { countsOf, listedCatalog, queryAnswer, resolveAnswer, stamps, templateAnswer, type Answer, type PaneReads, type PeerState } from "./answers.ts";
 import { loadLadybug, type PeerImport, type PeerRefusal } from "./peer.ts";
 import { emptyRows, finishRows, rowsFromChantIr, rowsFromEngineGraph, rowsFromIndex, rowsFromListing, type LoadedRows } from "./rows.ts";
+import { findingRows, lintOnCards, lintRows, type LintRead } from "./finding-rows.ts";
+import { withFindingTemplates } from "./finding-templates.ts";
+import type { HeldChecks } from "./policy-checks.ts";
 import { ESTATE_MERGE_ROUTES, mountEstateMerge } from "./estate-merge-routes.ts";
 import { INDEX_DIFF_ROUTES, mountIndexDiff } from "./index-diff-routes.ts";
 import { activeLayout, type ActiveLayout } from "./layout.ts";
@@ -84,6 +92,8 @@ export interface GraphPaneDeps {
   public?: boolean;
   /** behold#1269: pairs files named on the command line (`serve --pairs <file>`); the ones beside each root are always read. */
   pairs?: () => readonly string[];
+  /** The policy checks run over the served project, whose findings become rows (./policy-checks.ts). */
+  policyChecks?: () => HeldChecks;
   /** Where a pairs file's report is kept when it is not beside it. */
   reportFor?: (pairsPath: string) => string | undefined;
   now?: () => Date;
@@ -113,10 +123,13 @@ interface Built {
 /** One served project's loaded rows, and its database once a Cypher query needs it. */
 export class GraphSession {
   private built?: Built;
+  /** `built` with the policy findings in its rows, for one revision of the checks held. */
+  private checked?: { from: Built; revision: number; built: Built };
   private building?: Promise<Built>;
   private db?: GraphDb;
   private dbFor?: Built;
   private opening?: Promise<GraphDb>;
+  private openingFor?: Built;
   private cat?: { project: string; catalog: TemplateCatalog; checkedOn?: GraphDb };
 
   constructor(private readonly deps: GraphPaneDeps) {}
@@ -134,9 +147,20 @@ export class GraphSession {
    * The rows, loaded on first use and again when the project changed, a
    * rebuild was asked (`GET /api/graphdb?rebuild=1`, the pane's "Read again"),
    * or a local store holds a different latest version of some scope than the
-   * rows were built from (behold#1271).
+   * rows were built from (behold#1271). The policy findings are the ones held
+   * now, added to those rows: a check never makes the sources be read again.
    */
   async rows(rebuild = false): Promise<Built> {
+    const from = await this.sourceRows(rebuild);
+    const held = this.deps.policyChecks?.();
+    if (!held?.results.length) return from;
+    if (this.checked?.from !== from || this.checked.revision !== held.revision) {
+      this.checked = { from, revision: held.revision, built: { ...from, rows: held.results.reduce((rows, result) => findingRows(result, rows), from.rows) } };
+    }
+    return this.checked.built;
+  }
+
+  private async sourceRows(rebuild: boolean): Promise<Built> {
     const project = this.deps.projectDir();
     let reason: Built["reason"] = this.built ? (this.built.project === project ? "rebuild" : "project") : "first";
     if (!rebuild && this.built?.project === project) {
@@ -157,9 +181,11 @@ export class GraphSession {
     const layout = (this.deps.layout ?? activeLayout)();
     const rows = emptyRows(layout.from === "chant" ? layout.layout : undefined);
     rows.notes.push(...layout.notes);
+    let lint: LintRead[] = [];
     try {
       const chant = await this.deps.readChant();
       rowsFromChantIr(chant.ir, { ...(chant.members ? { members: chant.members } : {}), readAt, from: chant.from }, rows);
+      lint = lintOnCards(chant.ir.nodes);
     } catch (e) {
       rows.notes.push(`chant's IR could not be read: ${(e as Error).message.split("\n")[0]}`);
     }
@@ -185,14 +211,20 @@ export class GraphSession {
     const pairs = findPairs({ projectDir: project, dirs: [...members.map((m) => m.dir), ...roots], named: this.deps.pairs?.() ?? [], ...(this.deps.reportFor ? { reportFor: this.deps.reportFor } : {}) });
     rows.notes.push(...pairs.notes);
     applyPairs(rows, pairs.sources, { projectDir: project, members, readAt });
-    return { project, rows, layout, builtAt: readAt, localVersions, reason };
+    return { project, rows: lint.length ? lintRows(lint, rows, readAt) : rows, layout, builtAt: readAt, localVersions, reason };
   }
 
   /** The database for the current rows, built read-only on first use. Throws GraphPeerMissing without the peer. */
   async database(): Promise<GraphDb> {
     const built = await this.rows();
     if (this.db && this.dbFor === built) return this.db;
-    if (this.opening) return this.opening;
+    if (this.opening) {
+      if (this.openingFor === built) return this.opening;
+      // The rows changed while a database was being built: wait for it, then build one from the rows as they are.
+      await this.opening.catch(() => undefined);
+      return this.database();
+    }
+    this.openingFor = built;
     this.opening = (async () => {
       const peer = await loadLadybug(this.deps.peer);
       if (!peer.ok) throw new GraphPeerMissing(peer.refusal);
@@ -246,6 +278,13 @@ export class GraphSession {
     return this.catalog();
   }
 
+  /** What a person may ask now: {@link offered}, and behold's own questions while policy findings are loaded. */
+  async questions(): Promise<TemplateCatalog> {
+    const cat = await this.offered();
+    if (this.deps.public || !this.deps.policyChecks?.().results.length) return cat;
+    return withFindingTemplates(cat, (await this.rows()).rows);
+  }
+
   async peerState(): Promise<PeerState> {
     const p = await loadLadybug(this.deps.peer);
     return p.ok ? { available: true, ...(p.lbug.VERSION ? { version: p.lbug.VERSION } : {}) } : { available: false, refusal: p.refusal };
@@ -264,8 +303,8 @@ export const GRAPH_ROUTES = [
   { method: "GET", path: "/api/graphdb", desc: "behold#1027: the graph pane's sources (each with observedAt and readAt), counts, notes and whether the LadybugDB peer is installed; ?rebuild=1 reloads them" },
   { method: "GET", path: "/api/graphdb/query", desc: "behold#1027: one read-only Cypher query over every member's graph and every index: ?cypher=&params=<JSON>; refused without @ladybugdb/core" },
   { method: "GET", path: "/api/graphdb/resolve", desc: "behold#1027: a name, IR id, address or cloud id to candidate nodes, with the templates that apply: ?ref=" },
-  { method: "GET", path: "/api/graphdb/templates", desc: "behold#1027: the investigation templates (search path patterns and Cypher), chant's and the project's own (.chant/templates.json, behold#1142), each with its origin, and the refused project entries" },
-  { method: "GET", path: "/api/graphdb/template", desc: "behold#1027: one template filled for one node: ?name=&node=&in.<input>=; a Cypher one runs" },
+  { method: "GET", path: "/api/graphdb/templates", desc: "behold#1027: the investigation templates (search path patterns and Cypher), chant's and the project's own (.chant/templates.json, behold#1142), and behold's own while policy findings are loaded, each with its origin, and the refused project entries" },
+  { method: "GET", path: "/api/graphdb/template", desc: "behold#1027: one template filled for one node: ?name=&node=&in.<input>=; a Cypher one runs; one that starts from the policy findings (start: findings) takes no node" },
   { method: "GET", path: "/graph", desc: "behold#1027: the graph pane (a Cypher box and resolve-from-resource)" },
   ...INDEX_DIFF_ROUTES,
   ...ESTATE_MERGE_ROUTES,
@@ -280,7 +319,7 @@ export function mountGraphPane(app: Hono, deps: GraphPaneDeps): GraphSession {
   const reads = (c: Context): PaneReads => ({
     origin: origin(c),
     rows: async () => (await session.rows()).rows,
-    catalog: () => session.offered(),
+    catalog: () => session.questions(),
     peer: () => session.peerState(),
     run: async (cypher, params) => (await session.database()).query(cypher, params),
     refuse: (e, rows) => (e instanceof GraphPeerMissing ? { status: 503, body: { ...e.refusal, sources: stamps(rows) } } : undefined),
@@ -338,7 +377,7 @@ export function mountGraphPane(app: Hono, deps: GraphPaneDeps): GraphSession {
   });
 
   app.get("/api/graphdb/templates", async (c) => {
-    const cat = await session.offered();
+    const cat = await session.questions();
     return c.json(listedCatalog(cat, session.engineChecked()));
   });
 

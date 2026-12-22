@@ -48,6 +48,7 @@
 import { countsOf, listedCatalog, queryAnswer, resolveAnswer, stamps, templateAnswer, type Answer, type EngineRefusal, type PaneReads, type PeerState } from "./answers.ts";
 import { loadRows, queryRefusal, readQuery, type BuildEngine, type CypherAnswer, type ReadEngine } from "./cypher.ts";
 import { LBUG_MODULE_FILE, LBUG_WORKER_FILE, catalogFromFile, isGraphDbFile, rowsFromFile, type GraphDbFile } from "./graphdb-file.ts";
+import { withFindingTemplates } from "./finding-templates.ts";
 import type { LoadedRows } from "./rows.ts";
 import { engineRefusals, type TemplateCatalog } from "./template-rules.ts";
 
@@ -222,7 +223,8 @@ export function openGraphDb(url: string | URL, opts: OpenOptions = {}): BrowserG
   let checked: Promise<TemplateCatalog> | undefined;
   const catalog = async (): Promise<{ cat: TemplateCatalog; engineChecked: boolean }> => {
     const f = await file;
-    const plain = catalogFromFile(f.catalog);
+    const loaded = await rows;
+    const plain = withFindingTemplates(catalogFromFile(f.catalog), loaded);
     try {
       const c = await conn;
       // The project's Cypher templates, prepared on this database once, as the server does when its database opens.

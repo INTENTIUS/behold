@@ -32,6 +32,7 @@ import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { linkChantPackages, localChant, localChantBin, repin } from "./local-chant.ts";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
 export const GOLDEN_DIR = join(ROOT, "src", "__fixtures__", "folder-page");
@@ -42,6 +43,18 @@ export const GOLDEN_FIXTURES = [
   { name: "example-terraform-estate", dir: join(ROOT, "example-terraform-estate") },
   { name: "folder-policy", dir: join(ROOT, "src", "__fixtures__", "folder-policy") },
 ] as const;
+
+const source = (name: string) => ({ name, dir: join(ROOT, "src", "__fixtures__", "folder-sources", name) });
+/**
+ * behold#1345: a folder of each kind the page draws, with its golden from `behold serve`. Written and read only with a
+ * chant that reads them in a browser: `BEHOLD_LOCAL_CHANT=<checkout> npx tsx scripts/folder-page/golden.ts --sources`.
+ */
+export const SOURCE_FIXTURES = [
+  ...["manifests", "argo", "flux", "cloudformation", "cdk", "pulumi", "mixed"].map(source),
+  { name: "kustomize", dir: join(ROOT, "wasm", "kustomize", "testdata") },
+  { name: "chart", dir: join(ROOT, "wasm", "helm", "testdata", "demo") },
+  ...["example-shop-terraform", "example-shop-chant", "example-three-cloud", "example-argo-estate", "example-flux-estate"].map((name) => ({ name, dir: join(ROOT, name) })),
+];
 
 /** behold#1323: the plan and policy the Policy tab's golden checks, in src/__fixtures__/folder-policy. */
 export const POLICY_GOLDEN = { fixture: "folder-policy", dir: join(ROOT, "src", "__fixtures__", "folder-policy"), plan: "plans/dev.json", policy: "policy/aws.ts" } as const;
@@ -172,9 +185,13 @@ async function withServe<T>(dir: string, env: NodeJS.ProcessEnv, fn: (base: stri
 export async function serveGolden(name: string, dir: string, env: NodeJS.ProcessEnv = process.env): Promise<Golden> {
   const parent = mkdtempSync(join(tmpdir(), "behold-folder-golden-"));
   const copy = join(parent, name);
-  cpSync(dir, copy, { recursive: true });
+  // Installed packages are not copied: a chant project's imports resolve to the linked ones beside the copy.
+  cpSync(dir, copy, { recursive: true, filter: (p) => basename(p) !== "node_modules" });
+  linkChantPackages(parent, ROOT);
+  repin(copy);
+  const local = localChant();
   try {
-    return await withServe(copy, env, async (base) => {
+    return await withServe(copy, local ? { BEHOLD_CHANT_BIN: localChantBin(local), ...env } : env, async (base) => {
       const res = await fetch(`${base}/api/graph?detail=2`);
       const body = (await res.json()) as { ir?: { nodes: Array<{ id: string }>; edges: Array<{ from: string; to: string }> }; error?: string };
       if (!res.ok || !body.ir) throw new Error(`GET /api/graph answered ${res.status}: ${body.error ?? "no ir"}`);
@@ -216,7 +233,8 @@ export async function serveOwnPolicyGolden(env: NodeJS.ProcessEnv = process.env)
 async function main(argv: string[]): Promise<number> {
   const check = argv.includes("--check");
   let failed = 0;
-  for (const f of GOLDEN_FIXTURES) {
+  const sources = argv.includes("--sources");
+  for (const f of sources ? SOURCE_FIXTURES : GOLDEN_FIXTURES) {
     const g = await serveGolden(f.name, f.dir);
     const text = `${JSON.stringify(g, null, 2)}\n`;
     if (check) {
@@ -228,6 +246,7 @@ async function main(argv: string[]): Promise<number> {
       process.stdout.write(`wrote ${goldenPath(f.name)}: ${g.nodes.length} nodes, ${g.edges.length} edges\n`);
     }
   }
+  if (sources) return failed ? 1 : 0;
   const pg = await servePolicyGolden();
   const ptext = `${JSON.stringify(pg, null, 2)}\n`;
   if (check) {

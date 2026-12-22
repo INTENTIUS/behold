@@ -33,6 +33,11 @@
  *     policy runs in the sandboxed frame, and the findings are serve's (the
  *     golden). The bundle part holds sandbox.html's own policy, its script's
  *     hash, and the page's rule unchanged.
+ *  6. The graph database pane and a demo link: `?demo=<name>` draws the first
+ *     demo of the bundle with no pick, none of the pane's files is requested
+ *     until the pane opens, and a question and a typed Cypher query answer
+ *     rows. The bundle part holds the engine to the installed package's bytes
+ *     and its worker to its own policy.
  *
  * Exits 0 when every line passed, 1 when one failed, 2 when it could not run.
  */
@@ -44,16 +49,28 @@ import { dirname, extname, join, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { createHash } from "node:crypto";
 import { gzipSync } from "node:zlib";
+import { findWasmCore } from "../../src/graph-db/export-graphdb.ts";
 import { launchShotBrowser } from "../../src/shot.ts";
 import { resolvedPackage } from "../../src/terraform-member.ts";
 import { gunzipSync } from "node:zlib";
+import { AUDIT_JS } from "../../src/folder-page/audit.ts";
+import { PROJECT_BUILD_JS, PROJECT_JS, PROJECT_LIB_DIR } from "../../src/folder-page/project-names.ts";
+import { HELM_WASM_GZ, KUSTOMIZE_WASM_GZ, RENDER_JS } from "../../src/folder-page/render.ts";
 import {
   DEFAULT_OUT,
   ESBUILD_WASM,
+  DEMOS_DIR,
   ESBUILD_WASM_GZ,
+  FOLDER_GRAPH_JS,
+  GRAPH_ONLY_FILES,
+  GRAPH_PANE_JS,
+  GRAPH_WORKER_CSP,
+  LBUG_MODULE_FILE,
+  LBUG_WORKER_FILE,
   FOLDER_JS,
   FOLDER_PAGE_CSP,
   HCL_PARSER,
+  FLAG_JS,
   LIMITS,
   OWN_POLICY_JS,
   POLICY_BUILD_JS,
@@ -64,6 +81,7 @@ import {
   WRANGLER_VERSION,
   WRITE_APIS,
   bundleFolderJs,
+  bundleGraphPaneJs,
   bundlePolicySetsJs,
   headersFile,
   sandboxCsp,
@@ -129,10 +147,12 @@ export async function checkBundle(dir: string): Promise<Verdict[]> {
   const out: Verdict[] = [];
   const js = readFileSync(join(dir, FOLDER_JS));
   const gz = gzipSync(js, { level: 9 }).length;
+  const every = readFileSync(join(dir, FLAG_JS), "utf8").includes('"every":true');
+  const [jsMost, gzMost] = every ? [LIMITS.folderJsEveryMinified, LIMITS.folderJsEveryGzipped] : [LIMITS.folderJsMinified, LIMITS.folderJsGzipped];
   out.push(
-    js.length <= LIMITS.folderJsMinified && gz <= LIMITS.folderJsGzipped
-      ? pass(`${FOLDER_JS} is ${kb(js.length)} minified and ${kb(gz)} gzipped (at most ${kb(LIMITS.folderJsMinified)} and ${kb(LIMITS.folderJsGzipped)})`)
-      : fail(`${FOLDER_JS} is ${kb(js.length)} minified and ${kb(gz)} gzipped, over ${kb(LIMITS.folderJsMinified)} or ${kb(LIMITS.folderJsGzipped)}`),
+    js.length <= jsMost && gz <= gzMost
+      ? pass(`${FOLDER_JS} is ${kb(js.length)} minified and ${kb(gz)} gzipped (at most ${kb(jsMost)} and ${kb(gzMost)})`)
+      : fail(`${FOLDER_JS} is ${kb(js.length)} minified and ${kb(gz)} gzipped, over ${kb(jsMost)} or ${kb(gzMost)}`),
   );
   const parser = resolvedPackage(HCL_PARSER, join(ROOT, "src"));
   const wasm = readFileSync(join(dir, WASM_GZ));
@@ -144,15 +164,23 @@ export async function checkBundle(dir: string): Promise<Verdict[]> {
   );
   const all = [...servedFiles(dir), ...NOT_SERVED.filter((f) => existsSync(join(dir, f)))];
   const sizes = all.map((f) => ({ f, bytes: statSync(join(dir, f)).size }));
-  const total = sizes.reduce((s, x) => s + x.bytes, 0);
+  // The graph database's files and the demos have ceilings of their own (checkGraphFiles).
+  const onDemand = (f: string) => f.startsWith(`${PROJECT_LIB_DIR}/`) || [PROJECT_JS, PROJECT_BUILD_JS, AUDIT_JS, RENDER_JS, HELM_WASM_GZ, KUSTOMIZE_WASM_GZ].includes(f);
+  const later = sizes.filter((x) => onDemand(x.f)).reduce((s, x) => s + x.bytes, 0);
+  if (every) out.push(later <= LIMITS.onDemand ? pass(`what a chart, a kustomization, a chant project or an audit loads is ${mb(later)} (at most ${mb(LIMITS.onDemand)})`) : fail(`what a chart, a kustomization, a chant project or an audit loads is ${mb(later)}, over ${mb(LIMITS.onDemand)}`));
+  const apart = (f: string) => onDemand(f) || (GRAPH_ONLY_FILES as readonly string[]).includes(f) || f.startsWith(`${DEMOS_DIR}/`);
+  const rest = sizes.filter((x) => !apart(x.f));
+  const total = rest.reduce((s, x) => s + x.bytes, 0);
   const ownFiles: string[] = [OWN_POLICY_JS, POLICY_BUILD_JS, ESBUILD_WASM_GZ, SANDBOX_HTML];
-  const withoutOwn = sizes.filter((x) => !ownFiles.includes(x.f)).reduce((s, x) => s + x.bytes, 0);
+  const withoutOwn = rest.filter((x) => !ownFiles.includes(x.f)).reduce((s, x) => s + x.bytes, 0);
   const largest = [...sizes].sort((a, b) => b.bytes - a.bytes)[0]!;
+  // A reader of every folder is a larger folder.js, by as much as its own ceiling is higher.
+  const [ownMost, most] = [LIMITS.directoryWithOwnPolicies, LIMITS.directory].map((n) => n + jsMost - LIMITS.folderJsMinified) as [number, number];
   const over = sizes.filter((x) => x.bytes >= LIMITS.asset);
   out.push(
-    withoutOwn <= LIMITS.directory && total <= LIMITS.directoryWithOwnPolicies && !over.length
-      ? pass(`the folder is ${mb(total)} in ${sizes.length} files, ${mb(withoutOwn)} without the own-policy files (at most ${mb(LIMITS.directoryWithOwnPolicies)} and ${mb(LIMITS.directory)}); the largest, ${largest.f}, is ${mb(largest.bytes)}, under Cloudflare's 25 MiB`)
-      : fail(`the folder is ${mb(total)}, ${mb(withoutOwn)} without the own-policy files${over.length ? `; over 25 MiB: ${over.map((x) => x.f).join(", ")}` : `, over ${mb(LIMITS.directoryWithOwnPolicies)} or ${mb(LIMITS.directory)}`}`),
+    withoutOwn <= most && total <= ownMost && !over.length
+      ? pass(`the folder, the graph database and the demos left out, is ${mb(total)} in ${rest.length} files, ${mb(withoutOwn)} without the own-policy files (at most ${mb(ownMost)} and ${mb(most)}); the largest, ${largest.f}, is ${mb(largest.bytes)}, under Cloudflare's 25 MiB`)
+      : fail(`the folder is ${mb(total)}, ${mb(withoutOwn)} without the own-policy files${over.length ? `; over 25 MiB: ${over.map((x) => x.f).join(", ")}` : `, over ${mb(ownMost)} or ${mb(most)}`}`),
   );
   const rebuilt = await bundleFolderJs(ROOT);
   out.push(rebuilt.nodeImports.length ? fail(`${FOLDER_JS} imports Node built-ins:\n      ${rebuilt.nodeImports.join("\n      ")}`) : pass(`no Node built-in is left in ${FOLDER_JS} (rebundled from src/folder-page/main.ts)`));
@@ -173,8 +201,50 @@ export async function checkBundle(dir: string): Promise<Verdict[]> {
   const setsWrites = [...WRITE_APIS, "eval(", "new Function"].filter((w) => setsText.includes(w));
   out.push(setsWrites.length ? fail(`${POLICY_SETS_JS} names ${setsWrites.join(", ")}`) : pass(`${POLICY_SETS_JS} names no file-writing API, no eval( and no new Function`));
   out.push(...checkOwnPolicyFiles(dir));
+  out.push(...(await checkGraphFiles(dir)));
   return out;
 }
+
+/** The graph database pane's files and the demos: sizes, the engine's bytes, and that no demo file is unlisted. */
+export async function checkGraphFiles(dir: string): Promise<Verdict[]> {
+  const out: Verdict[] = [];
+  const js = readFileSync(join(dir, GRAPH_PANE_JS));
+  const gz = gzipSync(js, { level: 9 }).length;
+  const size = `${GRAPH_PANE_JS} is ${kb(js.length)} minified and ${kb(gz)} gzipped`;
+  out.push(js.length <= LIMITS.graphPaneMinified && gz <= LIMITS.graphPaneGzipped ? pass(`${size} (at most ${kb(LIMITS.graphPaneMinified)} and ${kb(LIMITS.graphPaneGzipped)})`) : fail(`${size}, over ${kb(LIMITS.graphPaneMinified)} or ${kb(LIMITS.graphPaneGzipped)}`));
+  const rebuilt = await bundleGraphPaneJs(ROOT);
+  const text = js.toString("utf8");
+  const writes = WRITE_APIS.filter((w) => text.includes(w));
+  out.push(
+    rebuilt.nodeImports.length || writes.length
+      ? fail(`${GRAPH_PANE_JS} ${[...rebuilt.nodeImports.map((n) => `imports ${n}`), ...writes.map((w) => `names ${w}`)].join("; ")}`)
+      : pass(`no Node built-in is left in ${GRAPH_PANE_JS} (rebundled from src/folder-page/graph.ts), and it names no file-writing API`),
+  );
+  const core = findWasmCore();
+  for (const [f, from, most] of [[LBUG_MODULE_FILE, core.module, LIMITS.lbugModule], [LBUG_WORKER_FILE, core.worker, LIMITS.lbugWorker]] as const) {
+    const bytes = readFileSync(join(dir, f));
+    const same = bytes.equals(readFileSync(from));
+    out.push(same && bytes.length <= most ? pass(`${f} is LadybugDB ${core.version}'s, byte for byte, ${mb(bytes.length)} (at most ${mb(most)})`) : fail(`${f} is ${mb(bytes.length)}${same ? `, over ${mb(most)}` : `, not the bytes of LadybugDB ${core.version}'s`}`));
+  }
+  const demos = demoNames(dir);
+  const files = servedFiles(dir).filter((f) => f.startsWith(`${DEMOS_DIR}/`));
+  const total = files.reduce((n, f) => n + statSync(join(dir, f)).size, 0);
+  const listed = new Set(demos.flatMap((d) => [`${DEMOS_DIR}/${d}/index.json`, ...demoIndex(dir, d).files.filter((f) => !f.nameOnly).map((f) => `${DEMOS_DIR}/${d}/${f.path}`)]));
+  const loose = files.filter((f) => !listed.has(f));
+  out.push(
+    !loose.length && listed.size === files.length && total <= LIMITS.demos
+      ? pass(`${demos.length} demo(s) (${demos.join(", ")}) are ${kb(total)} in ${files.length} files (at most ${mb(LIMITS.demos)}), each named in its index.json`)
+      : fail(`the demos are ${kb(total)} (at most ${mb(LIMITS.demos)})${loose.length ? `, with files no index.json names: ${loose.slice(0, 5).join(", ")}` : listed.size !== files.length ? ", and an index.json names a file that is not there" : ""}`),
+  );
+  return out;
+}
+
+/** The demos a bundle holds, in the order its page lists them. */
+export function demoNames(dir: string): string[] {
+  const m = /__BEHOLD_FOLDER__ = (\{.*\});/.exec(readFileSync(join(dir, "folder-flag.js"), "utf8"));
+  return ((JSON.parse(m![1]!) as { demos?: Array<{ name: string }> }).demos ?? []).map((d) => d.name);
+}
+const demoIndex = (dir: string, name: string) => JSON.parse(readFileSync(join(dir, DEMOS_DIR, name, "index.json"), "utf8")) as { folder: string; files: Array<{ path: string; bytes: number; nameOnly?: boolean }> };
 
 /** The inline script of sandbox.html and its sha256, as its policy names it. */
 export function sandboxScriptHash(html: string): string | undefined {
@@ -220,10 +290,11 @@ export function checkOwnPolicyFiles(dir: string): Verdict[] {
 /** Part 2: every file as served. With `dir`, the list and the bytes are the bundle's. */
 export async function checkFiles(base: string, dir: string | null): Promise<Verdict[]> {
   const out: Verdict[] = [];
-  const list = dir ? servedFiles(dir) : ["index.html", FOLDER_JS, POLICY_SETS_JS, OWN_POLICY_JS, POLICY_BUILD_JS, ESBUILD_WASM_GZ, SANDBOX_HTML, "folder-flag.js", "folder-mode.js", "app.js", "wasm_exec.js", WASM_GZ];
+  const list = dir ? servedFiles(dir) : ["index.html", FOLDER_JS, POLICY_SETS_JS, OWN_POLICY_JS, POLICY_BUILD_JS, ESBUILD_WASM_GZ, SANDBOX_HTML, FOLDER_GRAPH_JS, GRAPH_PANE_JS, LBUG_MODULE_FILE, LBUG_WORKER_FILE, "folder-flag.js", "folder-mode.js", "app.js", "wasm_exec.js", WASM_GZ];
   // behold#1324: the frame is served at /sandbox, under its own policy; sandbox.html redirects there.
   let frameHash: string | undefined;
   let frameHeaded = false;
+  let workerHeaded = false;
   const bad: string[] = [];
   let headed = 0;
   for (const f of list) {
@@ -246,6 +317,11 @@ export async function checkFiles(base: string, dir: string | null): Promise<Verd
       if (frameHeaded) headed++;
       continue;
     }
+    if (f === LBUG_WORKER_FILE) {
+      workerHeaded = sameCsp(res.headers.get("content-security-policy"), GRAPH_WORKER_CSP) && res.headers.get("x-content-type-options") === "nosniff";
+      if (workerHeaded) headed++;
+      continue;
+    }
     if (sameCsp(res.headers.get("content-security-policy"), FOLDER_PAGE_CSP) && res.headers.get("x-content-type-options") === "nosniff" && res.headers.get("referrer-policy") === "no-referrer") headed++;
   }
   out.push(
@@ -253,6 +329,7 @@ export async function checkFiles(base: string, dir: string | null): Promise<Verd
       ? pass(`GET /${SANDBOX_PATH} answers ${SANDBOX_HTML} with its own policy (${sandboxCsp(frameHash!).split("; ").slice(1, 4).join("; ")}, and the rest), and nosniff`)
       : fail(`GET /${SANDBOX_PATH} did not answer ${SANDBOX_HTML} with the frame's own policy`),
   );
+  out.push(workerHeaded ? pass(`GET /${LBUG_WORKER_FILE} answers with its own policy (${GRAPH_WORKER_CSP}), and nosniff`) : fail(`GET /${LBUG_WORKER_FILE} did not answer with the graph database worker's own policy`));
   out.push(bad.length ? fail(`${bad.length} of ${list.length} files did not answer 200 with their type: ${bad.slice(0, 5).join("; ")}`) : pass(`${list.length} files answer 200 with their type${dir ? ", the bundle's bytes" : ""}`));
   for (const p of NOT_SERVED) {
     const res = await fetch(new URL(p, base)).catch(() => null);
@@ -261,7 +338,7 @@ export async function checkFiles(base: string, dir: string | null): Promise<Verd
   }
   out.push(
     headed === list.length
-      ? pass(`every answer carries its content security policy (the page's, ${FOLDER_PAGE_CSP.split(";")[1]!.trim()} and the rest, on every file but the frame's), nosniff and no-referrer`)
+      ? pass(`every answer carries its content security policy (the page's, ${FOLDER_PAGE_CSP.split(";")[1]!.trim()} and the rest, on every file but the frame's and the graph database worker's), nosniff and no-referrer`)
       : fail(`${list.length - headed} of ${list.length} answers came without the policy, nosniff or no-referrer; is _headers in the bundle?`),
   );
   return out;
@@ -294,7 +371,10 @@ export interface Seen {
   status?: number;
 }
 
-/** What is wrong with the page's requests: not a GET, a query or a body, not a file of the bundle, not 200, or an /api/ read. */
+/** The keys the page's own address may carry: what a link to a demo, a check or a question says. No other request has a query. */
+const ADDRESS_KEYS = new Set(["demo", "check", "ask", "node"]);
+
+/** What is wrong with the page's requests: not a GET, a query (but {@link ADDRESS_KEYS} on the page's own address) or a body, not a file of the bundle, not 200, or an /api/ read. */
 export function requestProblems(seen: readonly Seen[], origin: string, files: ReadonlySet<string> | null): string[] {
   const out: string[] = [];
   for (const r of seen) {
@@ -304,7 +384,7 @@ export function requestProblems(seen: readonly Seen[], origin: string, files: Re
     if (u.origin !== origin) out.push(`${r.url} leaves the page's origin`);
     else if (u.pathname.startsWith("/api/")) out.push(`${r.method} ${u.pathname} is a read of an API this page has none of`);
     else if (r.method !== "GET") out.push(`${r.method} ${u.pathname}`);
-    else if (u.search) out.push(`GET ${u.pathname}${u.search} carries a query`);
+    else if (u.search && !(u.pathname === "/" && [...u.searchParams.keys()].every((k) => ADDRESS_KEYS.has(k)))) out.push(`GET ${u.pathname}${u.search} carries a query`);
     else if (r.body) out.push(`GET ${u.pathname} carries a body`);
     else if (files && !files.has(path) && !files.has(`${path}.html`)) out.push(`GET ${u.pathname} is not a file of the bundle`);
     else if (r.status !== undefined && r.status !== 200) out.push(`GET ${u.pathname} answered ${r.status}`);
@@ -525,6 +605,85 @@ export async function checkOwnPolicyPage(base: string, files: ReadonlySet<string
   return out;
 }
 
+const isGraphOnly = (url: string) => (GRAPH_ONLY_FILES as readonly string[]).includes(new URL(url).pathname.slice(1));
+/** The pane as the checks read it: what it says it is doing, its error, its answer's rows and its question buttons. */
+export const GRAPH_PANE = `(() => {
+  const t = (id) => (document.getElementById(id) || { textContent: "" }).textContent.trim();
+  const table = document.querySelector("#g-rows table");
+  return { open: !!document.querySelector("#folder-graph:not([hidden])"), loading: t("folder-graph-loading"), engine: t("g-peer"), counts: t("g-counts"), asked: t("folder-graph-asked"), error: t("g-error"),
+    questions: [...document.querySelectorAll("#folder-graph [data-question]")].map((b) => b.dataset.question),
+    rows: table ? [...table.querySelectorAll("tbody tr")].map((r) => [...r.children].map((c) => c.title)) : [] };
+})()`;
+export interface GraphPaneSeen {
+  open: boolean;
+  loading: string;
+  engine: string;
+  counts: string;
+  asked: string;
+  error: string;
+  questions: string[];
+  rows: string[][];
+}
+/** Wait until the pane is open and the engine holds the folder. */
+export const graphReady = (page: Page): Promise<GraphPaneSeen> => until<GraphPaneSeen>(page, GRAPH_PANE, (g) => g.open && !g.loading && (!!g.error || (!!g.engine && g.questions.length > 0)), 90_000, "the graph database pane");
+/** Type `cypher` in the pane and ask it. */
+export async function askCypher(page: Page, cypher: string): Promise<GraphPaneSeen> {
+  await page.evaluate(`(() => { document.getElementById("g-rows").textContent = ""; document.getElementById("g-error").textContent = ""; document.getElementById("g-cypher").value = ${JSON.stringify(cypher)}; document.getElementById("g-cypher-form").requestSubmit(); })()`);
+  return until<GraphPaneSeen>(page, GRAPH_PANE, (g) => !!g.error || g.rows.length > 0, 30_000, "an answer to the typed query");
+}
+
+/** Part 6: the bundle's first demo by its link, then the graph database pane over it. */
+export async function checkGraphPage(base: string, files: ReadonlySet<string> | null, demo: string): Promise<Verdict[]> {
+  const out: Verdict[] = [];
+  const launched = await launchShotBrowser();
+  const browser = launched.browser as unknown as { newContext(o?: object): Promise<any>; close(): Promise<void> };
+  const origin = new URL(base).origin;
+  const seen: Seen[] = [];
+  const errors: string[] = [];
+  const violations: string[] = [];
+  try {
+    const context = await browser.newContext({ viewport: { width: 1400, height: 900 } });
+    context.on("request", (r: any) => seen.push({ method: r.method(), url: r.url(), body: r.postData() }));
+    context.on("response", (r: any) => {
+      const s = seen.find((x) => x.url === r.url() && x.status === undefined);
+      if (s) s.status = r.status();
+    });
+    const page = await context.newPage();
+    page.on("pageerror", (e: Error) => errors.push(e.message));
+    await page.addInitScript(() => {
+      const v: string[] = [];
+      (window as unknown as { __csp: string[] }).__csp = v;
+      addEventListener("securitypolicyviolation", (e) => v.push(`${e.violatedDirective} ${e.blockedURI}`));
+    });
+    // The demo's check runs only when the address asks for it.
+    await page.goto(`${base}?demo=${demo}&check=1`, { waitUntil: "domcontentloaded" });
+    const cards = await until<string[]>(page, CARDS, (c) => c.length > 0, 60_000, `the demo ${demo}'s cards`);
+    out.push(pass(`?demo=${demo}&check=1 drew ${cards.length} cards with no pick`));
+    await new Promise((r) => setTimeout(r, 1000));
+    const early = seen.filter((r) => isGraphOnly(r.url)).map((r) => new URL(r.url).pathname);
+    out.push(early.length ? fail(`the graph database was requested before its pane was opened: ${early.join(", ")}`) : pass(`none of ${GRAPH_ONLY_FILES.join(", ")} was requested before the pane was opened`));
+    const t0 = Date.now();
+    await page.click("#folder-ask");
+    const pane = await graphReady(page);
+    out.push(pane.error ? fail(`the graph database pane said: ${pane.error}`) : pass(`the pane opened in ${((Date.now() - t0) / 1000).toFixed(1)} s with ${pane.engine} over ${pane.counts}`));
+    await page.click('#folder-graph [data-question="dependents-all"]');
+    const answer = await until<GraphPaneSeen>(page, GRAPH_PANE, (g) => !!g.error || g.rows.length > 0, 30_000, "the question's answer");
+    out.push(answer.rows.length ? pass(`"${answer.asked}" answered ${answer.rows.length} rows`) : fail(`the question answered no rows: ${answer.error}`));
+    const typed = await askCypher(page, "MATCH (r:Resource) RETURN count(r) AS resources");
+    out.push(typed.rows.length === 1 && Number(typed.rows[0]![0]) > 0 ? pass(`a typed Cypher query counted ${typed.rows[0]![0]} resources`) : fail(`a typed Cypher query answered ${JSON.stringify(typed.rows)} ${typed.error}`));
+    violations.push(...((await page.evaluate(() => (window as unknown as { __csp?: string[] }).__csp ?? [])) as string[]));
+    await context.close();
+  } catch (e) {
+    out.push(fail((e as Error).message));
+  } finally {
+    await browser.close();
+  }
+  const problems = requestProblems(seen, origin, files);
+  out.push(problems.length ? fail(`with a demo and the graph database, ${problems.length} of ${seen.length} requests were not a plain GET of a bundle file: ${[...new Set(problems)].slice(0, 5).join("; ")}`) : pass(`with a demo and the graph database, ${seen.length} requests, each a GET of a bundle file with no body; none to /api/`));
+  out.push(errors.length || violations.length ? fail(`with a demo and the graph database: ${errors.length} page error(s), ${violations.length} policy violation(s): ${[...errors, ...violations].slice(0, 3).join(" | ")}`) : pass("with a demo and the graph database, no page errors and no content security policy violations"));
+  return out;
+}
+
 // --- Serving ---------------------------------------------------------------
 
 function freePort(): Promise<number> {
@@ -621,6 +780,8 @@ async function main(argv: string[]): Promise<number> {
       say(await checkPage(base, dir ? new Set(servedFiles(dir)) : null));
       say(await checkPolicyPage(base, dir ? new Set(servedFiles(dir)) : null));
       say(await checkOwnPolicyPage(base, dir ? new Set(servedFiles(dir)) : null));
+      const demo = dir ? demoNames(dir)[0] : undefined;
+      if (demo) say(await checkGraphPage(base, new Set(servedFiles(dir!)), demo));
     } finally {
       served?.stop();
     }
