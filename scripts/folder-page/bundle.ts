@@ -89,22 +89,27 @@ export const WASM_EXEC_JS = "wasm_exec.js";
 export const WASM_GZ = "main.wasm.gz";
 export const TERRAFORM_LEXICON = "@intentius/chant-lexicon-terraform";
 export const HCL_PARSER = "@cdktn/hcl2json";
-/** Ceilings `just folder-page-check` holds the bundle to. */
+/**
+ * Ceilings `just folder-page-check` holds the bundle to: each is the size measured on chant 0.124.136, terraform
+ * lexicon 0.124.111 and esbuild-wasm 0.28.2 (behold#1319, all four phases), with about a tenth of headroom.
+ */
 export const LIMITS = {
-  folderJsMinified: 0.95 * 1000 * 1000,
-  folderJsGzipped: 280 * 1000,
-  /** behold#1323: the four sets with the evaluator and the redaction measured 189.6 KB minified and 44.5 KB gzipped; #1319 caps the file at 60 KB gzipped. */
-  policySetsMinified: 240 * 1000,
-  policySetsGzipped: 60 * 1000,
-  wasm: 2.5 * 1000 * 1000,
-  /** behold#1324: the page's half of an own check, the build worker with esbuild's JavaScript and the chant modules a policy may import, and esbuild's WebAssembly gzipped (0.28.2: 3.73 MB). */
-  ownPolicyJsMinified: 20 * 1000,
-  policyBuildMinified: 700 * 1000,
-  policyBuildGzipped: 150 * 1000,
-  esbuildWasmGz: 4 * 1000 * 1000,
-  /** The folder without the own-policy files above, which phase 1's 10 MB held; and with them. */
-  directory: 10 * 1000 * 1000,
-  directoryWithOwnPolicies: 15 * 1000 * 1000,
+  /** Measured 879.2 KB minified and 256.9 KB gzipped. */
+  folderJsMinified: 970 * 1000,
+  folderJsGzipped: 285 * 1000,
+  /** behold#1323: the four sets with the evaluator and the redaction, measured 197.1 KB minified and 46.4 KB gzipped; #1319 caps the file at 60 KB gzipped. */
+  policySetsMinified: 220 * 1000,
+  policySetsGzipped: 52 * 1000,
+  /** @cdktn/hcl2json 0.24.0's parser, byte for byte: 1.92 MB. */
+  wasm: 2.1 * 1000 * 1000,
+  /** behold#1324: the page's half of an own check (10.7 KB), the build worker with esbuild's JavaScript and the chant modules a policy may import (521.7 KB, 111.2 KB gzipped), and esbuild's WebAssembly gzipped (0.28.2: 3.75 MB). */
+  ownPolicyJsMinified: 13 * 1000,
+  policyBuildMinified: 575 * 1000,
+  policyBuildGzipped: 125 * 1000,
+  esbuildWasmGz: 4.1 * 1000 * 1000,
+  /** The folder without the own-policy files above (7.25 MB), and with them (11.54 MB). */
+  directory: 8 * 1000 * 1000,
+  directoryWithOwnPolicies: 12.7 * 1000 * 1000,
   /** Cloudflare's limit on one static asset. */
   asset: 25 * 1024 * 1024,
 } as const;
