@@ -484,6 +484,8 @@ export async function checkOwnPolicyPage(base: string, files: ReadonlySet<string
     });
     const page = await context.newPage();
     page.on("pageerror", (e: Error) => errors.push(e.message));
+    // The own-policy part drives the phase 1 input too; the directory picker's own-policy path is driven in src/folder-page.test.ts.
+    await page.addInitScript(() => delete (window as unknown as { showDirectoryPicker?: unknown }).showDirectoryPicker);
     await page.addInitScript(() => {
       const v: string[] = [];
       (window as unknown as { __csp: string[] }).__csp = v;
