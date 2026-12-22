@@ -45,6 +45,11 @@ const CODE_OR_JSON = /\.(ts|mts|cts|tsx|js|mjs|cjs|jsx|json)$/i;
 
 /** A picked file as this module reads it. */
 type Readable = Pick<File, "size" | "text">;
+/** A file of the pick: a `File` from the input, or, behold#1322, a directory's file handle read through `getFile()`. */
+export type Held = Readable | { getFile(): Promise<Readable> };
+
+/** The file behind `h`, or undefined when a followed folder's file has gone since the scan. */
+const readable = (h: Held): Promise<Readable | undefined> => ("getFile" in h ? h.getFile().catch(() => undefined) : Promise.resolve(h));
 
 const SERVE_REMEDY = "Check this policy with `behold serve`.";
 const failed = (error: string, texts: readonly string[]): ReadyMadeAnswer => ({
@@ -54,15 +59,24 @@ const failed = (error: string, texts: readonly string[]): ReadyMadeAnswer => ({
 const servable = (error: string, texts: readonly string[]): ReadyMadeAnswer => ({ ok: false, refusal: { error: redactText(error, texts), code: "policy-runs-with-serve", remedy: SERVE_REMEDY } });
 
 /** The bundle root's code and JSON files, read from the pick, or why they are not read. */
-export async function ownPolicyInput(picked: ReadonlyMap<string, Readable>, root: string, entries: string[]): Promise<{ input: OwnPolicyInput } | { refusal: PolicyCheckRefusal }> {
+export async function ownPolicyInput(picked: ReadonlyMap<string, Held>, root: string, entries: string[]): Promise<{ input: OwnPolicyInput } | { refusal: PolicyCheckRefusal }> {
   const prefix = root ? `${root}/` : "";
-  const paths = [...picked.keys()].filter((p) => p.startsWith(prefix) && CODE_OR_JSON.test(p)).sort();
-  const bytes = paths.reduce((n, p) => n + picked.get(p)!.size, 0);
+  const named = [...picked.keys()].filter((p) => p.startsWith(prefix) && CODE_OR_JSON.test(p)).sort();
+  if (named.length > OWN_POLICY_FILES_MAX) {
+    return { refusal: { error: `${root || "The folder"} holds ${named.length} code and JSON files, more than this page bundles (${OWN_POLICY_FILES_MAX} files, ${OWN_POLICY_BYTES_MAX / 1024 / 1024} MiB).`, code: "policy-runs-with-serve", remedy: SERVE_REMEDY } };
+  }
+  const held = new Map<string, Readable>();
+  for (const p of named) {
+    const f = await readable(picked.get(p)!);
+    if (f) held.set(p, f);
+  }
+  const paths = [...held.keys()];
+  const bytes = paths.reduce((n, p) => n + held.get(p)!.size, 0);
   if (paths.length > OWN_POLICY_FILES_MAX || bytes > OWN_POLICY_BYTES_MAX) {
     return { refusal: { error: `${root || "The folder"} holds ${paths.length} code and JSON files (${Math.ceil(bytes / 1024)} KiB), more than this page bundles (${OWN_POLICY_FILES_MAX} files, ${OWN_POLICY_BYTES_MAX / 1024 / 1024} MiB).`, code: "policy-runs-with-serve", remedy: SERVE_REMEDY } };
   }
   const files: Record<string, string> = {};
-  for (const p of paths) files[p] = await picked.get(p)!.text();
+  for (const p of paths) files[p] = await held.get(p)!.text();
   return { input: { root, entries, files } };
 }
 
@@ -153,7 +167,7 @@ const pageSteps: OwnPolicySteps = { build: buildInWorker, run: runInFrame };
 
 /** The check with own policies: `root` and `entries` as src/folder-page/policy-files.ts's `policyFilesAt` gives them. */
 export async function runOwnPolicyCheck(
-  picked: ReadonlyMap<string, Readable>,
+  picked: ReadonlyMap<string, Held>,
   plan: Readable,
   planRel: string,
   root: string,

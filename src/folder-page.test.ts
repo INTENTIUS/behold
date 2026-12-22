@@ -17,7 +17,8 @@ import { NO_LINT_NOTE, readFolderGraph, unreadModules } from "./folder-read.ts";
 import { FOLLOW_MAX } from "./folder-page/folder-source.ts";
 import { keepFile } from "./folder-page/snapshot.ts";
 import { ALL_SETS, policyFilesAt, readyMadeFile, setsNamed } from "./folder-page/policy-files.ts";
-import { policyAnswer, policyInputs, policyWatches, setOwnPolicyRunner, setPolicyRunner, takePolicyFiles, type PickedFile } from "./folder-page/policy.ts";
+import { OWN_POLICY_JS, policyAnswer, policyInputs, policyWatches, setOwnPolicyRunner, setPolicyRunner, takePolicyFiles, type PickedFile } from "./folder-page/policy.ts";
+import { POLICY_BUILD_JS } from "./folder-page/own-policy.ts";
 import { nodeOwnPolicyRunner } from "../scripts/folder-page/own-policy-node.ts";
 import { runReadyMade } from "./folder-page/policy-run.ts";
 import { PLAN_FILE_CAP } from "./policy-plan.ts";
@@ -25,7 +26,7 @@ import { SENSITIVE_MASK } from "./sensitive-names.ts";
 import { launchShotBrowser } from "./shot.ts";
 import { BundleRefusal, FOLDER_PAGE_CSP, POLICY_SETS_JS, WORKER_NAME, WRITE_APIS, buildFolderPageBundle, headersFile, readerVersions } from "../scripts/folder-page/bundle.ts";
 import { CARDS, DENIED_CARD, EDGES, RINGED, TAB_FINDINGS, checkBundle, checkSavedPlan, requestProblems, serveBundle, servedFiles, until, type Seen } from "../scripts/folder-page/check.ts";
-import { GOLDEN_FIXTURES, POLICY_GOLDEN, goldenOf, readGolden, readPolicyGolden, serveGolden, servePolicyGolden } from "../scripts/folder-page/golden.ts";
+import { GOLDEN_FIXTURES, OWN_POLICY_GOLDEN, POLICY_GOLDEN, goldenOf, readGolden, readOwnPolicyGolden, readPolicyGolden, serveGolden, servePolicyGolden } from "../scripts/folder-page/golden.ts";
 
 const ROOT = join(import.meta.dirname, "..");
 const FIXTURE = join(ROOT, "src", "__fixtures__", "terraform-estate");
@@ -1016,6 +1017,56 @@ describe("the folder page in a real browser (behold#1319)", () => {
         expect(((await p.page.evaluate(STORAGE)) as string).includes(SENTINEL)).toBe(false);
         expect(p.seen.filter((r) => r.url.includes(SENTINEL) || (r.body ?? "").includes(SENTINEL) || (r.headers ?? "").includes(SENTINEL))).toEqual([]);
         expect(requestProblems(p.seen, new URL(base).origin, files)).toEqual([]);
+        expect(p.seen.filter((r) => new URL(r.url).pathname.startsWith("/api/"))).toEqual([]);
+        expect(await p.violations()).toEqual([]);
+        expect(p.errors).toEqual([]);
+      } finally {
+        await p.close();
+      }
+    });
+  }
+
+  // --- behold#1322 with behold#1324: a person's own policy, read through the directory's handles -------
+
+  for (const mode of ["observer", "poll"] as const) {
+    it(`runs a person's own policy from a followed folder, and rechecks when a file it imports is saved again, through ${mode === "observer" ? "FileSystemObserver" : "the poll of the listing"}`, { timeout: 180_000 }, async (ctx) => {
+      if (!browser) return ctx.skip();
+      // A named file: its bundle root is its directory, so the helper beside it is watched though the check never named it.
+      const policy = "policies/sizes/instance-size.ts";
+      const p = await open({ directoryPicker: true, noObserver: mode === "poll", query: `?${new URLSearchParams({ check: `plans/dev.json|${policy}` })}` });
+      try {
+        if (mode === "observer" && !(await p.page.evaluate(HAS_OBSERVER))) {
+          console.warn("folder-page: this browser has no FileSystemObserver, so the observer path was not driven");
+          return ctx.skip();
+        }
+        const seeded = filesOf(OWN_POLICY_GOLDEN.dir);
+        await pickHandle(p.page, OWN_POLICY_GOLDEN.fixture, seeded);
+        const ringed = await until<string[]>(p.page, RINGED, (c) => c.length > 0, 90_000, "the ring");
+        expect(ringed.some((id) => id.includes("aws_instance.big"))).toBe(true);
+        const sizes = readOwnPolicyGolden().cases.find((c) => c.policy === "policies/sizes")! as { denials: unknown[]; warnings: unknown[] };
+        expect(await p.page.evaluate(TAB_FINDINGS)).toEqual({ denials: sizes.denials, warnings: sizes.warnings });
+        expect(await p.page.evaluate(FOLLOW)).toBe("Following edits.");
+        await new Promise((r) => setTimeout(r, 1_500));
+        const changed0 = (await p.page.evaluate("window.__changed")) as number;
+
+        // The helper saved again, allowing the size: the ring clears with no pick, and the graph is not redrawn.
+        const helper = "policies/sizes/lib/sizes.ts";
+        await p.page.evaluate(([f, t]: [string, string]) => (window as any).__put(f, t), [helper, 'export const ALLOWED_SIZES: readonly string[] = ["t3.micro", "t3.small", "m5.large"];\n']);
+        await until<string[]>(p.page, RINGED, (c) => c.length === 0, 15_000, "the ring to clear");
+        await until<boolean>(p.page, `!!document.querySelector("#tab-policy .policy-status-passed")`, (x) => x, 15_000, "the passed block");
+        // And saved back: the denial returns.
+        await p.page.evaluate(([f, t]: [string, string]) => (window as any).__put(f, t), [helper, seeded[helper]!]);
+        expect((await until<string[]>(p.page, RINGED, (c) => c.length > 0, 15_000, "the ring again")).some((id) => id.includes("aws_instance.big"))).toBe(true);
+        expect(await p.page.evaluate("window.__changed")).toBe(changed0);
+
+        // One pick, read-only; the build and the frame were loaded once; only the bundle's files were requested.
+        expect(await p.page.evaluate("window.__picks")).toEqual(['{"mode":"read"}']);
+        expect(await p.page.evaluate(WRITES)).toEqual([]);
+        expect(await p.page.evaluate(`window.__calls.filter((c) => /create/.test(c))`)).toEqual([]);
+        for (const f of [OWN_POLICY_JS, POLICY_BUILD_JS]) expect(p.seen.filter((r) => r.url.endsWith(`/${f}`)).length).toBe(1);
+        // The page's own address carries the check named by link; every other request is a bundle file with no query.
+        expect(p.seen[0]!.url).toBe(`${base}?${new URLSearchParams({ check: `plans/dev.json|${policy}` })}`);
+        expect(requestProblems(p.seen.slice(1), new URL(base).origin, files)).toEqual([]);
         expect(p.seen.filter((r) => new URL(r.url).pathname.startsWith("/api/"))).toEqual([]);
         expect(await p.violations()).toEqual([]);
         expect(p.errors).toEqual([]);

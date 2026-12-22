@@ -59,7 +59,7 @@ const fileOf = (f: PolicyFile): Promise<PickedFile> => ("getFile" in f ? f.getFi
 /** Runs one ready-made check: in the page, the worker; in a test, src/folder-page/policy-run.ts directly. */
 export type PolicyRunner = (plan: PickedFile, planRel: string, files: ReadyMadeFile[]) => Promise<ReadyMadeAnswer>;
 /** behold#1324: runs one check with own policies: in the page, own-policy.js; in a test, what the test gives. */
-export type OwnPolicyRunner = (picked: ReadonlyMap<string, PickedFile>, plan: PickedFile, planRel: string, root: string, entries: string[]) => Promise<ReadyMadeAnswer>;
+export type OwnPolicyRunner = (picked: ReadonlyMap<string, PolicyFile>, plan: PickedFile, planRel: string, root: string, entries: string[]) => Promise<ReadyMadeAnswer>;
 /** behold#1324: the module that runs own policies, a file of the bundle requested at the first own check. */
 export const OWN_POLICY_JS = "own-policy.js";
 
@@ -71,6 +71,9 @@ let runner: PolicyRunner | undefined;
 let ownRunner: OwnPolicyRunner | undefined;
 /** The plan and policy paths of every check asked since the page loaded: a new pick rechecks them. */
 const asked = new Set<string>();
+/** behold#1324: the bundle roots of own-policy checks asked so far. A file a policy may import from is under one. */
+const ownRoots = new Set<string>();
+const OWN_CODE_OR_JSON = /\.(ts|mts|cts|tsx|js|mjs|cjs|jsx|json)$/i;
 
 const skipped = (dir: string) => dir.startsWith(".") || PLAN_SKIP_DIRS.has(dir);
 
@@ -111,7 +114,8 @@ export function policyInputs(): string[] {
 /**
  * Whether a change to the file at `rel` (inside the folder) should recheck the policy while the page follows the
  * folder: a `.json` file the plan listing reaches (`PLAN_SCAN_DEPTH`), the `policy` path, and each plan or policy
- * path checked so far, or a file under one.
+ * path checked so far, or a file under one, and, behold#1324, a code or JSON file under the bundle root of an own
+ * policy checked so far (a named file's siblings it may import).
  */
 export function policyWatches(rel: string): boolean {
   const parts = rel.split("/");
@@ -121,6 +125,7 @@ export function policyWatches(rel: string): boolean {
     const p = relPath(given);
     if (p && (rel === p || rel.startsWith(`${p}/`))) return true;
   }
+  if (OWN_CODE_OR_JSON.test(rel)) for (const root of ownRoots) if (root === "" || rel.startsWith(`${root}/`)) return true;
   return false;
 }
 
@@ -241,6 +246,7 @@ async function check(planRaw: string, policyRaw: string): Promise<Answer> {
   if (plan.size > PLAN_FILE_CAP) return refusal(planTooLarge(planGiven));
   const policy = await policyOf(policyRel);
   if ("refusal" in policy) return refusal(policy.refusal);
+  if ("own" in policy) ownRoots.add(policy.own.root);
   const answer = "own" in policy ? await (ownRunner ?? pageOwnRunner)(picked, plan, planGiven, policy.own.root, policy.own.entries) : await (runner ?? workerRunner())(plan, planGiven, policy.files);
   if (!answer.ok) return refusal(answer.refusal);
   return json(200, {

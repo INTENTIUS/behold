@@ -352,6 +352,9 @@ describe.each(ENGINES)("a person's own policies in %s (behold#1324)", (engine) =
     const errors: string[] = [];
     page.on("pageerror", (e: Error) => errors.push(e.message));
     await page.addInitScript(`window.__BEHOLD_POLICY_TIMEOUT_MS__ = ${LOOP_MS};`);
+    // These cases pick with the folder input, as Firefox and Safari do; Chrome's directory picker path (behold#1322) is
+    // driven with an own policy in src/folder-page.test.ts.
+    await page.addInitScript(() => delete (window as unknown as { showDirectoryPicker?: unknown }).showDirectoryPicker);
     await page.goto(base + query, { waitUntil: "domcontentloaded" });
     await page.waitForSelector("#folder-input", { state: "attached", timeout: 30_000 });
     await page.setInputFiles("#folder-input", copy);
