@@ -291,11 +291,11 @@ describe("the folder page bundle (behold#1319)", () => {
     await buildFolderPageBundle({ out });
   }, 120_000);
 
-  it("writes the files work item 5 lists, an assets-only Worker named behold-folder, and nothing it should not serve", () => {
+  it("writes the files work item 5 lists, an assets-only Worker named behold, and nothing it should not serve", () => {
     for (const f of ["index.html", "app.js", "folder-mode.js", "folder.js", POLICY_SETS_JS, "folder-flag.js", "wasm_exec.js", "main.wasm.gz", "_headers", "wrangler.jsonc", ".assetsignore", "LICENSE"]) expect(existsSync(join(out, f)), f).toBe(true);
     const w = JSON.parse(readFileSync(join(out, "wrangler.jsonc"), "utf8"));
     expect(w.name).toBe(WORKER_NAME);
-    expect(WORKER_NAME).toBe("behold-folder");
+    expect(WORKER_NAME).toBe("behold");
     expect(w.assets).toEqual({ directory: "." });
     expect(w.main).toBeUndefined();
     expect(readFileSync(join(out, ".assetsignore"), "utf8").split("\n")).toEqual(expect.arrayContaining(["wrangler.jsonc", ".assetsignore"]));

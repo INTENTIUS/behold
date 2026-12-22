@@ -280,12 +280,12 @@ folder-page-bundle out="dist-folder-page":
 # `--serve wrangler`, checks the sizes, the files and their headers, then picks
 # src/__fixtures__/terraform-estate in headless Chrome and checks the graph and
 # every request. `--offline` stops after the files. After a deploy:
-#   just folder-page-check --url https://behold-folder.intentius.workers.dev
+#   just folder-page-check --url https://behold.intentius.workers.dev
 folder-page-check *args:
     npx tsx scripts/folder-page/check.ts {{args}}
 
-# behold#1319: build the folder page and deploy it as the behold-folder Worker
-# (https://behold-folder.intentius.workers.dev). A person runs this, logged in
+# behold#1319: build the folder page and deploy it as the behold Worker
+# (https://behold.intentius.workers.dev). A person runs this, logged in
 # to Cloudflare with `npx wrangler login`.
 folder-page-deploy:
     npx tsx scripts/folder-page/bundle.ts --out dist-folder-page
