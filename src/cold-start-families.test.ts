@@ -2,7 +2,7 @@
 // each folder's providers, List runs `behold index` per family with that
 // family's scope (into behold's own store, never a git ref), and Match stops
 // plainly when the engine pairs only AWS listings. The tools are stubbed the
-// way src/cold-start-cli.test.ts stubs them; nothing here reads a cloud or a
+// way src/cold-start-cli-fixture.ts stubs them; nothing here reads a cloud or a
 // cluster.
 import { EventEmitter } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
