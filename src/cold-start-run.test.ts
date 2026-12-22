@@ -2161,6 +2161,14 @@ describe("what the recovery leaves for an expert to check", () => {
     expect(f.folders.find((x) => x.dir === "net")).toMatchObject({ outputs: ["vpc_id"] });
   });
 
+  it("outside a git work tree names no file, as git would, and still reads each folder's outputs", () => {
+    const dir = project();
+    writeFileSync(join(dir, "net", "outputs.tf"), 'output "vpc_id" {\n  value = aws_vpc.main.id\n}\n');
+    const f = oldServiceFacts(dir);
+    expect(f.hits).toEqual([]);
+    expect(f.folders.find((x) => x.dir === "net")).toMatchObject({ outputs: ["vpc_id"] });
+  });
+
   it("lists the operations an old log started and did not finish before an error", () => {
     const log = ["aws_s3_bucket.a: Creating...", "aws_s3_bucket.a: Creation complete after 2s [id=a]", "aws_sqs_queue.q: Modifying... [id=q]", "aws_iam_role.r: Destroying... [id=r]", "aws_iam_role.r: Destruction complete after 1s", "Error: updating SQS Queue (q): AccessDenied"].join("\n");
     expect(unfinishedOps(log)).toEqual(["aws_sqs_queue.q"]);
