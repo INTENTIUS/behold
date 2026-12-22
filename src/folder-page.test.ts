@@ -23,7 +23,7 @@ import { nodeOwnPolicyRunner } from "../scripts/folder-page/own-policy-node.ts";
 import { runReadyMade } from "./folder-page/policy-run.ts";
 import { PLAN_FILE_CAP } from "./policy-plan.ts";
 import { SENSITIVE_MASK } from "./sensitive-names.ts";
-import { launchShotBrowser } from "./shot.ts";
+import { ENGINES, engineOrSkip, type Engine } from "./folder-page-engines.ts";
 import { BundleRefusal, FOLDER_PAGE_CSP, POLICY_SETS_JS, WORKER_NAME, WRITE_APIS, buildFolderPageBundle, headersFile, readerVersions } from "../scripts/folder-page/bundle.ts";
 import { CARDS, DENIED_CARD, EDGES, RINGED, TAB_FINDINGS, checkBundle, checkSavedPlan, requestProblems, serveBundle, servedFiles, until, type Seen } from "../scripts/folder-page/check.ts";
 import { GOLDEN_FIXTURES, OWN_POLICY_GOLDEN, POLICY_GOLDEN, goldenOf, readGolden, readOwnPolicyGolden, readPolicyGolden, serveGolden, servePolicyGolden } from "../scripts/folder-page/golden.ts";
@@ -532,6 +532,9 @@ async function open(opts: { noPicker?: boolean; query?: string; directoryPicker?
 }
 
 async function pick(page: Page, dir: string): Promise<void> {
+  // A person's click on the input clears it first (the page does so on "click", web/folder-mode.js); setInputFiles does not
+  // click, and WebKit waits forever on a second pick of the same folder unless the value was cleared.
+  await page.evaluate(`document.getElementById("folder-input").value = ""`);
   await page.setInputFiles("#folder-input", dir);
 }
 
@@ -542,14 +545,13 @@ async function settled(page: Page): Promise<{ cards: string[]; note: string }> {
   return { cards: s.cards, note: s.note };
 }
 
-describe("the folder page in a real browser (behold#1319)", () => {
+describe.each(ENGINES)("the folder page in a real browser: %s (behold#1319, behold#1326)", (engine: Engine) => {
+  // Firefox and WebKit have no showDirectoryPicker: the cases that need it (the handle, following) run in Chromium only.
+  const itDir = (name: string, opts: { timeout: number }, fn: (ctx: any) => Promise<void> | void) =>
+    (engine === "chromium" ? it : it.skip)(`${name} [Chromium only: showDirectoryPicker]`, opts, fn);
   beforeAll(async () => {
-    try {
-      browser = (await launchShotBrowser()).browser as unknown as Browser;
-    } catch {
-      console.warn("folder-page: no browser launches here, so the page was not driven");
-      return;
-    }
+    browser = await engineOrSkip("folder-page", engine);
+    if (!browser) return;
     const out = join(temp("behold-folder-site-"), "site");
     await buildFolderPageBundle({ out });
     files = new Set(servedFiles(out));
@@ -559,7 +561,9 @@ describe("the folder page in a real browser (behold#1319)", () => {
   }, 180_000);
   afterAll(async () => {
     stop?.();
+    stop = null;
     await browser?.close();
+    browser = null;
   });
 
   it("draws the golden from a picked copy of the fixture, sends no byte of it, stores none, writes nothing, and draws an edit after Pick again", { timeout: 180_000 }, async (ctx) => {
@@ -832,7 +836,7 @@ describe("the folder page in a real browser (behold#1319)", () => {
   const WRITES = `(window.__calls || []).filter((c) => !/^get(File|Directory)Handle null$/.test(c))`;
 
   for (const mode of ["observer", "poll"] as const) {
-    it(`follows an edit in the folder with no pick, through ${mode === "observer" ? "FileSystemObserver" : "the poll of the listing"}, and leaves the folder as it was`, { timeout: 180_000 }, async (ctx) => {
+    itDir(`follows an edit in the folder with no pick, through ${mode === "observer" ? "FileSystemObserver" : "the poll of the listing"}, and leaves the folder as it was`, { timeout: 180_000 }, async (ctx) => {
       if (!browser) return ctx.skip();
       const p = await open({ directoryPicker: true, noObserver: mode === "poll" });
       try {
@@ -897,7 +901,7 @@ describe("the folder page in a real browser (behold#1319)", () => {
     });
   }
 
-  it("offers to open the last folder again after a reload, draws nothing until the click, and keeps a handle and no file text", { timeout: 180_000 }, async (ctx) => {
+  itDir("offers to open the last folder again after a reload, draws nothing until the click, and keeps a handle and no file text", { timeout: 180_000 }, async (ctx) => {
     if (!browser) return ctx.skip();
     const p = await open({ directoryPicker: true });
     try {
@@ -943,7 +947,7 @@ describe("the folder page in a real browser (behold#1319)", () => {
     }
   });
 
-  it("draws a folder over the cap once, says it is not following, and offers Pick again", { timeout: 180_000 }, async (ctx) => {
+  itDir("draws a folder over the cap once, says it is not following, and offers Pick again", { timeout: 180_000 }, async (ctx) => {
     if (!browser) return ctx.skip();
     const p = await open({ directoryPicker: true });
     try {
@@ -962,7 +966,7 @@ describe("the folder page in a real browser (behold#1319)", () => {
     }
   });
 
-  it("stops following, and says so, when a folder grows past the cap", { timeout: 180_000 }, async (ctx) => {
+  itDir("stops following, and says so, when a folder grows past the cap", { timeout: 180_000 }, async (ctx) => {
     if (!browser) return ctx.skip();
     const p = await open({ directoryPicker: true, noObserver: true });
     try {
@@ -985,7 +989,7 @@ describe("the folder page in a real browser (behold#1319)", () => {
   const LISTED = `[...document.querySelectorAll("#tab-policy #policy-plans option")].map((o) => o.value).sort()`;
 
   for (const mode of ["observer", "poll"] as const) {
-    it(`rechecks a saved plan when it is saved again, and lists a new plan, with no pick, through ${mode === "observer" ? "FileSystemObserver" : "the poll of the listing"}`, { timeout: 180_000 }, async (ctx) => {
+    itDir(`rechecks a saved plan when it is saved again, and lists a new plan, with no pick, through ${mode === "observer" ? "FileSystemObserver" : "the poll of the listing"}`, { timeout: 180_000 }, async (ctx) => {
       if (!browser) return ctx.skip();
       const p = await open({ directoryPicker: true, noObserver: mode === "poll" });
       try {
@@ -1042,7 +1046,7 @@ describe("the folder page in a real browser (behold#1319)", () => {
   // --- behold#1322 with behold#1324: a person's own policy, read through the directory's handles -------
 
   for (const mode of ["observer", "poll"] as const) {
-    it(`runs a person's own policy from a followed folder, and rechecks when a file it imports is saved again, through ${mode === "observer" ? "FileSystemObserver" : "the poll of the listing"}`, { timeout: 180_000 }, async (ctx) => {
+    itDir(`runs a person's own policy from a followed folder, and rechecks when a file it imports is saved again, through ${mode === "observer" ? "FileSystemObserver" : "the poll of the listing"}`, { timeout: 180_000 }, async (ctx) => {
       if (!browser) return ctx.skip();
       // A named file: its bundle root is its directory, so the helper beside it is watched though the check never named it.
       const policy = "policies/sizes/instance-size.ts";

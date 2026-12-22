@@ -1,16 +1,18 @@
 name: ci
 
+# The merge queue is the one place the suite runs. A pull request gets `check`
+# at once, so it can join the queue; the queue runs `suite` on the commit that
+# will be main, and main is not run again: the commit is the same.
 on:
   pull_request:
   merge_group:
-  push:
-    branches: [main]
 
 permissions:
   contents: read
 
 jobs:
-  check:
+  suite:
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -23,12 +25,28 @@ jobs:
           node-version: '24'
           cache: npm
       - run: npm ci
+      # behold#1326: the folder page's browser suites run in Chromium (the runner's Chrome), Firefox and WebKit.
+      - id: playwright
+        run: echo "version=$(node -p "require('playwright-core/package.json').version")" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        id: browsers
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-firefox-webkit-${{ runner.os }}-${{ steps.playwright.outputs.version }}
+      - name: Playwright's Firefox and WebKit, with their system libraries
+        if: steps.browsers.outputs.cache-hit != 'true'
+        run: npx playwright-core install --with-deps firefox webkit
+      - name: system libraries for the cached Firefox and WebKit
+        if: steps.browsers.outputs.cache-hit == 'true'
+        run: npx playwright-core install-deps firefox webkit
       - name: typecheck
         run: npm run tsc
       - name: unit tests
         run: npm test
         env:
           BEHOLD_REQUIRE_LADYBUG: '1'
+          # An engine that does not launch fails the folder page suites instead of skipping (behold#1326).
+          BEHOLD_REQUIRE_ENGINES: chromium,firefox,webkit
       - name: icons module matches web/icons
         run: npm run check:icons
       - name: build
@@ -55,4 +73,19 @@ jobs:
         run: bash scripts/lfs-check.sh
       - name: no packed picture is an LFS pointer
         run: bash scripts/pack-lfs-check.sh
+
+  # The required check. Green on a pull request without running the suite;
+  # in the queue it is green only when `suite` passed.
+  check:
+    needs: suite
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: the suite passed, or this is a pull request and the queue runs it
+        run: |
+          case "${{ needs.suite.result }}" in
+            success|skipped) echo "suite: ${{ needs.suite.result }}" ;;
+            *) echo "suite: ${{ needs.suite.result }}"; exit 1 ;;
+          esac
 

@@ -69,7 +69,7 @@ gets a row in src/scratch.test.ts.
 
 ### Tests and checks
 
-- The local gate is `just check` (tsc, tests, build). The docs site has its own: `npm run build` in docs/ lints the agent prompts and checks every link.
+- `just check` is the full suite (tsc, tests, build). The merge queue runs it. Locally, run the tests for what you changed; `../agents/shared.md` says when one full run is worth it. The docs site has its own: `npm run build` in docs/ lints the agent prompts and checks every link.
 - Install git-lfs and run `git lfs install` once before you clone. Pictures and PDFs are LFS files (.gitattributes), so the history keeps one small pointer per version. Without git-lfs the checkout holds pointers, and the tests, the docs and the pack fail.
 - src/test-env.ts strips CHOUDOUFU_BIN, PLUNGE_BIN and similar from the test environment. A test that needs one sets it and restores it.
 - Tests against a real chant run only when `BEHOLD_TEST_CHANT_BIN` is set; k3d tests only with `BEHOLD_K3D_TESTS=1`.
@@ -79,7 +79,7 @@ gets a row in src/scratch.test.ts.
 
 ### Merging
 
-main has a merge queue. Open the pull request with the local gate passing
+main has a merge queue. Open the pull request
 and queue it with `gh pr merge <n> --auto --squash`; the queue tests it on
 top of main and merges it. `--delete-branch` is refused while the queue is
 on.
