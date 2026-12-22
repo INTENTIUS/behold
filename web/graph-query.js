@@ -411,7 +411,9 @@ export function keyName(key, known = new Map()) {
 /**
  * A table of the answer's rows as HTML text. With `keys` (behold#1206, the
  * columns that hold graph keys, {@link keyColumns}), each of those cells
- * shows {@link keyName} over `known`, with the whole key on hover.
+ * shows {@link keyName} over `known`, with the whole key on hover. A policy
+ * finding's `message` is prose: it wraps, with its `code` set apart. Its id, in
+ * `finding`, is cut on the page and whole on hover and when copied.
  */
 export function rowsTable(columns, rows, { keys = [], known = new Map() } = {}) {
   if (!rows?.length) return "<p class=\"g-muted\">No rows.</p>";
@@ -419,7 +421,13 @@ export function rowsTable(columns, rows, { keys = [], known = new Map() } = {}) 
   const isKey = new Set(keys);
   const head = columns.map((c) => `<th>${esc(c)}</th>`).join("");
   // Each cell's whole value on hover too, for a page that cuts long cells short (behold#1190, the ask demo).
-  const td = (c, v) => (isKey.has(c) && typeof v === "string" ? `<td class="g-key" title="${cell(v)}">${esc(keyName(v, known))}</td>` : `<td title="${cell(v)}">${cell(v)}</td>`);
+  // Beside a message, an address breaks after its separators, so the message keeps the width.
+  const breaks = columns.includes("message") ? (html) => html.replace(/[./_]+(?=[^./_\s])/g, "$&<wbr>") : (html) => html;
+  const td = (c, v) => {
+    if (typeof v === "string" && c === "message") return `<td class="g-message">${cell(v).replace(/`([^`\n]+)`/g, "<code>$1</code>")}</td>`;
+    if (typeof v === "string" && c === "finding") return `<td class="g-id" title="${cell(v)}"><span>${cell(v)}</span></td>`;
+    return isKey.has(c) && typeof v === "string" ? `<td class="g-key" title="${cell(v)}">${esc(keyName(v, known))}</td>` : `<td title="${cell(v)}">${breaks(cell(v))}</td>`;
+  };
   const body = rows.map((r) => `<tr>${columns.map((c) => td(c, r[c])).join("")}</tr>`).join("");
   return `<table><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table>`;
 }

@@ -197,6 +197,13 @@ describe("what an answer shows", () => {
     expect(rowsTable(["key"], [{ key: sa }])).toContain(`<td title="${sa}">${sa}</td>`);
   });
 
+  it("wraps a finding's message with its code set apart, breaks the addresses beside it, and keeps its id whole on hover", () => {
+    const html = rowsTable(["address", "message", "finding"], [{ address: "aws_s3_bucket.uploads", message: "set `a<b>` to `true`", finding: "p.json|policy|deny|TF1" }]);
+    expect(html).toContain('<td class="g-message">set <code>a&lt;b&gt;</code> to <code>true</code></td>');
+    expect(html).toContain('<td title="aws_s3_bucket.uploads">aws_<wbr>s3_<wbr>bucket.<wbr>uploads</td>');
+    expect(html).toContain('<td class="g-id" title="p.json|policy|deny|TF1"><span>p.json|policy|deny|TF1</span></td>');
+  });
+
   it("escapes what it draws", () => {
     expect(rowsTable(["k"], [{ k: "<script>" }])).toContain("&lt;script&gt;");
     expect(drawSvg({ nodes: [{ key: "<x>", kind: "k", name: "<x>", source: "chant", scopeKey: "s" }], edges: [] })).not.toContain("<x>");

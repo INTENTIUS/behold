@@ -761,7 +761,7 @@ describe.each(ENGINES)("the folder page in a real browser: %s (behold#1319, beho
       expect(await p.page.evaluate(TAB_FINDINGS)).toEqual({ denials: golden.denials, warnings: golden.warnings });
       expect(p.seen.filter((r) => r.url.endsWith(`/${POLICY_SETS_JS}`)).length).toBe(1);
       // What the plan changes on it, the password replaced.
-      await p.page.evaluate(`document.querySelector("#tab-policy .policy-change summary").click()`);
+      await p.page.evaluate(`document.querySelector("#tab-policy .policy-denial > summary").click()`);
       expect(await p.page.evaluate(`document.querySelector("#tab-policy .policy-change").innerText`)).toContain(SENSITIVE_MASK);
       // The card's own findings in the Inspect pane.
       await p.page.click(`#graph [data-node-id="${DENIED_CARD}"]`).catch(() => undefined);

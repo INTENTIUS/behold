@@ -72,7 +72,7 @@ they name. The rules over TypeScript source run in `behold serve`.
 Open the **Audit** tab. The page runs the checks `chant audit` runs over the
 folder's files, and lists each finding with its rule, its file and what to do.
 A finding on a drawn resource rings its card. Where chant can write the fix,
-the tab shows the diff. Nothing applies it. `behold serve` has the same tab,
+the opened finding shows the diff. Nothing applies it. `behold serve` has the same tab,
 answered by the project's own chant 0.81.0 or newer, without the diffs.
 
 A workspace's members and a chant project's TypeScript are not audited. Saved
@@ -98,7 +98,7 @@ terraform show -json p > plans/dev.json
 4. Click **Check**.
 
 A denial shows its rule, its resource and its message, and rings its card on
-the graph. Open the action pill under a finding to see what the plan changes
+the graph. Open a finding to read all of its message and what the plan changes
 on that resource. The tab and its marks are the ones in
 [Check a plan against your policies](/behold/using/policy/), which also lists the
 refusals. Verdicts from terragucci's reports appear in `behold serve`; that

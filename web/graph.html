@@ -34,6 +34,10 @@
       .m-side h3, #m-answer h3 { font-size: 13px; margin: 10px 0 4px; }
       .g-muted { color: var(--muted); }
       table { border-collapse: collapse; width: 100%; font: 12px/1.35 var(--font-mono); display: block; overflow-x: auto; }
+      td.g-message { min-width: 32ch; font-family: var(--font-ui, system-ui, sans-serif); line-height: 1.45; overflow-wrap: break-word; }
+      td.g-message code { font: 0.95em var(--font-mono, monospace); padding: 0 3px; border-radius: 3px; background: color-mix(in srgb, currentColor 9%, transparent); }
+      td:has(wbr) { min-width: 17ch; }
+      td.g-id span { display: block; max-width: 12ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
       th, td { border-bottom: 1px solid var(--line); padding: 4px 6px; text-align: left; vertical-align: top; }
       /* behold#1204: the answer's drawing at its own size (it fits what it draws), smaller only when the page is narrower. */
       #g-draw svg { max-width: 100%; height: auto; display: block; }

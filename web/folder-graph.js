@@ -103,6 +103,10 @@ const STYLE = `
   #folder-graph .g-muted { color: var(--muted, #696b6c); }
   #folder-graph table { border-collapse: collapse; width: 100%; font: 12px/1.35 var(--font-mono, monospace); display: block; overflow-x: auto; margin-top: 10px; }
   #folder-graph th, #folder-graph td { border-bottom: 1px solid var(--line, #dcddde); padding: 4px 6px; text-align: left; vertical-align: top; }
+  #folder-graph td.g-message { min-width: 32ch; font-family: var(--font-ui, system-ui, sans-serif); line-height: 1.45; overflow-wrap: break-word; }
+  #folder-graph td.g-message code { font: 0.95em var(--font-mono, monospace); padding: 0 3px; border-radius: 3px; background: color-mix(in srgb, currentColor 9%, transparent); }
+  #folder-graph td:has(wbr) { min-width: 17ch; }
+  #folder-graph td.g-id span { display: block; max-width: 12ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   #folder-graph ul { margin: 6px 0 0; padding-left: 18px; font: 12px/1.4 var(--font-mono, monospace); }
   #folder-graph #g-draw svg { max-width: 100%; height: auto; display: block; }
   #folder-graph .g-edge { stroke: var(--edge, #87898d); stroke-width: 1.4; }

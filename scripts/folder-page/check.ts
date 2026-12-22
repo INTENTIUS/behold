@@ -457,12 +457,13 @@ export async function checkPage(base: string, files: ReadonlySet<string> | null)
 /** behold#1323: the card the policy fixture's denial rings, and what the ring is. */
 export const DENIED_CARD = `${POLICY_GOLDEN.fixture}/${POLICY_GOLDEN.fixture}/aws_db_instance.public`;
 export const RINGED = `[...document.querySelectorAll('#graph [data-node-id][data-policy-mark="failed"]')].map((g) => g.getAttribute("data-node-id")).sort()`;
-/** The Policy tab's findings, as the golden keeps them. */
+/** The Policy tab's findings, as the golden keeps them: a message's headline and its rest, code between backticks again. */
 export const TAB_FINDINGS = `(() => {
+  const words = (e) => [...e.childNodes].map((n) => (n.nodeName === "CODE" ? "\\u0060" + n.textContent + "\\u0060" : n.textContent)).join("");
   const rows = (kind) => [...document.querySelectorAll("#tab-policy .policy-block .policy-" + kind)].map((r) => ({
     rule: r.querySelector(".policy-rule") ? r.querySelector(".policy-rule").textContent : null,
     resource: r.querySelector(".policy-resource") ? r.querySelector(".policy-resource").textContent : null,
-    message: r.querySelector(".policy-message").textContent,
+    message: [...r.querySelectorAll(".policy-message")].map(words).join(" "),
   }));
   return { denials: rows("denial"), warnings: rows("warning") };
 })()`;

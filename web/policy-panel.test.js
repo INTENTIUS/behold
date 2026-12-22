@@ -2,6 +2,7 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { blockElement, blockId, changeElement, CHECK_HELP, checkUrl, findingElement, ledgerDenials, PICKS_MAX, policyViews, renderPolicyPanel } from "./policy-panel.js";
 import { OFF_GRAPH, skippedOff } from "./policy-marks.js";
+import { FakeEl } from "../src/__fixtures__/fake-el.js";
 import { fromLocalCheck, fromReportRoot } from "../src/policy-view.ts";
 
 const run = { project: "p", commit: "c".repeat(40), stage: "tf-apply", wave: 1, finished: "2026-12-18T11:00:00.000Z" };
@@ -48,49 +49,6 @@ describe("checkUrl and blockId", () => {
 });
 
 // The renderer, over a stand-in document: enough DOM for what policy-panel.js builds (no jsdom in this repo).
-class FakeEl {
-  constructor(tag) {
-    this.tagName = tag.toUpperCase();
-    this.childNodes = [];
-    this.className = "";
-    this.attrs = {};
-    this.listeners = {};
-    this._text = "";
-  }
-  get classList() {
-    return { add: (...c) => (this.className = [...this.className.split(" ").filter(Boolean), ...c].join(" ")), contains: (c) => this.className.split(" ").includes(c) };
-  }
-  set textContent(t) {
-    this._text = String(t);
-    this.childNodes = [];
-  }
-  get textContent() {
-    return this._text + this.childNodes.map((c) => (typeof c === "string" ? c : c.textContent)).join("");
-  }
-  appendChild(c) {
-    this.childNodes.push(c);
-    return c;
-  }
-  append(...cs) {
-    this.childNodes.push(...cs);
-  }
-  replaceChildren() {
-    this.childNodes = [];
-  }
-  setAttribute(k, v) {
-    this.attrs[k] = String(v);
-  }
-  addEventListener(k, f) {
-    this.listeners[k] = f;
-  }
-  /** Every element below this one, depth first. */
-  all() {
-    return this.childNodes.filter((c) => typeof c !== "string").flatMap((c) => [c, ...c.all()]);
-  }
-  find(cls) {
-    return this.all().filter((e) => e.className.split(" ").includes(cls));
-  }
-}
 const ui = (over = {}) => ({
   button: (label, cls, onClick) => {
     const b = new FakeEl("button");
@@ -129,18 +87,35 @@ describe("the Policy tab's blocks", () => {
     expect(box.find("policy-pill-warning")).toHaveLength(1);
   });
 
-  it("draws each finding with its message first, rule and resource as labels, denials and warnings in their own tones", () => {
+  it("draws each finding as its rule, its resource and its headline, denials and warnings in their own tones", () => {
     const v = local([{ rule: "r", resource: "a.b", message: "no" }], [{ rule: "w", resource: "c.d", message: "careful" }]);
     const box = blockElement(v, NOW, ui());
     const [denial] = box.find("policy-denial");
-    expect(denial.childNodes[0].className).toBe("policy-message");
-    expect(denial.childNodes[0].textContent).toBe("no");
+    expect(denial.className).toContain("sev-error");
+    const [line, headline] = denial.find("fd-sum")[0].childNodes;
+    expect(line.childNodes.map((e) => e.textContent)).toEqual(["r", "a.b"]);
+    expect(headline.textContent).toBe("no");
     expect(denial.find("policy-rule")[0].textContent).toBe("r");
     expect(denial.find("policy-resource")[0].textContent).toBe("a.b");
     const group = box.find("policy-warnings")[0];
     expect(group.find("policy-group")[0].textContent).toBe("Warnings");
     expect(group.find("policy-group")[0].title).toBe("Warnings (these do not refuse the plan)");
+    expect(group.find("policy-warning")[0].className).toContain("sev-warning");
     expect(group.find("policy-warning")[0].find("policy-message")[0].textContent).toBe("careful");
+  });
+
+  it("hides and shows a block's denials or warnings from their count, and remembers it when the tab is drawn again", () => {
+    const host = new FakeEl("div");
+    const state = { checks: [local([{ rule: "r", resource: "a.b", message: "no" }], [{ rule: "w", resource: "c.d", message: "careful" }])] };
+    const draw = () => renderPolicyPanel(host, state, NOW, ui({ canCheck: false }));
+    draw();
+    const pill = host.find("policy-pill-warning")[0];
+    expect(pill.attrs["aria-pressed"]).toBe("true");
+    pill.listeners.click();
+    expect(pill.attrs["aria-pressed"]).toBe("false");
+    draw();
+    expect(host.find("policy-warnings")[0].hidden).toBe(true);
+    expect(host.find("policy-denial")[0].hidden).toBe(false);
   });
 
   it("sets the override line apart word for word, and the source and footnote at the foot", () => {
@@ -152,7 +127,7 @@ describe("the Policy tab's blocks", () => {
     expect(foot.find("policy-footnote")[0].title).toBe("Values the plan marks sensitive are replaced. A value a policy derived from one, such as a substring or a hash, is shown as the policy wrote it.");
   });
 
-  it("makes a finding on the graph a button that shows its card, and says quietly when it is not on the graph", () => {
+  it("gives a finding on the graph a control that shows its card, and says quietly when it is not on the graph", () => {
     const shown = [];
     const v = local([
       { rule: "r", resource: "a.b", message: "on" },
@@ -161,11 +136,9 @@ describe("the Policy tab's blocks", () => {
     const place = { denials: [{ node: "m/r/a.b" }, { why: "no card on the graph is this resource" }], warnings: [] };
     const box = blockElement(v, NOW, ui({ onFinding: (id) => shown.push(id) }), place);
     const [on, off] = box.find("policy-denial");
-    expect(on.classList.contains("on-graph")).toBe(true);
-    on.listeners.click();
+    on.find("fd-show")[0].listeners.click({ preventDefault() {}, stopPropagation() {} });
     expect(shown).toEqual(["m/r/a.b"]);
-    expect(off.classList.contains("on-graph")).toBe(false);
-    expect(off.listeners.click).toBeUndefined();
+    expect(off.find("fd-show")).toHaveLength(0);
     expect(off.find("policy-off")[0].textContent).toBe("not on graph");
     expect(off.find("policy-off")[0].title).toBe("no card on the graph is this resource");
   });
@@ -183,7 +156,7 @@ describe("the Policy tab's blocks", () => {
   it("draws the Inspect pane's findings with the engine among the labels", () => {
     const row = findingElement({ message: "no", rule: "r", resource: "a.b" }, "denial", { engine: "chant" });
     expect(row.find("policy-engine")[0].textContent).toBe("engine chant");
-    expect(row.classList.contains("on-graph")).toBe(false);
+    expect(row.find("fd-show")).toHaveLength(0);
   });
 
   it("shows the help line only before the first check, and the legend only with marks", () => {
@@ -235,7 +208,7 @@ describe("the Policy tab for a demo", () => {
   it("says in a label why a finding is not on the graph, with the fix on a short line and the reason in the tooltip", () => {
     const row = findingElement({ message: "no", resource: "local_file.key" }, "denial", { place: { why: skippedOff({ dir: ".", why: "no `terraform` or `provider` block — a root states the providers it needs" }) } });
     expect(row.find("policy-off")[0].textContent).toBe("root not drawn");
-    expect(row.find("policy-off-fix")[0].textContent).toBe("project root: no `terraform` or `provider` block — a root states the providers it needs");
+    expect(row.find("policy-off-fix")[0].textContent).toBe("project root: no terraform or provider block — a root states the providers it needs");
     const unclear = findingElement({ message: "no", resource: "a.b" }, "denial", { place: { why: OFF_GRAPH.rootUnknown } });
     expect(unclear.find("policy-off")[0].textContent).toBe("root unclear");
     expect(unclear.find("policy-off")[0].title).toContain("the plan's root could not be told");
@@ -244,12 +217,13 @@ describe("the Policy tab for a demo", () => {
     expect(card.find("policy-off-fix")[0].textContent).toBe(OFF_GRAPH.notCard.fix);
   });
 
-  it("puts a finding's change under it, collapsed, with masked values set apart and the rest counted", () => {
+  it("puts a finding's change in the opened row as a table, with masked values set apart and the rest counted", () => {
     const change = { action: "create", attrs: [{ name: "content", after: "(sensitive value)" }, { name: "mode", after: "0644" }, { name: "id", after: "(known after apply)" }], more: 2 };
     const row = findingElement({ message: "no", resource: "a.b", change }, "denial", {});
     const box = row.find("policy-change")[0];
-    expect(box.tagName).toBe("DETAILS");
-    expect(box.attrs.open).toBeUndefined();
+    expect(row.tagName).toBe("DETAILS");
+    expect(row.open).toBe(false);
+    expect(row.find("fd-body")[0].all()).toContain(box);
     expect(box.find("policy-action")[0].textContent).toBe("create");
     expect(box.find("policy-change-count")[0].textContent).toBe("5 attributes");
     expect(box.find("policy-attr-name").map((e) => e.textContent)).toEqual(["content", "mode", "id"]);
@@ -257,6 +231,7 @@ describe("the Policy tab for a demo", () => {
     expect(box.find("policy-attrs-more")[0].textContent).toBe("+2 more");
     const upd = changeElement({ action: "update", attrs: [{ name: "size", before: "10", after: "20" }], more: 0 });
     expect(upd.find("policy-attr-vals")[0].textContent).toBe("10→20");
+    expect(upd.find("policy-attr-changed")[0].textContent).toBe("20");
   });
 
   it("links a rule to its file only when the check named one", () => {

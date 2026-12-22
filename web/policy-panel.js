@@ -7,6 +7,7 @@
 // approves or runs a plan: a command shows only where an override counts, as
 // a line to copy.
 
+import { appendWords, el, findingRow, findingRows, memoryOf, newMemory, plural, severityChips } from "./finding-rows.js";
 import { policyBlock, withLedgerDenial } from "./policy-verdict.js";
 
 /** The anchor id of a root's block, which a wave card's "and N more" and a root row's link open. */
@@ -44,14 +45,6 @@ export const EMPTY = "No policy verdict in the reports.";
 /** Shown under the form until the first check. */
 export const CHECK_HELP = "Save one with terraform show -json p > plans/dev.json";
 
-const el = (tag, cls, text) => {
-  const e = document.createElement(tag);
-  if (cls) e.className = cls;
-  if (text !== undefined) e.textContent = text;
-  return e;
-};
-const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
-
 /** The most saved plans offered as picks above the first check. */
 export const PICKS_MAX = 4;
 
@@ -77,92 +70,70 @@ const attrCount = (c) => {
 };
 
 /**
- * behold#1313: what the plan changes on a finding's resource, collapsed: the action as a pill and the attribute count,
- * then each attribute, before and after, values the plan marks sensitive already replaced by the server.
+ * behold#1313: what the plan changes on a finding's resource: the action as a pill and the attribute count, then a
+ * table of each attribute and its value, a changed one before and after. Values the plan marks sensitive are already
+ * replaced by the server.
  */
 export function changeElement(c) {
-  const box = el("details", "policy-change");
-  const sum = el("summary", "policy-change-sum");
-  sum.appendChild(el("span", `policy-action policy-action-${c.action}`, c.action));
+  const box = el("div", "policy-change");
+  const sum = el("div", "policy-change-sum");
+  sum.append(el("span", `policy-action policy-action-${c.action}`, c.action));
   const count = attrCount(c);
-  if (count) sum.appendChild(el("span", "policy-change-count", count));
-  box.appendChild(sum);
-  const rows = el("div", "policy-attrs");
+  if (count) sum.append(el("span", "policy-change-count", count));
+  box.append(sum);
+  const table = el("table", "policy-attrs");
+  const rows = el("tbody");
   for (const a of c.attrs) {
-    const name = el("span", "policy-attr-name", a.name);
-    name.title = a.name;
-    rows.appendChild(name);
-    const vals = el("span", "policy-attr-vals");
+    const row = el("tr");
+    const name = el("th", "policy-attr-name");
+    name.setAttribute("scope", "row");
+    appendWords(name, a.name);
+    const vals = el("td", "policy-attr-vals");
     const val = (cls, text) => el("span", MASKS.includes(text) ? `${cls} policy-attr-mask` : cls, text);
-    if (a.before !== undefined) vals.appendChild(val("policy-attr-before", a.before));
-    if (a.before !== undefined && a.after !== undefined) vals.appendChild(el("span", "policy-attr-to", "→"));
-    if (a.after !== undefined) vals.appendChild(val("policy-attr-after", a.after));
-    rows.appendChild(vals);
+    const both = a.before !== undefined && a.after !== undefined;
+    if (a.before !== undefined) vals.append(val("policy-attr-before", a.before));
+    if (both) vals.append(el("span", "policy-attr-to", "→"));
+    if (a.after !== undefined) vals.append(val(both ? "policy-attr-after policy-attr-changed" : "policy-attr-after", a.after));
+    row.append(name, vals);
+    rows.append(row);
   }
-  box.appendChild(rows);
-  if (c.more) box.appendChild(el("div", "policy-attrs-more", `+${c.more} more`));
-  // A click or key inside it opens it; it does not also show the card.
-  const stop = (e) => e.stopPropagation();
-  box.addEventListener("click", stop);
-  box.addEventListener("keydown", stop);
+  table.append(rows);
+  box.append(table);
+  if (c.more) box.append(el("div", "policy-attrs-more", `+${c.more} more`));
   return box;
 }
 
 /**
- * One finding as a row: the message first, then its rule and resource as labels. `kind` is `denial` or `warning`.
- * `place` is where it is on the graph ({node} or {why}); with a node the row is a button that shows it there, without
- * one a label says why and a short line what to do. A local check's finding (behold#1313) can carry `change`, drawn
- * collapsed under it, and `ruleFile`, which `fileHref` turns into a link on the rule. The Inspect pane draws a card's
- * findings with the same function, with `engine` in the labels.
+ * One finding as web/finding-rows.js draws it. `kind` is `denial` or `warning`. `place` is where it is on the graph
+ * ({node} or {why}); with a node the row has a control that shows it there, without one a label says why. A local
+ * check's finding (behold#1313) can carry `change`, drawn in the opened row, and `ruleFile`, which `fileHref` turns
+ * into a link on the rule.
  */
-export function findingElement(f, kind, { place = null, engine = null, onFinding = null, fileHref = null } = {}) {
-  const row = el("div", `policy-finding policy-${kind}`);
-  row.appendChild(el("div", "policy-message", f.message));
-  const meta = el("div", "policy-meta");
-  if (f.rule) {
-    const href = f.ruleFile && fileHref ? fileHref(f.ruleFile) : null;
-    const r = el(href ? "a" : "span", "policy-rule", f.rule);
-    r.title = f.ruleFile ? `rule ${f.ruleTitle || f.rule} · ${f.ruleFile}` : `rule ${f.ruleTitle || f.rule}`;
-    if (href) {
-      r.href = href;
-      r.addEventListener("click", (e) => e.stopPropagation());
-    }
-    meta.appendChild(r);
-  }
-  if (f.resource) {
-    const r = el("span", "policy-resource", f.resource);
-    r.title = "resource";
-    meta.appendChild(r);
-  }
-  if (engine) meta.appendChild(el("span", "policy-engine", `engine ${engine}`));
+function rowOf(f, kind, { place = null, engine = null, onFinding = null, fileHref = null, scope = "" } = {}) {
   const off = place && place.why ? offGraph(place.why) : null;
-  if (off) {
-    const o = el("span", "policy-off", off.label);
-    o.title = [off.why, off.fix].filter(Boolean).join("\n");
-    meta.appendChild(o);
-  }
-  if (meta.childNodes.length) row.appendChild(meta);
-  if (off && off.fix) row.appendChild(el("div", "policy-off-fix", off.fix));
-  if (f.change) row.appendChild(changeElement(f.change));
-  if (place && place.node && onFinding) {
-    row.classList.add("on-graph");
-    row.tabIndex = 0;
-    row.setAttribute("role", "button");
-    row.title = "Show on the graph";
-    const go = () => onFinding(place.node);
-    row.addEventListener("click", go);
-    row.addEventListener("keydown", (e) => {
-      if (e.key === "Enter" || e.key === " ") {
-        e.preventDefault();
-        go();
-      }
-    });
-  }
-  return row;
+  return {
+    key: [scope, kind, f.rule || "", f.resource || "", f.message].join("\n"),
+    sev: kind === "denial" ? "error" : "warning",
+    cls: "policy",
+    rowCls: `policy-finding policy-${kind}`,
+    message: f.message,
+    ...(f.rule ? { rule: f.rule, ruleTitle: `rule ${f.ruleTitle || f.rule}${f.ruleFile ? ` · ${f.ruleFile}` : ""}` } : {}),
+    ...(f.ruleFile && fileHref ? { ruleHref: fileHref(f.ruleFile) } : {}),
+    ...(f.resource ? { place: f.resource, placeCls: "policy-resource" } : {}),
+    ...(engine ? { engine } : {}),
+    ...(off ? { off } : {}),
+    ...(place && place.node && onFinding ? { onShow: () => onFinding(place.node) } : {}),
+    blocks: f.change ? [{ draw: () => changeElement(f.change) }] : [],
+  };
 }
 
-/** One block as DOM. `ui` is {button, copy, link, reportHref?, onFinding?, onClear?, fileHref?}; `place` is the view's places on the graph. */
-export function blockElement(view, now, ui, place = null) {
+/** One finding on its own row. The Inspect pane draws a card's findings with it, with `engine` in the labels. */
+export function findingElement(f, kind, opts = {}) {
+  return findingRow(rowOf(f, kind, opts));
+}
+
+/** One block as DOM. `ui` is {button, copy, link, reportHref?, onFinding?, onClear?, fileHref?}; `place` is the view's places on the graph, and `mem` what the tab remembers between two drawings. */
+export function blockElement(view, now, ui, place = null, mem = newMemory()) {
   const b = policyBlock(view, now);
   const box = el("div", `ws-gate policy-block policy-${b.tone}`);
   box.id = blockId(view.root);
@@ -181,8 +152,20 @@ export function blockElement(view, now, ui, place = null) {
   }
   box.appendChild(head);
   const counts = el("div", "policy-counts");
-  if (b.counts.denials) counts.appendChild(el("span", "policy-pill policy-pill-failed", plural(b.counts.denials, "denial")));
-  if (b.counts.warnings) counts.appendChild(el("span", "policy-pill policy-pill-warning", plural(b.counts.warnings, "warning")));
+  const at = (kind, i) => (place ? place[kind][i] : null);
+  const opts = (kind, i) => ({ place: at(kind, i), onFinding: ui.onFinding, fileHref: ui.fileHref || null, scope: view.root });
+  const denials = findingRows(b.denials.map((f, i) => rowOf(f, "denial", opts("denials", i))), mem);
+  const warned = findingRows(b.warnings.map((f, i) => rowOf(f, "warning", opts("warnings", i))), mem);
+  const w = el("div", "policy-warnings");
+  counts.append(
+    ...severityChips(
+      [
+        { sev: "error", n: b.counts.denials, label: plural(b.counts.denials, "denial"), cls: "policy-pill policy-pill-failed" },
+        { sev: "warning", n: b.counts.warnings, label: plural(b.counts.warnings, "warning"), cls: "policy-pill policy-pill-warning" },
+      ].filter((c) => c.n),
+      { rows: [...denials, ...warned], sections: [{ el: w, sevs: ["warning"] }], mem, scope: view.root },
+    ),
+  );
   const engine = el("span", "policy-pill", b.engine ? b.engine : "engine not recorded");
   engine.title = b.header;
   counts.appendChild(engine);
@@ -199,15 +182,11 @@ export function blockElement(view, now, ui, place = null) {
     r.title = b.rulesLine;
     box.appendChild(r);
   }
-  const at = (kind, i) => (place ? place[kind][i] : null);
-  const opts = (kind, i) => ({ place: at(kind, i), onFinding: ui.onFinding, fileHref: ui.fileHref || null });
-  b.denials.forEach((f, i) => box.appendChild(findingElement(f, "denial", opts("denials", i))));
-  if (b.warnings.length) {
-    const w = el("div", "policy-warnings");
+  for (const r of denials) box.appendChild(r.el);
+  if (warned.length) {
     const h = el("div", "policy-group", "Warnings");
     h.title = b.warningsHeading;
-    w.appendChild(h);
-    b.warnings.forEach((f, i) => w.appendChild(findingElement(f, "warning", opts("warnings", i))));
+    w.append(h, ...warned.map((r) => r.el));
     box.appendChild(w);
   }
   if (b.overrideLine) box.appendChild(el("div", "policy-override", b.overrideLine));
@@ -314,5 +293,5 @@ export function renderPolicyPanel(host, state, now, ui) {
     }
     host.appendChild(row);
   }
-  views.forEach((v, i) => host.appendChild(blockElement(v, now, ui, places ? places[i] : null)));
+  views.forEach((v, i) => host.appendChild(blockElement(v, now, ui, places ? places[i] : null, memoryOf(host))));
 }

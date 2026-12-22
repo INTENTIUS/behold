@@ -7738,7 +7738,6 @@ function drawAudit() {
   const places = auditState.report ? auditMarks(auditState.report, lastGraphIr ? lastGraphIr.nodes : []).places : [];
   const notes = window.__BEHOLD_FOLDER__ && auditState.report ? ["Saved Terraform plans, and files whose names say they hold credentials or state, are not read in this page, so they are not audited."] : [];
   renderAudit(auditHost, { ...auditState, places, notes }, {
-    button,
     onFinding: (id) => {
       selectNode(id);
       revealNode(id);

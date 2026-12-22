@@ -12,6 +12,9 @@ let STORE_KEY = "behold.panel";
 const MARGIN = 12; // gap kept between a snapped panel and the viewport edge
 const SNAP = 32; // released within this many px of an edge → dock to it
 
+/** The tabs the panel is wider for (`#panel.wide` in index.html). */
+const WIDE_TABS = new Set(["policy", "audit"]);
+
 let panel = null;
 // snapX/snapY anchor an edge — a docked edge stays flush through window
 // resizes and content-height changes; null means a free x/y position, clamped
@@ -116,6 +119,8 @@ export function setPanelTab(tab, { expand = true } = {}) {
   state.tab = tab;
   for (const b of panel.querySelectorAll("#panel-tabs button[data-tab]")) b.classList.toggle("active", b.dataset.tab === tab);
   for (const s of panel.querySelectorAll("#panel-body section")) s.classList.toggle("active", s.dataset.tab === tab);
+  // A tab of findings holds messages and addresses, so the panel is wider while one is open.
+  panel.classList.toggle("wide", WIDE_TABS.has(tab) && !!panel.querySelector(`#panel-body section[data-tab="${tab}"]`));
   if (expand && state.collapsed) {
     setCollapsed(false); // saves state (incl. the new tab) + reapplies position
   } else {
