@@ -1,0 +1,223 @@
+name: folder-page
+
+# Builds the folder page and runs its full check, the headless-Chrome request audit included.
+# On a pull request from this repo, uploads that same bundle as a preview at
+# https://pr-<n>-behold-folder.intentius.workers.dev, checks it there and comments the address.
+# On main, deploys that same bundle to https://behold-folder.intentius.workers.dev and checks it there.
+# Nothing reaches a public address until the audit has passed on the bundle; `just folder-page-deploy` stays for a person.
+
+run-name: folder-page — ${{ github.head_ref || github.ref_name }}
+
+on:
+  pull_request:
+    paths:
+      - 'web/**'
+      # src/folder-read-core.ts imports the painter and most of src/; the check reads src/__fixtures__ and src/shot.ts.
+      - 'src/**'
+      - '!src/**/*.test.ts'
+      - 'scripts/folder-page/**'
+      - 'scripts/serve-static.mjs'
+      # The chant and lexicon pins, and the notices the bundle copies.
+      - 'package.json'
+      - 'package-lock.json'
+      - 'LICENSE'
+      - 'THIRD_PARTY.md'
+      - 'licenses/**'
+      - '.github/workflows/folder-page.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'web/**'
+      - 'src/**'
+      - '!src/**/*.test.ts'
+      - 'scripts/folder-page/**'
+      - 'scripts/serve-static.mjs'
+      - 'package.json'
+      - 'package-lock.json'
+      - 'LICENSE'
+      - 'THIRD_PARTY.md'
+      - 'licenses/**'
+      - '.github/workflows/folder-page.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# One run per pull request, a newer push cancelling the older; one live deploy at a time, never cancelled.
+concurrency:
+  group: folder-page-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  WRANGLER: wrangler@4.156.2
+  LIVE_URL: https://behold-folder.intentius.workers.dev
+
+jobs:
+  # No secrets here. The bundle is uploaded as an artifact only after the full check passed on it.
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      digest: ${{ steps.digest.outputs.digest }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          lfs: true
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          cache: npm
+      - run: npm ci
+      # src/shot.ts launches the system Chrome (channel "chrome"). No browser makes the check exit 2, failing the job.
+      - name: Google Chrome for the audit
+        run: |
+          command -v google-chrome >/dev/null || npx playwright-core install --with-deps chrome
+          google-chrome --version
+      - name: bundle
+        run: npx tsx scripts/folder-page/bundle.ts --out dist-folder-page
+      - name: the bundle, its files as served, and the headless request audit
+        run: npx tsx scripts/folder-page/check.ts dist-folder-page
+      - id: digest
+        name: digest of the checked bundle
+        run: echo "digest=$(cd dist-folder-page && find . -type f -print0 | sort -z | xargs -0 sha256sum | sha256sum | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-folder-page
+          path: dist-folder-page/
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 7
+
+  # Pull requests from this repo only: a fork's run gets no secrets.
+  preview:
+    needs: audit
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.actor != 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      pull-requests: write
+    environment:
+      name: folder-page
+      url: ${{ steps.upload.outputs.url }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          lfs: true
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          cache: npm
+      - run: npm ci
+      - name: Google Chrome for the check
+        run: |
+          command -v google-chrome >/dev/null || npx playwright-core install --with-deps chrome
+          google-chrome --version
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist-folder-page
+          path: dist-folder-page
+      - name: the bundle is the one the audit passed
+        env:
+          AUDITED: ${{ needs.audit.outputs.digest }}
+        run: |
+          got=$(cd dist-folder-page && find . -type f -print0 | sort -z | xargs -0 sha256sum | sha256sum | cut -d' ' -f1)
+          [ -n "$AUDITED" ] && [ "$got" = "$AUDITED" ] || { echo "bundle digest $got is not the audited $AUDITED"; exit 1; }
+      # An alias is lowercase letters, digits and dashes, starts with a letter, and with
+      # "-behold-folder" fits a 63-character DNS label: pr-<n> does.
+      - id: upload
+        name: upload a preview version (not deployed)
+        working-directory: dist-folder-page
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          ALIAS: pr-${{ github.event.pull_request.number }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          out="$RUNNER_TEMP/wrangler-upload.ndjson"
+          WRANGLER_OUTPUT_FILE_PATH="$out" npx --yes "$WRANGLER" versions upload \
+            --preview-alias "$ALIAS" --tag "$ALIAS" --message "pull request ${ALIAS#pr-} at ${SHA:0:12}"
+          # The node script's ${} is JavaScript's.
+          # shellcheck disable=SC2016
+          url=$(node -e '
+            const lines = require("fs").readFileSync(process.argv[1], "utf8").trim().split("\n").map((l) => JSON.parse(l));
+            const up = lines.findLast((l) => l.type === "version-upload") ?? {};
+            if (!up.preview_alias_url) console.error(`no alias URL in the upload output; falling back to the version URL ${up.preview_url ?? "(none)"}`);
+            process.stdout.write(up.preview_alias_url || up.preview_url || "");
+          ' "$out")
+          [ -n "$url" ] || { echo "the upload printed no preview URL: are preview URLs on for behold-folder?"; exit 1; }
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+          echo "preview: $url"
+      - name: wait for the preview to answer
+        env:
+          URL: ${{ steps.upload.outputs.url }}
+        run: |
+          for _ in $(seq 1 30); do
+            [ "$(curl -s -o /dev/null -w '%{http_code}' "$URL")" = 200 ] && exit 0
+            sleep 4
+          done
+          echo "$URL did not answer 200"; exit 1
+      - name: check the preview
+        env:
+          URL: ${{ steps.upload.outputs.url }}
+        run: npx tsx scripts/folder-page/check.ts dist-folder-page --url "$URL"
+      - name: one comment with the preview address
+        env:
+          GH_TOKEN: ${{ github.token }}
+          URL: ${{ steps.upload.outputs.url }}
+          PR: ${{ github.event.pull_request.number }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          marker='<!-- folder-page-preview -->'
+          body="$marker
+          The folder page from ${SHA:0:12} passed its check and is at $URL"
+          id=$(gh api "repos/$GITHUB_REPOSITORY/issues/$PR/comments" --paginate \
+            --jq ".[] | select(.user.login == \"github-actions[bot]\" and (.body | startswith(\"$marker\"))) | .id" | head -1)
+          if [ -n "$id" ]; then
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$id" -f body="$body" >/dev/null
+          else
+            gh api -X POST "repos/$GITHUB_REPOSITORY/issues/$PR/comments" -f body="$body" >/dev/null
+          fi
+
+  deploy:
+    needs: audit
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment:
+      name: folder-page
+      url: https://behold-folder.intentius.workers.dev
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          lfs: true
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          cache: npm
+      - run: npm ci
+      - name: Google Chrome for the check
+        run: |
+          command -v google-chrome >/dev/null || npx playwright-core install --with-deps chrome
+          google-chrome --version
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist-folder-page
+          path: dist-folder-page
+      - name: the bundle is the one the audit passed
+        env:
+          AUDITED: ${{ needs.audit.outputs.digest }}
+        run: |
+          got=$(cd dist-folder-page && find . -type f -print0 | sort -z | xargs -0 sha256sum | sha256sum | cut -d' ' -f1)
+          [ -n "$AUDITED" ] && [ "$got" = "$AUDITED" ] || { echo "bundle digest $got is not the audited $AUDITED"; exit 1; }
+      - name: deploy
+        working-directory: dist-folder-page
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: npx --yes "$WRANGLER" deploy --message "behold ${GITHUB_SHA:0:12}"
+      - name: check the live page
+        run: npx tsx scripts/folder-page/check.ts dist-folder-page --url "$LIVE_URL"
