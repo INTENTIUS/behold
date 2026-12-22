@@ -40,18 +40,19 @@
  *                                   served with (FOLDER_PAGE_CSP), and sandbox.html's
  *                                   own in its place
  *
- * folder.js is built from chant's published modules by subpath, with
- * build-time aliases for the Node modules they import: `fs` to a read-only
- * map of the picked folder (src/folder-page/fs-shim.ts), `path` to `pathe`,
- * and `@cdktn/hcl2json` to a browser parser over the same WebAssembly
- * (src/folder-page/hcl2json-browser.ts). Any other Node built-in fails the
- * build, naming the import chain.
+ * folder.js is built from chant's browser entry,
+ * `@intentius/chant-lexicon-terraform/browser`, and chant's other modules by
+ * subpath. None imports a Node built-in, so the build has no alias for one:
+ * the page hands the entry its own file system (chant's `memoryFs` over the
+ * picked folder) and its own HCL parser, a browser parser over the same
+ * WebAssembly (src/folder-page/hcl2json-browser.ts). Any Node built-in in
+ * the bundle fails the build, naming the import chain.
  *
  * Refused when the installed chant or terraform lexicon is not the release
  * src/chant-release.ts names, so the footer's versions are the reader's.
  */
 import { createHash } from "node:crypto";
-import { builtinModules, createRequire } from "node:module";
+import { builtinModules } from "node:module";
 import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -88,11 +89,10 @@ export const WASM_EXEC_JS = "wasm_exec.js";
 export const WASM_GZ = "main.wasm.gz";
 export const TERRAFORM_LEXICON = "@intentius/chant-lexicon-terraform";
 export const HCL_PARSER = "@cdktn/hcl2json";
-
 /** Ceilings `just folder-page-check` holds the bundle to. */
 export const LIMITS = {
-  folderJsMinified: 1.2 * 1000 * 1000,
-  folderJsGzipped: 320 * 1000,
+  folderJsMinified: 0.95 * 1000 * 1000,
+  folderJsGzipped: 280 * 1000,
   /** behold#1323: the four sets with the evaluator and the redaction measured 189.6 KB minified and 44.5 KB gzipped; #1319 caps the file at 60 KB gzipped. */
   policySetsMinified: 240 * 1000,
   policySetsGzipped: 60 * 1000,
@@ -218,23 +218,18 @@ export function chainTo(meta: Metafile, entry: string, file: string): string[] {
   return chain;
 }
 
-/** The build-time aliases: which module each Node import becomes in folder.js. */
-export function aliases(root = ROOT): Array<{ filter: RegExp; to: string }> {
-  const req = createRequire(join(root, "package.json"));
-  return [
-    { filter: /^(node:)?fs(\/promises)?$|^fs-extra$/, to: join(root, "src", "folder-page", "fs-shim.ts") },
-    { filter: /^(node:)?path(\/posix)?$/, to: req.resolve("pathe") },
-    { filter: /^@cdktn\/hcl2json$/, to: join(root, "src", "folder-page", "hcl2json-browser.ts") },
-  ];
-}
-
-/** Bundle one entry for the browser, with the aliases. Returns the code, the metafile, and every Node built-in left in it with its chain. */
+/** Bundle one entry for the browser. Returns the code, the metafile, and every Node built-in left in it with its chain. */
 async function bundleEntry(root: string, entry: string, outfile: string, format: "esm" | "iife", define: Record<string, string> = {}): Promise<{ code: string; meta: Metafile; nodeImports: string[] }> {
   const found: Array<{ path: string; importer: string }> = [];
   const plugin: Plugin = {
-    name: "folder-page-aliases",
+    name: "folder-page-no-node",
     setup(b) {
-      for (const a of aliases(root)) b.onResolve({ filter: a.filter }, () => ({ path: a.to }));
+      // The one redirect left. The terraform lexicon's reference catalog (behaviour/reference-catalog.js) imports
+      // `RESOURCE_TYPE` from hcl/parse.js, the Node reader's module, which loads `node:fs`. The browser reader's
+      // module (hcl/portable/parse.js) exports the same constant and loads nothing from Node.
+      b.onResolve({ filter: /^\.\.\/hcl\/parse\.js$/ }, (args) =>
+        /chant-lexicon-terraform\/dist\/behaviour\//.test(args.importer) ? { path: join(dirname(args.importer), "..", "hcl", "portable", "parse.js") } : undefined,
+      );
       b.onResolve({ filter: /.*/ }, (args) => {
         if (!BUILTIN.has(args.path)) return undefined;
         found.push({ path: args.path, importer: args.importer });
@@ -256,7 +251,7 @@ async function bundleEntry(root: string, entry: string, outfile: string, format:
     logLevel: "error",
     outfile,
     plugins: [plugin],
-    define: { "process.env": "{}", ...define },
+    define,
   });
   const cwd = `${root}/`;
   const rel = (p: string) => (p.startsWith(cwd) ? p.slice(cwd.length) : p);

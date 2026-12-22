@@ -107,7 +107,8 @@ import type { MemberKindSpec, MemberPasses } from "./member-kind.ts";
 // The passes themselves do not move (#427) — only their caller does. behold#1319
 // put them in src/terraform-render-pass.ts, which the folder page bundles.
 import { applyTerraformRender, terraformRenderNote } from "./terraform-render-pass.ts";
-import { estateRootsOf, isChoudoufuEstate, noTerraformRootError, scanTerraformRoots, WORKSPACE_NAME, type TerraformRootScan } from "./terraform-roots.ts";
+import { noTerraformRootError, WORKSPACE_NAME, type TerraformRootScan } from "./terraform-roots.ts";
+import { estateRootsOf, isChoudoufuEstate, scanTerraformRoots } from "./terraform-roots-node.ts";
 import { SCRATCH_PREFIX, assertScratch } from "./scratch.ts";
 import { attachLintFindings } from "./terraform-lint.ts";
 import { redactSensitiveSources } from "./terraform-redact.ts";

@@ -326,6 +326,16 @@ describe("the folder page bundle (behold#1319)", () => {
     expect(readFileSync(join(out, "folder-mode.js"), "utf8")).toContain('showDirectoryPicker({ mode: "read" })');
   });
 
+  it("is built from chant's browser entry with no alias for fs, path, zlib or @cdktn/hcl2json (behold#1327)", async () => {
+    const bundle = await import("../scripts/folder-page/bundle.ts");
+    expect("aliases" in bundle).toBe(false);
+    const code = readFileSync(new URL("../scripts/folder-page/bundle.ts", import.meta.url), "utf8").replace(/\/\*[\s\S]*?\*\/|^\s*\/\/.*$/gm, "");
+    expect(code).not.toMatch(/fs-shim|pathe|zlib|fs-extra|"process\.env"/);
+    expect(code).not.toMatch(/filter:\s*\/[^/\n]*(\^\(node:\)\?(fs|path)|hcl2json\$)/);
+    const js = readFileSync(join(out, "folder.js"), "utf8");
+    expect(js).not.toContain("bridge_wasm_exec");
+  });
+
   it("names the chant release the reader is from, and refuses a reader that is not it", () => {
     const flag = readFileSync(join(out, "folder-flag.js"), "utf8");
     expect(flag).toContain(`"chant":"${CHANT_RELEASE.version}"`);
