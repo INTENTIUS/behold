@@ -15,6 +15,8 @@ The pane loads its rows on the first request to it, from five kinds of source:
 - cloud listings dropped under `.behold/graph/`;
 - a root's pairs file and the pairing's report, which draw the pairing between declared blocks and the listing (see [The pairing](#the-pairing)).
 
+Once a [policy check](/behold/using/policy/) has run on the serve, its findings are in the database too, and so are the lint errors on the estate's cards (see [Policy findings](#policy-findings)).
+
 Every attribute value is masked with chant's list of secret-bearing keys before it becomes a row, whatever its source. The database itself is built on the first Cypher query, in a file under `$BEHOLD_GRAPH_DIR` (else `$XDG_DATA_HOME/behold/graph`, else `~/.local/share/behold/graph`), and is then closed and opened again read-only. Nothing is written in the project. A project switch, or `GET /api/graphdb?rebuild=1`, reads every source again, and the next query builds a new database and removes the old file.
 
 A new index version is picked up without a restart. When the page asks for rows, behold lists the latest version of each scope in the two local stores it reads, the project's `.chant/store/index/` and behold's per-user index store, which is one directory read per scope and opens no file. If any scope's latest version differs from the one the rows were built from, the rows are read again, and the next query builds a new database. So `behold index` run while `behold serve` is open shows up on the next load of the pane. The sources section names the version each index scope shows (`version <file name>`) and when behold read it, and `GET /api/graphdb` says why the rows were last built (`builtBecause`: `first`, `project`, `rebuild` or `new-index-version`) and lists the local versions they came from (`indexVersions`). The "Read again" control in the pane's header does what `?rebuild=1` does, for a source the check does not cover: the git ref store, a configured store, or a document dropped under `.behold/graph/`. Nothing is written to any store.
@@ -49,7 +51,7 @@ Without the peer, the pane's header shows the refusal, and a Cypher query or a C
 
 ## The model
 
-Two node tables and two edge tables:
+Two node tables and two edge tables, and one of each for findings:
 
 | Table | Holds |
 |---|---|
@@ -57,12 +59,14 @@ Two node tables and two edge tables:
 | `CloudId` | A cloud id (an ARN, an instance id, a Kubernetes UID), keyed by `value`, with its `kind`. |
 | `KNOWN_AS` | `(Resource)-[:KNOWN_AS]->(CloudId)`: the ids a resource is known by. |
 | `REF` | `(Resource)-[:REF]->(Resource)`: one resource refers to another. |
+| `Finding` | One finding of a policy check or of lint, keyed by `id`. |
+| `FLAGS` | `(Finding)-[:FLAGS]->(Resource)`: the resource a finding names. |
 
 A `Resource` has these properties: `key`, `source` (`chant`, `engine`, `index` or `cloud`), `scopeKey`, `version`, `id`, `kind`, `lexicon`, `listedType`, `location`, `nativeId`, `name`, `address`, `ownership` (chant's: `owned` or `foreign`), `engineOwnership` (the engine's: `bound`, `unowned`, `pending` or `foreign`), `attrs`, `tags`, `facts` and `observedAt`. `attrs`, `tags` and `facts` are JSON strings. A chant member's node is keyed `<member>/<id>`, as `chant workspace search` prints it, with `scopeKey` `chant/<member>`. An index node's key starts with its index scope, such as `cloud/aws/<account>/<digest>/`.
 
 A `REF` edge has `kind`, `viaAttr` (the attribute that holds the reference), `toAttr`, `grain`, `origin`, `rule`, `relation` and `ambiguous`. `origin` is `declared`, `observed` or `derived`. A derived edge joins an attribute value on one node to another source's node with that cloud id; its `rule` names the kind of id, such as `identity:arn`, and `ambiguous` is true when the value names more than one node. The same object seen by two sources is two `Resource` nodes that share a `CloudId`.
 
-The column layout comes from chant's graph schema, so a field a newer chant adds becomes a column without a new behold. `GET /api/graphdb` lists the tables and the schema the layout came from.
+The column layout of `Resource`, `CloudId` and `REF` comes from chant's graph schema, so a field a newer chant adds becomes a column without a new behold. `GET /api/graphdb` lists the tables with their columns, and the schema the layout came from. The pane shows the same list under "What is in here".
 
 These queries ran on the [ask demo](/behold/using/ask-demo/)'s three-cloud estate. How many nodes each kind of source gave (3 rows there):
 
@@ -145,6 +149,36 @@ curl -sG http://127.0.0.1:4600/api/graphdb/query \
 ```
 
 The answer is the route's, with `drawn: false`: `ask` never moves the person's tab; `show` with the `node` and `focus` from the answer's `link` draws it there. With no serve running, behold answers in the tool's own process. [Driving it from an agent](/behold/using/agents/) covers the other tools.
+
+## Policy findings
+
+Check a saved plan in the **Policy** tab, or with `GET /api/policy/check`, and the graph pane can be asked about what it found. Under "About the policy findings" the pane offers these. Each puts its query in the Cypher box, and says above the answer what it answers and what each column holds:
+
+| Template | Answers |
+|---|---|
+| `findings-denied` | What is denied, the denial most resources depend on first. |
+| `finding-affects` | The resource one finding names and everything that refers to it, up to six references away. Its `finding` input is a finding's id, which `findings-denied` lists. |
+| `denied-dependents` | Everything that depends on anything denied. |
+| `no-findings` | The resources with no finding on them or on what they depend on, in the Terraform roots that findings were placed in. |
+| `findings-by-rule` | Each rule's count, and the resources it flags. |
+
+These are behold's own (`origin: "behold"`), listed while findings are loaded. After a check that found nothing, only `findings-denied` is listed, and it answers that nothing is denied. They need no resource: `ask` takes `template` alone, and `GET /api/graphdb/template` takes `name` without `node`.
+
+```json
+{ "template": "denied-dependents" }
+```
+
+A `Finding` has `id`, `rule`, `ruleFile` (the policy file, where that is certain), `outcome` (`deny` or `warn`), `message`, `address` (as the plan writes it), `plan`, `policy`, `root`, `matched`, `unmatchedWhy` and `checkedAt`. A policy gives no severity, so there is none. Values the plan marks sensitive are replaced, as in the tab.
+
+A finding flags the resource whose card the tab marks: the instance when the graph holds it, else its block. One that names nothing on the graph has `matched` false, the reason in `unmatchedWhy`, and no edge.
+
+```cypher
+MATCH (f:Finding)-[:FLAGS]->(r:Resource)<-[:REF]-(o:Resource)
+WHERE f.outcome = 'deny'
+RETURN DISTINCT o.key AS key, f.rule AS rule
+```
+
+The database holds the last verdict of each plan and policy checked since the serve started, and `sources` lists each check with its time. Running a check again replaces its findings; the tab does that itself when the plan or a policy file is saved. A check that is refused drops them, and so does a switch of project. Clearing a check in the tab does not. Nothing is written to disk but the pane's own database.
 
 ## The pairing
 
@@ -270,4 +304,4 @@ A `"kind": "path"` query is a search template, and fills in `{{<name>}}`. A `sco
 
 ## In an exported bundle
 
-`behold export --graphdb` carries the pane's rows, masked again, and LadybugDB's WebAssembly build, so the bundle's `/graph` page answers Cypher, resolve and templates in the browser with the same read-only check and the same row and length caps. The browser build has no query timeout. The page offers only what works without a server: search templates are disabled unless the export captured their query with `--q`, and there is no index diff. The engine's worker file is about 23.4 MiB, and the export stops if it or `graphdb.json` is over the 25 MiB a Cloudflare static file may be. [Export a snapshot](/behold/using/export/#cypher-in-the-bundle) has the details, and the [ask demo](/behold/using/ask-demo/) is a bundle of this kind with a recorded agent session.
+`behold export --graphdb` carries the pane's rows, masked again, and LadybugDB's WebAssembly build, so the bundle's `/graph` page answers Cypher, resolve and templates in the browser with the same read-only check and the same row and length caps. `--check <plan>` adds the findings of a policy check. The browser build has no query timeout. The page offers only what works without a server: search templates are disabled unless the export captured their query with `--q`, and there is no index diff. The engine's worker file is about 23.4 MiB, and the export stops if it or `graphdb.json` is over the 25 MiB a Cloudflare static file may be. [Export a snapshot](/behold/using/export/#cypher-in-the-bundle) has the details, and the [ask demo](/behold/using/ask-demo/) is a bundle of this kind with a recorded agent session.

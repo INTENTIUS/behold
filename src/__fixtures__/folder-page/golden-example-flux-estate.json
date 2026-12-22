@@ -1,0 +1,21 @@
+{
+  "fixture": "example-flux-estate",
+  "detail": 2,
+  "nodes": [
+    "app-a/deployment",
+    "app-a/service",
+    "app-b/deployment",
+    "app-b/service",
+    "control-plane/appA",
+    "control-plane/appB",
+    "control-plane/nsAppA",
+    "control-plane/nsAppB",
+    "control-plane/source"
+  ],
+  "edges": [
+    "app-a/deployment -> control-plane/nsAppA",
+    "app-a/service -> app-a/deployment",
+    "app-a/service -> control-plane/nsAppA",
+    "app-b/service -> app-b/deployment"
+  ]
+}

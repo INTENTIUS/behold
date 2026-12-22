@@ -98,6 +98,9 @@
       #inspect dt { color: var(--muted); font-size: var(--t-caption); margin-top: var(--s3); }
       #inspect dd { margin: 2px 0 0; font: var(--t-body)/1.45 var(--font-mono); overflow-wrap: anywhere; }
       #inspect p { font-size: var(--t-body); }
+      /* A card's own block of the file it is declared in. */
+      #inspect .source-at { font: var(--t-caption)/1.45 var(--font-mono); color: var(--muted); overflow-wrap: anywhere; }
+      #inspect .source-block { margin: var(--s1) 0 0; padding: var(--s2) var(--s3); background: var(--well); border-radius: var(--r-ctl); font: var(--t-caption)/1.5 var(--font-mono); white-space: pre; overflow-x: auto; user-select: text; }
       /* #192: the queried-address diagnosis line — a request path, so mono. */
       #inspect p.queried { color: var(--muted); font: var(--t-caption)/1.45 var(--font-mono);
         overflow-wrap: anywhere; margin-top: 2px; }
@@ -246,6 +249,8 @@
       #graph-legend .gl-row { display: flex; align-items: center; gap: 8px; }
       #graph-legend .gl-row .grow { flex: 1; }
       #graph-legend .gl-count { color: var(--muted); font-family: var(--font-mono); }
+      #graph-legend .gl-say { color: var(--muted); margin-bottom: 4px; }
+      #graph-legend.key .gl-row .grow { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
       #graph-legend .gl-sub { color: var(--muted); margin-top: 6px; }
       #graph-legend .gl-fills { display: inline-flex; gap: 2px; }
       #graph-legend .gl-fills i { width: 8px; height: 12px; border-radius: 2px; display: inline-block; }
@@ -411,6 +416,13 @@
          the warning tone (--foreign), on the left bar the other panels use (.ws-gate's inset bar, behold#571). */
       #panel-body #tab-policy.active { display: flex; flex-direction: column; gap: var(--s3); font-size: var(--t-caption); }
       #tab-policy .tg-legend { color: var(--muted); }
+      :is(#tab-policy, #tab-audit) .tab-about { margin: 0; color: var(--muted); line-height: 1.4; }
+      :is(#tab-policy) .policy-form input::placeholder { color: var(--muted); font-family: var(--font-ui); font-style: italic; }
+      #panel-body #tab-audit.active { display: flex; flex-direction: column; gap: var(--s3); font-size: var(--t-caption); overflow-wrap: anywhere; }
+      #tab-audit .tg-legend { color: var(--muted); }
+      #tab-audit .tg-refusal { color: var(--degraded); font-weight: 600; }
+      #tab-audit .audit-tier > summary, #tab-audit details.audit-diff > summary { cursor: pointer; font-weight: 600; }
+      #tab-audit .audit-tier > .fd, #tab-audit .audit-tier > .fd-group { margin-top: var(--s2); }
       #tab-policy .tg-refusal { color: var(--degraded); font-weight: 600; }
       #tab-policy .policy-refusal { display: flex; flex-direction: column; gap: 2px; overflow-wrap: anywhere; }
       #tab-policy .policy-form { display: grid; grid-template-columns: auto 1fr auto; gap: var(--s1) var(--s2); align-items: center; }
@@ -425,47 +437,86 @@
       #tab-policy .policy-pending { border-style: dashed; }
       #tab-policy .policy-block { background: var(--panel); border: 1px solid var(--line); border-radius: var(--r-ctl); padding: var(--s2) var(--s3); display: flex; flex-direction: column; gap: var(--s2); }
       #tab-policy .policy-block.policy-failed { --bar: var(--bar-degraded); }
+      #tab-policy .policy-block.policy-allowed { --bar: var(--bar-managed); }
       #tab-policy .policy-head { display: flex; align-items: center; gap: var(--s2); min-width: 0; }
       #tab-policy .policy-status { flex: none; font-weight: 700; text-transform: uppercase; letter-spacing: .04em; font-size: 0.85em; padding: 2px var(--s1); border-radius: var(--r-ctl); color: var(--bg); background: var(--bar-neutral); }
       #tab-policy .policy-status-denied, #tab-policy .policy-status-error { background: var(--bar-degraded); }
+      #tab-policy .policy-status-passed { background: var(--bar-managed); }
       #tab-policy .policy-root { font: 600 var(--t-caption) var(--font-mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; flex: 1; }
       #tab-policy .policy-clear { flex: none; background: none; border: none; color: var(--muted); cursor: pointer; font-size: var(--t-body); line-height: 1; padding: 0 2px; }
       #tab-policy .policy-clear:hover { color: var(--fg); }
       #tab-policy .policy-counts { display: flex; flex-wrap: wrap; gap: var(--s1); }
       #tab-policy .policy-pill { font-size: 0.9em; padding: 1px var(--s2); border-radius: 999px; border: 1px solid var(--line); color: var(--muted); font-variant-numeric: tabular-nums; }
       #tab-policy .policy-pill-failed { color: var(--degraded); border-color: var(--degraded); font-weight: 600; }
+      #tab-policy .policy-pill-passed { color: var(--managed); border-color: var(--managed); font-weight: 600; }
       #tab-policy .policy-pill-warning { color: var(--foreign); border-color: var(--foreign); font-weight: 600; }
       #tab-policy .policy-error { color: var(--degraded); overflow-wrap: anywhere; white-space: pre-wrap; font-family: var(--font-mono); }
       #tab-policy .policy-rules { color: var(--muted); overflow-wrap: anywhere; }
-      .policy-finding { position: relative; display: flex; flex-direction: column; gap: 2px; padding: var(--s1) var(--s2) var(--s1) var(--s3); border-radius: var(--r-ctl); background: var(--bg); }
-      .policy-finding::before { content: ""; position: absolute; left: 0; top: 0; bottom: 0; width: 3px; border-radius: var(--r-ctl) 0 0 var(--r-ctl); background: var(--bar-neutral); }
-      .policy-finding.policy-denial::before { background: var(--bar-degraded); }
-      .policy-finding.policy-warning::before { background: var(--bar-foreign); }
-      .policy-finding.on-graph { cursor: pointer; }
-      .policy-finding.on-graph:hover, .policy-finding.on-graph:focus-visible { background: var(--active); outline: none; }
-      .policy-message { color: var(--fg); font-size: var(--t-body); overflow-wrap: anywhere; white-space: pre-wrap; }
-      .policy-meta { display: flex; flex-wrap: wrap; gap: 2px var(--s2); color: var(--muted); font-size: 0.92em; }
-      .policy-resource { font-family: var(--font-mono); overflow-wrap: anywhere; }
-      .policy-rule { overflow-wrap: anywhere; }
-      .policy-off { font-style: italic; }
-      /* behold#1313: why a finding is not on the graph, and what to do, in one short line. */
-      .policy-off-fix { color: var(--muted); font-size: 0.92em; overflow-wrap: anywhere; }
-      /* behold#1313: what the plan changes on the finding's resource, collapsed. */
-      .policy-change { font-size: 0.92em; }
-      .policy-change-sum { cursor: pointer; display: flex; align-items: center; gap: var(--s1); color: var(--muted); list-style: none; }
-      .policy-change-sum::-webkit-details-marker { display: none; }
-      .policy-change-sum::before { content: "▸"; width: 0.8em; }
-      .policy-change[open] > .policy-change-sum::before { content: "▾"; }
+      /* A finding, in the Policy tab, the Audit tab and the Inspect pane (web/finding-rows.js). --sev is its severity's colour. */
+      .sev-error { --sev: var(--degraded); }
+      .sev-warning { --sev: var(--foreign); }
+      .sev-info { --sev: var(--muted); }
+      .fd-counts { display: flex; flex-wrap: wrap; gap: var(--s1); }
+      .fd-count { font: 600 var(--t-caption)/1.4 var(--font-ui); font-variant-numeric: tabular-nums; padding: 1px var(--s2); border-radius: 999px; border: 1px solid var(--sev); color: var(--sev); background: color-mix(in srgb, var(--sev) 10%, var(--bg)); cursor: pointer; }
+      .fd-count[aria-pressed="false"] { background: none; border-style: dashed; text-decoration: line-through; opacity: .65; }
+      .fd-count:disabled { border-color: var(--line); color: var(--muted); background: none; font-weight: 400; cursor: default; }
+      .fd[hidden], .fd-group[hidden], .audit-tier[hidden], .policy-warnings[hidden] { display: none !important; }
+      .fd, .fd-group { font: var(--t-caption)/1.45 var(--font-ui); background: var(--bg); color: var(--fg); }
+      .fd:not(.fd-kid, .fd-group-head), .fd-group { border: 1px solid var(--line); border-left: 3px solid var(--sev); border-radius: var(--r-ctl); overflow: hidden; }
+      .fd-sum { display: flex; flex-direction: column; gap: 3px; padding: var(--s2) var(--s2) var(--s2) 20px; position: relative; list-style: none; }
+      .fd-sum::-webkit-details-marker { display: none; }
+      details.fd > .fd-sum { cursor: pointer; }
+      details.fd > .fd-sum::before { content: ""; position: absolute; left: 7px; top: calc(var(--s2) + .45em); border: 4px solid transparent; border-left-color: var(--muted); border-right-width: 0; }
+      details.fd[open] > .fd-sum::before { transform: rotate(90deg); }
+      details.fd > .fd-sum:hover { background: color-mix(in srgb, var(--active) 45%, transparent); }
+      .fd-sum:focus-visible, .fd-count:focus-visible, .fd-show:focus-visible, .fd-diff:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+      .fd-line { display: flex; align-items: center; gap: var(--s2); min-width: 0; min-height: 20px; }
+      .fd-rule { flex: none; box-sizing: border-box; max-width: 45%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: 600 var(--t-caption)/1.4 var(--font-mono); padding: 0 6px; border-radius: var(--r-ctl); color: var(--sev); background: color-mix(in srgb, var(--sev) 14%, var(--bg)); }
+      a.fd-rule { text-decoration: underline dotted; }
+      #tab-policy a.fd-rule { color: var(--sev); }
+      .fd-place { display: inline-flex; flex: 0 1 auto; min-width: 0; font-family: var(--font-mono); white-space: pre; }
+      .fd-place-a { overflow: hidden; text-overflow: ellipsis; min-width: 2ch; }
+      .fd-place-b { flex: none; }
+      .fd-differs { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: 600 var(--t-caption)/1.4 var(--font-mono); }
+      .fd-engine { color: var(--muted); white-space: nowrap; }
+      .fd-show, .fd-off { flex: none; margin-left: auto; white-space: nowrap; }
+      .fd-show { font: var(--t-caption)/1.4 var(--font-ui); padding: 0 var(--s2); border: 1px solid var(--line); border-radius: var(--r-ctl); background: var(--panel); color: var(--fg); cursor: pointer; }
+      .fd-show:hover { border-color: var(--focus); }
+      .fd-off { color: var(--muted); font-style: italic; }
+      .fd-headline { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; font-size: var(--t-body); overflow-wrap: break-word; }
+      .fd-headline.fd-whole { -webkit-line-clamp: 3; }
+      details.fd[open] > .fd-sum > .fd-headline { display: block; }
+      .fd code { font: 0.92em var(--font-mono); padding: 0 3px; border-radius: 3px; background: color-mix(in srgb, var(--fg) 9%, transparent); }
+      .fd-body { display: flex; flex-direction: column; gap: var(--s2); padding: 0 var(--s2) var(--s2) 20px; overflow-wrap: break-word; }
+      .fd-rest, .fd-fix-text { font-size: var(--t-body); white-space: pre-wrap; }
+      .fd-fix { padding: var(--s1) var(--s2) var(--s2); border-radius: var(--r-ctl); background: color-mix(in srgb, var(--focus) 8%, var(--bg)); }
+      .fd-fix-label { color: var(--muted); font-weight: 600; }
+      .fd-diff-file { color: var(--muted); font-family: var(--font-mono); margin: var(--s1) 0 2px; }
+      .fd-diff { margin: 0; max-height: 40vh; overflow: auto; border: 1px solid var(--line); border-radius: var(--r-ctl); background: var(--bg); font: var(--t-caption)/1.45 var(--font-mono); white-space: pre; }
+      .fd-diff-lines { display: inline-block; min-width: 100%; }
+      .fd-diff-lines > span { display: block; padding: 0 var(--s2); }
+      .fd-diff-add { background: color-mix(in srgb, var(--managed) 16%, transparent); }
+      .fd-diff-del { background: color-mix(in srgb, var(--degraded) 16%, transparent); }
+      .fd-diff-file, .fd-diff-hunk { color: var(--muted); }
+      .fd-off-fix { color: var(--muted); }
+      .fd-kids { border-top: 1px solid var(--line); }
+      .fd-kid + .fd-kid { border-top: 1px solid var(--line); }
+      .fd-kid > .fd-sum { padding-top: var(--s1); padding-bottom: var(--s1); }
+      details.fd-kid > .fd-sum::before { top: calc(var(--s1) + .45em); }
+      .fd-own { color: var(--muted); overflow-wrap: break-word; }
+      /* behold#1313: the plan's change to a finding's resource. */
+      .policy-change-sum { display: flex; align-items: center; gap: var(--s1); color: var(--muted); }
       .policy-action { font-family: var(--font-mono); font-size: 0.95em; padding: 0 var(--s1); border-radius: var(--r-ctl); border: 1px solid var(--line); color: var(--fg); }
       .policy-action-delete, .policy-action-replace { color: var(--degraded); border-color: var(--degraded); }
-      .policy-attrs { display: grid; grid-template-columns: fit-content(50%) minmax(0, 1fr); gap: 1px var(--s2); margin: var(--s1) 0 0 var(--s3); font-family: var(--font-mono); }
-      .policy-attr-name { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .policy-attrs { width: 100%; margin-top: var(--s1); table-layout: fixed; border-collapse: collapse; font: var(--t-caption)/1.45 var(--font-mono); }
+      .policy-attrs th, .policy-attrs td { padding: 2px var(--s2) 2px 0; border-top: 1px solid var(--line); text-align: left; vertical-align: top; font-weight: 400; }
+      .policy-attr-name { width: 42%; color: var(--muted); overflow-wrap: break-word; }
       .policy-attr-mask { color: var(--muted); font-style: italic; }
-      .policy-attr-vals { overflow-wrap: anywhere; min-width: 0; }
+      .policy-attr-vals { overflow-wrap: anywhere; }
       .policy-attr-before { color: var(--muted); text-decoration: line-through; }
+      .policy-attr-changed { font-weight: 600; }
       .policy-attr-to { color: var(--muted); margin: 0 var(--s1); }
-      .policy-attrs-more { color: var(--muted); margin-left: var(--s3); }
-      a.policy-rule { color: inherit; text-decoration: underline dotted; }
+      .policy-attrs-more { color: var(--muted); }
       #tab-policy .policy-warnings { display: flex; flex-direction: column; gap: var(--s1); }
       #tab-policy .policy-group { color: var(--muted); font-weight: 600; text-transform: uppercase; letter-spacing: .04em; font-size: 0.85em; }
       #tab-policy .policy-override { color: var(--ink2); background: var(--well); border-radius: var(--r-ctl); padding: var(--s1) var(--s2); overflow-wrap: anywhere; }
@@ -478,6 +529,8 @@
       #tab-policy .policy-key-failed::before { border-color: var(--degraded); }
       #tab-policy .policy-key-warning::before { border-color: var(--foreign); border-style: dashed; }
       #tab-policy a { color: inherit; }
+      .policy-inspect .fd-line { flex-wrap: wrap; row-gap: 0; }
+      .policy-inspect .fd-place { max-width: 100%; }
       .policy-inspect { display: flex; flex-direction: column; gap: var(--s1); font-size: var(--t-caption); }
       #tab-terragucci .tg-timeline-title { font-weight: 600; border-top: 1px solid var(--rule); padding-top: var(--s2); }
       .tg-timeline { display: flex; flex-direction: column; gap: 3px; font-size: var(--t-caption); }
@@ -819,6 +872,8 @@
       #panel { position: fixed; width: 272px; z-index: 40; background: var(--panel);
         border: 1px solid var(--rule); border-radius: var(--r-shell); display: flex; flex-direction: column;
         box-shadow: 0 10px 30px color-mix(in srgb, var(--shadow) 55%, transparent); user-select: none; }
+      /* While a tab of findings is open (web/panel.js). */
+      html:not(.cold-start-on) #panel.wide:not(.collapsed) { width: max(272px, min(420px, 40vw)); }
       #panel.dragging { opacity: .95; }
       /* #184: tabs-only — the strip doubles as the drag handle and carries the
          ⌘K pill + collapse chevron. Collapsing hides only the body, so the
@@ -852,6 +907,15 @@
       .static #panel-tabs button[data-tab="substrates"], .static #panel-body section[data-tab="substrates"],
       .static:not(.static-history) #panel-tabs button[data-tab="deploy"], .static:not(.static-history) #panel-body section[data-tab="deploy"],
       .static .lanes-link { display: none !important; }
+      /* The folder page: five tabs in one row, the theme and the picture's options folded, one line under the panel. */
+      .folder #panel-tablist { display: flex; }
+      .folder #panel-tabs button[data-tab] { flex: 1 1 auto; padding: var(--s2) 1px; }
+      #panel-tips[hidden] { display: none; }
+      #panel-more { margin-top: var(--s4); }
+      #panel-more > summary, #foot-details > summary { cursor: pointer; color: var(--muted); font: 600 var(--t-caption)/1.4 var(--font-ui); }
+      #foot-details > summary { font-weight: 400; }
+      #foot-line { margin: 0 0 2px; font: var(--t-caption)/1.45 var(--font-ui); color: var(--fg); }
+      #foot-details > span { display: block; }
       .embed #panel.collapsed { width: auto; }
       .embed #panel.collapsed #panel-tabs { gap: var(--s1); padding: 2px var(--s1); }
       /* #569: ?embed=1&bare=1, the kiosk's frame: the graph alone. Nothing to
@@ -900,7 +964,7 @@
          pane's controls where a thumb finds them. */
       #panel-done { display: none; }
       @media (max-width: 600px) {
-        #panel { width: min(272px, calc(100vw - 24px)); }
+        #panel, html:not(.cold-start-on) #panel.wide:not(.collapsed) { width: min(272px, calc(100vw - 24px)); }
         #panel-body { max-height: 46vh; }
         #panel-foot { max-height: 4.5em; overflow-y: auto; }
         #panel-done { display: block; margin: var(--s2) var(--s3) var(--s3); padding: var(--s2); border: 1px solid var(--rule);

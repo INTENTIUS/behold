@@ -62,3 +62,10 @@ export function viewNote(p: ViewNoteParts): { note?: string; noteShort?: string 
       : undefined;
   return { ...(note ? { note } : {}), ...(short && short !== note ? { noteShort: short } : {}) };
 }
+
+/** Two notes as one: the long forms and the short forms each joined as the member kinds join theirs. */
+export function joinNotes(a: { note?: string; noteShort?: string }, b: { note?: string; noteShort?: string }): { note?: string; noteShort?: string } {
+  const note = [a.note, b.note].filter(Boolean).join("; ");
+  const short = [a.noteShort ?? a.note, b.noteShort ?? b.note].filter(Boolean).join(" · ");
+  return note ? { note, ...(short && short !== note ? { noteShort: short } : {}) } : {};
+}

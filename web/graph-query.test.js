@@ -1,7 +1,11 @@
 // behold#1027: the graph pane page's pure helpers.
 import { describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
-import { STATIC_SEARCH_LINE, answerDrawing, candidateItems, circleLayout, columnLayout, derivedLegend, drawLayout, drawSvg, isPairs, pairsLegend, keyColumns, keyName, labelBox, labelOverlaps, noteLines, queryUrl, refusalText, resolveUrl, rowsTable, sourceLines, templateControl, templateUrl } from "./graph-query.js";
+import { INTRO, NO_FINDINGS, QUESTIONS, TABLES, asksFindings, findingsName, loadedLine, pictureLine } from "./graph-words.js";
+import { FINDING_TEMPLATES } from "../src/graph-db/finding-templates.ts";
+import { schemaOf } from "../src/graph-db/answers.ts";
+import { GRAPH_LAYOUT } from "../src/graph-db/layout.generated.ts";
+import { STATIC_SEARCH_LINE, aboutHtml, dotLabel, emptyText, saysNothing, keySaidByAddress, schemaHtml, answerDrawing, candidateItems, circleLayout, columnLayout, derivedLegend, drawLayout, drawSvg, isPairs, pairsLegend, keyColumns, keyName, labelBox, labelOverlaps, noteLines, queryUrl, refusalText, resolveUrl, rowsTable, sourceLines, templateControl, templateUrl } from "./graph-query.js";
 
 describe("the routes the page asks", () => {
   it("are GETs with the query in the URL", () => {
@@ -197,6 +201,13 @@ describe("what an answer shows", () => {
     expect(rowsTable(["key"], [{ key: sa }])).toContain(`<td title="${sa}">${sa}</td>`);
   });
 
+  it("wraps a finding's message with its code set apart, breaks the addresses beside it, and keeps its id whole on hover", () => {
+    const html = rowsTable(["address", "message", "finding"], [{ address: "aws_s3_bucket.uploads", message: "set `a<b>` to `true`", finding: "p.json|policy|deny|TF1" }]);
+    expect(html).toContain('<td class="g-message">set <code>a&lt;b&gt;</code> to <code>true</code></td>');
+    expect(html).toContain('<td title="aws_s3_bucket.uploads">aws_<wbr>s3_<wbr>bucket.<wbr>uploads</td>');
+    expect(html).toContain('<td class="g-id" title="p.json|policy|deny|TF1"><span>p.json|policy|deny|TF1</span></td>');
+  });
+
   it("escapes what it draws", () => {
     expect(rowsTable(["k"], [{ k: "<script>" }])).toContain("&lt;script&gt;");
     expect(drawSvg({ nodes: [{ key: "<x>", kind: "k", name: "<x>", source: "chant", scopeKey: "s" }], edges: [] })).not.toContain("<x>");
@@ -325,5 +336,80 @@ describe("the pairing's edges (behold#1269)", () => {
     expect(only.legend).toBe("");
     expect(only.pairsLegend).toBe("solid: paired by pairs.jsonl, a line of the pairs file");
     expect(drawSvg({ nodes, edges: [{ from: "a", to: "b", viaAttr: "", origin: "derived", rule: "pairs:pairs.jsonl" }] })).toContain('class="g-legend pairs"');
+  });
+});
+
+describe("what the pane says about itself", () => {
+  const check = { source: "policy", name: "policy check", from: "plans/prod.json against policy", nodes: 4 };
+  const lint = { source: "policy", name: "chant lint", from: "chant's checks over the project", nodes: 3 };
+  const audit = { source: "policy", name: "chant audit", from: "chant audit over the folder", nodes: 14 };
+
+  it("lists the tables and columns of the generated layout, each with a line on what it is", () => {
+    const html = schemaHtml(schemaOf(GRAPH_LAYOUT));
+    expect(Object.keys(TABLES)).toEqual(GRAPH_LAYOUT.tables.map((t) => t.name));
+    for (const t of GRAPH_LAYOUT.tables) {
+      expect(html).toContain(`:${t.name}`);
+      for (const c of t.columns) expect(html).toContain(`>${c.name}</code>`);
+    }
+    expect(html).toContain("(Finding)-[:FLAGS]-&gt;(Resource)");
+    expect(html).toContain('title="STRING: deny, warn">outcome<');
+  });
+
+  it("has words for each of behold's questions, and for every column its query returns", () => {
+    for (const t of FINDING_TEMPLATES) {
+      expect(asksFindings(t.name), t.name).toBe(true);
+      const returned = [...t.query.slice(t.query.lastIndexOf("RETURN")).matchAll(/ AS (?:`([^`]+)`|(\w+))/g)].map((m) => m[1] ?? m[2]);
+      expect(Object.keys(QUESTIONS[t.name].columns).sort(), t.name).toEqual(returned.sort());
+    }
+    for (const words of Object.values(INTRO)) expect(words.match(/\.(?= |$)/g)).toHaveLength(2);
+  });
+
+  it("calls findings policy findings only when a policy check gave them all, and says where each came from", () => {
+    expect(findingsName([check])).toBe("policy findings");
+    expect(findingsName([check, lint])).toBe("findings");
+    expect(findingsName([])).toBe("findings");
+    expect(loadedLine([check, lint, audit, { source: "chant" }])).toBe("Loaded: 4 from policy check of plans/prod.json against policy; 3 from lint (chant's checks over the project); 14 from audit.");
+    expect(loadedLine([])).toBe("");
+  });
+
+  it("leaves out a key its address says, keeping it on hover, and keeps one it does not", () => {
+    const row = { key: "shop/prod/module.a/aws_x.b", address: "module.a.aws_x.b[0]", message: "m" };
+    expect(keySaidByAddress(["key", "address"], [row, { key: null, address: "gone" }])).toBe(true);
+    expect(keySaidByAddress(["key", "address"], [{ key: "p/uploads_b", address: "b" }])).toBe(false);
+    expect(keySaidByAddress(["key", "address"], [{ key: "dev/x.a", address: "x.a" }, { key: "prod/x.a", address: "x.a" }])).toBe(false);
+    const html = rowsTable(["key", "address", "message"], [row], { foldKey: true, meanings: { address: "the resource" } });
+    expect(html).not.toContain("<th>key</th>");
+    expect(html).toContain('<th title="the resource">address</th>');
+    expect(html).toContain(`<tr title="${row.key}"><td title="${row.key}">`);
+  });
+
+  it("says how to read the picture, and one sentence above an answer", () => {
+    const nodes = [{ key: "a" }, { key: "b" }];
+    expect(pictureLine({ nodes: [], edges: [] })).toBe("");
+    expect(pictureLine({ nodes, edges: [] })).toBe("In the picture, each dot is a resource.");
+    expect(pictureLine({ nodes, edges: [{ origin: "declared" }] })).toBe("In the picture, each dot is a resource and an arrow points to what it refers to.");
+    expect(aboutHtml("Each row is <one>.")).toBe("<p>Each row is &lt;one&gt;.</p>");
+    expect(aboutHtml("")).toBe("");
+  });
+
+  it("labels a dot with its type and name, so two resources of one name differ", () => {
+    expect(dotLabel({ key: "shop/prod/aws_s3_bucket.uploads", name: "uploads" })).toBe("s3_bucket uploads");
+    expect(dotLabel({ key: "shop/prod/aws_s3_bucket_public_access_block.uploads", name: "uploads" })).toBe("s3_public_access_block uploads");
+    expect(dotLabel({ key: "uploads", name: "uploads", kind: "AWS::S3::Bucket" })).toBe("S3 Bucket uploads");
+    expect(dotLabel({ key: "a" })).toBe("a");
+  });
+
+  it("knows an answer that says nothing beyond the resource, and what a clean check says", () => {
+    expect(saysNothing(["key", "owner"], [{ key: "a", owner: null }])).toBe(true);
+    expect(saysNothing(["key", "owner"], [{ key: "a", owner: "team" }])).toBe(false);
+    expect(saysNothing(["key"], [{ key: "a" }])).toBe(false);
+    expect(emptyText({ question: "findings-denied", cypher: "MATCH (f:Finding) RETURN f", findings: 0, where: "folder" })).toBe(NO_FINDINGS.checked);
+    expect(emptyText({ question: "findings-denied", cypher: "MATCH (f:Finding) RETURN f", findings: 1, where: "folder" })).toBe(QUESTIONS["findings-denied"].none);
+  });
+
+  it("says what to do when an answer is empty", () => {
+    expect(emptyText({ cypher: "MATCH (f:Finding) RETURN f", findings: 0, where: "folder" })).toBe(NO_FINDINGS.folder);
+    expect(emptyText({ question: "dependents-all", findings: 0 })).toBe("Nothing here depends on it. Pick another resource.");
+    expect(emptyText({ cypher: "MATCH (r:Resource) RETURN r", findings: 2 })).toContain("What is in here");
   });
 });

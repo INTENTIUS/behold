@@ -50,7 +50,7 @@ To clear a check and its marks, click **×** on its block.
 
 Once a check has run, behold runs it again when you save its plan file or
 change a file under its policy path. Fix the root, save the plan again, and
-the block turns to **passed** and its marks go. If the plan file goes away,
+the block turns to **allowed** and its marks go. If the plan file goes away,
 the block says so and marks nothing.
 
 ### Share a check
@@ -99,8 +99,9 @@ attributes, sensitive outputs and variables declared `sensitive`.
 Values the plan marks sensitive are replaced. A value a policy derived from
 one, such as a substring or a hash, is shown as the policy wrote it.
 
-Nothing is kept. The plan and the verdict live for one request. No file is
-written in the project, and the plan is not logged.
+The plan is not kept or logged, and no file is written in the project. The
+verdict stays in memory while behold serves, so the graph pane can be asked
+about it.
 
 ## Where a verdict comes from
 
@@ -133,7 +134,7 @@ show only how many warnings a root has.
 Each card a finding names gets a ring and a count. A solid ring means a
 denial. A dashed ring means warnings only. The tab's legend says the same.
 
-- Click a finding in the tab to select its card and centre it.
+- Click **show** on a finding to select its card and centre it.
 - Click a marked card to see its findings in the **Inspect** pane, with the
   rule and the engine.
 
@@ -144,7 +145,7 @@ check's findings go to the one root whose cards hold every resource the plan's
 configuration declares. If no root or more than one root holds them all, the
 check marks nothing.
 
-A finding that marks no card says why, with what to do on the line below:
+A finding that marks no card says why at its right. Open it to see what to do:
 
 | Label | Why |
 |---|---|
@@ -152,10 +153,16 @@ A finding that marks no card says why, with what to do on the line below:
 | root unclear | The plan's resources are not all drawn under one root. |
 | no card | No card on the graph is this resource. |
 
+## Ask about the findings
+
+Once a check has run, the [graph pane](/behold/using/graph-database/#policy-findings)
+at `/graph` answers questions about it: what is denied, what a finding affects,
+what depends on anything denied, and which resources have no finding.
+
 ## What the plan changes
 
-Open the action pill under a finding, such as **create**, to see what the plan
-changes on its resource: each attribute it sets or changes, before and after.
+Open a finding to see what the plan changes on its resource: the action, such as
+**create**, then each attribute it sets or changes, before and after.
 Unknown values read `(known after apply)`. A long list is cut, and the rest is
 counted. The **Inspect** pane shows the same under **Policy**.
 

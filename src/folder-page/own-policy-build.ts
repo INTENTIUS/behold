@@ -83,15 +83,15 @@ export function normalizePath(path: string): string {
   return `/${out.join("/")}`;
 }
 
-const dirOf = (path: string) => path.slice(0, path.lastIndexOf("/")) || "/";
-const extOf = (path: string) => {
+export const dirOf = (path: string) => path.slice(0, path.lastIndexOf("/")) || "/";
+export const extOf = (path: string) => {
   const name = path.slice(path.lastIndexOf("/") + 1);
   const dot = name.lastIndexOf(".");
   return dot <= 0 ? "" : name.slice(dot).toLowerCase();
 };
 
 /** The candidates a relative import tries, in esbuild's order for TypeScript: as written, a `.js` written for a `.ts`, each extension, an index file. */
-function candidates(path: string): string[] {
+export function candidates(path: string): string[] {
   const exts = [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".json"];
   const out = [path];
   const ts: Record<string, string[]> = { ".js": [".ts", ".tsx"], ".mjs": [".mts"], ".cjs": [".cts"], ".jsx": [".tsx"] };
@@ -102,7 +102,45 @@ function candidates(path: string): string[] {
   return out;
 }
 
-const LOADERS: Record<string, string> = { ".ts": "ts", ".mts": "ts", ".cts": "ts", ".tsx": "tsx", ".jsx": "jsx", ".json": "json" };
+export const LOADERS: Record<string, string> = { ".ts": "ts", ".mts": "ts", ".cts": "ts", ".tsx": "tsx", ".jsx": "jsx", ".json": "json" };
+
+/**
+ * The start of every driver a sandbox worker runs (a policy's here, a chant project's in ./project-build.ts): what it
+ * answers through, taken before any of the folder's code runs, and a note of every way that code asks for something
+ * outside the page. Code made from text (`eval`, `Function`) asks for nothing: the frame's policy blocks it and the
+ * caller gets the error. A library may try it once to see whether it may, and go on without.
+ */
+export const WORKER_GUARD: readonly string[] = [
+  `// Taken before any of the folder's code runs.`,
+  `const send = MessagePort.prototype.postMessage;`,
+  `const listen = addEventListener;`,
+  `const unlisten = removeEventListener;`,
+  `const later = setTimeout;`,
+  `const blocked = new Set();`,
+  `listen.call(self, "securitypolicyviolation", (e) => { if (e.blockedURI !== "eval") blocked.add(String(e.effectiveDirective || e.violatedDirective)); });`,
+  `// The frame's policy blocks every request; not every browser reports a blocked one to a worker, so each way to ask`,
+  `// for one is noted here too, where it is defined, before that code loads.`,
+  `{`,
+  `  const owner = (o, name) => { while (o && !Object.prototype.hasOwnProperty.call(o, name)) o = Object.getPrototypeOf(o); return o; };`,
+  `  const note = (o, name, directive) => {`,
+  `    const at = owner(o, name);`,
+  `    const was = at && at[name];`,
+  `    if (typeof was !== "function") return;`,
+  `    const noted = new Proxy(was, {`,
+  `      apply(t, self_, args) { blocked.add(directive); return Reflect.apply(t, self_, args); },`,
+  `      construct(t, args, nt) { blocked.add(directive); return Reflect.construct(t, args, nt); },`,
+  `    });`,
+  `    Object.defineProperty(at, name, { value: noted, writable: true, configurable: true, enumerable: false });`,
+  `  };`,
+  `  note(self, "fetch", "connect-src");`,
+  `  note(self, "WebSocket", "connect-src");`,
+  `  note(self, "EventSource", "connect-src");`,
+  `  note(self, "WebTransport", "connect-src");`,
+  `  note(self, "importScripts", "script-src");`,
+  `  if (self.XMLHttpRequest) note(self.XMLHttpRequest.prototype, "send", "connect-src");`,
+  `}`,
+  ``,
+];
 
 /** The generated driver for one policy file: chant's driver (`plan-policy/sandbox.ts`), with a worker's message port for its IPC channel. */
 export function ownPolicyDriverSource(file: string): string {
@@ -111,35 +149,8 @@ export function ownPolicyDriverSource(file: string): string {
     `import { planPoliciesOf, evaluatePlanPolicies, PlanPolicyError } from "@intentius/chant/plan-policy";`,
     `import { esModuleNamespace } from ${lit(`/node_modules/@intentius/chant/${CHANT_DRIVER_INTEROP}`)};`,
     ``,
-    `// Taken before any policy code runs.`,
-    `const send = MessagePort.prototype.postMessage;`,
-    `const listen = addEventListener;`,
-    `const unlisten = removeEventListener;`,
-    `const later = setTimeout;`,
+    ...WORKER_GUARD,
     `const FILE = ${lit(file)};`,
-    `const blocked = new Set();`,
-    `listen.call(self, "securitypolicyviolation", (e) => { blocked.add(String(e.effectiveDirective || e.violatedDirective)); });`,
-    `// The frame's policy blocks every request; not every browser reports a blocked one to a worker, so each way to ask`,
-    `// for one is noted here too, where it is defined, before the policy loads.`,
-    `{`,
-    `  const owner = (o, name) => { while (o && !Object.prototype.hasOwnProperty.call(o, name)) o = Object.getPrototypeOf(o); return o; };`,
-    `  const note = (o, name, directive) => {`,
-    `    const at = owner(o, name);`,
-    `    const was = at && at[name];`,
-    `    if (typeof was !== "function") return;`,
-    `    const noted = new Proxy(was, {`,
-    `      apply(t, self_, args) { blocked.add(directive); return Reflect.apply(t, self_, args); },`,
-    `      construct(t, args, nt) { blocked.add(directive); return Reflect.construct(t, args, nt); },`,
-    `    });`,
-    `    Object.defineProperty(at, name, { value: noted, writable: true, configurable: true, enumerable: false });`,
-    `  };`,
-    `  note(self, "fetch", "connect-src");`,
-    `  note(self, "WebSocket", "connect-src");`,
-    `  note(self, "EventSource", "connect-src");`,
-    `  note(self, "WebTransport", "connect-src");`,
-    `  note(self, "importScripts", "script-src");`,
-    `  if (self.XMLHttpRequest) note(self.XMLHttpRequest.prototype, "send", "connect-src");`,
-    `}`,
     ``,
     `let port;`,
     `let plan;`,

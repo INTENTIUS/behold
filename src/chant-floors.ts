@@ -300,6 +300,9 @@ export const WORKSPACE_STATE_LOCATIONS_CHANT_FLOOR = "0.124.114";
  * it an AWS estate is not offered the runtime view, and an AWS runtime child is not nested under an owner id the older chant named. */
 export const AWS_RUNTIME_TASKS_CHANT_FLOOR = "0.124.118";
 
+/** The first chant whose `chant audit` never evaluates the audited folder's `chant.config.ts` (chant#2618): opening the Audit tab runs nothing of the project's. */
+export const AUDIT_CHANT_FLOOR = "0.81.0";
+
 /** The first chant whose `chant plan policy <path>` reads a `show -json` plan on stdin and runs each TypeScript policy file in its
  * own sandboxed process with only `PATH` (INTENTIUS/chant#5659, INTENTIUS/chant#5660). It is a literal, not CHANT_RELEASE.version:
  * the sandbox arrived in this release, and an older `plan policy` ran policies in chant's own process (behold#1308). Below it, and
@@ -331,6 +334,7 @@ export const CHANT_FLOORS: readonly ChantFloor[] = [
   { read: "kubernetes, helm and cloudformation members", floor: WORKSPACE_KINDS_CHANT_FLOOR, adds: "the kustomize, argo-app, flux-kustomization, helm-chart and cloudformation member kinds (chant#3179)", degraded: "a member of one of those kinds draws nothing" },
   { read: "a folder with no declaration, by its kinds' probes", floor: WORKSPACE_DISCOVER_CHANT_FLOOR, adds: "chant workspace graph <dir> --discover, with the discovered list (chant#5095, behold#1079)", degraded: "a folder with no declaration is read as it always was: a Terraform folder by behold's own reader, and a Kubernetes or Helm folder not at all" },
   { read: "reference catalog", floor: REFERENCE_CATALOG_CHANT_FLOOR, adds: "workspace graph runs each lexicon's reference catalog: derived edges with their rule, dangling and ambiguous references, the cluster join (chant#5097, chant#5101, behold#1080)", degraded: "the graph draws no joined edges, placeholder cards or ambiguous references, and anchors a cluster the way it did before" },
+  { read: "audit", floor: AUDIT_CHANT_FLOOR, adds: "chant audit reads a folder and never evaluates its chant.config.ts (chant#2618, behold#1345)" },
   { read: "why", floor: WHY_CHANT_FLOOR, adds: "graph --intent writes a why (chant#3312)" },
   { read: "carve status", floor: CARVE_STATUS_FLOOR, adds: "chant carve status (chant#2038)" },
   { read: "operator log", floor: OPERATOR_LOG_FLOOR, adds: "chant operator log (chant#2029)" },

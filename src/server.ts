@@ -62,7 +62,7 @@ import { applyHelmArtifacts } from "./helm-artifacts.ts";
 import { applyHelmRenderDrift, readHelmRenderDrift } from "./helm-drift.ts";
 import { addClusterAnchorEdges } from "./cluster-anchor.ts";
 import { projectTopology } from "./logical.ts";
-import { memberPrefixes, simplifyNesting } from "./logical-simplify.ts";
+import { cardPrefixesOf, noProjectError, simplifiedEstateNesting } from "./route-shape.ts";
 import { addCompositeDepsCounted } from "./composite-deps.ts";
 import { notesFor, danglingNote, tierMismatchNote, namespaceMismatchNote, namespaceJoinNote, unchangedZoomNote, type Zoom } from "./zoom-notes.ts";
 import { resourcesByComponent, resourcesByRoot, nonResourceEntities } from "./resources.ts";
@@ -163,6 +163,7 @@ import { attachBehaviour, type BehaviourMember } from "./behaviour.ts";
 import { attachBehaviourDelta, attachDeclaredBehaviour, paintLive, predictMember, trafficFor, type DeltaMember, type PredictMemberDeps } from "./behaviour-delta.ts";
 import { addEstateMemberEdges } from "./estate-edges.ts";
 import { addChoudoufuReferenceEdges, captureChoudoufu, choudoufuVersion, liveCheckToIr, readLiveCheck, setChoudoufuRunner, setChoudoufuSpawnEnv, resetChoudoufuVersionCache } from "./choudoufu-member.ts";
+import { PolicyChecks } from "./graph-db/policy-checks.ts";
 import { GRAPH_ROUTES, mountGraphPane, type GraphPaneDeps, type GraphSession } from "./graph-db/pane.ts";
 import { choudoufuDiffNodes, choudoufuPlanAnswer, paintPlanDrift, readChoudoufuLive, type Runner as ChoudoufuRunner } from "./choudoufu-live.ts";
 import { cachedChoudoufuPlan, setChoudoufuChantDeps, type ChoudoufuChantDeps, type PlanResourceDrift } from "./choudoufu-chant-read.ts";
@@ -175,6 +176,7 @@ import { pointsFloorRefusal, readOpenPoints } from "./decision-points.ts";
 import { orgFloorRefusal, readOrgRepos } from "./org-workspace.ts";
 import { approverFlags, approverFor, approverView, type ApproverOptions, type ApproverRead } from "./approver.ts";
 import { readWhy, whyRegion, withChain } from "./workspace-why.ts";
+import { readAudit } from "./audit-read.ts";
 import { type ChantFloor, DRIFT_RECORD_CHANT_FLOOR, floorFor, floorMet, floorRefusal, LEDGER_ROOT_MEMBER_CHANT_FLOOR } from "./chant-floors.ts";
 import { memberBlockGraph } from "./choudoufu-workspace.ts";
 import { allowedHostsFrom, guardRequest } from "./request-guard.ts";
@@ -536,23 +538,6 @@ export function beholdVersion(): string {
   } catch {
     return "unknown";
   }
-}
-
-/** #193: the first-contact dead end. `behold preview` in a directory that
- * isn't a chant project at all used to serve a blank graph with zero
- * explanation — chant happily emits an empty graph for an empty directory.
- * When the base entity graph comes back with no nodes AND the project has no
- * chant.config.ts, say what's actually wrong instead of drawing nothing.
- * A chant.config.ts project whose graph is legitimately empty is NOT an
- * error — it renders (with the #131 note), same as always. */
-function noProjectError(projectDir: string): RouteError {
-  return {
-    code: "no-project",
-    error: `${projectDir} doesn't look like a chant project — no chant.config.ts here, and the graph came back empty.`,
-    remedy:
-      "Run behold from inside a chant project (or pass its path: behold preview <dir>). " +
-      "No project yet? `behold demo` serves a bundled working example against a local emulator (needs Docker).",
-  };
 }
 
 function errorResponse(c: Context, opts: GraphOptions, err: unknown) {
@@ -1070,18 +1055,6 @@ const RUNTIME_LEXICON_FLOORS: Readonly<Record<string, ChantFloor>> = { aws: floo
 
 /** A node from the aws lexicon: chant's `lexicon` field, or the `AWS::` kind prefix where an IR leaves the field off. */
 const isAwsNode = (n: { kind: string; lexicon?: string }): boolean => n.lexicon === "aws" || n.kind.startsWith("AWS::");
-
-/** The groups a logical card's title may drop the name of (#396 finding 1):
- * the estate's member/root boxes, off the IR the projection was handed. The
- * lens draws containers of its own (`estate terralith-4`, `root prod`) while
- * the ids stay `<member>/<address>`, so without this a choudoufu or Terraform
- * card reads its whole composed id at `logical` and its address everywhere
- * else. Undefined on a graph that carries no such grouping, where it is the
- * no-op it has always been. */
-function cardPrefixesOf(ir: GraphIR): Record<string, string[]> | undefined {
-  const byStack = (ir.groups as { byStack?: Record<string, string[]> }).byStack;
-  return byStack && Object.keys(byStack).length ? byStack : undefined;
-}
 
 /** behold#1162: each app's graph pane session, for `behold export --graphdb`, which writes its rows. */
 const GRAPH_SESSIONS = new WeakMap<Hono, GraphSession>();
@@ -1746,7 +1719,8 @@ export function createApp(
 
   // behold#1308: the policy check over a saved plan. A GET because it writes nothing: the plan is a `show -json`
   // document the person saved in the project, sent to `chant plan policy <policy>` on stdin, and the verdict comes back
-  // with every value the plan marks sensitive replaced. Nothing is kept. The page sends it only when the person clicks
+  // with every value the plan marks sensitive replaced. Nothing is written; the last verdict of each plan and policy is held
+  // in memory for the graph pane, whose rows carry its findings (src/graph-db/policy-checks.ts). The page sends it only when the person clicks
   // Check in the Policy tab.
   // behold#1313: once a check has run, its plan file and policy path are watched, and a change sends a
   // `policy-input` event naming them, so the page can run that check again. One watch per served project.
@@ -1764,20 +1738,38 @@ export function createApp(
     }
     policyWatch.watch.add(plan, policy.trim() || DEFAULT_POLICY_PATH);
   };
+  const policyChecks = new PolicyChecks();
   app.get("/api/policy/check", async (c) => {
+    const dir = cfg.projectDir;
     const plan = c.req.query("plan") ?? "";
     const policy = c.req.query("policy") ?? "";
     let answer;
     try {
-      answer = await checkPlanPolicy(cfg.projectDir, { plan, policy });
+      answer = await checkPlanPolicy(dir, { plan, policy });
     } catch (e) {
       if (!isReadBudgetRefusal(e) || c.req.raw.signal.aborted) throw e;
       return busy(c, (e as Error).message);
     }
     // A check that could not run is watched too: saving the plan again is how it is fixed. A path outside is not.
     if (answer.ok || (answer.refusal.code !== "plan-outside" && answer.refusal.code !== "policy-outside")) watchPolicyInputs(plan, policy);
-    if (!answer.ok) return c.json(answer.refusal, 422);
+    if (!answer.ok) {
+      policyChecks.drop(dir, plan, policy);
+      return c.json(answer.refusal, 422);
+    }
+    policyChecks.record(dir, answer.result);
     return c.json({ view: fromLocalCheck(answer.result) });
+  });
+
+  // behold#1345: chant's audit of the served folder, for the Audit tab.
+  app.get("/api/audit", async (c) => {
+    let answer;
+    try {
+      answer = await readAudit(cfg.projectDir);
+    } catch (e) {
+      if (!isReadBudgetRefusal(e) || c.req.raw.signal.aborted) throw e;
+      return busy(c, (e as Error).message);
+    }
+    return answer.ok ? c.json({ report: answer.report }) : c.json(answer.refusal, 422);
   });
 
   // behold#1313: the saved `show -json` plans in the project, for the Policy tab to offer. Relative paths and modified
@@ -2855,6 +2847,7 @@ export function createApp(
       cfg.projectDirs
         ? { ir: await composeEstate(estateDirs()), members: estateMemberNames(estateDirs()), from: "behold's estate read (chant graph per member)" }
         : { ir: await graphIr(cfg.projectDir), from: "chant graph --format ir" },
+    policyChecks: () => policyChecks.for(cfg.projectDir),
     choudoufu: (args, cwd) => captureChoudoufu(args, cwd),
     ...(cfg.pairs?.length ? { pairs: () => cfg.pairs! } : {}),
     // The cold-start guide keeps each folder's pairs report in its cache.
@@ -2990,6 +2983,7 @@ export function createApp(
         { method: "POST", path: "/api/ops/:name/run", desc: "run a committed Op (delegated write)" },
         { method: "POST", path: "/api/ops/:name/signal/:gate", desc: "approve an Op's gate (releases the waiting run)" },
         { method: "GET", path: "/api/policy/check", desc: "run the project's TypeScript plan policies over a saved plan, writing nothing (behold#1308): ?plan=<show -json file, relative to the project>&policy=<file or directory, default policy>; runs chant plan policy with the plan on stdin and answers {view}, a PolicyView whose messages have every value the plan marks sensitive replaced, or {error, code, remedy} with code plan-outside, policy-outside, plan-missing, plan-too-large, plan-unreadable, policy-missing, chant-too-old, chant-missing, plan-policy-failed or plan-policy-unreadable. The view's source carries changes (what the plan changes on each resource a finding names, sensitive values replaced) and ruleFiles (the policy file a rule came from, where certain). After a check, its plan and policy paths are watched and a change sends a policy-input event on /api/events naming them (behold#1313)" },
+        { method: "GET", path: "/api/audit", desc: "chant audit . --format json over the served folder, by the project's own chant, writing nothing (behold#1345): {report}, whose findings carry rule, severity, tier, file, entity and line, or {error, code, remedy} with code chant-too-old, audit-too-large or audit-failed" },
         { method: "GET", path: "/api/policy/plans", desc: "the saved show -json plans inside the project, newest first, for the Policy tab to offer (behold#1313): {plans: [{path, modified}], policy, capped}; policy is `policy` when that path exists, else null. Reads only each JSON file's head, sends no content; skips node_modules, .terraform, .git, dist and dot directories, and caps depth, directories and files" },
         { method: "GET", path: "/api/workspace/gates", desc: "a declared workspace's waiting gates from chant workspace status <env> --json (?env=), keyed member/op/gate, with the approver behold would record (#477) as approver and approverIdentity {principal, source, forge, signs}, or approver null and approverRefusal (#690); a policy-override gate carries override {subject, rules, plan, digest, state, spentAt, product, command, source} and no approve path (#519)" },
         { method: "GET", path: "/api/workspace/lane", desc: "the trunk lane (#680): per environment in the members' promotion order, the trunk's commits from chant ci list --json (green, revoked or undecided, with phases, runs and work items), the gates waiting on one, and the releases and deploy records each environment runs, from chant workspace status <env> --json and chant release list --json; the release column (#692): releases newest first, each with its cut, config-only mark, where it runs and waits and the environment it promotes to next, and from chant 0.124.29 its revoked mark with the rollback line and the release gates chant reads as superseded (releaseColumn.full false below it); approver fields as /api/workspace/gates; a chant below 0.124.28 is refused with refusal code chant-too-old" },
@@ -3403,7 +3397,7 @@ export function createApp(
         // them (the app projects), and only the composed picture has both.
         if (logical) {
           const logicalBefore = ir.nodes.length;
-          const { ir: projected, byContainer: joined, namespaceBoxes } = projectTopology(ir, metaEnv ?? undefined, estateContext, await estateSourceRoots(opts));
+          const { ir: projected, byContainer: joined, namespaceBoxes } = projectTopology(ir, metaEnv ?? undefined, estateContext, await estateSourceRoots(opts), existsSync);
           const byContainer = simplifiedEstateNesting(joined, ir, namespaceBoxes);
           // #234's free rider, the logical lens's half (pinhole#119): the same
           // detector as `markOperatorHome` above, run again against the box
@@ -3515,7 +3509,7 @@ export function createApp(
         // The kustomize lens probes relative to whatever base sourceLoc was
         // reported against — root-relative here, project-relative on the live
         // path — so hand it both (see projectKustomizeLogical's doc).
-        const { ir: projected, byContainer, namespaceBoxes } = projectTopology(base, metaEnv ?? undefined, logicalContext, [await graphPath(cfg.projectDir, opts), cfg.projectDir]);
+        const { ir: projected, byContainer, namespaceBoxes } = projectTopology(base, metaEnv ?? undefined, logicalContext, [await graphPath(cfg.projectDir, opts), cfg.projectDir], existsSync);
         // #234's free rider, the logical lens's half (pinhole#119): this route
         // never calls `markOperatorHome` on `base` (it returns before the
         // entity branch below would), so the box mark is derived straight from
@@ -4297,7 +4291,7 @@ export function createApp(
         // safe here and estateSourceRoots for the env/binding choice.
         if (logical) {
           const logicalBefore = ir.nodes.length;
-          const { ir: projected, byContainer: joined, namespaceBoxes } = projectTopology(ir, env, boundContext, await estateSourceRoots(query));
+          const { ir: projected, byContainer: joined, namespaceBoxes } = projectTopology(ir, env, boundContext, await estateSourceRoots(query), existsSync);
           const byContainer = simplifiedEstateNesting(joined, ir, namespaceBoxes);
           // #234's free rider, the logical lens's half (pinhole#119) — see
           // /api/graph's estate branch.
@@ -4519,7 +4513,7 @@ export function createApp(
         const projectionInput = addClusterAnchorEdges(await deriveGraphEdges(addK8sDeclaredEdges(ir)), boundContext);
         // #379/#380/#382 — as on the source logical path.
         applyMemberPasses(projectionInput, { detail: opts.detail });
-        const { ir: projected, byContainer, namespaceBoxes } = projectTopology(projectionInput, env, boundContext, [await graphPath(cfg.projectDir, opts), cfg.projectDir]);
+        const { ir: projected, byContainer, namespaceBoxes } = projectTopology(projectionInput, env, boundContext, [await graphPath(cfg.projectDir, opts), cfg.projectDir], existsSync);
         // #234's free rider, the logical lens's half (pinhole#119): this route
         // never calls `markOperatorHome` (it returns before the non-logical
         // continuation below would), so the box mark is derived straight from
@@ -5368,15 +5362,6 @@ export async function startServer(cfg: ServerOptions): Promise<void> {
     }
     process.exit(1);
   });
-}
-
-/** The logical nesting a multi-member estate draws, with the boxes that only
- * repeat a member or wrap a single box taken away (src/logical-simplify.ts).
- * A single project's nesting is left as its lens made it. */
-function simplifiedEstateNesting(byContainer: Record<string, string[]>, ir: GraphIR, namespaceBoxes: Record<string, string> | undefined): Record<string, string[]> {
-  const members = memberPrefixes(ir.nodes);
-  if (members.size < 2) return byContainer;
-  return simplifyNesting(byContainer, members, new Set(Object.values(namespaceBoxes ?? {})));
 }
 
 /**

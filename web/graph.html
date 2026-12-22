@@ -33,7 +33,20 @@
       .m-sides { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 10px; }
       .m-side h3, #m-answer h3 { font-size: 13px; margin: 10px 0 4px; }
       .g-muted { color: var(--muted); }
+      .g-caption { margin: 0 0 6px; color: var(--muted); font-size: 12px; line-height: 1.4; }
+      .g-caption .g-link { background: none; border: 0; padding: 0; margin: 0; color: inherit; font: inherit; text-decoration: underline; cursor: pointer; }
+      #g-about p { margin: 0 0 6px; color: var(--muted); font-size: 12px; line-height: 1.45; }
+      #g-intro code, #g-rows p code, #g-findings-note code, #g-about code, .g-table code { font: 0.95em var(--font-mono, monospace); padding: 0 3px; border-radius: 3px; background: color-mix(in srgb, currentColor 9%, transparent); }
+      .g-schema summary { cursor: pointer; font-weight: 600; margin-top: 12px; }
+      .g-table { margin: 6px 0; font-size: 12px; line-height: 1.6; color: var(--muted); }
+      .g-table b { font-family: var(--font-mono, monospace); color: var(--fg); }
+      th[title] { text-decoration: underline dotted; cursor: help; }
+      #g-intro { flex-basis: 100%; max-width: 110ch; margin: 0; }
       table { border-collapse: collapse; width: 100%; font: 12px/1.35 var(--font-mono); display: block; overflow-x: auto; }
+      td.g-message { min-width: 26ch; font-family: var(--font-ui, system-ui, sans-serif); line-height: 1.45; overflow-wrap: break-word; }
+      td.g-message code { font: 0.95em var(--font-mono, monospace); padding: 0 3px; border-radius: 3px; background: color-mix(in srgb, currentColor 9%, transparent); }
+      td:has(wbr) { min-width: 17ch; }
+      td.g-id span { display: block; max-width: 12ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
       th, td { border-bottom: 1px solid var(--line); padding: 4px 6px; text-align: left; vertical-align: top; }
       /* behold#1204: the answer's drawing at its own size (it fits what it draws), smaller only when the page is narrower. */
       #g-draw svg { max-width: 100%; height: auto; display: block; }
@@ -90,21 +103,29 @@
         <span id="g-counts" class="g-muted"></span>
         <button id="g-read-again" type="button" title="Read the project and the local index stores again" style="margin: 0">Read again</button>
         <a id="g-back" href="/">Back to the estate</a>
+        <p id="g-intro" class="g-caption"></p>
       </header>
       <section>
         <h2>Cypher <a id="g-engine-badge" class="engine-badge" href="https://ladybugdb.com/" target="_blank" rel="noopener noreferrer" title="LadybugDB answers these queries (opens in a new tab)"><img src="./vendors/ladybugdb.png" width="22" height="22" alt="LadybugDB" /></a></h2>
+        <p class="g-caption"><span data-caption="cypher"></span> <button id="g-example" class="g-link" type="button"></button></p>
         <form id="g-cypher-form">
           <textarea id="g-cypher" spellcheck="false" aria-label="Cypher query">MATCH (a:Resource)-[:KNOWN_AS]->(c:CloudId)&lt;-[:KNOWN_AS]-(b:Resource) WHERE a.scopeKey &lt;&gt; b.scopeKey RETURN a.key, b.key, c.value LIMIT 50</textarea>
           <input id="g-params" placeholder='Values for the query&#39;s $names, as JSON, such as {"k": "aws_s3_bucket"}' aria-label="Parameters" />
           <button type="submit">Ask</button>
         </form>
         <h2 style="margin-top: 14px">Start from a resource</h2>
+        <p class="g-caption" data-caption="resolve"></p>
         <form id="g-resolve-form">
           <input id="g-ref" placeholder="A name, an IR id, a block address or a cloud id" aria-label="Resource" />
           <button type="submit">Resolve</button>
         </form>
         <ul id="g-candidates"></ul>
         <div id="g-templates"></div>
+        <div id="g-findings">
+          <h2 id="g-findings-title" style="margin-top: 14px">About the findings</h2>
+          <p id="g-findings-note" class="g-caption"></p>
+          <div id="g-finding-templates"></div>
+        </div>
         <pre id="g-error"></pre>
         <div id="d-section">
           <h2 style="margin-top: 14px">What changed between two reads</h2>
@@ -117,10 +138,12 @@
           <p id="d-hint" class="g-muted"></p>
           <pre id="d-summary"></pre>
         </div>
-        <h2 style="margin-top: 14px">Sources, and when each was read</h2>
+        <h2 style="margin-top: 14px">Sources</h2>
+        <p class="g-caption" data-caption="sources"></p>
         <pre id="g-sources"></pre>
         <pre id="g-notes"></pre>
         <div id="g-pairing"></div>
+        <details class="g-schema"><summary>What is in here</summary><div id="g-schema"></div></details>
       </section>
       <section id="m-section" hidden>
         <h2>Two estates side by side</h2>
@@ -133,7 +156,8 @@
         <div id="m-answer"></div>
       </section>
       <section>
-        <h2>Answer <a id="g-link" hidden>open in the estate view</a></h2>
+        <h2><span id="g-asked">Answer</span> <a id="g-link" hidden>open in the estate view</a></h2>
+        <div id="g-about"></div>
         <div id="g-draw"></div>
         <div id="g-rows"></div>
       </section>

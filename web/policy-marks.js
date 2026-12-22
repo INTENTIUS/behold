@@ -150,13 +150,18 @@ export function placeFinding(finding, place, drawn) {
  * denials' and warnings' places. A card with a denial takes the failed tone; one with only warnings the warning tone.
  * Each card's findings carry what the Inspect pane shows: message, rule, resource, engine and the view's root.
  */
-export function policyMarks(views, ctx) {
-  const drawn = ctx.drawn instanceof Set ? ctx.drawn : new Set(ctx.drawn || []);
+export function policyMarks(views, given) {
+  // A resource stacked into one card with others like it (src/stack-lens.ts `_stackOf`) is drawn, on that card.
+  const stacked = new Map();
+  for (const n of given.nodes || []) for (const m of (n.attrs && Array.isArray(n.attrs._stackOf) && n.attrs._stackOf) || []) if (m && m.id) stacked.set(m.id, n.id);
+  const drawn = new Set([...(given.drawn || []), ...stacked.keys()]);
+  const ctx = { ...given, drawn };
   const nodes = {};
   const places = (views || []).map((view) => {
     const place = viewPrefix(view, ctx);
     const at = (kind) => (f) => {
-      const p = placeFinding(f, place, drawn);
+      const at = placeFinding(f, place, drawn);
+      const p = at.node && stacked.has(at.node) ? { node: stacked.get(at.node) } : at;
       if (p.node) {
         const m = (nodes[p.node] ??= { tone: "warning", denials: [], warnings: [] });
         m[kind].push({ message: f.message, rule: f.rule || null, resource: f.resource, engine: view.engine || null, root: view.root, ...findingExtras(view, f) });
@@ -171,19 +176,41 @@ export function policyMarks(views, ctx) {
 
 const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
 
+/** An empty mark for a card. */
+const blank = () => ({ tone: "warning", denials: [], warnings: [] });
+
+/**
+ * `marks` with the cards that carry something besides a policy verdict: a lint error (`attrs._lint`, on the node), and
+ * an audit's findings by card id (web/audit-panel.js). They take the same ring, and a word of their own in the tag.
+ */
+export function withCardFindings(marks, nodes, audit = {}) {
+  const out = { ...marks.nodes };
+  const on = (id) => (out[id] = out[id] && !marks.nodes[id] ? out[id] : { ...blank(), ...(out[id] || {}) });
+  for (const n of nodes || []) {
+    const lint = n.attrs && Array.isArray(n.attrs._lint) ? n.attrs._lint : [];
+    if (lint.length) Object.assign(on(n.id), { lint, tone: "failed" });
+  }
+  for (const [id, found] of Object.entries(audit)) {
+    const m = Object.assign(on(id), { audit: found });
+    if (found.some((f) => f.severity === "error")) m.tone = "failed";
+  }
+  return { ...marks, nodes: out };
+}
+
 /** The tag on a marked card: its counts. */
 export function markTag(m) {
-  return [m.denials.length ? plural(m.denials.length, "denial") : "", m.warnings.length ? plural(m.warnings.length, "warning") : ""].filter(Boolean).join(" · ");
+  const n = (list, word) => (list && list.length ? plural(list.length, word) : "");
+  return [n(m.denials, "denial"), n(m.warnings, "warning"), n(m.lint, "lint error"), n(m.audit, "audit finding")].filter(Boolean).join(" · ");
 }
 
 /** The card's tooltip: each finding on one line. */
 export function markTitle(m) {
-  return [...m.denials.map((f) => `denied: ${f.message}`), ...m.warnings.map((f) => `warning: ${f.message}`)].join("\n");
+  return [...m.denials.map((f) => `denied: ${f.message}`), ...m.warnings.map((f) => `warning: ${f.message}`), ...(m.lint || []).map((f) => `lint ${f.ruleId}: ${f.message}`), ...(m.audit || []).map((f) => `audit ${f.ruleId}: ${f.message}`)].join("\n");
 }
 
 /** The legend's rows, only for the tones on the graph. */
 export function markLegend(marks) {
-  const tones = new Set(Object.values(marks.nodes).map((m) => m.tone));
+  const tones = new Set(Object.values(marks.nodes).filter((m) => m.denials.length || m.warnings.length).map((m) => (m.denials.length ? "failed" : "warning")));
   return [
     { tone: "failed", label: "denied" },
     { tone: "warning", label: "warnings only" },

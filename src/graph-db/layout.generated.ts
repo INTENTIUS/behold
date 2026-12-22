@@ -240,6 +240,92 @@ export const GRAPH_LAYOUT = {
           "from": "behold"
         }
       ]
+    },
+    {
+      "kind": "node",
+      "name": "Finding",
+      "primaryKey": "id",
+      "columns": [
+        {
+          "name": "id",
+          "type": "STRING",
+          "from": "behold"
+        },
+        {
+          "name": "rule",
+          "type": "STRING",
+          "from": "behold"
+        },
+        {
+          "name": "ruleFile",
+          "type": "STRING",
+          "from": "behold"
+        },
+        {
+          "name": "outcome",
+          "type": "STRING",
+          "from": "behold",
+          "values": [
+            "deny",
+            "warn"
+          ]
+        },
+        {
+          "name": "message",
+          "type": "STRING",
+          "from": "behold"
+        },
+        {
+          "name": "address",
+          "type": "STRING",
+          "from": "behold"
+        },
+        {
+          "name": "plan",
+          "type": "STRING",
+          "from": "behold"
+        },
+        {
+          "name": "policy",
+          "type": "STRING",
+          "from": "behold"
+        },
+        {
+          "name": "root",
+          "type": "STRING",
+          "from": "behold"
+        },
+        {
+          "name": "matched",
+          "type": "BOOLEAN",
+          "from": "behold"
+        },
+        {
+          "name": "unmatchedWhy",
+          "type": "STRING",
+          "from": "behold"
+        },
+        {
+          "name": "checkedAt",
+          "type": "STRING",
+          "from": "behold"
+        }
+      ]
+    },
+    {
+      "kind": "rel",
+      "name": "FLAGS",
+      "from": {
+        "table": "Finding",
+        "variable": "f",
+        "param": "finding"
+      },
+      "to": {
+        "table": "Resource",
+        "variable": "r",
+        "param": "resource"
+      },
+      "columns": []
     }
   ],
   "enums": {
@@ -314,12 +400,16 @@ export const GRAPH_LAYOUT = {
     "CREATE NODE TABLE Resource(key STRING, source STRING, scopeKey STRING, version STRING, id STRING, kind STRING, lexicon STRING, listedType STRING, location STRING, nativeId STRING, name STRING, address STRING, ownership STRING, engineOwnership STRING, attrs STRING, tags STRING, facts STRING, observedAt STRING, PRIMARY KEY(key))",
     "CREATE NODE TABLE CloudId(value STRING, kind STRING, PRIMARY KEY(value))",
     "CREATE REL TABLE KNOWN_AS(FROM Resource TO CloudId)",
-    "CREATE REL TABLE REF(FROM Resource TO Resource, kind STRING, viaAttr STRING, toAttr STRING, grain STRING, origin STRING, rule STRING, relation STRING, ambiguous BOOLEAN)"
+    "CREATE REL TABLE REF(FROM Resource TO Resource, kind STRING, viaAttr STRING, toAttr STRING, grain STRING, origin STRING, rule STRING, relation STRING, ambiguous BOOLEAN)",
+    "CREATE NODE TABLE Finding(id STRING, rule STRING, ruleFile STRING, outcome STRING, message STRING, address STRING, plan STRING, policy STRING, root STRING, matched BOOLEAN, unmatchedWhy STRING, checkedAt STRING, PRIMARY KEY(id))",
+    "CREATE REL TABLE FLAGS(FROM Finding TO Resource)"
   ],
   "inserts": {
     "Resource": "CREATE (:Resource {key: $key, source: $source, scopeKey: $scopeKey, version: $version, id: $id, kind: $kind, lexicon: $lexicon, listedType: $listedType, location: $location, nativeId: $nativeId, name: $name, address: $address, ownership: $ownership, engineOwnership: $engineOwnership, attrs: $attrs, tags: $tags, facts: $facts, observedAt: $observedAt})",
     "CloudId": "CREATE (:CloudId {value: $value, kind: $kind})",
     "KNOWN_AS": "MATCH (r:Resource {key: $key}), (c:CloudId {value: $value}) CREATE (r)-[:KNOWN_AS]->(c)",
-    "REF": "MATCH (a:Resource {key: $from}), (b:Resource {key: $to}) CREATE (a)-[:REF {kind: $kind, viaAttr: $viaAttr, toAttr: $toAttr, grain: $grain, origin: $origin, rule: $rule, relation: $relation, ambiguous: $ambiguous}]->(b)"
+    "REF": "MATCH (a:Resource {key: $from}), (b:Resource {key: $to}) CREATE (a)-[:REF {kind: $kind, viaAttr: $viaAttr, toAttr: $toAttr, grain: $grain, origin: $origin, rule: $rule, relation: $relation, ambiguous: $ambiguous}]->(b)",
+    "Finding": "CREATE (:Finding {id: $id, rule: $rule, ruleFile: $ruleFile, outcome: $outcome, message: $message, address: $address, plan: $plan, policy: $policy, root: $root, matched: $matched, unmatchedWhy: $unmatchedWhy, checkedAt: $checkedAt})",
+    "FLAGS": "MATCH (f:Finding {id: $finding}), (r:Resource {key: $resource}) CREATE (f)-[:FLAGS]->(r)"
   }
 } as const satisfies GraphLayout;

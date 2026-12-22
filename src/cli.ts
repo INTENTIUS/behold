@@ -52,7 +52,7 @@ Usage:
   behold export [project-dir] [--out <dir>] [--env <name>] [--name <worker>] [--emulator]
                 [--terragucci <src> [--terragucci-project <p>] [--reports-base <rel>]] [--no-source]
                 [--yodel-report <file|dir>] [--open-env <env>] [--open-zoom <zoom>] [--note <text>] [--q <query>…]
-                [--count-by <kind|module|attr:name>] [--plan] [--graphdb] [--cold-start[=state|stateless]]
+                [--count-by <kind|module|attr:name>] [--plan] [--graphdb [--check <plan>… [--policy <path>]]] [--cold-start[=state|stateless]]
                 [--publish s3://<bucket>/<prefix>/views/<name> [--commit <sha>] [--keep <n>]]
   behold serve <project-dir…> [--port <n>] [--host <addr>] [--allow-host <name,…>] [--hud <url>] [--env <name>] [--yodel-live] [--poll <secs>] [--local]
                 [--public] [--terragucci <src> [--terragucci-project <p>] [--terragucci-poll <secs>] [--terragucci-runs <src>]]
@@ -397,6 +397,12 @@ Options:
                       and LadybugDB's WebAssembly build, so the bundle's /graph
                       page answers Cypher, resolve and templates in the browser
                       with the same read-only rules as serve. Adds about 23.5 MiB.
+  --check <plan>      export only, with --graphdb, repeatable: check this saved
+                      show -json plan (a path in the project) against the
+                      project's policies and carry the findings in the rows,
+                      so the bundle's /graph page can be asked about them.
+  --policy <path>     export only, with --check: the policy file or directory,
+                      relative to the project (default policy).
   --cold-start[=state|stateless]
                       export only: write the cold-start result as a deck of
                       pages, cold-start.html: before and after first, then each
@@ -1287,6 +1293,8 @@ async function runExportCmd(rest: string[]): Promise<void> {
   let countBy: string | undefined;
   let plan = false;
   let graphdb = false;
+  const checks: string[] = [];
+  let policy: string | undefined;
   let coldStart = false;
   let coldStartEnding: "state" | "stateless" | undefined;
   for (let i = 0; i < rest.length; i++) {
@@ -1299,6 +1307,8 @@ async function runExportCmd(rest: string[]): Promise<void> {
     else if (a === "--count-by") countBy = rest[++i] ?? "";
     else if (a === "--plan") plan = true;
     else if (a === "--graphdb") graphdb = true;
+    else if (a === "--check") checks.push(rest[++i] ?? "");
+    else if (a === "--policy") policy = rest[++i] ?? "";
     else if (a === "--cold-start") coldStart = true;
     else if (a.startsWith("--cold-start=")) {
       const e = a.slice("--cold-start=".length);
@@ -1355,6 +1365,19 @@ async function runExportCmd(rest: string[]): Promise<void> {
   const settledCountBy = settleCountBy(countBy);
   if ("error" in settledCountBy) {
     process.stderr.write(`behold export: ${settledCountBy.error}\n`);
+    process.exit(2);
+  }
+  const badCheck = checks.some((p) => !p || p.startsWith("--"))
+    ? "--check needs a saved show -json plan, as a path in the project"
+    : policy !== undefined && (!policy || policy.startsWith("--"))
+      ? "--policy needs a policy file or directory, as a path in the project"
+      : policy !== undefined && !checks.length
+        ? "--policy needs --check"
+        : checks.length && !graphdb
+          ? "--check carries a policy check's findings in the graph pane's rows, so it needs --graphdb"
+          : undefined;
+  if (badCheck) {
+    process.stderr.write(`behold export: ${badCheck}\n`);
     process.exit(2);
   }
   if ((terragucciProject || reportsBase !== undefined) && !terragucci) {
@@ -1450,6 +1473,8 @@ async function runExportCmd(rest: string[]): Promise<void> {
       ...(settledCountBy.countBy ? { countBy: settledCountBy.countBy } : {}),
       ...(plan ? { plan } : {}),
       ...(graphdb ? { graphdb } : {}),
+      ...(checks.length ? { checks } : {}),
+      ...(policy !== undefined ? { policy } : {}),
       ...(coldStart ? { coldStart } : {}),
       ...(coldStartEnding ? { coldStartEnding } : {}),
       ...(destination ? { history: true } : {}),

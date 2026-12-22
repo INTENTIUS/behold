@@ -1,0 +1,11 @@
+{
+  "AWSTemplateFormatVersion": "2010-09-09",
+  "Resources": {
+    "Events": { "Type": "AWS::SNS::Topic" },
+    "Inbox": { "Type": "AWS::SQS::Queue" },
+    "Feed": {
+      "Type": "AWS::SNS::Subscription",
+      "Properties": { "Protocol": "sqs", "TopicArn": { "Ref": "Events" }, "Endpoint": { "Fn::GetAtt": ["Inbox", "Arn"] } }
+    }
+  }
+}

@@ -1,0 +1,46 @@
+{
+  "demos": [
+    {
+      "name": "shop-terraform",
+      "title": "A shop on AWS, in Terraform: three things in it are denied",
+      "description": "Two services, their queues, buckets and network over a shared platform root. A bucket and a port are left open; the saved plan and the shop's rules show which.",
+      "dir": "example-shop-terraform",
+      "check": {
+        "plan": "plans/prod.json",
+        "policy": "policy"
+      },
+      "fixed": "shop-terraform-fixed"
+    },
+    {
+      "name": "shop-terraform-fixed",
+      "title": "The shop, repaired: the same check passes",
+      "description": "The same shop with its four faults repaired, and its own saved plan. The same rules deny nothing.",
+      "dir": "example-shop-terraform-fixed",
+      "check": {
+        "plan": "plans/prod.json",
+        "policy": "policy"
+      },
+      "broken": "shop-terraform"
+    },
+    {
+      "name": "shop-chant",
+      "title": "The same shop, in TypeScript: caught before there is a plan",
+      "description": "The same resources and faults, written as a chant project. Its lint finds three errors in the source.",
+      "dir": "example-shop-chant",
+      "fixed": "shop-chant-fixed"
+    },
+    {
+      "name": "shop-chant-fixed",
+      "title": "The TypeScript shop, repaired: lint finds no errors",
+      "description": "The same resources with the same four repairs.",
+      "dir": "example-shop-chant-fixed",
+      "broken": "shop-chant"
+    },
+    {
+      "name": "terraform-estate",
+      "title": "A Terraform estate",
+      "description": "A platform root, a production root and the service module it calls.",
+      "dir": "example-terraform-estate"
+    }
+  ]
+}

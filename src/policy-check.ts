@@ -10,7 +10,8 @@
  * Each message, rule and resource in the verdict has every value the plan
  * marks sensitive replaced (src/plan-redact.ts).
  *
- * Nothing is kept: the plan and the verdict live for the one call. behold
+ * The plan lives for the one call; the serve holds the verdict in memory for
+ * the graph pane (src/graph-db/policy-checks.ts). behold
  * writes nothing in the project or its cache and logs nothing of the plan.
  * It does not run `terraform plan` or `show`, and does not read a binary plan.
  */

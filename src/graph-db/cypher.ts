@@ -103,13 +103,13 @@ export function parseParams(raw: string | null | undefined): Record<string, unkn
 }
 
 /** The DDL and the insert statement per table for one layout, in build order. */
-export function statementsFor(layout: Pick<GraphLayout, "ddl" | "inserts">): { ddl: readonly string[]; inserts: { resource: string; cloudId: string; knownAs: string; ref: string } } {
+export function statementsFor(layout: Pick<GraphLayout, "ddl" | "inserts">): { ddl: readonly string[]; inserts: { resource: string; cloudId: string; knownAs: string; ref: string }; insert: (table: string) => string } {
   const ins = (t: string): string => {
     const s = layout.inserts[t];
     if (!s) throw new Error(`graph build: the layout has no ${t} table`);
     return s;
   };
-  return { ddl: layout.ddl, inserts: { resource: ins("Resource"), cloudId: ins("CloudId"), knownAs: ins("KNOWN_AS"), ref: ins("REF") } };
+  return { ddl: layout.ddl, inserts: { resource: ins("Resource"), cloudId: ins("CloudId"), knownAs: ins("KNOWN_AS"), ref: ins("REF") }, insert: ins };
 }
 
 /** A value from LadybugDB as JSON: bigints as numbers (or strings past 2^53), nodes and rels as their properties. */
@@ -228,4 +228,7 @@ export async function loadRows(engine: BuildEngine, rows: LoadedRows): Promise<v
   await run(st.inserts.cloudId, rows.cloudIds);
   await run(st.inserts.knownAs, rows.knownAs);
   await run(st.inserts.ref, rows.refs);
+  // Only a layout that has the tables can hold findings: a graphdb.json written before them carries neither.
+  if (rows.findings?.length) await run(st.insert("Finding"), rows.findings);
+  if (rows.flags?.length) await run(st.insert("FLAGS"), rows.flags);
 }

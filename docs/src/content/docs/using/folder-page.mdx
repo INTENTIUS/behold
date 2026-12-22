@@ -1,14 +1,23 @@
 ---
 title: Open a folder in the browser
-description: Draw a Terraform or OpenTofu folder and check a saved plan from a web page, with nothing installed. What stays on your machine, and what needs behold serve.
+description: Draw a folder of infrastructure code, audit it and check a saved plan from a web page, with nothing installed. What stays on your machine, and what needs behold serve.
 ---
 
 import { Aside } from '@astrojs/starlight/components';
 
 Open [behold.intentius.workers.dev](https://behold.intentius.workers.dev),
-pick a Terraform or OpenTofu folder on your machine, and see the graph
-`behold serve` draws for it. Nothing is installed. Nothing is added to the
-folder.
+pick a folder on your machine, and see the graph `behold serve` draws for its
+files. Nothing is installed. Nothing is added to the folder.
+
+The page draws:
+
+- Terraform and OpenTofu roots, Terragrunt units and choudoufu estates,
+- Kubernetes manifests, Argo CD Applications and Flux Kustomizations,
+- kustomizations and Helm charts, rendered in the page,
+- CloudFormation templates and a CDK app's `cdk.out`,
+- a Pulumi project that holds a `stack-export.json`,
+- chant projects and workspaces, whose TypeScript runs in a sandboxed frame,
+- a folder that mixes them.
 
 ## Open a folder
 
@@ -16,9 +25,8 @@ folder.
 2. Click **Open a folder** and choose the folder.
 3. The graph draws. The page says how many files it read.
 
-Choose the folder that holds your roots. The page finds each directory with a
-`terraform` or `provider` block beside a resource, data or module block, and
-draws it the way `behold serve` does.
+Choose the folder you would give `behold serve`. The page finds what is in it
+the same way.
 
 Your browser may call the pick an upload. No file leaves the page.
 
@@ -28,8 +36,10 @@ The page reads and checks in your browser. The host serves static files and
 receives no part of your folder.
 
 - The folder is opened read-only. The page never writes to it.
-- It reads only Terraform files, saved plans and policy files. It stores no file
-  text. Chrome and Edge keep a handle to the folder so they can offer to reopen
+- It reads configuration: Terraform, YAML, JSON, SQL and templates, every text
+  file of a chart or a kustomization, and TypeScript when the folder holds a
+  chant project. A saved plan or a policy is read when you check it. A `.env`
+  file, a private key and a state file are never read. It stores no file text. Chrome and Edge keep a handle to the folder so they can offer to reopen
   it.
 - The page is served with a content security policy that allows loads from its
   own address only, with no inline scripts. Its connections go to its own
@@ -44,9 +54,30 @@ receives no part of your folder.
 | Chrome, Edge | The page follows them and redraws. | **Open *name* again** reopens the last folder after one permission prompt. |
 | Firefox, Safari | Click **Pick again** to redraw. | Pick the folder again. |
 
-Following stops when the folder holds more than 2,000 Terraform, plan and
-policy files. The page says so and the graph stays as drawn. Click **Pick
+Following stops when the folder holds more than 2,000 files the page reads. The page says so and the graph stays as drawn. Click **Pick
 again** to redraw.
+
+## Kustomizations, charts and chant projects
+
+The page downloads a renderer the first time a folder needs one: about 4 MB for
+kustomize and 11 MB for Helm. A base or a chart that a folder names by URL is
+not fetched. The page names it, and the rest of the folder draws.
+
+A chant project is bundled and run in a sandboxed frame with no network and no
+environment variables. Its lexicons' lint checks run too, and ring the cards
+they name. The rules over TypeScript source run in `behold serve`.
+
+## Audit the files
+
+Open the **Audit** tab. The page runs the checks `chant audit` runs over the
+folder's files, and lists each finding with its rule, its file and what to do.
+A finding on a drawn resource rings its card. Where chant can write the fix,
+the opened finding shows the diff. Nothing applies it. `behold serve` has the same tab,
+answered by the project's own chant 0.81.0 or newer, without the diffs.
+
+A workspace's members and a chant project's TypeScript are not audited. Saved
+plans, and files whose names say they hold credentials or state, are not read
+here, so a secret in one is not reported.
 
 ## Check a plan
 
@@ -67,7 +98,7 @@ terraform show -json p > plans/dev.json
 4. Click **Check**.
 
 A denial shows its rule, its resource and its message, and rings its card on
-the graph. Open the action pill under a finding to see what the plan changes
+the graph. Open a finding to read all of its message and what the plan changes
 on that resource. The tab and its marks are the ones in
 [Check a plan against your policies](/behold/using/policy/), which also lists the
 refusals. Verdicts from terragucci's reports appear in `behold serve`; that
@@ -94,14 +125,18 @@ JSON are refused with chant's own message.
 
 ## What the page does not do
 
-- No lint marks are drawn. The page says so beside the graph.
-- Only the graph and the Policy tab read the folder. Other views answer "not in this
+- Lint marks are drawn for chant projects only. The page says so beside the graph.
+- Only the graph, the Audit tab, the Policy tab and **Ask the graph** read the folder. Other views answer "not in this
   view".
 - Nothing writes, deploys or approves. Every request that is not a read
   answers "this page is read-only".
-- Terragrunt units and choudoufu estate roots are not drawn. The page names them, for example "2 Terragrunt units (live/a, live/b) not drawn in this
-  view."
-- A chant project is not read. The page says `behold serve` draws it.
+- Nothing asks a cloud, a cluster, git or an engine: no live state, drift or
+  history. A choudoufu estate is drawn from its files, without the engine's
+  ownership.
+- A Pulumi project with no `stack-export.json` is named and not drawn.
+- What a chant project's config adds from other files, such as
+  `kustomize.roots`, is left out. The page says so.
+- Members in another repository are named and not fetched.
 - A module outside the picked folder, or from a registry or git source, is not
   read. The page names each one.
 
@@ -109,7 +144,8 @@ JSON are refused with chant's own message.
 
 Run `npx @intentius/behold serve .` for any of these:
 
-- lint marks, the other views, or a chant project,
+- live state, drift, applies, MCP tools or the other views,
+- lint marks on folders that are not chant projects,
 - a policy that imports another package or a Node built-in.
 
 [Look at a Terraform estate](/behold/using/terraform/) covers it.

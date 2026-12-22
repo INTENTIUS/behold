@@ -1,0 +1,14 @@
+{
+  "fixture": "argo",
+  "detail": 2,
+  "nodes": [
+    "apps/apps/applicationWeb",
+    "web/web/configMapWebConfig",
+    "web/web/deploymentWeb",
+    "web/web/serviceWeb"
+  ],
+  "edges": [
+    "web/web/deploymentWeb -> web/web/configMapWebConfig",
+    "web/web/serviceWeb -> web/web/deploymentWeb"
+  ]
+}

@@ -1,0 +1,13 @@
+{
+  "fixture": "manifests",
+  "detail": 2,
+  "nodes": [
+    "root/root/configMapWebConfig",
+    "root/root/deploymentWeb",
+    "root/root/serviceWeb"
+  ],
+  "edges": [
+    "root/root/deploymentWeb -> root/root/configMapWebConfig",
+    "root/root/serviceWeb -> root/root/deploymentWeb"
+  ]
+}

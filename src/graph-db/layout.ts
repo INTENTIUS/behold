@@ -29,7 +29,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import type { EdgeGrain, EngineCloudId, EngineFacts, EngineMarkers } from "./types.ts";
-import type { CloudIdRow, KnownAsRow, RefRow, ResourceRow } from "./rows.ts";
+import type { CloudIdRow, FindingRow, FlagsRow, KnownAsRow, RefRow, ResourceRow } from "./rows.ts";
 import { generateLayout, layoutDiff, renderLayout, sha256, type GraphLayout, type SchemaSource } from "./layout-gen.ts";
 import { GRAPH_LAYOUT } from "./layout.generated.ts";
 
@@ -240,6 +240,9 @@ export const LAYOUT_TYPE_CHECKS: {
   cloudIdRow: Same<Column<"CloudId">, keyof CloudIdRow>;
   knownAsRow: Same<Table<"KNOWN_AS">["from"]["param"] | Table<"KNOWN_AS">["to"]["param"], keyof KnownAsRow>;
   refRow: Same<Column<"REF"> | Table<"REF">["from"]["param"] | Table<"REF">["to"]["param"], keyof RefRow>;
+  findingRow: Same<Column<"Finding">, keyof FindingRow>;
+  findingOutcome: Same<FindingRow["outcome"], Extract<Table<"Finding">["columns"][number], { name: "outcome" }>["values"][number]>;
+  flagsRow: Same<Table<"FLAGS">["from"]["param"] | Table<"FLAGS">["to"]["param"], keyof FlagsRow>;
   refOrigin: Same<RefRow["origin"], Enum<"IREdge.origin">>;
   refRelation: Same<RefRow["relation"], Enum<"IREdge.relation">>;
   edgeGrain: Same<EdgeGrain, Enum<"EdgeGrain">>;
@@ -253,6 +256,9 @@ export const LAYOUT_TYPE_CHECKS: {
   cloudIdRow: true,
   knownAsRow: true,
   refRow: true,
+  findingRow: true,
+  findingOutcome: true,
+  flagsRow: true,
   refOrigin: true,
   refRelation: true,
   edgeGrain: true,

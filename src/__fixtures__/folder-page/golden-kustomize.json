@@ -1,0 +1,26 @@
+{
+  "fixture": "kustomize",
+  "detail": 2,
+  "nodes": [
+    "base/base/configMapSettings8h87h7b6m7",
+    "base/base/deploymentWeb",
+    "base/base/namespaceDemo",
+    "base/base/serviceWeb",
+    "overlay/overlay/configMapStagingSettings8h87h7b6m7",
+    "overlay/overlay/deploymentStagingWeb",
+    "overlay/overlay/namespaceDemo",
+    "overlay/overlay/serviceStagingWeb"
+  ],
+  "edges": [
+    "base/base/deploymentWeb -> base/base/configMapSettings8h87h7b6m7",
+    "base/base/serviceWeb -> base/base/deploymentWeb",
+    "overlay/overlay/configMapStagingSettings8h87h7b6m7 -> base/base/namespaceDemo",
+    "overlay/overlay/configMapStagingSettings8h87h7b6m7 -> overlay/overlay/namespaceDemo",
+    "overlay/overlay/deploymentStagingWeb -> base/base/namespaceDemo",
+    "overlay/overlay/deploymentStagingWeb -> overlay/overlay/configMapStagingSettings8h87h7b6m7",
+    "overlay/overlay/deploymentStagingWeb -> overlay/overlay/namespaceDemo",
+    "overlay/overlay/serviceStagingWeb -> base/base/namespaceDemo",
+    "overlay/overlay/serviceStagingWeb -> overlay/overlay/deploymentStagingWeb",
+    "overlay/overlay/serviceStagingWeb -> overlay/overlay/namespaceDemo"
+  ]
+}

@@ -20,6 +20,7 @@ import { builtinModules } from "node:module";
 import { join, relative, resolve, sep } from "node:path";
 import { build, type Plugin } from "esbuild";
 import { resolvedPackage } from "../../src/terraform-member.ts";
+import { localChant, localChantConditions, localChantPlugins, localPackage } from "./local-chant.ts";
 import { CHANT_DRIVER_INTEROP, type PolicyLib } from "../../src/folder-page/own-policy-build.ts";
 
 /** The packages whose files the page carries. */
@@ -43,11 +44,15 @@ export class PolicyLibRefusal extends Error {}
 /** The carried files and specifiers, read from the packages installed beside `root`. */
 export async function policyLib(root: string): Promise<PolicyLib> {
   const from = join(root, "src");
+  const local = localChant();
   const pkgs = LIB_PACKAGES.map((name) => {
+    if (local) return { name, dir: realpathSync(localPackage(local.root, name)!.dir) };
     const p = resolvedPackage(name, from);
     if (!p) throw new PolicyLibRefusal(`${name} is not installed; run npm ci`);
     return { name, dir: realpathSync(p.dir) };
   });
+  // A checkout's sources are TypeScript: the driver's import of the built file is answered by one that re-exports the source.
+  const interopFile = local ? "src/module-interop.ts" : CHANT_DRIVER_INTEROP;
   const virtualOf = (real: string): string | undefined => {
     for (const p of pkgs) {
       const rel = relative(p.dir, real);
@@ -77,13 +82,13 @@ export async function policyLib(root: string): Promise<PolicyLib> {
         return { path: r.path };
       });
       b.onLoad({ filter: /.*/, namespace: "policy-lib" }, () => ({
-        contents: [...LIB_ENTRIES.map((s) => `export * as m${LIB_ENTRIES.indexOf(s)} from ${JSON.stringify(s)};`), `export * as interop from ${JSON.stringify(join(pkgs[0]!.dir, CHANT_DRIVER_INTEROP))};`].join("\n"),
+        contents: [...LIB_ENTRIES.map((s) => `export * as m${LIB_ENTRIES.indexOf(s)} from ${JSON.stringify(s)};`), `export * as interop from ${JSON.stringify(join(pkgs[0]!.dir, interopFile))};`].join("\n"),
         resolveDir: from,
         loader: "js",
       }));
     },
   };
-  const r = await build({ entryPoints: ["policy-lib-entry"], absWorkingDir: root, bundle: true, write: false, metafile: true, platform: "browser", format: "esm", logLevel: "silent", plugins: [plugin] });
+  const r = await build({ entryPoints: ["policy-lib-entry"], absWorkingDir: root, bundle: true, write: false, metafile: true, platform: "browser", format: "esm", logLevel: "silent", plugins: [plugin, ...localChantPlugins(local)], ...localChantConditions(local) });
   if (outside.length) throw new PolicyLibRefusal(`the chant modules a policy may import reach outside chant's packages:\n  ${outside.join("\n  ")}`);
   for (const input of Object.keys(r.metafile.inputs)) {
     if (input.startsWith("policy-lib:")) continue;
@@ -93,6 +98,7 @@ export async function policyLib(root: string): Promise<PolicyLib> {
     files[v] = readFileSync(real, "utf8");
   }
   const interop = `/node_modules/@intentius/chant/${CHANT_DRIVER_INTEROP}`;
+  if (local) files[interop] = `export * from "/node_modules/@intentius/chant/${interopFile}";`;
   if (!(interop in files)) throw new PolicyLibRefusal(`${interop} is not in the carried files`);
   return { specifiers: Object.fromEntries(Object.entries(specifiers).sort()), files: Object.fromEntries(Object.entries(files).sort()), packages: pkgs.map((p) => `/node_modules/${p.name}`) };
 }

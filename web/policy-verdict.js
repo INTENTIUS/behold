@@ -78,7 +78,9 @@ const isPolicyFile = (p) => /\.[cm]?[jt]s$/.test(p);
 /** Where the verdict came from, in one line. */
 export function sourceLine(source, now = new Date()) {
   if (source.kind === "local") {
-    const where = isPolicyFile(source.policy) ? `the policy in ${source.policy}` : `the policies in ${source.policy.replace(/\/*$/, "")}/`;
+    // A list of names is the page's ready-made sets (src/folder-page/policy-files.ts), not a folder.
+    const names = String(source.policy).split(",").map((n) => n.trim()).filter(Boolean);
+    const where = names.length > 1 ? `the ready-made sets ${names.join(", ")}` : isPolicyFile(source.policy) ? `the policy in ${source.policy}` : `the policies in ${source.policy.replace(/\/*$/, "")}/`;
     return `checked by behold at ${hhmm(source.checkedAt)} over ${source.plan} with ${where}`;
   }
   const wave = source.wave !== undefined ? ` of wave ${source.wave}` : "";

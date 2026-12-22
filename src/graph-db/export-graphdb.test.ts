@@ -460,7 +460,7 @@ describe.runIf(peer.ok)("the exported /graph page (behold#1180)", () => {
         expect(b.title, b.text).toMatch(/^Runs on behold serve; the Cypher templates run in this page\./);
       }
       expect(menu.buttons.some((b) => b.text.includes("(Cypher)") && !b.disabled)).toBe(true);
-      expect(menu.lines).toEqual([STATIC_SEARCH_LINE]);
+      expect(menu.lines).toEqual(["Saved questions. Each one runs a query and puts it in the Cypher box, where you can read it and change it.", STATIC_SEARCH_LINE]);
 
       await page.fill("#g-cypher", "MATCH (r:Resource {source: 'chant'}) RETURN r.key AS key ORDER BY key");
       await page.click("#g-cypher-form button");

@@ -45,9 +45,10 @@
  * report whether a prepared statement is read-only, and has no query
  * timeout, so neither is applied here.
  */
-import { countsOf, listedCatalog, queryAnswer, resolveAnswer, stamps, templateAnswer, type Answer, type EngineRefusal, type PaneReads, type PeerState } from "./answers.ts";
+import { countsOf, listedCatalog, queryAnswer, resolveAnswer, schemaOf, stamps, templateAnswer, type Answer, type EngineRefusal, type PaneReads, type PeerState } from "./answers.ts";
 import { loadRows, queryRefusal, readQuery, type BuildEngine, type CypherAnswer, type ReadEngine } from "./cypher.ts";
 import { LBUG_MODULE_FILE, LBUG_WORKER_FILE, catalogFromFile, isGraphDbFile, rowsFromFile, type GraphDbFile } from "./graphdb-file.ts";
+import { withFindingTemplates } from "./finding-templates.ts";
 import type { LoadedRows } from "./rows.ts";
 import { engineRefusals, type TemplateCatalog } from "./template-rules.ts";
 
@@ -222,7 +223,8 @@ export function openGraphDb(url: string | URL, opts: OpenOptions = {}): BrowserG
   let checked: Promise<TemplateCatalog> | undefined;
   const catalog = async (): Promise<{ cat: TemplateCatalog; engineChecked: boolean }> => {
     const f = await file;
-    const plain = catalogFromFile(f.catalog);
+    const loaded = await rows;
+    const plain = withFindingTemplates(catalogFromFile(f.catalog), loaded);
     try {
       const c = await conn;
       // The project's Cypher templates, prepared on this database once, as the server does when its database opens.
@@ -271,7 +273,7 @@ export function openGraphDb(url: string | URL, opts: OpenOptions = {}): BrowserG
     guard(async () => {
       const f = await file;
       const r = await rows;
-      return { status: 200, body: { peer: await peerNow(), ...f.status, counts: countsOf(r), sources: stamps(r), pairing: r.pairing ?? [], notes: r.notes } };
+      return { status: 200, body: { peer: await peerNow(), ...f.status, schema: schemaOf(f.layout), counts: countsOf(r), sources: stamps(r), pairing: r.pairing ?? [], notes: r.notes } };
     });
   // The header shows the engine's state as it is now: loading, ready, or why it failed.
   const peerNow = async (): Promise<PeerState> => (settled ? peer() : { available: false, refusal: LOADING });

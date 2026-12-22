@@ -20,8 +20,6 @@
  * is finite). The k8s NODES stay owned by the k8s lens — the composition
  * invariant every lens obeys.
  */
-import { existsSync } from "node:fs";
-import { join } from "node:path";
 import type { GraphIR } from "@intentius/chant";
 import type { LogicalProjection, ByContainer } from "./logical.ts";
 
@@ -59,7 +57,7 @@ function kustomizationRoot(bases: string[], dir: string, exists: (p: string) => 
   let current = dir;
   for (let i = 0; i < 4 && current; i++) {
     for (const base of bases) {
-      if (exists(join(base, current, "kustomization.yaml")) || exists(join(base, current, "kustomization.yml"))) {
+      if (exists(`${base}/${current}/kustomization.yaml`) || exists(`${base}/${current}/kustomization.yml`)) {
         return current;
       }
     }
@@ -80,7 +78,7 @@ function kustomizationRoot(bases: string[], dir: string, exists: (p: string) => 
 export function projectKustomizeLogical(
   ir: GraphIR,
   sourceRoots: string | string[],
-  exists: (p: string) => boolean = existsSync,
+  exists: (p: string) => boolean,
 ): LogicalProjection {
   const bases = Array.isArray(sourceRoots) ? sourceRoots : [sourceRoots];
   const k8s = ir.nodes.filter((n) => n.lexicon === "k8s");

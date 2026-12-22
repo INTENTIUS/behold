@@ -1,0 +1,11 @@
+replicas: 2
+image:
+  repository: nginx
+  tag: ""
+config:
+  greeting: hello
+cache:
+  enabled: true
+  size: 64Mi
+global:
+  team: platform

@@ -1,0 +1,17 @@
+{
+  "fixture": "pulumi",
+  "detail": 2,
+  "nodes": [
+    "root/root/aws:iam/role:Role::web",
+    "root/root/aws:iam/rolePolicy:RolePolicy::webReadsAssets",
+    "root/root/aws:s3/bucket:Bucket::assets",
+    "root/root/my:mod:Web$aws:lambda/function:Function::handler",
+    "root/root/my:mod:Web::web-app"
+  ],
+  "edges": [
+    "root/root/aws:iam/rolePolicy:RolePolicy::webReadsAssets -> root/root/aws:iam/role:Role::web",
+    "root/root/aws:iam/rolePolicy:RolePolicy::webReadsAssets -> root/root/aws:s3/bucket:Bucket::assets",
+    "root/root/my:mod:Web$aws:lambda/function:Function::handler -> root/root/aws:iam/role:Role::web",
+    "root/root/my:mod:Web$aws:lambda/function:Function::handler -> root/root/my:mod:Web::web-app"
+  ]
+}

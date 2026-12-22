@@ -1,0 +1,13 @@
+{
+  "fixture": "cloudformation",
+  "detail": 2,
+  "nodes": [
+    "root/Queue ×3",
+    "root/root/topic/Events",
+    "root/root/topic/Feed"
+  ],
+  "edges": [
+    "root/root/topic/Feed -> root/Queue ×3",
+    "root/root/topic/Feed -> root/root/topic/Events"
+  ]
+}

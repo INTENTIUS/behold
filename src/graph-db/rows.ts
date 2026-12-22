@@ -9,6 +9,8 @@
  *   REF(FROM Resource TO Resource, kind, viaAttr, toAttr, grain, origin, rule,
  *       relation, ambiguous)
  *
+ * and, for the policy checks that ran, `Finding` and FLAGS (./finding-rows.ts).
+ *
  * `key` is `<prefix>/<id>`: a chant member's name, as `chant workspace search`
  * prints `<member>/<id>`, widened to every source. An engine document takes
  * the member it sits beside, else `engine/<engine>/<estate or project/stack>`;
@@ -93,11 +95,41 @@ export interface RefRow {
   ambiguous: boolean;
 }
 
+/** One finding of a policy check over a saved plan (./finding-rows.ts), its texts redacted by the check. */
+export interface FindingRow {
+  /** `<plan>|<policy>|<outcome>|<rule>|<address>`, with `#2` and on when a rule says more than one thing of a resource: the same finding keeps it when the check runs again. */
+  id: string;
+  rule: string;
+  /** The policy file the rule came from, relative to the project, or "" where that is not certain. */
+  ruleFile: string;
+  outcome: "deny" | "warn";
+  message: string;
+  /** The resource's address as the policy gave it from the plan, or "" when it named none. */
+  address: string;
+  /** The plan and policy paths, relative to the project. */
+  plan: string;
+  policy: string;
+  /** The key prefix of the Terraform root the plan was placed in, or "" when none could be told. */
+  root: string;
+  /** Whether a Resource row is the one it names; it then has one FLAGS edge. */
+  matched: boolean;
+  /** Why none is, in the page's words, or "". */
+  unmatchedWhy: string;
+  checkedAt: string;
+}
+
+export interface FlagsRow {
+  /** A Finding's id. */
+  finding: string;
+  /** A Resource's key. */
+  resource: string;
+}
+
 /** One loaded source, and when it was read: every answer carries these (#1027 "Rules"). */
 export interface SourceStamp {
   scopeKey: string;
-  /** behold#1269: "pairs" is a pairs file, the fifth source. */
-  source: SourceKind | "pairs";
+  /** behold#1269: "pairs" is a pairs file, the fifth source; "policy" is a policy check, whose nodes are its findings and edges the resources they flag. */
+  source: SourceKind | "pairs" | "policy";
   /** chant, choudoufu, plunge, behold-lister, or the index's source name. */
   name: string;
   /** The member it belongs to, when it belongs to one. */
@@ -122,6 +154,9 @@ export interface LoadedRows {
   cloudIds: CloudIdRow[];
   knownAs: KnownAsRow[];
   refs: RefRow[];
+  /** The findings of the policy checks that ran, and the resources they flag; absent when none did. */
+  findings?: FindingRow[];
+  flags?: FlagsRow[];
   sources: SourceStamp[];
   notes: string[];
   /** The layout the rows are for; absent is the vendored one (./layout.generated.ts). */

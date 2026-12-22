@@ -14,6 +14,7 @@
  * and a few seconds after a fresh result set (web/engine-badge.js).
  */
 import { bindEngineBadge } from "./engine-badge.js";
+import { CAPTIONS, EXAMPLE, INTRO, NO_FINDINGS, QUESTIONS, SCHEMA_TITLE, TABLES, findingSourceName, findingsName, loadedLine, pictureLine } from "./graph-words.js";
 import { pairingHtml } from "./pairing-view.js";
 
 /** The route URL for a Cypher query and its parameters. */
@@ -49,6 +50,8 @@ export function candidateItems(body) {
 /** One line per source: what it is and when it was read ("declared" when nothing was read live). */
 export function sourceLines(sources) {
   return (sources ?? []).map((s) => {
+    // A policy check, lint or an audit: its nodes are its findings, its edges the resources they flag.
+    if (s.source === "policy") return `${findingSourceName(s)}: checked ${s.readAt}; ${s.nodes} finding${s.nodes === 1 ? "" : "s"}, ${s.edges} on the graph`;
     const what = `${s.member ? `${s.member}: ` : ""}${s.name}${s.version ? ` ${s.version}` : ""} (${s.source}, ${s.scopeKey})`;
     const when = s.observedAt ? `observed ${s.observedAt}` : "declared source, not observed";
     return `${what}${s.indexVersion ? `, version ${s.indexVersion}` : ""}: ${when}; loaded ${s.readAt}; ${s.nodes} nodes, ${s.edges} edges`;
@@ -407,18 +410,106 @@ export function keyName(key, known = new Map()) {
 }
 
 /**
+ * Whether every row's `address` names the resource its `key` does, so that one column can stand for both: the key ends
+ * with the address, an instance's index aside, and no two keys share one.
+ */
+export function keySaidByAddress(columns, rows) {
+  if (!columns.includes("key") || !columns.includes("address")) return false;
+  const keyOf = new Map();
+  return rows.every((r) => {
+    if (r.key === null || r.key === undefined) return true;
+    if (typeof r.key !== "string" || typeof r.address !== "string" || !r.address) return false;
+    const plain = (s) => s.replace(/\[[^\]]*\]/g, "").replaceAll("/", ".");
+    if (!`.${plain(r.key)}`.endsWith(`.${plain(r.address)}`)) return false;
+    if (keyOf.has(r.address) && keyOf.get(r.address) !== r.key) return false;
+    keyOf.set(r.address, r.key);
+    return true;
+  });
+}
+
+/** Text with what stands between backticks as `<code>`, as HTML text. */
+const codeHtml = (text) => esc(text).replace(/`([^`\n]+)`/g, "<code>$1</code>");
+
+/** The tables and columns of the graph as HTML text, from the status answer's `schema`. A column's type and values are its tooltip. */
+export function schemaHtml(schema) {
+  return (schema ?? [])
+    .map((t) => {
+      const shape = t.from ? `(${t.from})-[:${t.name}]->(${t.to})` : `(:${t.name})`;
+      const about = Object.prototype.hasOwnProperty.call(TABLES, t.name) ? ` ${esc(TABLES[t.name])}` : "";
+      const cols = t.columns.map((c) => `<code title="${esc(c.values ? `${c.type}: ${c.values.join(", ")}` : c.type)}">${esc(c.name)}</code>`).join(" ");
+      return `<div class="g-table"><b>${esc(shape)}</b>${about}${cols ? `<div>${cols}</div>` : ""}</div>`;
+    })
+    .join("");
+}
+
+/** What stands above an answer, as HTML text: what the question answers. What a column holds is its header's tooltip. */
+export function aboutHtml(says) {
+  return says ? `<p>${esc(says)}</p>` : "";
+}
+
+/** The columns that say which resource a row is about, not something about it. */
+const SAYS_WHICH = new Set(["key", "name"]);
+/** Whether every row says nothing beyond the resource it is about: its other columns are all empty. */
+export function saysNothing(columns, rows) {
+  const about = (columns ?? []).filter((c) => !SAYS_WHICH.has(c));
+  const empty = (v) => v === null || v === undefined || v === "" || (typeof v === "object" && !Object.values(v).some((x) => !empty(x)));
+  return about.length > 0 && rows.length > 0 && rows.every((r) => about.every((c) => empty(r[c]) || r[c] === "[]" || r[c] === "{}"));
+}
+
+/** A type cut to fit beside a name: words leave from the second on, so its start and its end stay. */
+function shortType(type, room) {
+  const words = type.split("_");
+  while (words.length > 2 && words.join("_").length > room) words.splice(1, 1);
+  return words.join("_");
+}
+/** A dot's label, `type name`: two resources of one name are told apart. Terraform's type is in the key, without its provider's prefix; another source's is the end of its kind. */
+export function dotLabel(n, most = 32) {
+  const name = String(n.name || n.key);
+  const block = /(?:^|[./])(?:data\.)?([a-z0-9]+)_([a-z0-9_]+)\.([^./]+)$/.exec(n.key || "");
+  if (block && block[3].replace(/\[.*$/, "") === name.replace(/\[.*$/, "")) return `${shortType(block[2], most - name.length - 1)} ${name}`;
+  const parts = String(n.kind || "").split("::");
+  if (parts.length < 3 || parts[0] === "Terraform") return name;
+  const type = parts.slice(-2).join(" ");
+  return `${type} ${name}`.length <= most ? `${type} ${name}` : `${parts.at(-1)} ${name}`;
+}
+
+/** What an answer with no rows says: what it means and what to do next. */
+export function emptyText({ question, cypher = "", findings = 0, where = "serve" }) {
+  // The question is offered with no finding loaded only once a policy check ran.
+  if (!findings && question === "findings-denied") return NO_FINDINGS.checked;
+  if (!findings && /\b(Finding|FLAGS)\b/.test(cypher)) return NO_FINDINGS[where];
+  const none = question && QUESTIONS[question]?.none;
+  return none ?? `No rows: nothing in the graph matches. “${SCHEMA_TITLE}” lists the names a query can use.`;
+}
+
+/**
  * A table of the answer's rows as HTML text. With `keys` (behold#1206, the
  * columns that hold graph keys, {@link keyColumns}), each of those cells
- * shows {@link keyName} over `known`, with the whole key on hover.
+ * shows {@link keyName} over `known`, with the whole key on hover. A policy
+ * finding's `message` is prose: it wraps, with its `code` set apart. Its id, in
+ * `finding`, is cut on the page and whole on hover and when copied. `meanings`
+ * (column to words) are the headers' tooltips. With `foldKey`, a `key` column
+ * whose `address` says the same is left out ({@link keySaidByAddress}), the key
+ * then being the row's and its address's tooltip.
  */
-export function rowsTable(columns, rows, { keys = [], known = new Map() } = {}) {
+export function rowsTable(columns, rows, { keys = [], known = new Map(), meanings = {}, foldKey = false } = {}) {
   if (!rows?.length) return "<p class=\"g-muted\">No rows.</p>";
   const cell = (v) => esc(typeof v === "string" ? v : JSON.stringify(v));
   const isKey = new Set(keys);
-  const head = columns.map((c) => `<th>${esc(c)}</th>`).join("");
+  const fold = foldKey && keySaidByAddress(columns, rows);
+  const shown = fold ? columns.filter((c) => c !== "key") : columns;
+  const means = (c) => (Object.prototype.hasOwnProperty.call(meanings, c) ? ` title="${esc(meanings[c])}"` : "");
+  const head = shown.map((c) => `<th${means(c)}>${esc(c)}</th>`).join("");
   // Each cell's whole value on hover too, for a page that cuts long cells short (behold#1190, the ask demo).
-  const td = (c, v) => (isKey.has(c) && typeof v === "string" ? `<td class="g-key" title="${cell(v)}">${esc(keyName(v, known))}</td>` : `<td title="${cell(v)}">${cell(v)}</td>`);
-  const body = rows.map((r) => `<tr>${columns.map((c) => td(c, r[c])).join("")}</tr>`).join("");
+  // Beside a message, an address breaks after its separators, so the message keeps the width.
+  const breaks = columns.includes("message") ? (html) => html.replace(/[./_]+(?=[^./_\s])/g, "$&<wbr>") : (html) => html;
+  const td = (c, v, r) => {
+    if (fold && c === "address" && r.key) return `<td title="${cell(r.key)}">${breaks(cell(v))}</td>`;
+    if (typeof v === "string" && c === "message") return `<td class="g-message">${cell(v).replace(/[^\s`]{24,}/g, breaks).replace(/`([^`\n]+)`/g, "<code>$1</code>")}</td>`;
+    if (typeof v === "string" && c === "finding") return `<td class="g-id" title="${cell(v)}"><span>${cell(v)}</span></td>`;
+    return isKey.has(c) && typeof v === "string" ? `<td class="g-key" title="${cell(v)}">${esc(keyName(v, known))}</td>` : `<td title="${cell(v)}">${breaks(cell(v))}</td>`;
+  };
+  const body = rows.map((r) => `<tr${fold && r.key ? ` title="${cell(r.key)}"` : ""}>${shown.map((c) => td(c, r[c], r)).join("")}</tr>`).join("");
   return `<table><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table>`;
 }
 
@@ -429,6 +520,11 @@ export function refusalText(body) {
   if (body.code === "graph-peer-missing") lines.push(`Install: ${body.install}`, ...(body.stillWorks ?? []).map((w) => `Still works: ${w}`));
   else if (body.remedy) lines.push(body.remedy);
   return lines.join("\n");
+}
+
+/** The catalog's templates that start from the findings, not from a resource. */
+export function findingTemplates(templates) {
+  return (templates ?? []).filter((t) => t.start === "findings");
 }
 
 /** behold#1180: the line under the template list in a bundle, when it lists a search template. */
@@ -443,7 +539,7 @@ export const STATIC_SEARCH_LINE = "Search templates run on behold serve; the Cyp
  */
 export function templateControl(t, bundle) {
   const label = `${t.title}${t.language === "cypher" ? " (Cypher)" : ""}${t.origin === "project" ? ", this project's" : ""}`;
-  if (!t.available) return { label, disabled: true, title: `${t.refusal} ${t.install}`, staticSearch: false };
+  if (t.available === false) return { label, disabled: true, title: `${t.refusal} ${t.install}`, staticSearch: false };
   if (!bundle || t.language !== "search") return { label, disabled: false, title: "", staticSearch: false };
   const q = t.expanded?.query?.trim();
   if (bundle.estate && q && (bundle.searches ?? []).includes(q)) return { label, disabled: false, title: "Opens the estate view, which this export captured the query for.", staticSearch: false };
@@ -456,34 +552,125 @@ export function templateControl(t, bundle) {
  * `opts` (behold#1180) is for a bundle's page: `bundle` ({ estate, searches })
  * limits the search templates as {@link templateControl} says, and
  * `viewLinks: false` hides an answer's estate link. The server passes none.
+ * `where: "folder"` is the folder page's pane, which reads the status itself
+ * and draws with what this answers.
  */
 export function initGraphPane(doc = document, fetchJson = (u) => fetch(u, { headers: { accept: "application/json" } }).then(async (r) => ({ status: r.status, body: await r.json().catch(() => ({})) })), opts = {}) {
   const viewLinks = opts.viewLinks !== false;
+  const where = opts.where ?? (opts.bundle ? "bundle" : "serve");
   const $ = (id) => doc.getElementById(id);
   const badge = bindEngineBadge($("g-engine-badge"));
   /** A read the visitor asked for: the badge moves while it runs. The pane's own status read is not one. */
   const ask = (url) => badge.run(fetchJson(url));
-  const show = (answer) => {
+  let findings = 0; // how many are loaded
+  let asked = null; // the question whose query is in the Cypher box, as `{ t, title, cypher, params }`
+  $("g-intro").innerHTML = codeHtml(INTRO[where]);
+  for (const e of doc.querySelectorAll("[data-caption]")) e.textContent = CAPTIONS[e.dataset.caption];
+  $("g-example").textContent = EXAMPLE.label;
+  $("g-example").title = EXAMPLE.cypher;
+  $("g-example").addEventListener("click", () => {
+    $("g-cypher").value = EXAMPLE.cypher;
+    $("g-params").value = "";
+    $("g-cypher-form").requestSubmit();
+  });
+  $("g-about").innerHTML = `<p>${esc(CAPTIONS.answer)}</p>`;
+  /** Draw an answer under `title`; `question` is the template it came from, and without one it is the visitor's own query. */
+  const show = (answer, { title = "Answer", question = null, cypher = "" } = {}) => {
     const { status, body } = answer;
-    $("g-error").textContent = status === 200 ? "" : refusalText(body);
+    const ok = status === 200;
+    const table = ok && !!body.columns;
+    const words = question ? QUESTIONS[question.name] : undefined;
+    // A question whose rows hold nothing but the resource asked about gets its sentence, not a row of blanks.
+    const rows = !table || (words?.none && saysNothing(body.columns, body.rows ?? [])) ? [] : (body.rows ?? []);
+    const drawing = ok ? answerDrawing(body) : { nodes: [], edges: [] };
+    const meanings = words?.columns ?? {};
+    const foldKey = question?.start === "findings";
+    $("g-asked").textContent = title;
+    $("g-error").textContent = ok ? "" : refusalText(body);
+    $("g-about").innerHTML = table ? aboutHtml(words?.says ?? question?.note ?? (rows.length ? "Each row is one match of your query." : "")) : "";
     // behold#1190: both ends of each row, where the answer's drawing names them.
-    $("g-draw").innerHTML = status === 200 ? drawSvg(answerDrawing(body)) : "";
-    $("g-rows").innerHTML = status === 200 && body.columns ? rowsTable(body.columns, body.rows) : "";
-    $("g-sources").textContent = sourceLines(body.sources).join("\n");
+    const most = drawing.edges.some((e) => e.column !== undefined) ? 24 : 32;
+    const line = pictureLine(drawing);
+    $("g-draw").innerHTML = drawSvg({ ...drawing, nodes: drawing.nodes.map((n) => ({ ...n, name: dotLabel(n, most) })) }) + (line ? `<p class="g-caption">${esc(line)}</p>` : "");
+    if (!table) $("g-rows").innerHTML = "";
+    else if (rows.length) $("g-rows").innerHTML = rowsTable(body.columns, rows, { meanings, foldKey });
+    else $("g-rows").innerHTML = `<p>${codeHtml(emptyText({ question: question?.name, cypher, findings, where }))}</p>`;
+    if (body?.sources) $("g-sources").textContent = sourceLines(body.sources).join("\n");
     const link = $("g-link");
-    if (viewLinks && status === 200 && body.link) {
+    if (viewLinks && ok && body.link) {
       link.href = body.link;
       link.hidden = false;
     } else link.hidden = true;
+  };
+  /** The values a question asks the visitor for, or null when one is not given. */
+  const askInputs = (t) => {
+    const inputs = {};
+    for (const i of t.inputs ?? []) {
+      const v = globalThis.prompt?.(`${t.title}: ${i.description}`);
+      if (!v) return null;
+      inputs[i.name] = v;
+    }
+    return inputs;
+  };
+  /** Run one template, asking for its inputs first, and put its query in the Cypher box; with `keepTyped`, not over a query the visitor has written there since. */
+  const runTemplate = async (t, node, given, { keepTyped = false } = {}) => {
+    const inputs = given ?? askInputs(t);
+    if (!inputs) return;
+    const a = await ask(templateUrl(t.name, node, inputs));
+    if (a.status === 200 && a.body.search) {
+      // A search template draws in behold's own view, through the q key.
+      globalThis.location.href = a.body.link;
+      return;
+    }
+    const title = node ? `${t.title}: ${node}` : t.title;
+    const x = a.body?.expanded;
+    if (x?.query && !(keepTyped && $("g-cypher").value !== asked?.cypher)) {
+      const params = Object.keys(x.params ?? {}).length ? JSON.stringify(x.params) : "";
+      $("g-cypher").value = x.query;
+      $("g-params").value = params;
+      asked = { t, title, cypher: x.query, params };
+    }
+    show(a, { title, question: t, cypher: x?.query });
+  };
+  /** The questions that start from the findings, while some are loaded, and else what to do to load some. */
+  const findingQuestions = async (sources) => {
+    const box = $("g-findings");
+    if (!box) return;
+    const r = findings ? await fetchJson("/api/graphdb/templates") : null;
+    const list = findingTemplates(r?.status === 200 ? r.body.templates : []);
+    const menu = $("g-finding-templates");
+    menu.innerHTML = "";
+    for (const t of list) {
+      const b = doc.createElement("button");
+      b.type = "button";
+      b.textContent = templateControl(t, opts.bundle).label;
+      if (t.note) b.title = t.note;
+      b.addEventListener("click", () => runTemplate(t, ""));
+      menu.append(b);
+    }
+    sayFindings(sources);
+  };
+  /** The findings' heading and caption: what they are called, and where each came from. */
+  const sayFindings = (sources) => {
+    $("g-findings-title").textContent = `About the ${findingsName(sources)}`;
+    $("g-findings-note").innerHTML = codeHtml([findings ? CAPTIONS.findings : (sources ?? []).some((s) => s.scopeKey?.startsWith("policy/")) ? NO_FINDINGS.checked : NO_FINDINGS[where], loadedLine(sources)].filter(Boolean).join(" "));
+  };
+  /** What a status answer says of the graph: its sources, notes, tables and findings. */
+  const showStatus = (body) => {
+    findings = body.counts.findings;
+    $("g-sources").textContent = sourceLines(body.sources).join("\n");
+    $("g-notes").textContent = noteLines(body.notes).join("\n");
+    $("g-schema").innerHTML = schemaHtml(body.schema);
+    sayFindings(body.sources);
   };
   const status = async (rebuild = false) => {
     const s = await fetchJson(rebuild ? "/api/graphdb?rebuild=1" : "/api/graphdb");
     if (s.status !== 200) return show(s);
     const peer = s.body.peer;
     $("g-peer").textContent = peer?.available ? `LadybugDB ${peer.version ?? ""}`.trim() : refusalText(peer?.refusal);
-    $("g-counts").textContent = `${s.body.counts.resources} resources, ${s.body.counts.refs} edges (${s.body.counts.derived} derived), ${s.body.counts.cloudIds} cloud ids`;
-    $("g-sources").textContent = sourceLines(s.body.sources).join("\n");
-    $("g-notes").textContent = noteLines(s.body.notes).join("\n");
+    $("g-counts").textContent = `${s.body.counts.resources} resources, ${s.body.counts.refs} edges (${s.body.counts.derived} derived), ${s.body.counts.cloudIds} cloud ids${s.body.counts.findings ? `, ${s.body.counts.findings} ${findingsName(s.body.sources)}` : ""}`;
+    showStatus(s.body);
+    await findingQuestions(s.body.sources);
     // behold#1269: the pairing between declared blocks and the listing, one block per pairs file.
     if ($("g-pairing")) $("g-pairing").innerHTML = pairingHtml(s.body.pairing);
   };
@@ -501,7 +688,7 @@ export function initGraphPane(doc = document, fetchJson = (u) => fetch(u, { head
   });
   // Coming back to the tab reads the status again, which picks up an index written meanwhile.
   doc.addEventListener?.("visibilitychange", () => {
-    if (doc.visibilityState === "visible") status();
+    if (where !== "folder" && doc.visibilityState === "visible") status();
   });
   $("g-cypher-form").addEventListener("submit", async (ev) => {
     ev.preventDefault();
@@ -511,19 +698,28 @@ export function initGraphPane(doc = document, fetchJson = (u) => fetch(u, { head
       try {
         params = JSON.parse(raw);
       } catch {
-        $("g-error").textContent = "Parameters are a JSON object.";
+        $("g-error").textContent = 'The values are not JSON. Write them as an object, such as {"key": "aws_s3_bucket.logs"}.';
         return;
       }
     }
-    show(await ask(queryUrl($("g-cypher").value, params)));
+    const cypher = $("g-cypher").value;
+    // A question's own query, asked again as it stands, is still that question.
+    const same = asked && asked.cypher === cypher && asked.params === raw ? asked : null;
+    show(await ask(queryUrl(cypher, params)), same ? { title: same.title, question: same.t, cypher } : { title: "Your query", cypher });
   });
   $("g-resolve-form").addEventListener("submit", async (ev) => {
     ev.preventDefault();
     const r = await ask(resolveUrl($("g-ref").value));
     show(r);
+    if (r.status === 200) $("g-about").innerHTML = `<p>${esc(CAPTIONS.answer)}</p>`;
     const list = $("g-candidates");
     list.innerHTML = "";
     if (r.status !== 200) return;
+    if (!r.body.candidates.length) {
+      const li = doc.createElement("li");
+      li.textContent = `Nothing here is called ${$("g-ref").value.trim()}. A name, id or address has to match whole.`;
+      list.append(li);
+    }
     for (const c of candidateItems(r.body)) {
       const li = doc.createElement("li");
       li.textContent = c.label;
@@ -543,6 +739,12 @@ export function initGraphPane(doc = document, fetchJson = (u) => fetch(u, { head
     const menu = $("g-templates");
     menu.innerHTML = "";
     const node = r.body.resolved ? r.body.candidates[0].key : null;
+    if (r.body.templates?.length) {
+      const p = doc.createElement("p");
+      p.className = "g-caption";
+      p.textContent = r.body.templates.some((t) => t.language === "search") && where === "serve" ? CAPTIONS.resolved : CAPTIONS.questions;
+      menu.append(p);
+    }
     let staticSearch = false;
     for (const t of r.body.templates ?? []) {
       const b = doc.createElement("button");
@@ -552,21 +754,7 @@ export function initGraphPane(doc = document, fetchJson = (u) => fetch(u, { head
       b.disabled = c.disabled;
       if (c.title) b.title = c.title;
       staticSearch ||= c.staticSearch;
-      b.addEventListener("click", async () => {
-        const inputs = {};
-        for (const i of t.inputs) {
-          const v = globalThis.prompt?.(`${t.title}: ${i.description}`);
-          if (!v) return;
-          inputs[i.name] = v;
-        }
-        const a = await ask(templateUrl(t.name, node, inputs));
-        if (a.status === 200 && a.body.search) {
-          // A search template draws in behold's own view, through the q key.
-          globalThis.location.href = a.body.link;
-          return;
-        }
-        show(a);
-      });
+      b.addEventListener("click", () => runTemplate(t, node));
       menu.append(b);
     }
     if (staticSearch) {
@@ -576,6 +764,7 @@ export function initGraphPane(doc = document, fetchJson = (u) => fetch(u, { head
       menu.append(line);
     }
   });
-  status();
+  if (where !== "folder") status();
+  return { show, showStatus, askInputs, runTemplate };
 }
 /* c8 ignore stop */

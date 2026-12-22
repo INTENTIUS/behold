@@ -1,0 +1,13 @@
+{
+  "fixture": "chart",
+  "detail": 2,
+  "nodes": [
+    "charts-cache/unreadable",
+    "root/root/configMapChartDemo",
+    "root/root/deploymentChartDemo",
+    "root/root/persistentVolumeClaimChartCache",
+    "root/root/podChartDemoPing",
+    "root/root/serviceChartDemo"
+  ],
+  "edges": []
+}

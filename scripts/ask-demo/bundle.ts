@@ -20,7 +20,7 @@
  *   graphdb.json          the rows a visitor's Cypher runs on
  *   graph-db-wasm.js, lbug-wasm.js, lbug_wasm_worker.js
  *                         the browser's graph database, as `behold export --graphdb` carries it
- *   graph.html, graph-static.js, graph-query.js, engine-badge.js, pairing-view.js, index-diff.js
+ *   graph.html, graph-static.js, graph-query.js, graph-words.js, engine-badge.js, pairing-view.js, index-diff.js
  *                         the full /graph pane over the same rows
  *   vendors/ladybugdb.png   LadybugDB's logo beside both pages' Cypher heading (behold#1182)
  *   LICENSE, THIRD_PARTY.md, licenses/, wrangler.jsonc, .assetsignore
@@ -50,7 +50,7 @@ export const WORKER_NAME = "behold-ask-demo";
 export const WRANGLER_VERSION = "4.156.2";
 export const ESTATE_FILE = "estate.json";
 /** The /graph pane's own files, from web/, beside the page. */
-export const GRAPH_PANE_FILES = ["graph-static.js", "graph-query.js", "engine-badge.js", "pairing-view.js", "index-diff.js", "vendors/ladybugdb.png"] as const;
+export const GRAPH_PANE_FILES = ["graph-static.js", "graph-query.js", "graph-words.js", "engine-badge.js", "pairing-view.js", "index-diff.js", "vendors/ladybugdb.png"] as const;
 
 /**
  * behold#1164: the policy every file is served with. Nothing loads from
