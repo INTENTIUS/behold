@@ -92,6 +92,7 @@ export default defineConfig({
 						{ label: 'Pipeline stages', slug: 'using/stages' },
 						{ label: 'Where state lives', slug: 'using/state-locations' },
 						{ label: 'Check a plan against your policies', slug: 'using/policy' },
+						{ label: 'Open a folder in the browser', slug: 'using/folder-page' },
 						{ label: 'Running a CI job locally', slug: 'using/local-run' },
 						{ label: 'A change set on the graph', slug: 'using/change-set' },
 						{ label: 'Feature flags on the graph', slug: 'using/flags' },

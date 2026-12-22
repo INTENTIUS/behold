@@ -1,0 +1,115 @@
+---
+title: Open a folder in the browser
+description: Draw a Terraform or OpenTofu folder and check a saved plan from a web page, with nothing installed. What stays on your machine, and what needs behold serve.
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+Open [behold-folder.intentius.workers.dev](https://behold-folder.intentius.workers.dev),
+pick a Terraform or OpenTofu folder on your machine, and see the graph
+`behold serve` draws for it. Nothing is installed. Nothing is added to the
+folder.
+
+## Open a folder
+
+1. Open the address.
+2. Click **Open a folder** and choose the folder.
+3. The graph draws. The page says how many files it read.
+
+Choose the folder that holds your roots. The page finds each directory with a
+`terraform` or `provider` block beside a resource, data or module block, and
+draws it the way `behold serve` does.
+
+Your browser may call the pick an upload. No file leaves the page.
+
+## What stays on your machine
+
+The page reads and checks in your browser. The host serves static files and
+receives no part of your folder.
+
+- The folder is opened read-only. The page never writes to it.
+- It reads only Terraform files, saved plans and policy files. It stores no file
+  text. Chrome and Edge keep a handle to the folder so they can offer to reopen
+  it.
+- The page is served with a content security policy that allows loads from its
+  own address only, with no inline scripts. Its connections go to its own
+  address only.
+- Values a plan marks sensitive are shown as `(sensitive value)`. The default
+  of a variable declared `sensitive` is left out of its card.
+
+## Browsers
+
+| Browser | Edits | After a reload |
+|---|---|---|
+| Chrome, Edge | The page follows them and redraws. | **Open *name* again** reopens the last folder after one permission prompt. |
+| Firefox, Safari | Click **Pick again** to redraw. | Pick the folder again. |
+
+Following stops when the folder holds more than 2,000 Terraform, plan and
+policy files. The page says so and the graph stays as drawn. Click **Pick
+again** to redraw.
+
+## Check a plan
+
+Save a plan inside the folder:
+
+```bash
+terraform plan -out=p
+terraform show -json p > plans/dev.json
+```
+
+`tofu show -json` works the same way.
+
+1. Open the **Policy** tab. The saved plans in the folder are listed.
+2. Click one, or type its path.
+3. Set the policies: a path in the folder, such as `policy`, or the names of
+   the ready-made sets, `aws, azure, gcp, checkov`. The field holds `policy`
+   when the folder has that path, and the four sets when it does not.
+4. Click **Check**.
+
+A denial shows its rule, its resource and its message, and rings its card on
+the graph. Open the action pill under a finding to see what the plan changes
+on that resource. The tab and its marks are the ones in
+[Check a plan against your policies](/behold/using/policy/), which also lists the
+refusals. Verdicts from terragucci's reports appear in `behold serve`; that
+page says where each comes from.
+
+On Chrome and Edge, saving the plan or a policy file again checks again.
+
+### Your own TypeScript policies
+
+A policy of your own runs in a sandboxed frame. The frame has no network. It
+gets the parsed plan and nothing else, and it is stopped after 60 seconds.
+
+The page refuses, and says the policy runs with `behold serve`, when a policy:
+
+- imports another npm package,
+- imports a Node built-in,
+- imports a chant module other than `@intentius/chant/plan-policy` and the
+  terraform lexicon's `plan-policy` and `plan-rules`,
+- needs the page to bundle more than 500 code and JSON files, or more than 8 MiB
+  of them.
+
+A file outside the policy directory, a URL import and a file that is not code or
+JSON are refused with chant's own message.
+
+## What the page does not do
+
+- No lint marks are drawn. The page says so beside the graph.
+- Only the graph and the Policy tab read the folder. Other views answer "not in this
+  view".
+- Nothing writes, deploys or approves. Every request that is not a read
+  answers "this page is read-only".
+- Terragrunt units and choudoufu estate roots are not drawn. The page names them, for example "2 Terragrunt units (live/a, live/b) not drawn in this
+  view."
+- A chant project is not read. The page says `behold serve` draws it.
+- A module outside the picked folder, or from a registry or git source, is not
+  read. The page names each one.
+
+## When to use behold serve
+
+Run `npx @intentius/behold serve .` for any of these:
+
+- lint marks, the other views, or a chant project,
+- a policy that imports another package or a Node built-in.
+
+[Look at a Terraform estate](/behold/using/terraform/) covers it.
