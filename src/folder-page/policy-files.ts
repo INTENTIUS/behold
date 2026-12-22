@@ -2,17 +2,18 @@
  * behold#1323: which policies the folder page can run, read without running
  * any of them.
  *
- * The page runs only the terraform lexicon's ready-made rule sets, bundled
- * with it (src/folder-page/policy-run.ts). A policy names them in one of two
- * ways:
+ * The terraform lexicon's ready-made rule sets are bundled with the page
+ * (src/folder-page/policy-run.ts) and run without any code from the folder.
+ * A policy names them in one of two ways:
  *
  *  - A policy file or directory in the picked folder whose every file is
  *    ready-made: each statement a comment, a blank line,
  *    `export * from "@intentius/chant-lexicon-terraform/plan-rules/<set>"`, or
  *    `export { <ids> } from "@intentius/chant-lexicon-terraform/plan-rules[/<set>]"`
- *    (the forms in chant's `__fixtures__/plan-rules-policy/sets.ts`). Any other
- *    file runs with `behold serve`. The text is matched by this grammar; no
- *    TypeScript is parsed or run.
+ *    (the forms in chant's `__fixtures__/plan-rules-policy/sets.ts`). The
+ *    text is matched by this grammar; no TypeScript is parsed or run. A path
+ *    holding any other file is the person's own TypeScript, which behold#1324
+ *    bundles and runs in a sandboxed frame (src/folder-page/own-policy.ts).
  *  - The set names themselves in the Policies field, as `aws, azure, gcp,
  *    checkov`, when no path of that name is in the folder.
  *

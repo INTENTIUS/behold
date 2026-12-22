@@ -1,0 +1,59 @@
+{
+  "fixture": "folder-own-policy",
+  "cases": [
+    {
+      "plan": "plans/dev.json",
+      "policy": "policies/deny",
+      "denials": [
+        {
+          "rule": "t3-micro",
+          "resource": null,
+          "message": "module.app.aws_instance.big[0] must be t3.micro"
+        }
+      ],
+      "warnings": []
+    },
+    {
+      "plan": "plans/dev.json",
+      "policy": "policies/empty",
+      "code": "plan-policy-failed",
+      "said": "loading policies/empty/helper.ts: the file exports no plan policy; export one made with policy(), or move a helper into a subdirectory"
+    },
+    {
+      "plan": "plans/dev.json",
+      "policy": "policies/unknown",
+      "code": "plan-policy-failed",
+      "said": "approvedAmi (policies/unknown/ami.ts): aws_instance.small: after.ami is known only after apply, so the policy cannot judge it from the plan. Ask r.isKnown(\"ami\") first to decide what an unknown value means for this rule."
+    },
+    {
+      "plan": "plans/password.json",
+      "policy": "policies/password",
+      "denials": [
+        {
+          "rule": "no-plain-password",
+          "resource": "local_sensitive_file.db",
+          "message": "local_sensitive_file.db writes (sensitive value)"
+        }
+      ],
+      "warnings": [
+        {
+          "rule": "file-mode",
+          "resource": "local_file.readme",
+          "message": "local_file.readme is world-readable"
+        }
+      ]
+    },
+    {
+      "plan": "plans/dev.json",
+      "policy": "policies/sizes",
+      "denials": [
+        {
+          "rule": "instance-size",
+          "resource": "module.app.aws_instance.big[0]",
+          "message": "module.app.aws_instance.big[0] is m5.large; use one of t3.micro, t3.small"
+        }
+      ],
+      "warnings": []
+    }
+  ]
+}

@@ -17,14 +17,16 @@ import { NO_LINT_NOTE, readFolderGraph, unreadModules } from "./folder-read.ts";
 import { FOLLOW_MAX } from "./folder-page/folder-source.ts";
 import { keepFile } from "./folder-page/snapshot.ts";
 import { ALL_SETS, policyFilesAt, readyMadeFile, setsNamed } from "./folder-page/policy-files.ts";
-import { policyAnswer, policyInputs, policyWatches, setPolicyRunner, takePolicyFiles, type PickedFile } from "./folder-page/policy.ts";
+import { OWN_POLICY_JS, policyAnswer, policyInputs, policyWatches, setOwnPolicyRunner, setPolicyRunner, takePolicyFiles, type PickedFile } from "./folder-page/policy.ts";
+import { POLICY_BUILD_JS } from "./folder-page/own-policy.ts";
+import { nodeOwnPolicyRunner } from "../scripts/folder-page/own-policy-node.ts";
 import { runReadyMade } from "./folder-page/policy-run.ts";
 import { PLAN_FILE_CAP } from "./policy-plan.ts";
 import { SENSITIVE_MASK } from "./sensitive-names.ts";
 import { launchShotBrowser } from "./shot.ts";
 import { BundleRefusal, FOLDER_PAGE_CSP, POLICY_SETS_JS, WORKER_NAME, WRITE_APIS, buildFolderPageBundle, headersFile, readerVersions } from "../scripts/folder-page/bundle.ts";
 import { CARDS, DENIED_CARD, EDGES, RINGED, TAB_FINDINGS, checkBundle, checkSavedPlan, requestProblems, serveBundle, servedFiles, until, type Seen } from "../scripts/folder-page/check.ts";
-import { GOLDEN_FIXTURES, POLICY_GOLDEN, goldenOf, readGolden, readPolicyGolden, serveGolden, servePolicyGolden } from "../scripts/folder-page/golden.ts";
+import { GOLDEN_FIXTURES, OWN_POLICY_GOLDEN, POLICY_GOLDEN, goldenOf, readGolden, readOwnPolicyGolden, readPolicyGolden, serveGolden, servePolicyGolden } from "../scripts/folder-page/golden.ts";
 
 const ROOT = join(import.meta.dirname, "..");
 const FIXTURE = join(ROOT, "src", "__fixtures__", "terraform-estate");
@@ -153,8 +155,14 @@ async function ask(path: string, q: Record<string, string> = {}): Promise<{ stat
 }
 
 describe("the folder page's Policy tab, in Node (behold#1323)", () => {
-  beforeAll(() => setPolicyRunner((plan, planRel, files) => plan.text().then((t) => runReadyMade(planRel, t, files))));
-  afterAll(() => setPolicyRunner(undefined));
+  beforeAll(() => {
+    setPolicyRunner((plan, planRel, files) => plan.text().then((t) => runReadyMade(planRel, t, files)));
+    setOwnPolicyRunner(nodeOwnPolicyRunner(ROOT)); // behold#1324
+  });
+  afterAll(() => {
+    setPolicyRunner(undefined);
+    setOwnPolicyRunner(undefined);
+  });
 
   it("reads a ready-made file by its statements alone: sets.ts's forms, comments and blank lines", () => {
     const sets = '// A policy file that turns on the aws and gcp rule sets over a plan (#5679).\nexport * from "@intentius/chant-lexicon-terraform/plan-rules/aws";\nexport * from "@intentius/chant-lexicon-terraform/plan-rules/gcp";\nexport { TF036 } from "@intentius/chant-lexicon-terraform/plan-rules";\n';
@@ -215,7 +223,8 @@ describe("the folder page's Policy tab, in Node (behold#1323)", () => {
     // A sparse stub over the cap: its size is all that is read.
     const huge: PickedFile = { size: PLAN_FILE_CAP + 1, lastModified: 0, slice: () => new Blob([]), text: () => Promise.reject(new Error("read")) };
     pick.push({ path: "folder-policy/plans/huge.json", file: huge });
-    pick.push({ path: "folder-policy/policy-own/no-public.ts", file: new File(['import { policy, deny } from "@intentius/chant-lexicon-terraform/plan-policy";\nexport default policy((p) => deny("x"));\n'], "no-public.ts") });
+    // behold#1324: an own policy runs in the page unless it imports what the page does not carry, such as an npm package.
+    pick.push({ path: "folder-policy/policy-own/no-public.ts", file: new File(['import { policy, deny } from "@intentius/chant-lexicon-terraform/plan-policy";\nimport _ from "lodash";\nexport default policy((p) => deny(String(_)));\n'], "no-public.ts") });
     takePolicyFiles(pick);
     expect((await ask("/api/policy/plans")).body.plans.map((p: { path: string }) => p.path)).not.toContain("plans/huge.json");
     const r = async (q: Record<string, string>) => (await ask("/api/policy/check", q)).body;
@@ -296,9 +305,10 @@ describe("the folder page bundle (behold#1319)", () => {
 
   it("serves every path with the policy #1319 names, nosniff and no-referrer (_headers read back)", () => {
     expect(FOLDER_PAGE_CSP).toBe(ISSUE_CSP);
-    const headers = readFileSync(join(out, "_headers"), "utf8");
-    expect(headers).toBe(headersFile());
-    expect(headers.split("\n")).toEqual(["/*", `  Content-Security-Policy: ${ISSUE_CSP}`, "  X-Content-Type-Options: nosniff", "  Referrer-Policy: no-referrer", ""]);
+    // behold#1324: the sandboxed frame's own rule follows the page's (src/folder-page-own-policy.test.ts holds it); the page's is as #1319 names it.
+    const headers = readFileSync(join(out, "_headers"), "utf8").split("\n/sandbox\n")[0]!;
+    expect(`${headers}\n`).toBe(headersFile());
+    expect(headers.split("\n")).toEqual(["/*", `  Content-Security-Policy: ${ISSUE_CSP}`, "  X-Content-Type-Options: nosniff", "  Referrer-Policy: no-referrer"]);
     expect(headers).not.toMatch(/\s'unsafe-eval'|blob:/);
   });
 
@@ -314,6 +324,19 @@ describe("the folder page bundle (behold#1319)", () => {
       for (const hook of ["__seed", "__put", "__calls", "__picks"]) expect(text.includes(hook), `${f}: ${hook}`).toBe(false);
     }
     expect(readFileSync(join(out, "folder-mode.js"), "utf8")).toContain('showDirectoryPicker({ mode: "read" })');
+  });
+
+  it("is built from chant's browser entry with no alias for fs, path, zlib or @cdktn/hcl2json (behold#1327)", async () => {
+    const bundle = await import("../scripts/folder-page/bundle.ts");
+    expect("aliases" in bundle).toBe(false);
+    // The script runs in Node and imports Node's modules itself (behold#1324 gzips esbuild's WebAssembly with node:zlib); those imports are not aliases.
+    const code = readFileSync(new URL("../scripts/folder-page/bundle.ts", import.meta.url), "utf8")
+      .replace(/\/\*[\s\S]*?\*\/|^\s*\/\/.*$/gm, "")
+      .replace(/^import [^\n]* from "node:[a-z/]+";$/gm, "");
+    expect(code).not.toMatch(/fs-shim|pathe|zlib|fs-extra|"process\.env"/);
+    expect(code).not.toMatch(/filter:\s*\/[^/\n]*(\^\(node:\)\?(fs|path)|hcl2json\$)/);
+    const js = readFileSync(join(out, "folder.js"), "utf8");
+    expect(js).not.toContain("bridge_wasm_exec");
   });
 
   it("names the chant release the reader is from, and refuses a reader that is not it", () => {
@@ -784,7 +807,8 @@ describe("the folder page in a real browser (behold#1319)", () => {
     if (!browser) return ctx.skip();
     const copy = policyCopy();
     mkdirSync(join(copy, "policy-own"));
-    writeFileSync(join(copy, "policy-own", "no-public.ts"), 'import { policy, deny } from "@intentius/chant-lexicon-terraform/plan-policy";\nexport default policy((p) => { document.title = "ran"; return deny("x"); });\n');
+    // behold#1324: one that imports an npm package; any other own policy runs in the sandboxed frame.
+    writeFileSync(join(copy, "policy-own", "no-public.ts"), 'import { policy, deny } from "@intentius/chant-lexicon-terraform/plan-policy";\nimport _ from "lodash";\nexport default policy((p) => { document.title = "ran"; return deny(String(_)); });\n');
     const p = await open({ query: `?${new URLSearchParams({ check: "plans/dev.json|policy-own" })}` });
     try {
       await pick(p.page, copy);
@@ -1006,6 +1030,56 @@ describe("the folder page in a real browser (behold#1319)", () => {
         expect(((await p.page.evaluate(STORAGE)) as string).includes(SENTINEL)).toBe(false);
         expect(p.seen.filter((r) => r.url.includes(SENTINEL) || (r.body ?? "").includes(SENTINEL) || (r.headers ?? "").includes(SENTINEL))).toEqual([]);
         expect(requestProblems(p.seen, new URL(base).origin, files)).toEqual([]);
+        expect(p.seen.filter((r) => new URL(r.url).pathname.startsWith("/api/"))).toEqual([]);
+        expect(await p.violations()).toEqual([]);
+        expect(p.errors).toEqual([]);
+      } finally {
+        await p.close();
+      }
+    });
+  }
+
+  // --- behold#1322 with behold#1324: a person's own policy, read through the directory's handles -------
+
+  for (const mode of ["observer", "poll"] as const) {
+    it(`runs a person's own policy from a followed folder, and rechecks when a file it imports is saved again, through ${mode === "observer" ? "FileSystemObserver" : "the poll of the listing"}`, { timeout: 180_000 }, async (ctx) => {
+      if (!browser) return ctx.skip();
+      // A named file: its bundle root is its directory, so the helper beside it is watched though the check never named it.
+      const policy = "policies/sizes/instance-size.ts";
+      const p = await open({ directoryPicker: true, noObserver: mode === "poll", query: `?${new URLSearchParams({ check: `plans/dev.json|${policy}` })}` });
+      try {
+        if (mode === "observer" && !(await p.page.evaluate(HAS_OBSERVER))) {
+          console.warn("folder-page: this browser has no FileSystemObserver, so the observer path was not driven");
+          return ctx.skip();
+        }
+        const seeded = filesOf(OWN_POLICY_GOLDEN.dir);
+        await pickHandle(p.page, OWN_POLICY_GOLDEN.fixture, seeded);
+        const ringed = await until<string[]>(p.page, RINGED, (c) => c.length > 0, 90_000, "the ring");
+        expect(ringed.some((id) => id.includes("aws_instance.big"))).toBe(true);
+        const sizes = readOwnPolicyGolden().cases.find((c) => c.policy === "policies/sizes")! as { denials: unknown[]; warnings: unknown[] };
+        expect(await p.page.evaluate(TAB_FINDINGS)).toEqual({ denials: sizes.denials, warnings: sizes.warnings });
+        expect(await p.page.evaluate(FOLLOW)).toBe("Following edits.");
+        await new Promise((r) => setTimeout(r, 1_500));
+        const changed0 = (await p.page.evaluate("window.__changed")) as number;
+
+        // The helper saved again, allowing the size: the ring clears with no pick, and the graph is not redrawn.
+        const helper = "policies/sizes/lib/sizes.ts";
+        await p.page.evaluate(([f, t]: [string, string]) => (window as any).__put(f, t), [helper, 'export const ALLOWED_SIZES: readonly string[] = ["t3.micro", "t3.small", "m5.large"];\n']);
+        await until<string[]>(p.page, RINGED, (c) => c.length === 0, 15_000, "the ring to clear");
+        await until<boolean>(p.page, `!!document.querySelector("#tab-policy .policy-status-passed")`, (x) => x, 15_000, "the passed block");
+        // And saved back: the denial returns.
+        await p.page.evaluate(([f, t]: [string, string]) => (window as any).__put(f, t), [helper, seeded[helper]!]);
+        expect((await until<string[]>(p.page, RINGED, (c) => c.length > 0, 15_000, "the ring again")).some((id) => id.includes("aws_instance.big"))).toBe(true);
+        expect(await p.page.evaluate("window.__changed")).toBe(changed0);
+
+        // One pick, read-only; the build and the frame were loaded once; only the bundle's files were requested.
+        expect(await p.page.evaluate("window.__picks")).toEqual(['{"mode":"read"}']);
+        expect(await p.page.evaluate(WRITES)).toEqual([]);
+        expect(await p.page.evaluate(`window.__calls.filter((c) => /create/.test(c))`)).toEqual([]);
+        for (const f of [OWN_POLICY_JS, POLICY_BUILD_JS]) expect(p.seen.filter((r) => r.url.endsWith(`/${f}`)).length).toBe(1);
+        // The page's own address carries the check named by link; every other request is a bundle file with no query.
+        expect(p.seen[0]!.url).toBe(`${base}?${new URLSearchParams({ check: `plans/dev.json|${policy}` })}`);
+        expect(requestProblems(p.seen.slice(1), new URL(base).origin, files)).toEqual([]);
         expect(p.seen.filter((r) => new URL(r.url).pathname.startsWith("/api/"))).toEqual([]);
         expect(await p.violations()).toEqual([]);
         expect(p.errors).toEqual([]);

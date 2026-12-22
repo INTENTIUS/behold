@@ -13,7 +13,9 @@
  *    with serve's code and words. The policy is read as ready-made
  *    re-exports or set names (src/folder-page/policy-files.ts); the plan goes,
  *    as a `File`, to the policy worker (policy-sets.js), which reads it, runs
- *    the sets and answers with every sensitive value replaced.
+ *    the sets and answers with every sensitive value replaced. A policy path
+ *    holding any other file is the person's own TypeScript: behold#1324 runs
+ *    it in a sandboxed frame (src/folder-page/own-policy.ts, loaded then).
  *
  * The pick's files are kept as `File` handles only, or, for a folder opened
  * with `showDirectoryPicker` (behold#1322), as the directory's file handles,
@@ -36,7 +38,7 @@ import {
   planTooLarge,
   type PolicyCheckRefusal,
 } from "../policy-plan.ts";
-import { ALL_SETS, RULE_SETS, isScriptFile, policyFilesAt, readyMadeFile, setFiles, setsNamed, type ReadyMadeFile } from "./policy-files.ts";
+import { ALL_SETS, isScriptFile, policyFilesAt, readyMadeFile, setFiles, setsNamed, type ReadyMadeFile } from "./policy-files.ts";
 import type { ReadyMadeAnswer } from "./policy-run.ts";
 
 /** The worker file the bundle writes: the sets, chant's evaluator and the redaction, loaded at the first check. */
@@ -56,14 +58,22 @@ const fileOf = (f: PolicyFile): Promise<PickedFile> => ("getFile" in f ? f.getFi
 
 /** Runs one ready-made check: in the page, the worker; in a test, src/folder-page/policy-run.ts directly. */
 export type PolicyRunner = (plan: PickedFile, planRel: string, files: ReadyMadeFile[]) => Promise<ReadyMadeAnswer>;
+/** behold#1324: runs one check with own policies: in the page, own-policy.js; in a test, what the test gives. */
+export type OwnPolicyRunner = (picked: ReadonlyMap<string, PolicyFile>, plan: PickedFile, planRel: string, root: string, entries: string[]) => Promise<ReadyMadeAnswer>;
+/** behold#1324: the module that runs own policies, a file of the bundle requested at the first own check. */
+export const OWN_POLICY_JS = "own-policy.js";
 
 type Answer = { status: number; body: unknown };
 
 let picked = new Map<string, PolicyFile>();
 let plansListed: Promise<Answer> | undefined;
 let runner: PolicyRunner | undefined;
+let ownRunner: OwnPolicyRunner | undefined;
 /** The plan and policy paths of every check asked since the page loaded: a new pick rechecks them. */
 const asked = new Set<string>();
+/** behold#1324: the bundle roots of own-policy checks asked so far. A file a policy may import from is under one. */
+const ownRoots = new Set<string>();
+const OWN_CODE_OR_JSON = /\.(ts|mts|cts|tsx|js|mjs|cjs|jsx|json)$/i;
 
 const skipped = (dir: string) => dir.startsWith(".") || PLAN_SKIP_DIRS.has(dir);
 
@@ -84,6 +94,18 @@ export function setPolicyRunner(run: PolicyRunner | undefined): void {
   runner = run;
 }
 
+/** Use `run` for checks with own policies instead of own-policy.js (tests). */
+export function setOwnPolicyRunner(run: OwnPolicyRunner | undefined): void {
+  ownRunner = run;
+}
+
+/** own-policy.js's runner, loaded at the first own check. The name is built so no bundler or type check follows it. */
+const pageOwnRunner: OwnPolicyRunner = async (...args) => {
+  const url = `./${OWN_POLICY_JS}`;
+  const m = (await import(/* @vite-ignore */ url)) as { runOwnPolicyCheck: OwnPolicyRunner };
+  return m.runOwnPolicyCheck(...args);
+};
+
 /** The plan and policy paths of the checks asked so far, which a new pick may have changed. */
 export function policyInputs(): string[] {
   return [...asked];
@@ -92,7 +114,8 @@ export function policyInputs(): string[] {
 /**
  * Whether a change to the file at `rel` (inside the folder) should recheck the policy while the page follows the
  * folder: a `.json` file the plan listing reaches (`PLAN_SCAN_DEPTH`), the `policy` path, and each plan or policy
- * path checked so far, or a file under one.
+ * path checked so far, or a file under one, and, behold#1324, a code or JSON file under the bundle root of an own
+ * policy checked so far (a named file's siblings it may import).
  */
 export function policyWatches(rel: string): boolean {
   const parts = rel.split("/");
@@ -102,6 +125,7 @@ export function policyWatches(rel: string): boolean {
     const p = relPath(given);
     if (p && (rel === p || rel.startsWith(`${p}/`))) return true;
   }
+  if (OWN_CODE_OR_JSON.test(rel)) for (const root of ownRoots) if (root === "" || rel.startsWith(`${root}/`)) return true;
   return false;
 }
 
@@ -181,8 +205,11 @@ function relPath(raw: string): string | undefined {
 
 const SERVE_ONLY = "Name the ready-made sets (aws, azure, gcp, checkov) in Policies, or check this policy with `behold serve`.";
 
-/** The ready-made files a policy path or set list runs, or the refusal that says why the page cannot run it. */
-async function policyOf(policyRel: string): Promise<{ files: ReadyMadeFile[] } | { refusal: PolicyCheckRefusal }> {
+/**
+ * The ready-made files a policy path or set list runs, or, behold#1324, the bundle root and files of a path that holds
+ * any other policy file, or the refusal that says why the page cannot run it.
+ */
+async function policyOf(policyRel: string): Promise<{ files: ReadyMadeFile[] } | { own: { root: string; entries: string[] } } | { refusal: PolicyCheckRefusal }> {
   if (holds(policyRel)) {
     const at = policyFilesAt(policyRel, [...picked.keys()].filter(isScriptFile));
     if ("error" in at) return { refusal: { error: `The policies could not be run.\n${at.error}`, code: "plan-policy-failed", remedy: SERVE_ONLY } };
@@ -190,7 +217,8 @@ async function policyOf(policyRel: string): Promise<{ files: ReadyMadeFile[] } |
     for (const rel of at.files) {
       const f = await fileOf(picked.get(rel)!);
       const made = f.size <= POLICY_FILE_READ_MAX ? readyMadeFile(rel, await f.text()) : undefined;
-      if (!made) return { refusal: { error: `${rel} runs with \`behold serve\`. This page runs only the ready-made rule sets: ${RULE_SETS.join(", ")}.`, code: "policy-runs-with-serve", remedy: SERVE_ONLY } };
+      // A file the person wrote: the path's files run as their own policies, in the sandboxed frame. The bundle root is chant's: the directory named, or a named file's own.
+      if (!made) return { own: { root: picked.has(policyRel) ? policyRel.split("/").slice(0, -1).join("/") : policyRel, entries: at.files } };
       files.push(made);
     }
     return { files };
@@ -218,7 +246,8 @@ async function check(planRaw: string, policyRaw: string): Promise<Answer> {
   if (plan.size > PLAN_FILE_CAP) return refusal(planTooLarge(planGiven));
   const policy = await policyOf(policyRel);
   if ("refusal" in policy) return refusal(policy.refusal);
-  const answer = await (runner ?? workerRunner())(plan, planGiven, policy.files);
+  if ("own" in policy) ownRoots.add(policy.own.root);
+  const answer = "own" in policy ? await (ownRunner ?? pageOwnRunner)(picked, plan, planGiven, policy.own.root, policy.own.entries) : await (runner ?? workerRunner())(plan, planGiven, policy.files);
   if (!answer.ok) return refusal(answer.refusal);
   return json(200, {
     view: fromLocalCheck({ plan: planGiven, policy: policyGiven, checkedAt: new Date().toISOString(), ...answer.result, ruleFiles: {} }),

@@ -26,6 +26,13 @@
  *     is picked, policy-sets.js is not requested until the saved plan
  *     plans/dev.json is checked, and the check rings the denied card and
  *     lists the findings serve's Policy tab gives (its golden).
+ *  5. A person's own policy (behold#1324): a copy of
+ *     src/__fixtures__/folder-own-policy is picked, and its saved plan is
+ *     checked with policies/deny, a TypeScript policy. own-policy.js,
+ *     policy-build.js and esbuild.wasm.gz are not requested before, the
+ *     policy runs in the sandboxed frame, and the findings are serve's (the
+ *     golden). The bundle part holds sandbox.html's own policy, its script's
+ *     hash, and the page's rule unchanged.
  *
  * Exits 0 when every line passed, 1 when one failed, 2 when it could not run.
  */
@@ -35,11 +42,33 @@ import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, extname, join, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { createHash } from "node:crypto";
 import { gzipSync } from "node:zlib";
 import { launchShotBrowser } from "../../src/shot.ts";
 import { resolvedPackage } from "../../src/terraform-member.ts";
-import { DEFAULT_OUT, FOLDER_JS, FOLDER_PAGE_CSP, HCL_PARSER, LIMITS, POLICY_SETS_JS, WASM_GZ, WRANGLER_VERSION, WRITE_APIS, bundleFolderJs, bundlePolicySetsJs } from "./bundle.ts";
-import { POLICY_GOLDEN, readGolden, readPolicyGolden, type Finding } from "./golden.ts";
+import { gunzipSync } from "node:zlib";
+import {
+  DEFAULT_OUT,
+  ESBUILD_WASM,
+  ESBUILD_WASM_GZ,
+  FOLDER_JS,
+  FOLDER_PAGE_CSP,
+  HCL_PARSER,
+  LIMITS,
+  OWN_POLICY_JS,
+  POLICY_BUILD_JS,
+  POLICY_SETS_JS,
+  SANDBOX_HTML,
+  SANDBOX_PATH,
+  WASM_GZ,
+  WRANGLER_VERSION,
+  WRITE_APIS,
+  bundleFolderJs,
+  bundlePolicySetsJs,
+  headersFile,
+  sandboxCsp,
+} from "./bundle.ts";
+import { OWN_POLICY_GOLDEN, POLICY_GOLDEN, readGolden, readOwnPolicyGolden, readPolicyGolden, type Finding } from "./golden.ts";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
 export const FIXTURE = { name: "terraform-estate", dir: join(ROOT, "src", "__fixtures__", "terraform-estate") };
@@ -116,12 +145,14 @@ export async function checkBundle(dir: string): Promise<Verdict[]> {
   const all = [...servedFiles(dir), ...NOT_SERVED.filter((f) => existsSync(join(dir, f)))];
   const sizes = all.map((f) => ({ f, bytes: statSync(join(dir, f)).size }));
   const total = sizes.reduce((s, x) => s + x.bytes, 0);
+  const ownFiles: string[] = [OWN_POLICY_JS, POLICY_BUILD_JS, ESBUILD_WASM_GZ, SANDBOX_HTML];
+  const withoutOwn = sizes.filter((x) => !ownFiles.includes(x.f)).reduce((s, x) => s + x.bytes, 0);
   const largest = [...sizes].sort((a, b) => b.bytes - a.bytes)[0]!;
   const over = sizes.filter((x) => x.bytes >= LIMITS.asset);
   out.push(
-    total <= LIMITS.directory && !over.length
-      ? pass(`the folder is ${mb(total)} in ${sizes.length} files (at most ${mb(LIMITS.directory)}); the largest, ${largest.f}, is ${mb(largest.bytes)}, under Cloudflare's 25 MiB`)
-      : fail(`the folder is ${mb(total)}${over.length ? `; over 25 MiB: ${over.map((x) => x.f).join(", ")}` : `, over ${mb(LIMITS.directory)}`}`),
+    withoutOwn <= LIMITS.directory && total <= LIMITS.directoryWithOwnPolicies && !over.length
+      ? pass(`the folder is ${mb(total)} in ${sizes.length} files, ${mb(withoutOwn)} without the own-policy files (at most ${mb(LIMITS.directoryWithOwnPolicies)} and ${mb(LIMITS.directory)}); the largest, ${largest.f}, is ${mb(largest.bytes)}, under Cloudflare's 25 MiB`)
+      : fail(`the folder is ${mb(total)}, ${mb(withoutOwn)} without the own-policy files${over.length ? `; over 25 MiB: ${over.map((x) => x.f).join(", ")}` : `, over ${mb(LIMITS.directoryWithOwnPolicies)} or ${mb(LIMITS.directory)}`}`),
   );
   const rebuilt = await bundleFolderJs(ROOT);
   out.push(rebuilt.nodeImports.length ? fail(`${FOLDER_JS} imports Node built-ins:\n      ${rebuilt.nodeImports.join("\n      ")}`) : pass(`no Node built-in is left in ${FOLDER_JS} (rebundled from src/folder-page/main.ts)`));
@@ -141,17 +172,63 @@ export async function checkBundle(dir: string): Promise<Verdict[]> {
   const setsText = sets.toString("utf8");
   const setsWrites = [...WRITE_APIS, "eval(", "new Function"].filter((w) => setsText.includes(w));
   out.push(setsWrites.length ? fail(`${POLICY_SETS_JS} names ${setsWrites.join(", ")}`) : pass(`${POLICY_SETS_JS} names no file-writing API, no eval( and no new Function`));
+  out.push(...checkOwnPolicyFiles(dir));
+  return out;
+}
+
+/** The inline script of sandbox.html and its sha256, as its policy names it. */
+export function sandboxScriptHash(html: string): string | undefined {
+  const m = /<script>([\s\S]*)<\/script>/.exec(html);
+  return m ? createHash("sha256").update(m[1]!, "utf8").digest("base64") : undefined;
+}
+
+/** behold#1324: the files a person's own policies need: sizes, esbuild's bytes, the frame's policy and the page's unchanged. */
+export function checkOwnPolicyFiles(dir: string): Verdict[] {
+  const out: Verdict[] = [];
+  const own = readFileSync(join(dir, OWN_POLICY_JS));
+  out.push(own.length <= LIMITS.ownPolicyJsMinified ? pass(`${OWN_POLICY_JS} is ${kb(own.length)} minified (at most ${kb(LIMITS.ownPolicyJsMinified)})`) : fail(`${OWN_POLICY_JS} is ${kb(own.length)} minified, over ${kb(LIMITS.ownPolicyJsMinified)}`));
+  const builder = readFileSync(join(dir, POLICY_BUILD_JS));
+  const builderGz = gzipSync(builder, { level: 9 }).length;
+  out.push(
+    builder.length <= LIMITS.policyBuildMinified && builderGz <= LIMITS.policyBuildGzipped
+      ? pass(`${POLICY_BUILD_JS} is ${kb(builder.length)} minified and ${kb(builderGz)} gzipped (at most ${kb(LIMITS.policyBuildMinified)} and ${kb(LIMITS.policyBuildGzipped)})`)
+      : fail(`${POLICY_BUILD_JS} is ${kb(builder.length)} minified and ${kb(builderGz)} gzipped, over ${kb(LIMITS.policyBuildMinified)} or ${kb(LIMITS.policyBuildGzipped)}`),
+  );
+  const pkg = resolvedPackage(ESBUILD_WASM, join(ROOT, "src"));
+  const gz = readFileSync(join(dir, ESBUILD_WASM_GZ));
+  const same = pkg ? gunzipSync(gz).equals(readFileSync(join(pkg.dir, "esbuild.wasm"))) : false;
+  out.push(
+    same && gz.length <= LIMITS.esbuildWasmGz
+      ? pass(`${ESBUILD_WASM_GZ} inflates to ${ESBUILD_WASM} ${pkg!.version}'s esbuild.wasm, byte for byte, and is ${mb(gz.length)} (at most ${mb(LIMITS.esbuildWasmGz)})`)
+      : fail(`${ESBUILD_WASM_GZ} is ${mb(gz.length)}${same ? `, over ${mb(LIMITS.esbuildWasmGz)}` : `, and does not inflate to the installed ${ESBUILD_WASM}'s esbuild.wasm`}`),
+  );
+  const hash = sandboxScriptHash(readFileSync(join(dir, SANDBOX_HTML), "utf8"));
+  const headers = readFileSync(join(dir, "_headers"), "utf8");
+  const pageRule = headers.split(`\n/${SANDBOX_PATH}\n`)[0]!;
+  const loosened = ["'unsafe-eval'", "blob:"].filter((w) => pageRule.includes(w));
+  out.push(
+    hash && headers === headersFile(hash) && !loosened.length
+      ? pass(`_headers gives /${SANDBOX_PATH} its own policy (${sandboxCsp(hash).split("; ").slice(1, 4).join("; ")}, and the rest), allowing ${SANDBOX_HTML}'s one script by its hash; the page's rule is unchanged, with no 'unsafe-eval' and no blob:`)
+      : fail(`_headers is not the page's rule with /${SANDBOX_PATH}'s own after it${loosened.length ? `; the page's rule names ${loosened.join(", ")}` : ""}${hash ? "" : `; ${SANDBOX_HTML} holds no inline script`}`),
+  );
+  const builderText = builder.toString("utf8");
+  const writes = WRITE_APIS.filter((w) => builderText.includes(w) || own.toString("utf8").includes(w));
+  out.push(writes.length ? fail(`${POLICY_BUILD_JS} or ${OWN_POLICY_JS} names a file-writing API: ${writes.join(", ")}`) : pass(`${POLICY_BUILD_JS} and ${OWN_POLICY_JS} name no file-writing API`));
   return out;
 }
 
 /** Part 2: every file as served. With `dir`, the list and the bytes are the bundle's. */
 export async function checkFiles(base: string, dir: string | null): Promise<Verdict[]> {
   const out: Verdict[] = [];
-  const list = dir ? servedFiles(dir) : ["index.html", FOLDER_JS, POLICY_SETS_JS, "folder-flag.js", "folder-mode.js", "app.js", "wasm_exec.js", WASM_GZ];
+  const list = dir ? servedFiles(dir) : ["index.html", FOLDER_JS, POLICY_SETS_JS, OWN_POLICY_JS, POLICY_BUILD_JS, ESBUILD_WASM_GZ, SANDBOX_HTML, "folder-flag.js", "folder-mode.js", "app.js", "wasm_exec.js", WASM_GZ];
+  // behold#1324: the frame is served at /sandbox, under its own policy; sandbox.html redirects there.
+  let frameHash: string | undefined;
+  let frameHeaded = false;
   const bad: string[] = [];
   let headed = 0;
   for (const f of list) {
-    const url = new URL(f === "index.html" ? "" : f, base).href;
+    // behold#1324: the frame is asked for where the page asks for it; Cloudflare redirects sandbox.html there.
+    const url = new URL(f === "index.html" ? "" : f === SANDBOX_HTML ? SANDBOX_PATH : f, base).href;
     const res = await fetch(url, { headers: { "accept-encoding": "identity" } }).catch((e: Error) => e);
     if (res instanceof Error) {
       bad.push(`${f}: ${res.message}`);
@@ -163,8 +240,19 @@ export async function checkFiles(base: string, dir: string | null): Promise<Verd
     if (res.status !== 200) bad.push(`${f} answered ${res.status}`);
     else if (want && !want.test(type)) bad.push(`${f} is served as "${type}"`);
     else if (dir && !body.equals(readFileSync(join(dir, f)))) bad.push(`${f}: ${body.length} bytes served, not the bundle's`);
+    if (f === SANDBOX_HTML) {
+      frameHash = sandboxScriptHash(body.toString("utf8"));
+      frameHeaded = !!frameHash && sameCsp(res.headers.get("content-security-policy"), sandboxCsp(frameHash)) && res.headers.get("x-content-type-options") === "nosniff";
+      if (frameHeaded) headed++;
+      continue;
+    }
     if (sameCsp(res.headers.get("content-security-policy"), FOLDER_PAGE_CSP) && res.headers.get("x-content-type-options") === "nosniff" && res.headers.get("referrer-policy") === "no-referrer") headed++;
   }
+  out.push(
+    frameHeaded
+      ? pass(`GET /${SANDBOX_PATH} answers ${SANDBOX_HTML} with its own policy (${sandboxCsp(frameHash!).split("; ").slice(1, 4).join("; ")}, and the rest), and nosniff`)
+      : fail(`GET /${SANDBOX_PATH} did not answer ${SANDBOX_HTML} with the frame's own policy`),
+  );
   out.push(bad.length ? fail(`${bad.length} of ${list.length} files did not answer 200 with their type: ${bad.slice(0, 5).join("; ")}`) : pass(`${list.length} files answer 200 with their type${dir ? ", the bundle's bytes" : ""}`));
   for (const p of NOT_SERVED) {
     const res = await fetch(new URL(p, base)).catch(() => null);
@@ -173,7 +261,7 @@ export async function checkFiles(base: string, dir: string | null): Promise<Verd
   }
   out.push(
     headed === list.length
-      ? pass(`every answer carries the content security policy (${FOLDER_PAGE_CSP.split(";")[1]!.trim()}, and the rest), nosniff and no-referrer`)
+      ? pass(`every answer carries its content security policy (the page's, ${FOLDER_PAGE_CSP.split(";")[1]!.trim()} and the rest, on every file but the frame's), nosniff and no-referrer`)
       : fail(`${list.length - headed} of ${list.length} answers came without the policy, nosniff or no-referrer; is _headers in the bundle?`),
   );
   return out;
@@ -218,7 +306,7 @@ export function requestProblems(seen: readonly Seen[], origin: string, files: Re
     else if (r.method !== "GET") out.push(`${r.method} ${u.pathname}`);
     else if (u.search) out.push(`GET ${u.pathname}${u.search} carries a query`);
     else if (r.body) out.push(`GET ${u.pathname} carries a body`);
-    else if (files && !files.has(path)) out.push(`GET ${u.pathname} is not a file of the bundle`);
+    else if (files && !files.has(path) && !files.has(`${path}.html`)) out.push(`GET ${u.pathname} is not a file of the bundle`);
     else if (r.status !== undefined && r.status !== 200) out.push(`GET ${u.pathname} answered ${r.status}`);
   }
   return out;
@@ -368,6 +456,75 @@ export async function checkPolicyPage(base: string, files: ReadonlySet<string> |
   return out;
 }
 
+/** behold#1324: the own-policy pair part 5 checks, and the files only an own check requests. */
+export const OWN_CHECK = { plan: "plans/dev.json", policy: "policies/sizes" } as const;
+export const OWN_ONLY_FILES = [OWN_POLICY_JS, POLICY_BUILD_JS, ESBUILD_WASM_GZ, SANDBOX_PATH] as const;
+const isOwnOnly = (url: string) => (OWN_ONLY_FILES as readonly string[]).includes(new URL(url).pathname.slice(1));
+
+/** Part 5: a person's own policy over a copy of the own-policy fixture, linked as `?check=plan|policy`. */
+export async function checkOwnPolicyPage(base: string, files: ReadonlySet<string> | null): Promise<Verdict[]> {
+  const out: Verdict[] = [];
+  const golden = readOwnPolicyGolden().cases.find((c) => c.plan === OWN_CHECK.plan && c.policy === OWN_CHECK.policy);
+  if (!golden || !("denials" in golden)) return [fail(`the own-policy golden has no verdict for ${OWN_CHECK.policy}`)];
+  const parent = mkdtempSync(join(tmpdir(), "behold-folder-own-check-"));
+  const copy = join(parent, OWN_POLICY_GOLDEN.fixture);
+  cpSync(OWN_POLICY_GOLDEN.dir, copy, { recursive: true });
+  const launched = await launchShotBrowser();
+  const browser = launched.browser as unknown as { newContext(o?: object): Promise<any>; close(): Promise<void> };
+  const origin = new URL(base).origin;
+  const seen: Seen[] = [];
+  const errors: string[] = [];
+  const violations: string[] = [];
+  try {
+    const context = await browser.newContext({ viewport: { width: 1400, height: 900 } });
+    context.on("request", (r: any) => seen.push({ method: r.method(), url: r.url(), body: r.postData() }));
+    context.on("response", (r: any) => {
+      const s = seen.find((x) => x.url === r.url() && x.status === undefined);
+      if (s) s.status = r.status();
+    });
+    const page = await context.newPage();
+    page.on("pageerror", (e: Error) => errors.push(e.message));
+    // The own-policy part drives the phase 1 input too; the directory picker's own-policy path is driven in src/folder-page.test.ts.
+    await page.addInitScript(() => delete (window as unknown as { showDirectoryPicker?: unknown }).showDirectoryPicker);
+    await page.addInitScript(() => {
+      const v: string[] = [];
+      (window as unknown as { __csp: string[] }).__csp = v;
+      addEventListener("securitypolicyviolation", (e) => v.push(`${e.violatedDirective} ${e.blockedURI}`));
+    });
+    await page.goto(base, { waitUntil: "domcontentloaded" });
+    await page.waitForSelector("#folder-input", { state: "attached", timeout: 30_000 });
+    await page.setInputFiles("#folder-input", copy);
+    await until<string[]>(page, CARDS, (c) => c.length > 0, 60_000, "the own-policy fixture's cards");
+    const early = seen.filter((r) => isOwnOnly(r.url)).length;
+    const t0 = Date.now();
+    const r = (await page.evaluate(`fetch("/api/policy/check?" + new URLSearchParams(${JSON.stringify(OWN_CHECK)})).then((r) => r.json())`)) as { view?: { denials: Finding[]; warnings: Finding[] }; error?: string };
+    const f = (x: Finding) => ({ rule: x.rule, resource: x.resource, message: x.message });
+    const got = r.view ? { denials: r.view.denials.map(f), warnings: r.view.warnings.map(f) } : r;
+    out.push(
+      JSON.stringify(got) === JSON.stringify({ denials: golden.denials, warnings: golden.warnings })
+        ? pass(`checking ${OWN_CHECK.plan} with ${OWN_CHECK.policy}, a TypeScript policy, in the sandboxed frame took ${((Date.now() - t0) / 1000).toFixed(1)} s and gave serve's ${golden.denials.length} denial and ${golden.warnings.length} warnings`)
+        : fail(`checking ${OWN_CHECK.plan} with ${OWN_CHECK.policy} gave ${JSON.stringify(got).slice(0, 400)}, not serve's ${JSON.stringify({ denials: golden.denials, warnings: golden.warnings }).slice(0, 300)}`),
+    );
+    const after = OWN_ONLY_FILES.map((n) => seen.filter((x) => new URL(x.url).pathname === `/${n}`).length);
+    out.push(
+      early === 0 && after.every((n) => n === 1)
+        ? pass(`${OWN_ONLY_FILES.join(", ")} were each requested once, at the own check, not before`)
+        : fail(`before the own check ${early} request(s) for ${OWN_ONLY_FILES.join(", ")}; after it ${after.join(", ")}`),
+    );
+    violations.push(...((await page.evaluate(() => (window as unknown as { __csp?: string[] }).__csp ?? [])) as string[]));
+    await context.close();
+  } catch (e) {
+    out.push(fail((e as Error).message));
+  } finally {
+    await browser.close();
+    rmSync(parent, { recursive: true, force: true });
+  }
+  const problems = requestProblems(seen, origin, files);
+  out.push(problems.length ? fail(`with an own policy checked, ${problems.length} of ${seen.length} requests were not a plain GET of a bundle file: ${[...new Set(problems)].slice(0, 5).join("; ")}`) : pass(`with an own policy checked, ${seen.length} requests, each a GET of a bundle file with no query and no body; none to /api/`));
+  out.push(errors.length || violations.length ? fail(`with an own policy checked: ${errors.length} page error(s), ${violations.length} policy violation(s): ${[...errors, ...violations].slice(0, 3).join(" | ")}`) : pass("with an own policy checked, no page errors and no content security policy violations"));
+  return out;
+}
+
 // --- Serving ---------------------------------------------------------------
 
 function freePort(): Promise<number> {
@@ -463,6 +620,7 @@ async function main(argv: string[]): Promise<number> {
       say(await checkFiles(base, dir));
       say(await checkPage(base, dir ? new Set(servedFiles(dir)) : null));
       say(await checkPolicyPage(base, dir ? new Set(servedFiles(dir)) : null));
+      say(await checkOwnPolicyPage(base, dir ? new Set(servedFiles(dir)) : null));
     } finally {
       served?.stop();
     }
