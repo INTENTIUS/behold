@@ -62,6 +62,8 @@ const GUTTER = 24;
 const STUB = 16;
 /** Corner radius on an orthogonal route. */
 const RADIUS = 8;
+/** Between two lines on one track. */
+const LANE = 8;
 /** Spacing between the ports sharing one side of a card. */
 const PORT_GAP = 16;
 
@@ -233,6 +235,12 @@ export function directionOf(a: Rect, b: Rect): Dir | null {
   return right >= left ? "right" : "left";
 }
 
+/** Left or right when the cards stand in separate columns, or null. */
+function besideOf(a: Rect, b: Rect): Dir | null {
+  if (b.x - (a.x + a.w) > 2 * CARD_PAD) return "right";
+  return a.x - (b.x + b.w) > 2 * CARD_PAD ? "left" : null;
+}
+
 // --- Routing ----------------------------------------------------------------
 
 export interface RouteInput {
@@ -246,6 +254,10 @@ export interface RouteInput {
   obstacles: Rect[];
   /** Box titles and badges: the line may pass close, but not over. */
   labels?: Rect[];
+  /** The orthogonal routes drawn before this one, which it avoids running along. */
+  drawn?: readonly Pt[][];
+  /** Which way it runs; {@link directionOf} says when absent. */
+  dir?: Dir;
 }
 
 export interface Route {
@@ -300,6 +312,36 @@ function polylineCrossings(pts: Pt[], blocks: Rect[]): number {
   return n;
 }
 
+/** How near two parallel runs may be before they read as one line, and what a unit of that costs beside a unit of length. */
+const TRACK = 6;
+const SHARED_COST = 4;
+/** How much of `pts` runs along one of `drawn`, within {@link TRACK}. Both are orthogonal. */
+function sharedRun(pts: Pt[], drawn: readonly Pt[][]): number {
+  let n = 0;
+  for (let i = 1; i < pts.length; i++) {
+    const [p, q] = [pts[i - 1]!, pts[i]!];
+    const flat = Math.abs(p.y - q.y) < 0.01;
+    for (const line of drawn) {
+      for (let j = 1; j < line.length; j++) {
+        const [r, s] = [line[j - 1]!, line[j]!];
+        if (Math.abs(r.y - s.y) < 0.01 !== flat) continue;
+        const [apart, a0, a1, b0, b1] = flat ? [p.y - r.y, p.x, q.x, r.x, s.x] : [p.x - r.x, p.y, q.y, r.y, s.y];
+        if (Math.abs(apart) < TRACK) n += Math.max(0, Math.min(Math.max(a0, a1), Math.max(b0, b1)) - Math.max(Math.min(a0, a1), Math.min(b0, b1)));
+      }
+    }
+  }
+  return n;
+}
+
+/** `pts`, a Z or a gutter detour running down, with its crossbars and its gutter moved up to two tracks over. */
+function besideTracks(pts: Pt[]): Pt[][] {
+  const by = [0, LANE, -LANE, 2 * LANE, -2 * LANE];
+  const [a, b] = [pts[0]!, pts[pts.length - 1]!];
+  if (pts.length === 4) return by.map((d) => [a, { x: a.x, y: pts[1]!.y + d }, { x: b.x, y: pts[1]!.y + d }, b]);
+  const [y1, y2, g] = [pts[1]!.y, pts[4]!.y, pts[2]!.x];
+  return by.flatMap((d) => by.flatMap((e) => by.map((l) => [a, { x: a.x, y: y1 + d }, { x: g + l, y: y1 + d }, { x: g + l, y: y2 + e }, { x: b.x, y: y2 + e }, b])));
+}
+
 /**
  * One edge's route between two cards, in SVG (y-down) coordinates. Tries, in
  * order, and takes the first that crosses nothing: pinhole's cubic between the
@@ -308,7 +350,7 @@ function polylineCrossings(pts: Pt[], blocks: Rect[]): number {
  * crossing fewest obstacles wins, so a hopeless picture is no worse than it was.
  */
 export function routeEdge(input: RouteInput): Route | null {
-  const dir = directionOf(input.from, input.to);
+  const dir = input.dir ?? directionOf(input.from, input.to);
   if (!dir) return null;
   const f = frameOf(dir);
   const [outSide, inSide] = EXIT[dir];
@@ -373,6 +415,27 @@ export function routeEdge(input: RouteInput): Route | null {
       break;
     }
     if (!best || hits < best.hits) best = { pts, hits };
+  }
+  // Nothing clear: a crossbar in whatever strip is free beside a card between the two ends.
+  if (best?.hits) {
+    for (const ym of blocks.slice(0, -2).flatMap((r) => [r.y - 1, r.y + r.h + 1])) {
+      if (ym <= a.y || ym >= b.y) continue;
+      const pts = [a, { x: a.x, y: ym }, { x: b.x, y: ym }, b];
+      if (polylineCrossings(pts, blocks) > 0) continue;
+      best = { pts, hits: 0 };
+      break;
+    }
+  }
+  // On top of a line already drawn: the same route a track or two over, if one is as clear.
+  const drawn = (input.drawn ?? []).map((line) => line.map((p) => f.to(p)));
+  if (best?.hits === 0 && drawn.length && sharedRun(best.pts, drawn) > 0) {
+    const costOf = (pts: Pt[]): number => length(pts) + SHARED_COST * sharedRun(pts, drawn);
+    let cost = costOf(best.pts);
+    for (const pts of besideTracks(best.pts)) {
+      if (pts.some((p) => p.y < a.y || p.y > b.y)) continue;
+      const c = costOf(pts);
+      if (c < cost && polylineCrossings(pts, blocks) === 0) [best, cost] = [{ pts, hits: 0 }, c];
+    }
   }
   if (!best || best.hits >= curveHits) {
     // Nothing orthogonal does better: keep the cubic, border to border.
@@ -467,8 +530,13 @@ const EDGE = new RegExp(
  * Re-route every edge in a pinhole SVG so it attaches to card borders and
  * crosses no card and no box title, and move each label chip off cards. A
  * picture with no edges, or one that is not pinhole's, comes back unchanged.
+ *
+ * `sideways` names, for each card of a block laid out left to right, its block.
+ * An edge inside one block leaves by a card's left or right however far down the
+ * other card is: the wider gap there is the height of the column, and lines
+ * drawn along it all share the space between the two columns.
  */
-export function routeEdges(svg: string): string {
+export function routeEdges(svg: string, sideways?: ReadonlyMap<string, string>): string {
   if (!svg.includes("pin-edge-line")) return svg;
   const geo = svgGeometry(svg);
   const found = [...svg.matchAll(EDGE)];
@@ -478,7 +546,9 @@ export function routeEdges(svg: string): string {
   const dirs = found.map((m) => {
     const a = geo.cards.get(m[1]!);
     const b = geo.cards.get(m[2]!);
-    return a && b && m[1] !== m[2] ? directionOf(a, b) : null;
+    if (!a || !b || m[1] === m[2]) return null;
+    const block = sideways?.get(m[1]!);
+    return (block !== undefined && block === sideways?.get(m[2]!) ? besideOf(a, b) : null) ?? directionOf(a, b);
   });
   const sides = new Map<string, EdgeEnd[]>();
   const ends: Array<[EdgeEnd, EdgeEnd] | null> = found.map((m, i) => {
@@ -522,6 +592,7 @@ export function routeEdges(svg: string): string {
   // Pass 2: route, and place chips.
   const cardRects = [...geo.cards.entries()];
   const chips: Rect[] = [];
+  const drawn: Pt[][] = [];
   let k = -1;
   return svg.replace(EDGE, (whole, ...g: string[]) => {
     k++;
@@ -529,8 +600,9 @@ export function routeEdges(svg: string): string {
     if (!pair) return whole;
     const [from, to] = [g[0]!, g[1]!];
     const obstacles = cardRects.filter(([id]) => id !== from && id !== to).map(([, r]) => r);
-    const route = routeEdge({ from: geo.cards.get(from)!, to: geo.cards.get(to)!, fromOffset: pair[0].offset, toOffset: pair[1].offset, obstacles, labels: geo.labels });
+    const route = routeEdge({ from: geo.cards.get(from)!, to: geo.cards.get(to)!, fromOffset: pair[0].offset, toOffset: pair[1].offset, obstacles, labels: geo.labels, dir: dirs[k]!, drawn });
     if (!route) return whole;
+    if (!route.curved) drawn.push(route.points);
     let out = `<g data-edge-from="${from}" data-edge-to="${to}"${g[2]}><path class="pin-edge-line${g[3]}" d="${route.d}"${g[5]}/><path d="${route.d}"${g[7]}/></g>`;
     if (g[8] === undefined) return out;
     // The chip: same identity as the line (pinhole#110), so it is this edge's.

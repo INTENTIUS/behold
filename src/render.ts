@@ -39,6 +39,7 @@ import { ROW_ASPECT, ROW_MIN_CARDS, rowColumns, withRowChains, type RowBand, typ
 import { SUMMARY_LEXICON, summaryCardFields } from "./collapse-lens.ts";
 import { STACK_OF, stackFields } from "./stack-lens.ts";
 import { STACK_LEXICON } from "./stack-order.ts";
+import { orderColumns } from "./column-order.ts";
 import { routeEdges } from "./edge-route.ts";
 import { applicationFields, outsideFields, workloadFields } from "./operator-cards.ts";
 
@@ -55,13 +56,18 @@ import { applicationFields, outsideFields, workloadFields } from "./operator-car
 // module load, before any renderSvg call. A kind neither pack answers for
 // returns undefined and falls through pinhole's chain untouched — the keyword
 // heuristic is a better answer than a wrong picture.
+/** The cards {@link packBoxComponents} laid out left to right, by the id the SVG spells, each with its component. Remembered per layout for the router. */
+const sidewaysCards = new WeakMap<object, Map<string, string>>();
+const svgId = (id: string): string => id.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+
 /** pinhole's painter with behold's edge routing over it (#571): pinhole draws
  * an edge centre to centre, so a column of cards gets a line through every
  * card's text; src/edge-route.ts moves each end to the card's border and
  * routes around whatever is in between. Every picture this module paints goes
  * through here. */
 function renderSvg(...args: Parameters<typeof pinholeRenderSvg>): string {
-  return routeEdges(pinholeRenderSvg(...args));
+  const sideways = sidewaysCards.get(args[1]);
+  return routeEdges(pinholeRenderSvg(...args), sideways);
 }
 
 /**
@@ -1642,9 +1648,13 @@ function packBoxComponents(
       // applies — to a component, not to a box. Taken only when the sideways
       // layout reads closer to {@link ROW_ASPECT} than the upright one does,
       // measured as a ratio either way so 40:1 and 1:40 are equally bad.
+      let turned = false;
       if (one.width > one.height * BOX_ASPECT_MAX) {
         const sideways = layoutIr(sub, { fit: true, rankdir: "LR", ...(nests ? { groups: nest } : {}) }) as unknown as RadialLayout;
-        if (offAspect(sideways) < offAspect(one)) one = sideways;
+        if (offAspect(sideways) < offAspect(one)) {
+          one = sideways;
+          turned = true;
+        }
       }
       // …and a star is a strip whichever way it is turned: the DNS fan is
       // 19564 x 400 upright and 900 x 10046 on its side, and the second is no
@@ -1656,8 +1666,15 @@ function packBoxComponents(
       // Local coordinates are y-DOWN, the frame this pass shelves in. A grid
       // would mix one pipeline's cards in with the next, so a component that
       // holds a pipeline keeps its ranks.
+      const grid = !nests && offAspect(one) > GRID_COMPONENT;
+      if (turned && !grid) {
+        const cards = sidewaysCards.get(layout) ?? new Map<string, string>();
+        if (!nests) orderColumns(one.nodes, sub.edges, (id) => size.get(id)?.h ?? NODE_H);
+        for (const n of ns) cards.set(svgId(n.id), `${key}\u0000${root}`);
+        sidewaysCards.set(layout, cards);
+      }
       const placed =
-        !nests && offAspect(one) > GRID_COMPONENT
+        grid
           ? gridComponent(one, size)
           : { local: new Map(one.nodes.map((n) => [n.id, { x: n.x, y: one.height - n.y }] as const)), w: one.width, h: one.height };
       laid.set(root, { ...placed, ns });

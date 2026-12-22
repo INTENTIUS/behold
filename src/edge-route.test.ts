@@ -117,6 +117,15 @@ describe("routeEdge", () => {
     expect(samplePath(r.d).filter((p) => inRect(title, p))).toEqual([]);
   });
 
+  it("a detour takes a track beside a line already drawn, not on top of it", () => {
+    const input = { from: top, to: bottom, obstacles: [middle] };
+    const first = routeEdge(input)!;
+    const second = routeEdge({ ...input, drawn: [first.points] })!;
+    expect(second.crossings).toBe(0);
+    const track = (r: typeof first) => r.points.map((p) => p.x).find((x) => x < middle.x || x > middle.x + middle.w)!;
+    expect(Math.abs(track(second) - track(first))).toBeGreaterThanOrEqual(6);
+  });
+
   it("side by side: from the right border to the left border", () => {
     const right = { x: 500, y: 0, w: 200, h: 80 };
     const pts = samplePath(routeEdge({ from: top, to: right, obstacles: [] })!.d);
@@ -176,6 +185,17 @@ describe("routeEdges over a pinhole SVG", () => {
     const edges = drawnEdges(routeEdges(pinholeSvg())).filter((e) => e.from === "edge");
     const starts = new Set(edges.map((e) => samplePath(e.d)[0]!.x));
     expect(starts.size).toBeGreaterThan(1);
+  });
+
+  it("a line in a block laid out left to right leaves by the card's side, however far down the other card is", () => {
+    const svg = pinholeSvg().replace('<rect x="100" y="600" width="200"', '<rect x="400" y="600" width="200"');
+    const start = (out: string) => samplePath(drawnEdges(out).find((e) => e.from === "app" && e.to === "network")!.d)[0]!;
+    const app = svgGeometry(svg).cards.get("app")!;
+    expect(start(routeEdges(svg)).y).toBe(app.y + app.h);
+    const one = new Map([["app", "b"], ["network", "b"]]);
+    expect(start(routeEdges(svg, one)).x).toBe(app.x + app.w);
+    // Two blocks: the line between them is drawn as it was.
+    expect(routeEdges(svg, new Map([["app", "b"], ["network", "c"]]))).toBe(routeEdges(svg));
   });
 
   it("a label chip moves off every card and box title", () => {

@@ -1,35 +1,35 @@
 {
   "resources": {
     "status": 200,
-    "sha256": "6e813e5f9903a592a06d9f0d9f341303bf296c228be1d6a2bbfb6a6fc1448ac4",
+    "sha256": "d606946632f9ebe32eb94292b408dc5b397a4447a2dde730719fab103873687a",
     "nodes": 30,
     "edges": 27,
     "note": "2 roots — prod, platform; skipped backends (no resource, data or module block — nothing to draw), modules/service (called as a module, never applied on its own); showing the estate — 13 variables, 9 outputs, 4 terraform blocks, 1 provider not drawn (outputs and variables appear at detail 3 — ⌘K → attributes) · alike: 10 cards stacked into 3 (click a stack to see its cards)"
   },
   "attributes": {
     "status": 200,
-    "sha256": "498386cf4c1de358e1c12f14e377d5d03f862f5b258081051836462bb2f49797",
+    "sha256": "cfef3ba4f2f1b68c2e56d65208b0e8761f28a469180ebcab771a1e3209c38ee6",
     "nodes": 36,
     "edges": 36,
     "note": "2 roots — prod, platform; skipped backends (no resource, data or module block — nothing to draw), modules/service (called as a module, never applied on its own); showing the estate — 4 terraform blocks, 1 provider not drawn · alike: 28 cards stacked into 5, 2 cards carry a count instead of its lines (click a stack to see its cards)"
   },
   "every-card": {
     "status": 200,
-    "sha256": "499e1e913b39c5ad7ac4e8091d9b63a9ea17808142056a66b34e6189cbcdbaa0",
+    "sha256": "67b98eebbdb31e812af994a3ae63bc6e7bf124f0053931dd7e6eca84d4534e40",
     "nodes": 37,
     "edges": 31,
     "note": "2 roots — prod, platform; skipped backends (no resource, data or module block — nothing to draw), modules/service (called as a module, never applied on its own); showing the estate — 13 variables, 9 outputs, 4 terraform blocks, 1 provider not drawn (outputs and variables appear at detail 3 — ⌘K → attributes)"
   },
   "collapsed": {
     "status": 200,
-    "sha256": "6e813e5f9903a592a06d9f0d9f341303bf296c228be1d6a2bbfb6a6fc1448ac4",
+    "sha256": "d606946632f9ebe32eb94292b408dc5b397a4447a2dde730719fab103873687a",
     "nodes": 30,
     "edges": 27,
     "note": "2 roots — prod, platform; skipped backends (no resource, data or module block — nothing to draw), modules/service (called as a module, never applied on its own); showing the estate — 13 variables, 9 outputs, 4 terraform blocks, 1 provider not drawn (outputs and variables appear at detail 3 — ⌘K → attributes) · alike: 10 cards stacked into 3 (click a stack to see its cards)"
   },
   "logical": {
     "status": 200,
-    "sha256": "2a34311f7367bdaedd13dd16c9505ed7581d814e9e538700fd611059b34acf51",
+    "sha256": "8f22bf83900aadc99f774d7183a5791efd4bc9a425538e18124c510b80bc6781",
     "nodes": 37,
     "edges": 31,
     "note": "2 roots — prod, platform; skipped backends (no resource, data or module block — nothing to draw), modules/service (called as a module, never applied on its own); showing the estate — 13 variables, 9 outputs, 4 terraform blocks, 1 provider not drawn (outputs and variables appear at detail 3 — ⌘K → attributes)"

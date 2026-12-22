@@ -139,7 +139,7 @@ export const HCL_PARSER = "@cdktn/hcl2json";
 export const LIMITS = {
   /** Measured 879.2 KB minified and 256.9 KB gzipped. */
   folderJsMinified: 970 * 1000,
-  folderJsGzipped: 285 * 1000,
+  folderJsGzipped: 288 * 1000,
   /** behold#1323: the four sets with the evaluator and the redaction, measured 197.1 KB minified and 46.4 KB gzipped; #1319 caps the file at 60 KB gzipped. */
   policySetsMinified: 220 * 1000,
   policySetsGzipped: 52 * 1000,

@@ -1,35 +1,35 @@
 {
   "resources": {
     "status": 200,
-    "sha256": "89da19dd0b6cd7817efa5f3be044daace6547b08976e6496452de6f14a7d7890",
+    "sha256": "24a9f1a3633135c1cef7c58ccdc3bc9291fd0624cc36269f408c1cd16d8540de",
     "nodes": 30,
     "edges": 27,
     "note": "1 root — prod; 1 root — platform; showing the estate — 13 variables, 9 outputs, 4 terraform blocks, 1 provider not drawn (outputs and variables appear at detail 3 — ⌘K → attributes) · alike: 10 cards stacked into 3 (click a stack to see its cards)"
   },
   "attributes": {
     "status": 200,
-    "sha256": "b1068540ba6d4b8952204c2288c05a565b67e0c620c9c5af9041a9c26b556cc0",
+    "sha256": "5d00c636124b1b4af9ddb11faf0c03bba59e971a10ef7a86591e6581ac50b590",
     "nodes": 36,
     "edges": 36,
     "note": "1 root — prod; 1 root — platform; showing the estate — 4 terraform blocks, 1 provider not drawn · alike: 28 cards stacked into 5, 2 cards carry a count instead of its lines (click a stack to see its cards)"
   },
   "every-card": {
     "status": 200,
-    "sha256": "981e9cbabc61f777929901fe9c91afaf16f8ce4153eb7a21bce5ccc26df3001a",
+    "sha256": "d8ad809881fc6428c83cd026370ad0d17a4add7447b53c98554ec8e0f18d0bbf",
     "nodes": 37,
     "edges": 31,
     "note": "1 root — prod; 1 root — platform; showing the estate — 13 variables, 9 outputs, 4 terraform blocks, 1 provider not drawn (outputs and variables appear at detail 3 — ⌘K → attributes)"
   },
   "collapsed": {
     "status": 200,
-    "sha256": "89da19dd0b6cd7817efa5f3be044daace6547b08976e6496452de6f14a7d7890",
+    "sha256": "24a9f1a3633135c1cef7c58ccdc3bc9291fd0624cc36269f408c1cd16d8540de",
     "nodes": 30,
     "edges": 27,
     "note": "1 root — prod; 1 root — platform; showing the estate — 13 variables, 9 outputs, 4 terraform blocks, 1 provider not drawn (outputs and variables appear at detail 3 — ⌘K → attributes) · alike: 10 cards stacked into 3 (click a stack to see its cards)"
   },
   "logical": {
     "status": 200,
-    "sha256": "19bebb3264bb23b3f089d9026d707dd3246f72190379998af8486008da6a4342",
+    "sha256": "75631c0ff10703ef69c614676a1798847c6eea110d00a3655206671263b630a1",
     "nodes": 37,
     "edges": 31,
     "note": "1 root — prod; 1 root — platform; showing the estate — 13 variables, 9 outputs, 4 terraform blocks, 1 provider not drawn (outputs and variables appear at detail 3 — ⌘K → attributes)"
