@@ -3285,8 +3285,18 @@ export function newestImportsRun<R extends { startedAt: string; endedAt?: string
 
 /** The repository's files, tracked and untracked but not ignored, relative to it. */
 function repoFiles(projectDir: string): string[] {
+  // Outside a work tree git lists nothing: say so without starting it. The page and the wizard ask on every refresh.
+  if (!process.env.GIT_DIR && !insideWorkTree(projectDir)) return [];
   const r = spawnSync("git", ["ls-files", "-co", "--exclude-standard"], { cwd: projectDir, encoding: "utf8", shell: false, timeout: 20_000, maxBuffer: 64 * 1024 * 1024 });
   return r.status === 0 ? r.stdout.split("\n").filter(Boolean) : [];
+}
+
+/** Whether a folder or one above it holds a `.git` (a directory, or the file a worktree or submodule has). */
+function insideWorkTree(dir: string): boolean {
+  for (let d = resolve(dir); ; d = dirname(d)) {
+    if (existsSync(join(d, ".git"))) return true;
+    if (dirname(d) === d) return false;
+  }
 }
 
 /** Where the old service still holds the repository, and per folder what other repositories would name to read it. */

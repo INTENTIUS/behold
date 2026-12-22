@@ -1,8 +1,14 @@
 name: ci
 
 # The merge queue is the one place the suite runs. A pull request gets `check`
-# at once, so it can join the queue; the queue runs `suite` on the commit that
-# will be main, and main is not run again: the commit is the same.
+# at once, so it can join the queue; the queue runs the suite on the commit
+# that will be main, and main is not run again: the commit is the same.
+#
+# In the queue, `changes` reads the merge group's diff against its base. A diff
+# that touches code runs `build` (typecheck, build, bundles, plugin and LFS
+# checks) beside the unit tests in four shards (`test`). A diff of docs only
+# runs the docs site's build (`docs`) instead. `check`, the one required
+# check, passes only when every part that should have run passed.
 on:
   pull_request:
   merge_group:
@@ -11,12 +17,55 @@ permissions:
   contents: read
 
 jobs:
-  suite:
-    if: github.event_name != 'pull_request'
+  # Whether the merge group changes anything but docs: `code` is "false" when
+  # every changed file is under docs/ or is Markdown outside src/, plugins/ and
+  # action/ (their Markdown is generated or checked), and no file outside docs/
+  # names a changed docs file (a test that reads a page names it).
+  changes:
+    if: github.event_name == 'merge_group'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      code: ${{ steps.diff.outputs.code }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - id: diff
+        env:
+          BASE: ${{ github.event.merge_group.base_sha }}
+          HEAD: ${{ github.event.merge_group.head_sha }}
+        run: |
+          git fetch --no-tags --depth=1 origin "$BASE"
+          changed="$(git diff --name-only --no-renames "$BASE" "$HEAD")"
+          code=false
+          [ -n "$changed" ] || code=true
+          while IFS= read -r f; do
+            [ -n "$f" ] || continue
+            case "$f" in
+              src/*|plugins/*|action/*|.claude-plugin/*|.cursor-plugin/*) why="code" ;;
+              docs/*)
+                why=""
+                if git grep -qF -e "${f##*/}" -- . ':(exclude)docs/**' ':(exclude)*.md' ':(exclude)*.mdx'; then why="named outside docs/"; fi
+                ;;
+              *.md|*.mdx) why="" ;;
+              *) why="code" ;;
+            esac
+            if [ -n "$why" ]; then
+              echo "runs the suite: $f ($why)"
+              code=true
+            else
+              echo "docs only: $f"
+            fi
+          done <<<"$changed"
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+          echo "code=$code"
+
+  build:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      # The tests read web/share.png and the pack carries web/ and licenses/.
+      # The pack carries web/ and licenses/.
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           lfs: true
@@ -25,28 +74,8 @@ jobs:
           node-version: '24'
           cache: npm
       - run: npm ci
-      # behold#1326: the folder page's browser suites run in Chromium (the runner's Chrome), Firefox and WebKit.
-      - id: playwright
-        run: echo "version=$(node -p "require('playwright-core/package.json').version")" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
-        id: browsers
-        with:
-          path: ~/.cache/ms-playwright
-          key: playwright-firefox-webkit-${{ runner.os }}-${{ steps.playwright.outputs.version }}
-      - name: Playwright's Firefox and WebKit, with their system libraries
-        if: steps.browsers.outputs.cache-hit != 'true'
-        run: npx playwright-core install --with-deps firefox webkit
-      - name: system libraries for the cached Firefox and WebKit
-        if: steps.browsers.outputs.cache-hit == 'true'
-        run: npx playwright-core install-deps firefox webkit
       - name: typecheck
         run: npm run tsc
-      - name: unit tests
-        run: npm test
-        env:
-          BEHOLD_REQUIRE_LADYBUG: '1'
-          # An engine that does not launch fails the folder page suites instead of skipping (behold#1326).
-          BEHOLD_REQUIRE_ENGINES: chromium,firefox,webkit
       - name: icons module matches web/icons
         run: npm run check:icons
       - name: build
@@ -74,18 +103,103 @@ jobs:
       - name: no packed picture is an LFS pointer
         run: bash scripts/pack-lfs-check.sh
 
-  # The required check. Green on a pull request without running the suite;
-  # in the queue it is green only when `suite` passed.
+  # The unit tests, in four shards of the test files (vitest --shard). Four:
+  # the shards' measured times are pinned by the two slowest files
+  # (src/ask-demo-page.test.ts and src/folder-page.test.ts, about two minutes
+  # each on a runner), and more shards add a runner's setup each without
+  # making the slowest shard shorter.
+  test:
+    name: test (${{ matrix.shard }}/4)
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      # Every shard finishes, so one failing shard does not hide another's.
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      # The tests read web/share.png.
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          lfs: true
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          cache: npm
+      - run: npm ci
+      # behold#1326: the folder page's browser suites run in Chromium (the runner's Chrome), Firefox and WebKit.
+      - id: playwright
+        run: echo "version=$(node -p "require('playwright-core/package.json').version")" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        id: browsers
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-firefox-webkit-${{ runner.os }}-${{ steps.playwright.outputs.version }}
+      - name: Playwright's Firefox and WebKit, with their system libraries
+        if: steps.browsers.outputs.cache-hit != 'true'
+        run: npx playwright-core install --with-deps firefox webkit
+      - name: system libraries for the cached Firefox and WebKit
+        if: steps.browsers.outputs.cache-hit == 'true'
+        run: npx playwright-core install-deps firefox webkit
+      - name: unit tests, shard ${{ matrix.shard }} of 4
+        run: npm test -- --shard=${{ matrix.shard }}/4
+        env:
+          BEHOLD_REQUIRE_LADYBUG: '1'
+          # An engine that does not launch fails the folder page suites instead of skipping (behold#1326).
+          BEHOLD_REQUIRE_ENGINES: chromium,firefox,webkit
+
+  # A merge group of docs only: the site builds, its prompts lint and its links
+  # check, and the pictures it adds are LFS pointers.
+  docs:
+    needs: changes
+    if: needs.changes.outputs.code == 'false'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      # The site's pictures are LFS files.
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          lfs: true
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+      - run: npm install --prefix docs
+      - name: the docs site builds
+        run: npm run build --prefix docs
+      - name: tracked pictures are LFS pointers
+        run: bash scripts/lfs-check.sh
+
+  # The required check. Green on a pull request without running anything; in
+  # the queue it is green only when `changes` ran and every part its answer
+  # called for passed: `build` and every `test` shard for code, `docs` for
+  # docs only.
   check:
-    needs: suite
+    needs: [changes, build, test, docs]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:
-      - name: the suite passed, or this is a pull request and the queue runs it
+      - name: every part passed, or this is a pull request and the queue runs them
+        env:
+          EVENT: ${{ github.event_name }}
+          CHANGES: ${{ needs.changes.result }}
+          CODE: ${{ needs.changes.outputs.code }}
+          BUILD: ${{ needs.build.result }}
+          TEST: ${{ needs.test.result }}
+          DOCS: ${{ needs.docs.result }}
         run: |
-          case "${{ needs.suite.result }}" in
-            success|skipped) echo "suite: ${{ needs.suite.result }}" ;;
-            *) echo "suite: ${{ needs.suite.result }}"; exit 1 ;;
+          echo "changes: $CHANGES (code=$CODE), build: $BUILD, test: $TEST, docs: $DOCS"
+          if [ "$EVENT" = pull_request ]; then
+            for r in "$CHANGES" "$BUILD" "$TEST" "$DOCS"; do
+              case "$r" in success|skipped) ;; *) exit 1 ;; esac
+            done
+            exit 0
+          fi
+          [ "$CHANGES" = success ] || exit 1
+          case "$CODE" in
+            true) [ "$BUILD" = success ] && [ "$TEST" = success ] || exit 1 ;;
+            false) [ "$DOCS" = success ] || exit 1 ;;
+            *) exit 1 ;;
           esac
-
