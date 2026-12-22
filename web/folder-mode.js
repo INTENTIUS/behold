@@ -132,8 +132,8 @@ export function startFolderMode(win, load = () => import("./folder.js")) {
     #folder-page h1 { font-size: var(--t-display, 15px); margin: 0 0 6px; }
     #folder-page p { margin: 4px 0; }
     #folder-page .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
-    #folder-page label.pick { cursor: pointer; padding: 4px 10px; border-radius: var(--r-ctl, 3px); background: var(--pending, #0969da); color: #fff; }
-    #folder-page button.pick { border: 0; font: inherit; cursor: pointer; margin-right: 6px; }
+    #folder-page .pick { cursor: pointer; padding: 4px 10px; border: 0; border-radius: var(--r-ctl, 3px); background: var(--pending, #0969da); color: #fff; font: inherit; }
+    #folder-page button.pick { margin-right: 6px; }
     #folder-page button.pick:focus-visible { outline: 2px solid var(--focus, #52709b); }
     #folder-follow { display: block; }
     #folder-page label.pick:focus-within { outline: 2px solid var(--focus, #52709b); }
@@ -143,6 +143,9 @@ export function startFolderMode(win, load = () => import("./folder.js")) {
     #folder-page .refusal { color: var(--degraded, #b35900); }
     #folder-page footer { margin-top: 6px; }
     html.folder-empty #graph { visibility: hidden; }
+    /* Nothing is loading before a folder is picked: the panel's foot says so. */
+    html.folder-empty #meta { font-size: 0; }
+    html.folder-empty #meta::after { content: "no folder open"; font-size: var(--t-caption, 11.5px); }
   `;
   doc.head.appendChild(style);
   doc.documentElement.classList.add("static", "folder", "folder-empty");
