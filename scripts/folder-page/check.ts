@@ -4,7 +4,7 @@
  *   just folder-page-check                       dist-folder-page/, served by scripts/serve-static.mjs
  *   just folder-page-check --offline             the bundle's files only, no server and no browser
  *   just folder-page-check --serve wrangler      served by `wrangler dev`, as the Worker will be
- *   just folder-page-check --url https://behold-folder.intentius.workers.dev
+ *   just folder-page-check --url https://behold.intentius.workers.dev
  *                                                the deployed Worker (its files compared with dist-folder-page/ when that is here)
  *   npx tsx scripts/folder-page/check.ts [<dir>] [--offline] [--serve static|wrangler] [--url <url>] [--port <n>]
  *

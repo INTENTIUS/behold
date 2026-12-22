@@ -2,8 +2,8 @@ name: folder-page
 
 # Builds the folder page and runs its full check, the headless-Chrome request audit included.
 # On a pull request from this repo, uploads that same bundle as a preview at
-# https://pr-<n>-behold-folder.intentius.workers.dev, checks it there and comments the address.
-# On main, deploys that same bundle to https://behold-folder.intentius.workers.dev and checks it there.
+# https://pr-<n>-behold.intentius.workers.dev, checks it there and comments the address.
+# On main, deploys that same bundle to https://behold.intentius.workers.dev and checks it there.
 # Nothing reaches a public address until the audit has passed on the bundle; `just folder-page-deploy` stays for a person.
 
 run-name: folder-page — ${{ github.head_ref || github.ref_name }}
@@ -50,7 +50,7 @@ concurrency:
 
 env:
   WRANGLER: wrangler@4.156.2
-  LIVE_URL: https://behold-folder.intentius.workers.dev
+  LIVE_URL: https://behold.intentius.workers.dev
 
 jobs:
   # No secrets here. The bundle is uploaded as an artifact only after the full check passed on it.
@@ -127,7 +127,7 @@ jobs:
           got=$(cd dist-folder-page && find . -type f -print0 | sort -z | xargs -0 sha256sum | sha256sum | cut -d' ' -f1)
           [ -n "$AUDITED" ] && [ "$got" = "$AUDITED" ] || { echo "bundle digest $got is not the audited $AUDITED"; exit 1; }
       # An alias is lowercase letters, digits and dashes, starts with a letter, and with
-      # "-behold-folder" fits a 63-character DNS label: pr-<n> does.
+      # "-behold" fits a 63-character DNS label: pr-<n> does.
       - id: upload
         name: upload a preview version (not deployed)
         working-directory: dist-folder-page
@@ -148,7 +148,7 @@ jobs:
             if (!up.preview_alias_url) console.error(`no alias URL in the upload output; falling back to the version URL ${up.preview_url ?? "(none)"}`);
             process.stdout.write(up.preview_alias_url || up.preview_url || "");
           ' "$out")
-          [ -n "$url" ] || { echo "the upload printed no preview URL: are preview URLs on for behold-folder?"; exit 1; }
+          [ -n "$url" ] || { echo "the upload printed no preview URL: are preview URLs on for behold?"; exit 1; }
           echo "url=$url" >> "$GITHUB_OUTPUT"
           echo "preview: $url"
       - name: wait for the preview to answer
@@ -189,7 +189,7 @@ jobs:
     timeout-minutes: 15
     environment:
       name: folder-page
-      url: https://behold-folder.intentius.workers.dev
+      url: https://behold.intentius.workers.dev
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:

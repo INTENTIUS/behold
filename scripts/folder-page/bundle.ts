@@ -1,6 +1,6 @@
 /**
  * behold#1319: the folder page as a static bundle, ready for
- * `npx wrangler deploy` as the assets-only Worker `behold-folder`.
+ * `npx wrangler deploy` as the assets-only Worker `behold`.
  *
  *   just folder-page-bundle                   into dist-folder-page/
  *   npx tsx scripts/folder-page/bundle.ts [--out <dir>]
@@ -75,7 +75,7 @@ const BUILD_ENTRY = "src/folder-page/policy-build-worker.ts";
 const FRAME_ENTRY = "src/folder-page/sandbox-frame.ts";
 
 export const DEFAULT_OUT = "dist-folder-page";
-export const WORKER_NAME = "behold-folder";
+export const WORKER_NAME = "behold";
 /** The wrangler the check serves the bundle with and the deploy recipe runs, pinned (the ask demo's). */
 export const WRANGLER_VERSION = "4.156.2";
 export const FOLDER_JS = "folder.js";
