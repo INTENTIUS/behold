@@ -16,7 +16,7 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
-import { createRequire, isBuiltin } from "node:module";
+import { isBuiltin } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as esbuild from "esbuild";
@@ -25,7 +25,7 @@ import { OWN_POLICY_FILES_MAX, ownPolicyInput, runOwnPolicyCheck, type OwnPolicy
 import { OWN_POLICY_JS, policyAnswer, setOwnPolicyRunner, setPolicyRunner, takePolicyFiles, type PickedFile } from "./folder-page/policy.ts";
 import { runReadyMade } from "./folder-page/policy-run.ts";
 import { SENSITIVE_MASK } from "./sensitive-names.ts";
-import { launchShotBrowser } from "./shot.ts";
+import { ENGINES, engineOrSkip, type EngineBrowser } from "./folder-page-engines.ts";
 import { ESBUILD_WASM_GZ, FOLDER_PAGE_CSP, POLICY_BUILD_JS, SANDBOX_HTML, SANDBOX_PATH, buildFolderPageBundle, headersFile, sandboxCsp } from "../scripts/folder-page/bundle.ts";
 import { RINGED, TAB_FINDINGS, checkOwnPolicyFiles, cspDirectives, requestProblems, serveBundle, servedFiles, until, type Seen } from "../scripts/folder-page/check.ts";
 import { OWN_POLICY_GOLDEN, pageSaid, readOwnPolicyGolden, serveOwnPolicyGolden, type OwnPolicyCase } from "../scripts/folder-page/golden.ts";
@@ -222,18 +222,7 @@ describe("the bundle's files for own policies (behold#1324)", () => {
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 type Page = any;
-type Browser = { newContext(o?: object): Promise<any>; close(): Promise<void>; version(): string };
-
-/** The engines to drive: Chrome as the shot launcher finds it, and Playwright's Firefox and WebKit when installed. */
-async function launchEngine(name: string): Promise<Browser | string> {
-  try {
-    if (name === "chromium") return (await launchShotBrowser()).browser as unknown as Browser;
-    const pw = createRequire(join(ROOT, "package.json"))("playwright-core") as Record<string, { launch(): Promise<Browser> }>;
-    return await pw[name]!.launch();
-  } catch (e) {
-    return String((e as Error).message).split("\n")[0]!;
-  }
-}
+type Browser = EngineBrowser;
 
 /** A server that answers anything and counts every request and upgrade that reaches it. Nothing may. */
 function canary(): Promise<{ url: string; hits: string[]; close(): void }> {
@@ -300,7 +289,6 @@ export default policy(async (plan) => {
   };
 }
 
-const ENGINES = ["chromium", "firefox", "webkit"] as const;
 
 describe.each(ENGINES)("a person's own policies in %s (behold#1324)", (engine) => {
   let browser: Browser | null = null;
@@ -312,11 +300,8 @@ describe.each(ENGINES)("a person's own policies in %s (behold#1324)", (engine) =
   let before: string[] = [];
 
   beforeAll(async () => {
-    const b = await launchEngine(engine);
-    if (typeof b === "string") {
-      console.warn(`folder-page own policies: ${engine} does not launch here (${b}), so it was not driven`);
-      return;
-    }
+    const b = await engineOrSkip("folder-page own policies", engine);
+    if (!b) return;
     browser = b;
     can = await canary();
     const out = join(temp("behold-folder-own-site-"), "site");
