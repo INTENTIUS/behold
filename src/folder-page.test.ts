@@ -17,7 +17,8 @@ import { NO_LINT_NOTE, readFolderGraph, unreadModules } from "./folder-read.ts";
 import { FOLLOW_MAX } from "./folder-page/folder-source.ts";
 import { keepFile } from "./folder-page/snapshot.ts";
 import { ALL_SETS, policyFilesAt, readyMadeFile, setsNamed } from "./folder-page/policy-files.ts";
-import { policyAnswer, policyInputs, policyWatches, setPolicyRunner, takePolicyFiles, type PickedFile } from "./folder-page/policy.ts";
+import { policyAnswer, policyInputs, policyWatches, setOwnPolicyRunner, setPolicyRunner, takePolicyFiles, type PickedFile } from "./folder-page/policy.ts";
+import { nodeOwnPolicyRunner } from "../scripts/folder-page/own-policy-node.ts";
 import { runReadyMade } from "./folder-page/policy-run.ts";
 import { PLAN_FILE_CAP } from "./policy-plan.ts";
 import { SENSITIVE_MASK } from "./sensitive-names.ts";
@@ -153,8 +154,14 @@ async function ask(path: string, q: Record<string, string> = {}): Promise<{ stat
 }
 
 describe("the folder page's Policy tab, in Node (behold#1323)", () => {
-  beforeAll(() => setPolicyRunner((plan, planRel, files) => plan.text().then((t) => runReadyMade(planRel, t, files))));
-  afterAll(() => setPolicyRunner(undefined));
+  beforeAll(() => {
+    setPolicyRunner((plan, planRel, files) => plan.text().then((t) => runReadyMade(planRel, t, files)));
+    setOwnPolicyRunner(nodeOwnPolicyRunner(ROOT)); // behold#1324
+  });
+  afterAll(() => {
+    setPolicyRunner(undefined);
+    setOwnPolicyRunner(undefined);
+  });
 
   it("reads a ready-made file by its statements alone: sets.ts's forms, comments and blank lines", () => {
     const sets = '// A policy file that turns on the aws and gcp rule sets over a plan (#5679).\nexport * from "@intentius/chant-lexicon-terraform/plan-rules/aws";\nexport * from "@intentius/chant-lexicon-terraform/plan-rules/gcp";\nexport { TF036 } from "@intentius/chant-lexicon-terraform/plan-rules";\n';
@@ -215,7 +222,8 @@ describe("the folder page's Policy tab, in Node (behold#1323)", () => {
     // A sparse stub over the cap: its size is all that is read.
     const huge: PickedFile = { size: PLAN_FILE_CAP + 1, lastModified: 0, slice: () => new Blob([]), text: () => Promise.reject(new Error("read")) };
     pick.push({ path: "folder-policy/plans/huge.json", file: huge });
-    pick.push({ path: "folder-policy/policy-own/no-public.ts", file: new File(['import { policy, deny } from "@intentius/chant-lexicon-terraform/plan-policy";\nexport default policy((p) => deny("x"));\n'], "no-public.ts") });
+    // behold#1324: an own policy runs in the page unless it imports what the page does not carry, such as an npm package.
+    pick.push({ path: "folder-policy/policy-own/no-public.ts", file: new File(['import { policy, deny } from "@intentius/chant-lexicon-terraform/plan-policy";\nimport _ from "lodash";\nexport default policy((p) => deny(String(_)));\n'], "no-public.ts") });
     takePolicyFiles(pick);
     expect((await ask("/api/policy/plans")).body.plans.map((p: { path: string }) => p.path)).not.toContain("plans/huge.json");
     const r = async (q: Record<string, string>) => (await ask("/api/policy/check", q)).body;
@@ -296,9 +304,10 @@ describe("the folder page bundle (behold#1319)", () => {
 
   it("serves every path with the policy #1319 names, nosniff and no-referrer (_headers read back)", () => {
     expect(FOLDER_PAGE_CSP).toBe(ISSUE_CSP);
-    const headers = readFileSync(join(out, "_headers"), "utf8");
-    expect(headers).toBe(headersFile());
-    expect(headers.split("\n")).toEqual(["/*", `  Content-Security-Policy: ${ISSUE_CSP}`, "  X-Content-Type-Options: nosniff", "  Referrer-Policy: no-referrer", ""]);
+    // behold#1324: the sandboxed frame's own rule follows the page's (src/folder-page-own-policy.test.ts holds it); the page's is as #1319 names it.
+    const headers = readFileSync(join(out, "_headers"), "utf8").split("\n/sandbox\n")[0]!;
+    expect(`${headers}\n`).toBe(headersFile());
+    expect(headers.split("\n")).toEqual(["/*", `  Content-Security-Policy: ${ISSUE_CSP}`, "  X-Content-Type-Options: nosniff", "  Referrer-Policy: no-referrer"]);
     expect(headers).not.toMatch(/\s'unsafe-eval'|blob:/);
   });
 
@@ -784,7 +793,8 @@ describe("the folder page in a real browser (behold#1319)", () => {
     if (!browser) return ctx.skip();
     const copy = policyCopy();
     mkdirSync(join(copy, "policy-own"));
-    writeFileSync(join(copy, "policy-own", "no-public.ts"), 'import { policy, deny } from "@intentius/chant-lexicon-terraform/plan-policy";\nexport default policy((p) => { document.title = "ran"; return deny("x"); });\n');
+    // behold#1324: one that imports an npm package; any other own policy runs in the sandboxed frame.
+    writeFileSync(join(copy, "policy-own", "no-public.ts"), 'import { policy, deny } from "@intentius/chant-lexicon-terraform/plan-policy";\nimport _ from "lodash";\nexport default policy((p) => { document.title = "ran"; return deny(String(_)); });\n');
     const p = await open({ query: `?${new URLSearchParams({ check: "plans/dev.json|policy-own" })}` });
     try {
       await pick(p.page, copy);
