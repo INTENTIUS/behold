@@ -116,6 +116,7 @@ describe("policyBlock", () => {
 
   it("names a single policy file in a local check's source line", () => {
     expect(sourceLine({ kind: "local", plan: "p.json", policy: "policy/x.ts", checkedAt: "2026-12-18T09:05:00Z" })).toBe("checked by behold at 09:05 UTC over p.json with the policy in policy/x.ts");
+    expect(sourceLine({ kind: "local", plan: "p.json", policy: "aws, azure, gcp, checkov", checkedAt: "2026-12-18T09:05:00Z" })).toBe("checked by behold at 09:05 UTC over p.json with the ready-made sets aws, azure, gcp, checkov");
   });
 });
 

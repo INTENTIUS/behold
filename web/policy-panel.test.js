@@ -181,7 +181,7 @@ describe("the Policy tab for a demo", () => {
   });
   const plans = Array.from({ length: PICKS_MAX + 2 }, (_, i) => ({ path: `p${i}.json`, modified: "2026-12-18T14:00:00.000Z" }));
 
-  it("offers the saved plans as picks before the first check, and in the plan field's list after", () => {
+  it("offers the saved plans as picks and in the plan field's list, before and after a check", () => {
     const host = new FakeEl("div");
     const ran = [];
     renderPolicyPanel(host, { checks: [], plans, policy: "policy" }, NOW, ui({ canCheck: true, onCheck: (p, pol) => ran.push([p, pol]) }));
@@ -194,7 +194,7 @@ describe("the Policy tab for a demo", () => {
     const list = host.all().find((e) => e.tagName === "DATALIST");
     expect(list.childNodes.map((o) => o.value)).toEqual(plans.map((p) => p.path));
     renderPolicyPanel(host, { checks: [local([])], plans }, NOW, ui({ canCheck: true, onCheck: () => {} }));
-    expect(host.find("policy-pick")).toHaveLength(0);
+    expect(host.find("policy-pick")).toHaveLength(PICKS_MAX);
     expect(host.all().some((e) => e.tagName === "DATALIST")).toBe(true);
   });
 

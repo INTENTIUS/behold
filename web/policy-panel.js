@@ -51,7 +51,7 @@ export const ABOUT_POLICY = "What a saved plan would change, checked against the
 /** Check pressed with no plan in the field, where the folder has some: the picks under the form stay. */
 export const NO_PLAN_CHOSEN = { error: "No plan is chosen.", remedy: "Click one of the saved plans above, or type a path.", pick: true };
 
-/** The most saved plans offered as picks above the first check. */
+/** The most saved plans offered as picks. */
 export const PICKS_MAX = 4;
 
 /** A pick's tooltip: when the plan was saved. */
@@ -225,7 +225,7 @@ export function blockElement(view, now, ui, place = null, mem = newMemory()) {
  * The whole tab. `state` is {answer, lane, checks, refusal, checking, plan, policy, plans}; `ui` adds {onCheck(plan,
  * policy), canCheck, places(views)?, legend?, onPlanFocus?}. The form is drawn only where behold may run the check (not
  * a static export, a public view or an embed). `state.plans` are the saved plans behold found (behold#1313): the plan
- * field offers them, and before the first check the newest are picks that run a check. `ui.places` answers each
+ * field offers them, and the newest are picks that run a check, before and after the first one. `ui.places` answers each
  * view's places on the graph (web/policy-marks.js), `ui.legend` the marks' legend rows.
  */
 export function renderPolicyPanel(host, state, now, ui) {
@@ -270,7 +270,7 @@ export function renderPolicyPanel(host, state, now, ui) {
     });
     host.appendChild(form);
     const first = !(state.checks || []).length && (!state.refusal || !!state.refusal.pick);
-    if (first && plans.length) {
+    if (plans.length && (!state.refusal || !!state.refusal.pick)) {
       const picks = el("div", "policy-picks");
       picks.appendChild(el("span", "policy-picks-label", "Saved plans"));
       for (const p of plans.slice(0, PICKS_MAX)) {
