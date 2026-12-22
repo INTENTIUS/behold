@@ -9,6 +9,7 @@
  */
 import { CypherRefused, parseParams, type CypherAnswer } from "./cypher.ts";
 import { isFindingTemplate } from "./finding-templates.ts";
+import type { GraphLayout } from "./layout-gen.ts";
 import type { PeerRefusal } from "./peer.ts";
 import type { LoadedRows, SourceStamp } from "./rows.ts";
 import { TemplateError, applies, expandTemplate, resolveResource, type Expanded, type TemplateCatalog } from "./template-rules.ts";
@@ -46,6 +47,24 @@ export function countsOf(r: LoadedRows): { resources: number; cloudIds: number; 
   return { resources: r.resources.length, cloudIds: r.cloudIds.length, knownAs: r.knownAs.length, refs: r.refs.length, derived: r.refs.filter((e) => e.origin === "derived").length, findings: r.findings?.length ?? 0 };
 }
 
+/** One table of the graph as the pane lists it. */
+export interface TableListing {
+  name: string;
+  /** A relationship's ends. */
+  from?: string;
+  to?: string;
+  columns: Array<{ name: string; type: string; values?: readonly string[] }>;
+}
+
+/** The tables and columns of the layout a database is built with, for the pane's "What is in here". */
+export function schemaOf(layout: Pick<GraphLayout, "tables">): TableListing[] {
+  return layout.tables.map((t) => ({
+    name: t.name,
+    ...(t.kind === "rel" ? { from: t.from.table, to: t.to.table } : {}),
+    columns: t.columns.map((c) => ({ name: c.name, type: c.type, ...(c.values ? { values: c.values } : {}) })),
+  }));
+}
+
 /** The answer's keys, with the edges among them: what the pane draws. */
 export function subgraphOf(rows: LoadedRows, keys: readonly string[]): { nodes: Array<{ key: string; kind: string; name: string; source: string; scopeKey: string }>; edges: Array<{ from: string; to: string; viaAttr: string; origin: string; rule: string }> } {
   const want = new Set(keys);
@@ -81,7 +100,7 @@ export function viewLinkFor(origin: string, rows: LoadedRows, keys: readonly str
 }
 
 /** The remedy a refused query carries. */
-export const CYPHER_REMEDY = "The graph holds Resource, CloudId, KNOWN_AS and REF, and a policy check's Finding and FLAGS; see GET /api/graphdb for what is loaded.";
+export const CYPHER_REMEDY = "The graph holds Resource, CloudId, KNOWN_AS and REF, and what policy checks and lint found as Finding and FLAGS; see GET /api/graphdb for what is loaded.";
 
 /** One query run, as the query and template routes answer it. */
 export async function cypherAnswer(r: PaneReads, cypher: string, params: Record<string, unknown>, extra: Record<string, unknown> = {}): Promise<Answer> {
@@ -139,7 +158,7 @@ export async function templateAnswer(r: PaneReads, name: string, nodeKey: string
   const cat = await r.catalog();
   const fromFindings = cat.templates.some((t) => t.name === name && t.start === "findings");
   if (!fromFindings && isFindingTemplate(name) && !cat.templates.some((t) => t.name === name)) {
-    return { status: 400, body: { error: `${name} asks about policy findings, and none are loaded`, code: "template-no-findings", remedy: "Run a policy check that finds something first: the Policy tab, or GET /api/policy/check?plan=<show -json file>&policy=<path>.", sources: stamps(rows) } };
+    return { status: 400, body: { error: `${name} asks about findings, and none are loaded`, code: "template-no-findings", remedy: "Run a policy check that finds something first: the Policy tab, or GET /api/policy/check?plan=<show -json file>&policy=<path>.", sources: stamps(rows) } };
   }
   const node = fromFindings ? undefined : rows.resources.find((x) => x.key === nodeKey);
   if (!node && !fromFindings) return { status: 404, body: { error: nodeKey ? `no node ${nodeKey}; resolve it first` : `${name || "a template"} starts from a resource; resolve one first`, code: "template-node", sources: stamps(rows) } };

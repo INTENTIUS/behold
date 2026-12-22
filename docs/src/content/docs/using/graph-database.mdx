@@ -15,7 +15,7 @@ The pane loads its rows on the first request to it, from five kinds of source:
 - cloud listings dropped under `.behold/graph/`;
 - a root's pairs file and the pairing's report, which draw the pairing between declared blocks and the listing (see [The pairing](#the-pairing)).
 
-Once a [policy check](/behold/using/policy/) has run on the serve, its findings are in the database too (see [Policy findings](#policy-findings)).
+Once a [policy check](/behold/using/policy/) has run on the serve, its findings are in the database too, and so are the lint errors on the estate's cards (see [Policy findings](#policy-findings)).
 
 Every attribute value is masked with chant's list of secret-bearing keys before it becomes a row, whatever its source. The database itself is built on the first Cypher query, in a file under `$BEHOLD_GRAPH_DIR` (else `$XDG_DATA_HOME/behold/graph`, else `~/.local/share/behold/graph`), and is then closed and opened again read-only. Nothing is written in the project. A project switch, or `GET /api/graphdb?rebuild=1`, reads every source again, and the next query builds a new database and removes the old file.
 
@@ -51,7 +51,7 @@ Without the peer, the pane's header shows the refusal, and a Cypher query or a C
 
 ## The model
 
-Two node tables and two edge tables, and one of each for policy findings:
+Two node tables and two edge tables, and one of each for findings:
 
 | Table | Holds |
 |---|---|
@@ -59,14 +59,14 @@ Two node tables and two edge tables, and one of each for policy findings:
 | `CloudId` | A cloud id (an ARN, an instance id, a Kubernetes UID), keyed by `value`, with its `kind`. |
 | `KNOWN_AS` | `(Resource)-[:KNOWN_AS]->(CloudId)`: the ids a resource is known by. |
 | `REF` | `(Resource)-[:REF]->(Resource)`: one resource refers to another. |
-| `Finding` | One finding of a policy check, keyed by `id`. |
+| `Finding` | One finding of a policy check or of lint, keyed by `id`. |
 | `FLAGS` | `(Finding)-[:FLAGS]->(Resource)`: the resource a finding names. |
 
 A `Resource` has these properties: `key`, `source` (`chant`, `engine`, `index` or `cloud`), `scopeKey`, `version`, `id`, `kind`, `lexicon`, `listedType`, `location`, `nativeId`, `name`, `address`, `ownership` (chant's: `owned` or `foreign`), `engineOwnership` (the engine's: `bound`, `unowned`, `pending` or `foreign`), `attrs`, `tags`, `facts` and `observedAt`. `attrs`, `tags` and `facts` are JSON strings. A chant member's node is keyed `<member>/<id>`, as `chant workspace search` prints it, with `scopeKey` `chant/<member>`. An index node's key starts with its index scope, such as `cloud/aws/<account>/<digest>/`.
 
 A `REF` edge has `kind`, `viaAttr` (the attribute that holds the reference), `toAttr`, `grain`, `origin`, `rule`, `relation` and `ambiguous`. `origin` is `declared`, `observed` or `derived`. A derived edge joins an attribute value on one node to another source's node with that cloud id; its `rule` names the kind of id, such as `identity:arn`, and `ambiguous` is true when the value names more than one node. The same object seen by two sources is two `Resource` nodes that share a `CloudId`.
 
-The column layout of `Resource`, `CloudId` and `REF` comes from chant's graph schema, so a field a newer chant adds becomes a column without a new behold. `GET /api/graphdb` lists the tables and the schema the layout came from.
+The column layout of `Resource`, `CloudId` and `REF` comes from chant's graph schema, so a field a newer chant adds becomes a column without a new behold. `GET /api/graphdb` lists the tables with their columns, and the schema the layout came from. The pane shows the same list under "What is in here".
 
 These queries ran on the [ask demo](/behold/using/ask-demo/)'s three-cloud estate. How many nodes each kind of source gave (3 rows there):
 
@@ -152,7 +152,7 @@ The answer is the route's, with `drawn: false`: `ask` never moves the person's t
 
 ## Policy findings
 
-Check a saved plan in the **Policy** tab, or with `GET /api/policy/check`, and the graph pane can be asked about what it found. Under "Ask about the policy findings" the pane offers:
+Check a saved plan in the **Policy** tab, or with `GET /api/policy/check`, and the graph pane can be asked about what it found. Under "About the policy findings" the pane offers these. Each puts its query in the Cypher box, and says above the answer what it answers and what each column holds:
 
 | Template | Answers |
 |---|---|

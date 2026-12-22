@@ -48,7 +48,7 @@ import { resolve } from "node:path";
 import type { Hono, Context } from "hono";
 import type { GraphIR } from "@intentius/chant";
 import { GraphDb, graphDbDir } from "./db.ts";
-import { countsOf, listedCatalog, queryAnswer, resolveAnswer, stamps, templateAnswer, type Answer, type PaneReads, type PeerState } from "./answers.ts";
+import { countsOf, listedCatalog, queryAnswer, resolveAnswer, schemaOf, stamps, templateAnswer, type Answer, type PaneReads, type PeerState } from "./answers.ts";
 import { loadLadybug, type PeerImport, type PeerRefusal } from "./peer.ts";
 import { emptyRows, finishRows, rowsFromChantIr, rowsFromEngineGraph, rowsFromIndex, rowsFromListing, type LoadedRows } from "./rows.ts";
 import { findingRows, lintOnCards, lintRows, type LintRead } from "./finding-rows.ts";
@@ -278,10 +278,10 @@ export class GraphSession {
     return this.catalog();
   }
 
-  /** What a person may ask now: {@link offered}, and behold's own questions while policy findings are loaded. */
+  /** What a person may ask now: {@link offered}, and behold's own questions while a check's or lint's findings are loaded. */
   async questions(): Promise<TemplateCatalog> {
     const cat = await this.offered();
-    if (this.deps.public || !this.deps.policyChecks?.().results.length) return cat;
+    if (this.deps.public) return cat;
     return withFindingTemplates(cat, (await this.rows()).rows);
   }
 
@@ -357,6 +357,7 @@ export function mountGraphPane(app: Hono, deps: GraphPaneDeps): GraphSession {
       indexVersions: built.localVersions,
       counts: countsOf(r),
       tables: built.layout.layout.tables.map((t) => t.name),
+      schema: schemaOf(built.layout.layout),
       layout: {
         from: built.layout.from,
         ...(built.layout.path ? { path: built.layout.path } : {}),

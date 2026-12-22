@@ -1,10 +1,10 @@
 /**
- * behold's own questions about policy findings (src/graph-db/finding-rows.ts).
+ * behold's own questions about findings (src/graph-db/finding-rows.ts).
  *
  * chant's catalog asks about resources, and behold keeps no copy of it
  * (./chant-templates.ts). `Finding` and `FLAGS` are tables only behold has, so
  * the questions over them are behold's: `origin` is `behold`, and they are
- * offered only while a check's findings are loaded. A project template that
+ * offered only while findings are loaded, a policy check's or lint's or an audit's. A project template that
  * has taken one of these names keeps it.
  *
  * Each starts from the findings rather than from a node (`start`), and takes
@@ -67,5 +67,5 @@ export const isFindingTemplate = (name: string): boolean => FINDING_TEMPLATES.so
 export function withFindingTemplates(cat: TemplateCatalog, rows: Pick<LoadedRows, "findings">): TemplateCatalog {
   if (!rows.findings?.length) return cat;
   const taken = new Set(cat.templates.map((t) => t.name));
-  return { ...cat, templates: [...cat.templates, ...FINDING_TEMPLATES.filter((t) => !taken.has(t.name))], note: `${cat.note}, and behold's own questions about the policy findings loaded` };
+  return { ...cat, templates: [...cat.templates, ...FINDING_TEMPLATES.filter((t) => !taken.has(t.name))], note: `${cat.note}, and behold's own questions about the findings loaded` };
 }

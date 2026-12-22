@@ -165,7 +165,7 @@ describe("the fixture narration", () => {
 describe("the bundle", () => {
   it("carries the page, the recording, the estate, the rows and the engine, every file under 25 MiB", () => {
     const paths = files.map((f) => f.path);
-    for (const f of ["index.html", "ask-demo.js", "narration.json", "estate.json", "graphdb.json", "graph-db-wasm.js", "lbug-wasm.js", "lbug_wasm_worker.js", "graph.html", "graph-static.js", "graph-query.js", "engine-badge.js", "pairing-view.js", "index-diff.js", "vendors/ladybugdb.png", "LICENSE", "wrangler.jsonc", ".assetsignore", "_headers"]) {
+    for (const f of ["index.html", "ask-demo.js", "narration.json", "estate.json", "graphdb.json", "graph-db-wasm.js", "lbug-wasm.js", "lbug_wasm_worker.js", "graph.html", "graph-static.js", "graph-query.js", "graph-words.js", "engine-badge.js", "pairing-view.js", "index-diff.js", "vendors/ladybugdb.png", "LICENSE", "wrangler.jsonc", ".assetsignore", "_headers"]) {
       expect(paths, f).toContain(f);
     }
     for (const f of files) expect(f.bytes, f.path).toBeLessThanOrEqual(25 * 1024 * 1024);

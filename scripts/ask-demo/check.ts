@@ -47,6 +47,7 @@ export const NEEDED: ReadonlyArray<{ path: string; type: RegExp }> = [
   { path: "graph.html", type: /^text\/html/ },
   { path: "graph-static.js", type: /javascript/ },
   { path: "graph-query.js", type: /javascript/ },
+  { path: "graph-words.js", type: /javascript/ },
   { path: "engine-badge.js", type: /javascript/ },
   { path: "pairing-view.js", type: /javascript/ },
   { path: "vendors/ladybugdb.png", type: /^image\/png/ },

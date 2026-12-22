@@ -611,7 +611,7 @@ const isGraphOnly = (url: string) => (GRAPH_ONLY_FILES as readonly string[]).inc
 export const GRAPH_PANE = `(() => {
   const t = (id) => (document.getElementById(id) || { textContent: "" }).textContent.trim();
   const table = document.querySelector("#g-rows table");
-  return { open: !!document.querySelector("#folder-graph:not([hidden])"), loading: t("folder-graph-loading"), engine: t("g-peer"), counts: t("g-counts"), asked: t("folder-graph-asked"), error: t("g-error"),
+  return { open: !!document.querySelector("#folder-graph:not([hidden])"), loading: t("folder-graph-loading"), engine: t("g-peer"), counts: t("g-counts"), asked: t("g-asked"), error: t("g-error"),
     questions: [...document.querySelectorAll("#folder-graph [data-question]")].map((b) => b.dataset.question),
     rows: table ? [...table.querySelectorAll("tbody tr")].map((r) => [...r.children].map((c) => c.title)) : [] };
 })()`;
