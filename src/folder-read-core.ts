@@ -5,8 +5,9 @@
  *     readFolderGraph(root, opts?) => Promise<FolderGraphAnswer>
  *
  * The folder page (scripts/folder-page/) bundles this module for the browser,
- * where `root` is the picked folder held in memory: it is handed a read-only
- * map (src/folder-page/fs-shim.ts), `@intentius/chant/posix-path` and the
+ * where `root` is the picked folder held in memory: it is handed chant's
+ * read-only `memoryFs` over the picked files (src/folder-page/main.ts),
+ * `@intentius/chant/posix-path` and the
  * browser parser (src/folder-page/hcl2json-browser.ts) as its {@link FolderHost}.
  * It imports no Node module. src/folder-read.ts binds it to a real directory,
  * which is how the tests hold it to serve's answer.
