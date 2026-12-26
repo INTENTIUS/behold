@@ -62,10 +62,10 @@ export const PULUMI_ADOPTER: Adopter = {
   kind: "pulumi",
   engine: "plunge",
   gains: [
-    "Ownership moves from one checkpoint behind one stack lock to a record per resource in plunge's store, and marker tags on each taggable resource (plunge-stack and plunge-urn).",
-    "No stack lock is held across a run: two runs that change different resources of the stack both land.",
+    "Ownership moves from the checkpoint to plunge's own marker tags on each taggable resource (plunge-stack and plunge-urn, which an IAM policy on AWS can condition on) and a record per resource in plunge's store.",
     "Adoption keeps the checkpoint's IDs. Each resource's state becomes its own record unchanged, nothing is read from or written to the cloud, and the markers land at the next plunge up as in-place tag updates.",
     "Adoption is recorded (stacks/<project>/<stack>/adoption), and adopting the same checkpoint again writes nothing. Backing out: plunge stack export, then pulumi stack import on a stock backend; pulumi preview --refresh then shows only the removal of the plunge-* tags.",
+    "No stack lock is held across a run: two runs that change different resources of the stack both land.",
   ],
   limits: [
     "plunge refuses the whole adoption, before writing anything, when the checkpoint has pending operations, when a provider's ignoreTags or defaultTags would hide the markers, or when an aws-native resource's tags can only be set at create (marking it would replace it).",

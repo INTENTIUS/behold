@@ -11,9 +11,10 @@ prompt: |
 
 import { Aside } from '@astrojs/starlight/components';
 
-The tags that drive access control,
-[ABAC](https://docs.aws.amazon.com/IAM/latest/UserGuide/introduction_attribute-based-access-control.html),
-also say who owns each resource here.
+Each taggable resource names its owning estate in choudoufu's `tofu-estate` tag.
+behold colours the graph by the ownership choudoufu reads from it, and on AWS your
+[ABAC](https://docs.aws.amazon.com/IAM/latest/UserGuide/introduction_attribute-based-access-control.html)
+policy can condition on the same tag.
 
 [choudoufu](https://github.com/INTENTIUS/choudoufu) is an OpenTofu fork whose
 ownership lives in two AWS tags rather than in a state file. behold draws such

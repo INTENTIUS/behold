@@ -85,10 +85,10 @@ export const TERRAFORM_ADOPTER: Adopter = {
   kind: "terraform",
   engine: "choudoufu",
   gains: [
-    "Ownership moves from one state file behind one lock to marker tags on each claimed resource (tofu-estate and tofu-address on AWS) and a per-resource record store.",
-    "No lock is held across a run: two applies that change different resources in the estate both land.",
+    "Ownership moves from the state file to choudoufu's own marker tags on each claimed resource (tofu-estate and tofu-address on AWS, where your IAM policy can condition on them) and a per-resource record store.",
     "The member becomes kind choudoufu: behold draws it from choudoufu's own roster (live-check), each resource with the estate that owns it.",
     "The state file is opened once, read-only, and left as it was. Backing out to stock OpenTofu is possible: its first plan proposes only removing the two marker tags.",
+    "No lock is held across a run: two applies that change different resources in the estate both land.",
   ],
   limits: [
     "Attributes the provider reads back are last-writer-wins at the cloud API.",
