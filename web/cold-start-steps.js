@@ -58,7 +58,7 @@ export const ENDINGS = [
   {
     id: "stateless",
     label: "Move to a new backend",
-    text: "Your state moves to a new backend. It lives on the resources as two tags: tofu-estate and tofu-address. A records bucket holds what tags cannot. There is no state file to lose. There is no state lock. The tool runs your plans from then on.",
+    text: "Your state moves to a new backend. Each taggable resource names its owner in two tags: tofu-estate and tofu-address. On AWS your IAM policy can condition on them. A records bucket holds the rest. The tool runs your plans from then on.",
     needs: "Permission to tag every resource. A records bucket you create.",
     changes: "Each folder gets an estate.chdf.hcl. The line you run writes the tags on every matched resource. Your plans then run on that tool.",
   },
